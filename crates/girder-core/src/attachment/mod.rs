@@ -29,7 +29,10 @@ pub mod file;
 pub mod limits;
 pub mod rpc;
 
-pub use file::FileStore;
+pub use file::{
+    FileStore, PromptReceiptGuard, StagedAttachment, StagedUploadRegistry, StoredFileRef,
+    StoredImageMeta, image_dimensions,
+};
 
 use std::collections::BTreeSet;
 
@@ -49,6 +52,12 @@ pub const DEFAULT_MAX_IMAGES_PER_BATCH: usize = 20;
 
 /// The default cap on one upload batch, by total decoded bytes.
 pub const DEFAULT_MAX_BATCH_BYTES: u64 = 80 * 1024 * 1024;
+
+/// The default cap on source pixels (width * height) for one image.
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// The default cap on width or height for one image.
+pub const DEFAULT_MAX_IMAGE_DIMENSION: u64 = 65_535;
 
 /// One durable reference to a stored image.
 ///

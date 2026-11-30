@@ -56,6 +56,59 @@ fn model_to_wire(model: &crate::llm::llm_final::DiscoveredModel) -> Value {
     })
 }
 
+/// Renders one configurable provider directory entry for the wire (`LlmConfigurableProvider`).
+fn configurable_provider_to_wire(entry: &crate::llm::llm_final::ConfigurableProvider) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("provider".to_owned(), Value::String(entry.provider.clone()));
+    obj.insert(
+        "displayName".to_owned(),
+        Value::String(entry.display_name.clone()),
+    );
+    obj.insert(
+        "settingsNs".to_owned(),
+        Value::String(entry.settings_ns.clone()),
+    );
+    obj.insert(
+        "settingsPath".to_owned(),
+        Value::Array(
+            entry
+                .settings_path
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    if entry.declared {
+        obj.insert("declared".to_owned(), Value::Bool(true));
+    }
+    if let Some(default_base_url) = &entry.default_base_url {
+        obj.insert(
+            "defaultBaseURL".to_owned(),
+            Value::String(default_base_url.clone()),
+        );
+    }
+    if let Some(base_url_env) = &entry.base_url_env {
+        obj.insert(
+            "baseURLEnv".to_owned(),
+            Value::Array(base_url_env.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if let Some(native_auth) = &entry.native_auth {
+        obj.insert(
+            "nativeAuth".to_owned(),
+            json!({
+                "env": native_auth.env,
+                "oauth": native_auth.oauth,
+            }),
+        );
+    }
+    if let Some(error) = &entry.error {
+        obj.insert("error".to_owned(), Value::String(error.clone()));
+    }
+    Value::Object(obj)
+}
+
 /// Renders one provider for the wire.
 ///
 /// Upstream spreads the adapter's `provider` record (`{ ...provider }`). [`ProviderInfo`] is the
@@ -96,15 +149,11 @@ impl RemoteService for LlmRuntimeKey {
                 Box::pin(async move { Ok(value) }) as BoxFut<_>
             }) as Handler),
             "listConfigurableProviders" => Some(Arc::new(move |_call: RemoteCall| {
-                // Upstream returns the *configurable* directory, which excludes a provider whose
-                // adapter was installed without declarable routes. `ProviderInfo` carries the same
-                // distinction: only registered adapters appear here, and a directory entry that never
-                // became an adapter does not.
                 let value = json!(
                     service
-                        .list_providers()
+                        .list_configurable_providers()
                         .iter()
-                        .map(provider_to_wire)
+                        .map(configurable_provider_to_wire)
                         .collect::<Vec<_>>()
                 );
                 Box::pin(async move { Ok(value) }) as BoxFut<_>
@@ -230,7 +279,78 @@ pub fn runtime_from_routes(
         // lives as long as the server does.
         drop(handle);
     }
+    let directory = default_configurable_providers(routes);
+    if !directory.is_empty() {
+        let handle = runtime.register_configurable_providers(directory)?;
+        drop(handle);
+    }
     Ok(Arc::new(runtime))
+}
+
+fn default_configurable_providers(
+    routes: &crate::llm::providers::RouteRegistry,
+) -> Vec<crate::llm::llm_final::ConfigurableProvider> {
+    use crate::llm::llm_final::{ConfigurableProvider, NativeAuth};
+    use crate::llm::provider_catalog::{provider_defaults_of, provider_ids};
+
+    let mut entries = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    // Official DeepSeek API-key route (`packages/llm/llm-deepseek-api-key`, mounted as `llm-deepseek`).
+    let mut deepseek_official = ConfigurableProvider::new(
+        "deepseek-official",
+        "DeepSeek API",
+        "llm-deepseek",
+        Vec::new(),
+    );
+    deepseek_official.default_base_url = Some("https://api.deepseek.com/anthropic".to_owned());
+    seen.insert("deepseek-official".to_owned());
+    entries.push(deepseek_official);
+
+    // Installed `pi-ai` catalog routes (`packages/llm/llm-pi-ai`).
+    for id in provider_ids() {
+        if !seen.insert((*id).to_owned()) {
+            continue;
+        }
+        let defaults = provider_defaults_of(id, None, false);
+        let mut entry = ConfigurableProvider::new(
+            id,
+            id,
+            "llm-pi-ai",
+            vec!["providers".to_owned(), id.to_owned()],
+        );
+        entry.default_base_url = defaults.default_base_url;
+        if !defaults.base_url_env.is_empty() {
+            entry.base_url_env = Some(defaults.base_url_env);
+        }
+        entry.native_auth = defaults.native_auth.map(|auth| NativeAuth {
+            env: auth.env,
+            oauth: auth.oauth,
+        });
+        entries.push(entry);
+    }
+
+    // Any hand-declared route outside the built-in catalog.
+    for name in routes.names() {
+        if name == "deepseek" || name == "deepseek-account" || !seen.insert(name.clone()) {
+            continue;
+        }
+        let display_name = routes
+            .get(&name)
+            .ok()
+            .filter(|route| !route.display_name.is_empty())
+            .map_or_else(|| name.clone(), |route| route.display_name.clone());
+        let mut entry = ConfigurableProvider::new(
+            name.clone(),
+            display_name,
+            "llm-pi-ai",
+            vec!["providers".to_owned(), name],
+        );
+        entry.declared = true;
+        entries.push(entry);
+    }
+
+    entries
 }
 
 /// Registers `llm.*`.

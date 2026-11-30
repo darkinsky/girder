@@ -617,6 +617,7 @@ impl Notice {
             MessageSource::User {
                 form: Some(ContextForm::Notice),
                 rpc_id: None,
+                client_time_zone: None,
             },
             vec![ContentBlock::Text {
                 text: format!("[{}] {}", NOTICE_MARKER, self.text()),

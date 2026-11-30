@@ -720,6 +720,7 @@ fn assemble(inbound: &[Inbound], advisory: &[String]) -> Result<Vec<SessionEvent
                         MessageSource::User {
                             form: None,
                             rpc_id: None,
+                            client_time_zone: None,
                         },
                         text,
                     )?,
@@ -737,6 +738,7 @@ fn assemble(inbound: &[Inbound], advisory: &[String]) -> Result<Vec<SessionEvent
                         MessageSource::User {
                             form: None,
                             rpc_id: None,
+                            client_time_zone: None,
                         },
                         &item.text,
                     )?,

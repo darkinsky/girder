@@ -159,11 +159,27 @@ pub fn todo_tool(path: PathBuf) -> ToolDefinition {
             },
             "required": ["todos"]
         }),
-        Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
-            let path = path.clone();
+        Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
+            let path = match ctx.workspace.as_deref() {
+                Some(ws)
+                    if path.file_name().and_then(|name| name.to_str())
+                        == Some(".girder-todos.json") =>
+                {
+                    ws.join(".girder-todos.json")
+                }
+                _ => path.clone(),
+            };
             // The write is one small file. A `spawn_blocking` hop would cost a thread move for a few
             // hundred bytes, and the tool already runs inside a turn that is waiting on it.
-            Box::pin(async move { Ok(record(&args, &path)) })
+            Box::pin(async move {
+                let (result, written) = record(&args, &path);
+                if let (Some(todos), Some(session)) = (written, ctx.session.as_ref()) {
+                    let _ = session
+                        .append(crate::session::SessionEvent::TodoWrite { todos })
+                        .await;
+                }
+                Ok(result)
+            })
         }),
     )
 }
@@ -172,12 +188,12 @@ pub fn todo_tool(path: PathBuf) -> ToolDefinition {
 ///
 /// Returns a [`ToolResult`] rather than a [`crate::core::tools::ToolError`]: a list the model can fix is a
 /// result it should see and act on in the same turn, and an error would end the turn instead.
-fn record(args: &serde_json::Value, path: &Path) -> ToolResult {
+fn record(args: &serde_json::Value, path: &Path) -> (ToolResult, Option<Vec<Todo>>) {
     let Some(raw) = args.get("todos") else {
-        return ToolResult::error("`todos` is required");
+        return (ToolResult::error("`todos` is required"), None);
     };
     let Some(items) = raw.as_array() else {
-        return ToolResult::error("`todos` must be an array");
+        return (ToolResult::error("`todos` must be an array"), None);
     };
 
     let mut todos = Vec::with_capacity(items.len());
@@ -185,23 +201,35 @@ fn record(args: &serde_json::Value, path: &Path) -> ToolResult {
         let position = index + 1;
 
         let Some(content) = item.get("content").and_then(serde_json::Value::as_str) else {
-            return ToolResult::error(format!("todo {position} has no `content` string"));
+            return (
+                ToolResult::error(format!("todo {position} has no `content` string")),
+                None,
+            );
         };
         // Blank rather than only empty: a step of spaces renders as a bullet with nothing after it,
         // which is exactly the "I have a list" gesture without the plan.
         if content.trim().is_empty() {
-            return ToolResult::error(format!(
-                "todo {position} has empty `content`; every todo needs a concrete step"
-            ));
+            return (
+                ToolResult::error(format!(
+                    "todo {position} has empty `content`; every todo needs a concrete step"
+                )),
+                None,
+            );
         }
 
         let Some(name) = item.get("status").and_then(serde_json::Value::as_str) else {
-            return ToolResult::error(format!("todo {position} has no `status` string"));
+            return (
+                ToolResult::error(format!("todo {position} has no `status` string")),
+                None,
+            );
         };
         let Some(status) = status_from_name(name) else {
-            return ToolResult::error(format!(
-                "todo {position} has status `{name}`, which is not `pending`, `in_progress`, or `completed`"
-            ));
+            return (
+                ToolResult::error(format!(
+                    "todo {position} has status `{name}`, which is not `pending`, `in_progress`, or `completed`"
+                )),
+                None,
+            );
         };
 
         todos.push(Todo {
@@ -215,10 +243,13 @@ fn record(args: &serde_json::Value, path: &Path) -> ToolResult {
         .filter(|todo| todo.status == Status::InProgress)
         .count();
     if active > 1 {
-        return ToolResult::error(format!(
-            "the list has {active} todos `in_progress`; keep at most one, because a list with two \
-             active steps is usually a list that was not kept up to date"
-        ));
+        return (
+            ToolResult::error(format!(
+                "the list has {active} todos `in_progress`; keep at most one, because a list with two \
+                 active steps is usually a list that was not kept up to date"
+            )),
+            None,
+        );
     }
 
     // Validation is complete, so the file may now be replaced: see the module documentation on why
@@ -226,15 +257,26 @@ fn record(args: &serde_json::Value, path: &Path) -> ToolResult {
     let document = Document { todos };
     let text = match serde_json::to_string_pretty(&document) {
         Ok(text) => text,
-        Err(error) => return ToolResult::error(format!("cannot encode the list: {error}")),
+        Err(error) => {
+            return (
+                ToolResult::error(format!("cannot encode the list: {error}")),
+                None,
+            );
+        }
     };
     // `PRIVATE`: the list says what this session is doing, which is scratch state and not a
     // deliverable another account should read.
     if let Err(error) = write_text_atomic(path, &text, Mode::PRIVATE) {
-        return ToolResult::error(format!("cannot write `{}`: {error}", path.display()));
+        return (
+            ToolResult::error(format!("cannot write `{}`: {error}", path.display())),
+            None,
+        );
     }
 
-    ToolResult::text(summarize(&document.todos))
+    (
+        ToolResult::text(summarize(&document.todos)),
+        Some(document.todos),
+    )
 }
 
 /// Parses a status name.

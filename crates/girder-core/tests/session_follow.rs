@@ -200,7 +200,7 @@ async fn the_opening_snapshot_contains_the_log() {
     let event = &records[0]["event"];
     assert_eq!(event["type"], "user/message");
     assert_eq!(event["seq"], 0);
-    assert_eq!(event["time"], 0);
+    assert!(event["time"].as_i64().unwrap_or(0) > 1_700_000_000_000);
     assert_eq!(event["surfaceOp"], "append");
     assert_eq!(event["data"]["role"], "user");
     assert!(event.get("message").is_none());

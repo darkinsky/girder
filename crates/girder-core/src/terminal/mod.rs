@@ -360,6 +360,38 @@ pub trait Shell: Send + Sync {
     }
 }
 
+/// Launch-time shell identity displayed in `WebTerminalInfo.shell`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellMetadata {
+    /// Executable path.
+    pub path: String,
+    /// Launch arguments.
+    pub args: Vec<String>,
+    /// Display name.
+    pub name: String,
+}
+
+impl Default for ShellMetadata {
+    fn default() -> Self {
+        let program = std::env::var("SHELL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        let name = std::path::Path::new(&program)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("sh")
+            .to_owned();
+        Self {
+            path: program,
+            args: Vec::new(),
+            name,
+        }
+    }
+}
+
 /// One managed terminal.
 pub struct Session {
     id: String,
@@ -374,6 +406,11 @@ pub struct Session {
     /// than as an empty label. Upstream's `rename` sets it on the live terminal and broadcasts the
     /// change; here it is a plain field because a session's state has no watchers of its own.
     title: std::sync::Mutex<Option<String>>,
+    shell_meta: std::sync::Mutex<ShellMetadata>,
+    cwd: std::sync::Mutex<String>,
+    origin: std::sync::Mutex<String>,
+    control: std::sync::Mutex<String>,
+    sandbox_mode: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -390,6 +427,9 @@ impl Session {
     /// Creates a session around a shell.
     #[must_use]
     pub fn new(id: impl Into<String>, shell: Arc<dyn Shell>, size: Size, max_bytes: usize) -> Self {
+        let default_cwd = std::env::current_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".to_owned());
         Self {
             id: id.into(),
             owner_session_id: std::sync::Mutex::new(None),
@@ -398,7 +438,90 @@ impl Session {
             transcript: std::sync::Mutex::new(Transcript::new(max_bytes)),
             size: std::sync::Mutex::new(size),
             title: std::sync::Mutex::new(None),
+            shell_meta: std::sync::Mutex::new(ShellMetadata::default()),
+            cwd: std::sync::Mutex::new(default_cwd),
+            origin: std::sync::Mutex::new("user".to_owned()),
+            control: std::sync::Mutex::new("user".to_owned()),
+            sandbox_mode: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Records launch-time metadata (`shell`, `cwd`, `origin`, `control`, `sandboxMode`).
+    pub fn set_launch_metadata(
+        &self,
+        shell_meta: ShellMetadata,
+        cwd: impl Into<String>,
+        origin: impl Into<String>,
+        control: impl Into<String>,
+        sandbox_mode: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.shell_meta.lock() {
+            *guard = shell_meta;
+        }
+        if let Ok(mut guard) = self.cwd.lock() {
+            *guard = cwd.into();
+        }
+        if let Ok(mut guard) = self.origin.lock() {
+            *guard = origin.into();
+        }
+        if let Ok(mut guard) = self.control.lock() {
+            *guard = control.into();
+        }
+        if let Ok(mut guard) = self.sandbox_mode.lock() {
+            *guard = sandbox_mode;
+        }
+    }
+
+    /// Launch-time shell identity.
+    #[must_use]
+    pub fn shell_metadata(&self) -> ShellMetadata {
+        self.shell_meta
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Initial working directory recorded at creation.
+    #[must_use]
+    pub fn cwd(&self) -> String {
+        self.cwd
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| "/".to_owned())
+    }
+
+    /// Party that opened the terminal (`"user"` or `"agent"`).
+    #[must_use]
+    pub fn origin(&self) -> String {
+        self.origin
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| "user".to_owned())
+    }
+
+    /// Input owner (`"user"` or `"agent"`).
+    #[must_use]
+    pub fn control(&self) -> String {
+        self.control
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| "user".to_owned())
+    }
+
+    /// Updates the input owner (`"user"` or `"agent"`).
+    pub fn set_control(&self, control: &str) {
+        if let Ok(mut guard) = self.control.lock() {
+            *guard = control.to_owned();
+        }
+    }
+
+    /// Optional sandbox mode for agent-opened terminals.
+    #[must_use]
+    pub fn sandbox_mode(&self) -> Option<String> {
+        self.sandbox_mode
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Names this terminal, or clears the name.

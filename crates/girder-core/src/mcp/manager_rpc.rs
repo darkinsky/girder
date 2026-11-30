@@ -187,6 +187,7 @@ pub fn register_mcp_manager_methods(
         let live = watching.clone();
         Box::pin(async move {
             let mut last = Value::Null;
+            let mut uplink_open = true;
             loop {
                 let snapshot = server_views(live.as_deref());
                 if snapshot != last {
@@ -201,9 +202,11 @@ pub fn register_mcp_manager_methods(
                 }
                 tokio::select! {
                     () = open.cancel.cancelled() => return,
-                    incoming = open.uplink.recv() => {
-                        if !matches!(incoming, Ok(Some(_))) {
-                            return;
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
                         }
                     }
                     () = async {

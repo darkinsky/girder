@@ -842,8 +842,89 @@ impl QuestionQueue {
             let _ = sender.send(record.state.clone());
         }
         drop(waiters);
+        let wire_value = match &record.state {
+            QuestionState::Answered(reply) => {
+                let (selected, custom): (Vec<String>, Option<String>) = match &reply.answer {
+                    girder_core::Answer::Text(text) => (vec![text.clone()], Some(text.clone())),
+                    girder_core::Answer::Chosen(choice) => (vec![choice.clone()], None),
+                    girder_core::Answer::ChosenMany(choices) => (choices.clone(), None),
+                    girder_core::Answer::Confirmed(yes) => (
+                        vec![if *yes { "Approve" } else { "Keep planning" }.to_owned()],
+                        None,
+                    ),
+                };
+                Some(json!({
+                    "answers": [
+                        { "id": "review", "selected": selected, "custom": custom },
+                        { "id": "q1", "selected": selected, "custom": custom }
+                    ]
+                }))
+            }
+            QuestionState::Cancelled { .. } | QuestionState::Expired => Some(Value::Null),
+            QuestionState::Open => None,
+        };
+        if let Some(wire) = wire_value {
+            let _ = complete_user_question(id, wire);
+        }
         self.changed.notify_waiters();
         Ok(record)
+    }
+
+    /// Registers a pending question driven by an external waterfall (`user-questions/request`)
+    /// so `userQuestions.list` and `session.wait` reflect it while the card is open.
+    pub fn register_external_open(
+        &self,
+        id: String,
+        question: Question,
+        session_id: Option<String>,
+        call_id: Option<String>,
+    ) {
+        let record = PendingQuestion::new(id, question).attributed_to(session_id, call_id);
+        let _ = self.store.insert(record);
+        self.changed.notify_waiters();
+    }
+
+    /// Settles an externally-driven pending question when the browser waterfall resolves.
+    pub fn answer_external(&self, id: &str, value: &Value) {
+        if value.is_null() {
+            let _ = self.cancel(id, None);
+            return;
+        }
+        let summary = value
+            .get("answers")
+            .and_then(Value::as_array)
+            .and_then(|answers| {
+                let parts: Vec<String> = answers
+                    .iter()
+                    .filter_map(|entry| {
+                        let selected = entry
+                            .get("selected")
+                            .and_then(Value::as_array)
+                            .map(|vals| {
+                                vals.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let custom = entry
+                            .get("custom")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if !custom.is_empty() {
+                            Some(custom.to_owned())
+                        } else if !selected.is_empty() {
+                            Some(selected)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join("; "))
+            })
+            .unwrap_or_else(|| value.to_string());
+        let _ = self.answer(id, QuestionReply::human(girder_core::Answer::Text(summary)));
     }
 
     /// Ends a wait whose timeout elapsed.
@@ -915,6 +996,351 @@ fn mint_id() -> String {
 )]
 pub fn register_question_methods(registry: &mut RemoteRegistry, questions: Arc<QuestionQueue>) {
     register_question_answers(registry, questions, None, None);
+}
+
+/// Builds the model-facing `ask_user_question` tool.
+///
+/// The browser-facing RPC and the model-facing tool share one queue, so a question created by a
+/// tool is immediately visible to `userQuestions.list` and can be settled by the existing answer
+/// method. The tool accepts the upstream array shape and asks each item in order.
+/// One browser question request.
+///
+/// The mux forwards it as a `user-questions/request` waterfall. `wait.callId` is how the answer
+/// finds the tool call that is parked on [`wait_user_question`].
+#[derive(Clone, serde::Serialize)]
+pub struct UserQuestionRequestBody {
+    /// The session agent the card belongs to.
+    pub agent: String,
+    /// Questions the card shows.
+    pub questions: Value,
+    /// Tool call the card is keyed by.
+    pub wait: Value,
+}
+
+/// The forwarded user-question waterfall.
+pub struct UserQuestionRequest;
+
+impl girder_core::Event for UserQuestionRequest {
+    const NAME: &'static str = "user-questions/request";
+    type Args = (UserQuestionRequestBody,);
+}
+
+fn user_question_waiters()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<Value>>>
+{
+    static WAITERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
+    > = std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Parks the tool call until the browser settles its waterfall.
+#[must_use]
+pub fn wait_user_question(call_id: &str) -> tokio::sync::oneshot::Receiver<Value> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    user_question_waiters()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(call_id.to_owned(), sender);
+    receiver
+}
+
+/// Delivers a browser answer to the tool call parked on `call_id`.
+pub fn complete_user_question(call_id: &str, value: Value) -> bool {
+    user_question_waiters()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(call_id)
+        .is_some_and(|sender| sender.send(value).is_ok())
+}
+
+struct ExternalQuestionGuard {
+    questions: Arc<QuestionQueue>,
+    id: String,
+    settled: bool,
+}
+
+impl Drop for ExternalQuestionGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.questions.cancel(&self.id, None);
+            let _ = user_question_waiters()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.id);
+        }
+    }
+}
+
+fn question_shape_from_item(item: &Value) -> girder_core::QuestionShape {
+    let prompt = item
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or("Question")
+        .to_owned();
+    let multi = item
+        .get("multi_select")
+        .and_then(Value::as_bool)
+        .or_else(|| item.get("multiSelect").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if let Some(options) = item.get("options").and_then(Value::as_array) {
+        let opts: Vec<girder_core::QuestionOption> = options
+            .iter()
+            .filter_map(|option| {
+                let label = option
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .or_else(|| option.get("value").and_then(Value::as_str))
+                    .or_else(|| option.as_str())?;
+                let value = option.get("value").and_then(Value::as_str).unwrap_or(label);
+                Some(girder_core::QuestionOption::new(value).labelled(label))
+            })
+            .collect();
+        if !opts.is_empty() {
+            if multi {
+                return girder_core::QuestionShape::Multiple {
+                    label: prompt,
+                    max: opts.len(),
+                    options: opts,
+                    min: 0,
+                };
+            }
+            return girder_core::QuestionShape::Choice {
+                label: prompt,
+                options: opts,
+            };
+        }
+    }
+    girder_core::QuestionShape::Text {
+        label: prompt,
+        optional: false,
+    }
+}
+
+fn present_question_item(index: usize, item: &Value) -> Value {
+    let mut item = item.clone();
+    if let Some(object) = item.as_object_mut() {
+        object
+            .entry("id")
+            .or_insert_with(|| Value::String(format!("q{}", index + 1)));
+        if let Some(multi) = object.remove("multi_select") {
+            object.entry("multiSelect").or_insert(multi);
+        }
+        if let Some(options) = object.get_mut("options").and_then(Value::as_array_mut) {
+            for option in options.iter_mut() {
+                if let Some(text) = option.as_str() {
+                    *option = json!({ "label": text });
+                } else if let Some(opt_obj) = option.as_object_mut()
+                    && !opt_obj.contains_key("label")
+                    && let Some(val) = opt_obj.get("value").cloned()
+                {
+                    opt_obj.insert("label".to_owned(), val);
+                }
+            }
+        }
+    }
+    item
+}
+
+/// Builds the model-facing `ask_user_question` tool.
+///
+/// Without a bus the tool waits on the in-process queue, which is what tests use. With a bus it
+/// also publishes the browser waterfall and returns the card's answer.
+pub fn ask_user_question_tool(questions: Arc<QuestionQueue>) -> girder_core::ToolDefinition {
+    ask_user_question_tool_with_bus(questions, None)
+}
+
+/// Builds `ask_user_question`, publishing the browser card through `bus` when one is supplied.
+pub fn ask_user_question_tool_with_bus(
+    questions: Arc<QuestionQueue>,
+    bus: Option<std::sync::Arc<girder_core::EventBus>>,
+) -> girder_core::ToolDefinition {
+    girder_core::ToolDefinition::new(
+        "ask_user_question",
+        "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "Questions to ask the user before continuing.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Stable id for this question; echoed in the answer."
+                            },
+                            "question": {
+                                "type": "string",
+                                "description": "The specific question to ask the user."
+                            },
+                            "header": {
+                                "type": "string",
+                                "description": "Optional short heading for the question, such as \"Confirm\" or \"Choose Mode\"."
+                            },
+                            "options": {
+                                "type": "array",
+                                "description": "Optional choices to show the user. If you recommend one, put it first and append \"(Recommended)\" to that label.",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": true,
+                                    "properties": {
+                                        "label": {
+                                            "type": "string",
+                                            "description": "Short user-facing option label."
+                                        },
+                                        "description": {
+                                            "type": "string",
+                                            "description": "One sentence explaining the tradeoff or impact."
+                                        }
+                                    },
+                                    "required": ["label"]
+                                }
+                            },
+                            "multi_select": {
+                                "type": "boolean",
+                                "description": "Whether the user may select more than one option. Defaults to false."
+                            }
+                        },
+                        "required": ["id", "question"]
+                    }
+                }
+            },
+            "required": ["questions"]
+        }),
+        Arc::new(move |args, context| {
+            let questions = Arc::clone(&questions);
+            let bus = bus.clone();
+            Box::pin(async move {
+                let Some(items) = args.get("questions").and_then(Value::as_array) else {
+                    return Err(girder_core::ToolError::InvalidArguments {
+                        tool: "ask_user_question".to_owned(),
+                        message: "`questions` must be an array".to_owned(),
+                    });
+                };
+                if let Some(bus) = bus.clone() {
+                    let call_id = context.execution.call_id.to_string();
+                    let receiver = wait_user_question(&call_id);
+                    if let Some(first) = items.first() {
+                        questions.register_external_open(
+                            call_id.clone(),
+                            Question::new(question_shape_from_item(first)),
+                            Some(context.execution.agent_id.as_str().to_owned()),
+                            Some(call_id.clone()),
+                        );
+                    }
+                    let mut guard = ExternalQuestionGuard {
+                        questions: Arc::clone(&questions),
+                        id: call_id.clone(),
+                        settled: false,
+                    };
+                    let presented = items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| present_question_item(index, item))
+                        .collect();
+                    bus.emit::<UserQuestionRequest>((UserQuestionRequestBody {
+                        agent: context.execution.agent_id.as_str().to_owned(),
+                        questions: Value::Array(presented),
+                        wait: json!({ "callId": call_id }),
+                    },));
+                    let value =
+                        tokio::time::timeout(girder_core::DEFAULT_QUESTION_TIMEOUT, receiver)
+                            .await
+                            .map_err(|_| {
+                                guard.settled = true;
+                                let _ = questions.cancel(&call_id, Some("timed out".to_owned()));
+                                girder_core::ToolError::Failed {
+                                    tool: "ask_user_question".to_owned(),
+                                    message: "the question was not answered".to_owned(),
+                                }
+                            })?
+                            .map_err(|_| {
+                                guard.settled = true;
+                                let _ = questions.cancel(&call_id, None);
+                                girder_core::ToolError::Failed {
+                                    tool: "ask_user_question".to_owned(),
+                                    message: "the question waterfall closed".to_owned(),
+                                }
+                            })?;
+                    guard.settled = true;
+                    questions.answer_external(&call_id, &value);
+                    if value.is_null() {
+                        return Err(girder_core::ToolError::Failed {
+                            tool: "ask_user_question".to_owned(),
+                            message: "the question was declined".to_owned(),
+                        });
+                    }
+                    return Ok(girder_core::ToolResult::json(value));
+                }
+                let mut answers = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(prompt) = item.get("question").and_then(Value::as_str) else {
+                        return Err(girder_core::ToolError::InvalidArguments {
+                            tool: "ask_user_question".to_owned(),
+                            message: "each question needs a string `question`".to_owned(),
+                        });
+                    };
+                    let shape = if let Some(options) = item.get("options").and_then(Value::as_array)
+                    {
+                        let options = options
+                            .iter()
+                            .filter_map(|option| {
+                                let value = option
+                                    .get("value")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| option.as_str())?;
+                                let label =
+                                    option.get("label").and_then(Value::as_str).unwrap_or(value);
+                                Some(girder_core::QuestionOption::new(value).labelled(label))
+                            })
+                            .collect();
+                        girder_core::QuestionShape::Choice {
+                            label: prompt.to_owned(),
+                            options,
+                        }
+                    } else {
+                        girder_core::QuestionShape::Text {
+                            label: prompt.to_owned(),
+                            optional: false,
+                        }
+                    };
+                    let request = AskRequest::new(girder_core::Question::new(shape)).attributed_to(
+                        Some(context.execution.agent_id.as_str().to_owned()),
+                        Some(context.execution.call_id.to_string()),
+                    );
+                    let ask = questions.ask(request);
+                    tokio::pin!(ask);
+                    let reply = tokio::select! {
+                        result = &mut ask => result.map_err(|error| {
+                            girder_core::ToolError::Failed {
+                                tool: "ask_user_question".to_owned(),
+                                message: error.to_string(),
+                            }
+                        })?,
+                        () = context.cancel.cancelled() => {
+                            return Err(girder_core::ToolError::Cancelled {
+                                tool: "ask_user_question".to_owned(),
+                            });
+                        }
+                    };
+                    let answer = match reply.answer {
+                        girder_core::Answer::Text(value) | girder_core::Answer::Chosen(value) => {
+                            serde_json::json!(value)
+                        }
+                        girder_core::Answer::ChosenMany(values) => serde_json::json!(values),
+                        girder_core::Answer::Confirmed(value) => serde_json::json!(value),
+                    };
+                    answers.push(answer);
+                }
+                Ok(girder_core::ToolResult::json(serde_json::json!({
+                    "answers": answers,
+                })))
+            })
+        }),
+    )
 }
 
 /// Registers `userQuestions.*`, including late replies for a continued question.
@@ -991,6 +1417,7 @@ async fn follow_attach_wait(open: girder_core::StreamOpen, queue: Arc<QuestionQu
     if !open.push(json!({ "remainingMs": remaining_ms(&record) })) {
         return;
     }
+    let mut uplink_open = true;
     loop {
         let notified = queue.notified();
         tokio::pin!(notified);
@@ -1000,9 +1427,11 @@ async fn follow_attach_wait(open: girder_core::StreamOpen, queue: Arc<QuestionQu
         }
         tokio::select! {
             () = open.cancel.cancelled() => return,
-            incoming = open.uplink.recv() => {
-                if !matches!(incoming, Ok(Some(_))) {
-                    return;
+            incoming = open.uplink.recv(), if uplink_open => {
+                match incoming {
+                    Ok(Some(_)) => {}
+                    Ok(None) => uplink_open = false,
+                    Err(_) => return,
                 }
             }
             () = notified => {}

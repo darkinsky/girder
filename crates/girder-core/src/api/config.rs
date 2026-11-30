@@ -305,24 +305,227 @@ impl Workspace {
 /// reorder, and the interesting invariant — the manual order — spans the whole list.
 #[derive(Debug)]
 pub struct WorkspaceRegistry {
-    workspaces: std::sync::Mutex<Vec<Workspace>>,
+    state: std::sync::Mutex<RegistryState>,
     changed: std::sync::Arc<tokio::sync::Notify>,
+    persistence_path: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RegistryState {
+    workspaces: Vec<Workspace>,
+    initialized: bool,
+    default_workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedWorkspaceDomain {
+    #[serde(default)]
+    initialized: bool,
+    #[serde(default)]
+    default_workspace_id: Option<String>,
+    #[serde(default)]
+    workspaces: Vec<PersistedWorkspace>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedWorkspace {
+    id: String,
+    path: std::path::PathBuf,
+    title: String,
+    #[serde(default)]
+    session_ids: Vec<String>,
+    created_at: u64,
+    updated_at: u64,
 }
 
 impl Default for WorkspaceRegistry {
     fn default() -> Self {
         Self {
-            workspaces: std::sync::Mutex::new(Vec::new()),
+            state: std::sync::Mutex::new(RegistryState::default()),
             changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            persistence_path: None,
         }
     }
 }
 
 impl WorkspaceRegistry {
-    /// Creates an empty registry.
+    /// Creates an empty in-memory registry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opens a file-backed registry, loading any persisted workspaces and metadata.
+    #[must_use]
+    pub fn open(path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        let loaded = std::fs::read_to_string(&path)
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .and_then(|raw| serde_json::from_str::<PersistedWorkspaceDomain>(&raw).ok())
+            .unwrap_or_default();
+        let state = RegistryState {
+            workspaces: loaded
+                .workspaces
+                .into_iter()
+                .map(|w| Workspace {
+                    id: w.id,
+                    path: w.path,
+                    title: w.title,
+                    session_ids: w.session_ids,
+                    created_at: w.created_at,
+                    updated_at: w.updated_at,
+                })
+                .collect(),
+            initialized: loaded.initialized,
+            default_workspace_id: loaded.default_workspace_id,
+        };
+        Self {
+            state: std::sync::Mutex::new(state),
+            changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            persistence_path: Some(path),
+        }
+    }
+
+    fn flush_state(&self, state: &RegistryState) {
+        let Some(path) = &self.persistence_path else {
+            return;
+        };
+        let doc = PersistedWorkspaceDomain {
+            initialized: state.initialized,
+            default_workspace_id: state.default_workspace_id.clone(),
+            workspaces: state
+                .workspaces
+                .iter()
+                .map(|w| PersistedWorkspace {
+                    id: w.id.clone(),
+                    path: w.path.clone(),
+                    title: w.title.clone(),
+                    session_ids: w.session_ids.clone(),
+                    created_at: w.created_at,
+                    updated_at: w.updated_at,
+                })
+                .collect(),
+        };
+        let Ok(encoded) = serde_json::to_string_pretty(&doc) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = crate::util::atomic_write::write_text_atomic(
+            path,
+            &format!("{encoded}\n"),
+            crate::util::atomic_write::Mode::PRIVATE,
+        );
+    }
+
+    /// Whether first-time history bootstrap has run.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.lock().initialized
+    }
+
+    /// The default workspace id recorded by `workspace.initializeDefault`, if any.
+    #[must_use]
+    pub fn default_workspace_id(&self) -> Option<String> {
+        self.lock().default_workspace_id.clone()
+    }
+
+    /// Records the default workspace id and marks the registry initialized.
+    pub fn mark_default_workspace(&self, id: &str) {
+        let mut state = self.lock();
+        state.default_workspace_id = Some(id.to_owned());
+        state.initialized = true;
+        self.flush_state(&state);
+        drop(state);
+        self.poke();
+    }
+
+    /// Performs one-time bootstrap from historical session headers when not yet initialized.
+    pub async fn bootstrap_from_sessions(&self, catalog: &dyn crate::SessionCatalog) {
+        if self.is_initialized() {
+            return;
+        }
+        let records = catalog.list().await;
+        let mut groups: std::collections::BTreeMap<std::path::PathBuf, Vec<(String, u64)>> =
+            std::collections::BTreeMap::new();
+        for record in records {
+            let header = catalog.session_header(&record.id);
+            let cwd = catalog
+                .working_directory(&record.id)
+                .or_else(|| header.as_ref().and_then(|h| h.cwd.clone()));
+            let Some(cwd) = cwd.filter(|c| !c.trim().is_empty()) else {
+                continue;
+            };
+            let path = std::path::Path::new(&cwd);
+            if !path.is_absolute() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let created_at = header
+                .as_ref()
+                .map(|h| h.created_at)
+                .filter(|t| *t > 0)
+                .unwrap_or(record.updated_at);
+            groups
+                .entry(canonical)
+                .or_default()
+                .push((record.id, created_at));
+        }
+
+        let mut ranked: Vec<(std::path::PathBuf, Vec<String>, u64)> = groups
+            .into_iter()
+            .map(|(path, mut entries)| {
+                entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let newest = entries.first().map_or(0, |e| e.1);
+                let session_ids = entries.into_iter().map(|e| e.0).collect();
+                (path, session_ids, newest)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut state = self.lock();
+        if state.initialized {
+            return;
+        }
+        for (path, session_ids, newest) in ranked {
+            if let Some(existing) = state.workspaces.iter_mut().find(|w| w.path == path) {
+                for sid in session_ids {
+                    if !existing.session_ids.iter().any(|id| id == &sid) {
+                        existing.session_ids.push(sid);
+                    }
+                }
+                continue;
+            }
+            let path_text = path.display().to_string();
+            let mut hash: u32 = 2_166_136_261;
+            for byte in path_text.as_bytes() {
+                hash ^= u32::from(*byte);
+                hash = hash.wrapping_mul(16_777_619);
+            }
+            let title = path.file_name().map_or_else(
+                || path_text.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let ts = if newest > 0 {
+                newest
+            } else {
+                crate::now_millis()
+            };
+            state.workspaces.push(Workspace {
+                id: format!("ws-{hash:08x}"),
+                path,
+                title,
+                session_ids,
+                created_at: ts,
+                updated_at: ts,
+            });
+        }
+        state.initialized = true;
+        self.flush_state(&state);
+        drop(state);
+        self.poke();
     }
 
     /// Registers a directory.
@@ -339,8 +542,12 @@ impl WorkspaceRegistry {
         now: u64,
     ) -> Result<Workspace, String> {
         let path = path.into();
-        let mut workspaces = self.lock();
-        if let Some(existing) = workspaces.iter().find(|workspace| workspace.path == path) {
+        let mut state = self.lock();
+        if let Some(existing) = state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.path == path)
+        {
             return Err(existing.id.clone());
         }
         let title = title.unwrap_or_else(|| {
@@ -357,8 +564,10 @@ impl WorkspaceRegistry {
             created_at: now,
             updated_at: now,
         };
-        workspaces.push(workspace.clone());
-        drop(workspaces);
+        state.workspaces.push(workspace.clone());
+        state.initialized = true;
+        self.flush_state(&state);
+        drop(state);
         self.poke();
         Ok(workspace)
     }
@@ -369,6 +578,17 @@ impl WorkspaceRegistry {
         self.changed.notified()
     }
 
+    /// Returns the shared change notifier so external stores can wake `workspace.follow`.
+    #[must_use]
+    pub fn notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.changed)
+    }
+
+    /// Manually wakes `workspace.follow` listeners.
+    pub fn notify(&self) {
+        self.poke();
+    }
+
     fn poke(&self) {
         self.changed.notify_waiters();
     }
@@ -376,13 +596,14 @@ impl WorkspaceRegistry {
     /// Every registration, in manual order.
     #[must_use]
     pub fn list(&self) -> Vec<Workspace> {
-        self.lock().clone()
+        self.lock().workspaces.clone()
     }
 
     /// Finds one.
     #[must_use]
     pub fn get(&self, id: &str) -> Option<Workspace> {
         self.lock()
+            .workspaces
             .iter()
             .find(|workspace| workspace.id == id)
             .cloned()
@@ -394,13 +615,17 @@ impl WorkspaceRegistry {
     ///
     /// Returns `None` when the id is unknown.
     pub fn rename(&self, id: &str, title: &str, now: u64) -> Option<Workspace> {
-        let mut workspaces = self.lock();
-        let workspace = workspaces.iter_mut().find(|workspace| workspace.id == id)?;
+        let mut state = self.lock();
+        let workspace = state
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)?;
         workspace.title.clear();
         workspace.title.push_str(title);
         workspace.updated_at = now;
         let updated = workspace.clone();
-        drop(workspaces);
+        self.flush_state(&state);
+        drop(state);
         self.poke();
         Some(updated)
     }
@@ -409,11 +634,14 @@ impl WorkspaceRegistry {
     ///
     /// The directory is untouched: this closes a tab, it does not delete a project.
     pub fn delete(&self, id: &str) -> bool {
-        let mut workspaces = self.lock();
-        let before = workspaces.len();
-        workspaces.retain(|workspace| workspace.id != id);
-        let removed = workspaces.len() != before;
-        drop(workspaces);
+        let mut state = self.lock();
+        let before = state.workspaces.len();
+        state.workspaces.retain(|workspace| workspace.id != id);
+        let removed = state.workspaces.len() != before;
+        if removed {
+            self.flush_state(&state);
+        }
+        drop(state);
         if removed {
             self.poke();
         }
@@ -426,22 +654,27 @@ impl WorkspaceRegistry {
     ///
     /// Returns `None` when either id is unknown.
     pub fn insert_before(&self, id: &str, before: &str, now: u64) -> Option<Vec<Workspace>> {
-        let mut workspaces = self.lock();
-        let from = workspaces.iter().position(|workspace| workspace.id == id)?;
-        let to = workspaces
+        let mut state = self.lock();
+        let from = state
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == id)?;
+        let to = state
+            .workspaces
             .iter()
             .position(|workspace| workspace.id == before)?;
         if from == to {
-            return Some(workspaces.clone());
+            return Some(state.workspaces.clone());
         }
-        let workspace = workspaces.remove(from);
+        let workspace = state.workspaces.remove(from);
         // Removing an earlier element shifts the target left by one.
         let to = if from < to { to - 1 } else { to };
         let mut workspace = workspace;
         workspace.updated_at = now;
-        workspaces.insert(to, workspace);
-        let ordered = workspaces.clone();
-        drop(workspaces);
+        state.workspaces.insert(to, workspace);
+        let ordered = state.workspaces.clone();
+        self.flush_state(&state);
+        drop(state);
         self.poke();
         Some(ordered)
     }
@@ -455,14 +688,15 @@ impl WorkspaceRegistry {
     ///
     /// Returns `None` when the workspace is unknown.
     pub fn attach_session(&self, workspace: &str, session: &str, now: u64) -> Option<Workspace> {
-        let mut workspaces = self.lock();
-        let found = workspaces.iter_mut().find(|w| w.id == workspace)?;
+        let mut state = self.lock();
+        let found = state.workspaces.iter_mut().find(|w| w.id == workspace)?;
         if !found.session_ids.iter().any(|id| id == session) {
             found.session_ids.push(session.to_owned());
         }
         found.updated_at = now;
         let updated = found.clone();
-        drop(workspaces);
+        self.flush_state(&state);
+        drop(state);
         self.poke();
         Some(updated)
     }
@@ -473,21 +707,22 @@ impl WorkspaceRegistry {
     ///
     /// Returns `None` when either id is unknown.
     pub fn archive_session(&self, workspace: &str, session: &str, now: u64) -> Option<Workspace> {
-        let mut workspaces = self.lock();
-        let found = workspaces.iter_mut().find(|w| w.id == workspace)?;
+        let mut state = self.lock();
+        let found = state.workspaces.iter_mut().find(|w| w.id == workspace)?;
         if !found.session_ids.iter().any(|id| id == session) {
             return None;
         }
         found.session_ids.retain(|id| id != session);
         found.updated_at = now;
         let updated = found.clone();
-        drop(workspaces);
+        self.flush_state(&state);
+        drop(state);
         self.poke();
         Some(updated)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Workspace>> {
-        self.workspaces
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

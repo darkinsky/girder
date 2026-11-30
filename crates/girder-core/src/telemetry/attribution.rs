@@ -70,7 +70,9 @@ impl Attribution {
         for message in messages {
             let chars: usize = message.content.iter().map(block_chars).sum();
             match &message.source {
-                MessageSource::User { .. } | MessageSource::UserQuestionReply { .. } => {
+                MessageSource::User { .. }
+                | MessageSource::Retry { .. }
+                | MessageSource::UserQuestionReply { .. } => {
                     attribution.user += chars;
                 }
                 MessageSource::Model { .. } => attribution.model += chars,

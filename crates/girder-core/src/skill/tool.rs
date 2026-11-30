@@ -49,9 +49,10 @@ pub fn skill_tool(registry: Arc<Registry>) -> ToolDefinition {
                 }
             }
         }),
-        Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
+        Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
             let registry = Arc::clone(&registry);
-            Box::pin(async move { Ok(run(&args, &registry).await) })
+            let workspace = ctx.workspace;
+            Box::pin(async move { Ok(run(&args, &registry, workspace.as_deref()).await) })
         }),
     )
 }
@@ -60,15 +61,64 @@ pub fn skill_tool(registry: Arc<Registry>) -> ToolDefinition {
 ///
 /// A blank name is treated as absent rather than as a lookup for `""`: a model that emitted an empty
 /// string was asking to see the list, and refusing it would spend a turn on a punctuation difference.
-async fn run(args: &serde_json::Value, registry: &Registry) -> ToolResult {
+async fn run(
+    args: &serde_json::Value,
+    registry: &Registry,
+    workspace: Option<&std::path::Path>,
+) -> ToolResult {
+    let scoped;
+    let effective = match workspace {
+        Some(ws) => {
+            let root = crate::skill::skill_final::project_root(ws);
+            let roots = crate::skill::catalog::skill_roots(
+                &root,
+                &crate::skill::catalog::SkillHomes::default(),
+            );
+            let project_roots: Vec<_> = roots
+                .into_iter()
+                .filter(|r| matches!(r.source, "project-dsh" | "project-agents"))
+                .collect();
+            let project = crate::skill::catalog::load_skill_registry(&project_roots);
+            let combined = Registry::new();
+            let mut layer = 1000u32;
+            if let Ok(entries) = project.catalog().await {
+                if !entries.is_empty() {
+                    let mut p = crate::skill::Static::new("project", layer);
+                    for entry in entries {
+                        if let Ok(def) = project.load(&entry.name).await {
+                            p.add(def);
+                        }
+                    }
+                    let _ = combined.register(Arc::new(p));
+                    layer = layer.saturating_sub(1);
+                }
+            }
+            if let Ok(entries) = registry.catalog().await {
+                for entry in entries {
+                    if let Ok(def) = registry.load(&entry.name).await {
+                        let provider_name = def.summary.provider.clone();
+                        let mut p = crate::skill::Static::new(
+                            format!("{provider_name}-{}", entry.name),
+                            layer.min(def.summary.layer),
+                        );
+                        p.add(def);
+                        let _ = combined.register(Arc::new(p));
+                    }
+                }
+            }
+            scoped = combined;
+            &scoped
+        }
+        None => registry,
+    };
     let name = args
         .get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty());
     match name {
-        Some(name) => load(name, registry).await,
-        None => catalog(registry).await,
+        Some(name) => load(name, effective).await,
+        None => catalog(effective).await,
     }
 }
 

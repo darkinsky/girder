@@ -27,6 +27,7 @@
 pub mod account;
 pub mod account_rpc;
 pub mod credential_ref;
+pub mod local;
 pub mod permission_presets_rpc;
 pub mod permissions;
 

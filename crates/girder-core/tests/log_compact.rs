@@ -267,7 +267,11 @@ fn a_user_role_message_inside_an_assistant_record_is_kept() {
         message: ChatMessage::new(
             id("msg-mixed"),
             ChatRole::User,
-            MessageSource::User { form: None, rpc_id: None },
+            MessageSource::User {
+                form: None,
+                rpc_id: None,
+                client_time_zone: None,
+            },
             vec![ContentBlock::Text {
                 text: "do not lose me".to_owned(),
             }],
@@ -730,8 +734,7 @@ fn a_large_log_is_compacted_only_where_it_is_redundant() {
     assert_eq!(playback(&compacted.events), playback(&events));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
-    pub use super::log_compact as log_compact;
+    pub use super::log_compact;
 }

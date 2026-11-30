@@ -52,6 +52,10 @@ pub struct ModelInfo {
     pub supports_tools: bool,
     /// Whether the model accepts a reasoning effort setting.
     pub supports_reasoning: bool,
+    /// Selectable reasoning efforts (`[(id, name), ...]`) when `supports_reasoning` is true.
+    pub reasoning_efforts: Option<Vec<(String, String)>>,
+    /// Default reasoning effort id (`"high"`, etc.) when `supports_reasoning` is true.
+    pub default_reasoning_effort: Option<String>,
 }
 
 impl ModelInfo {
@@ -67,6 +71,8 @@ impl ModelInfo {
             input_modalities: vec![Modality::Text],
             supports_tools: true,
             supports_reasoning: false,
+            reasoning_efforts: None,
+            default_reasoning_effort: None,
         }
     }
 
@@ -76,6 +82,13 @@ impl ModelInfo {
     #[must_use]
     pub fn with_unknown_window(mut self) -> Self {
         self.context_window = None;
+        self
+    }
+
+    /// Sets the human-readable display name.
+    #[must_use]
+    pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = name.into();
         self
     }
 
@@ -92,6 +105,28 @@ impl ModelInfo {
     #[must_use]
     pub fn with_reasoning(mut self) -> Self {
         self.supports_reasoning = true;
+        if self.reasoning_efforts.is_none() {
+            self.reasoning_efforts = Some(vec![
+                ("off".to_owned(), "Off".to_owned()),
+                ("low".to_owned(), "Low".to_owned()),
+                ("high".to_owned(), "High".to_owned()),
+                ("max".to_owned(), "Max".to_owned()),
+            ]);
+            self.default_reasoning_effort = Some("high".to_owned());
+        }
+        self
+    }
+
+    /// Declares explicit reasoning effort choices and optional default effort.
+    #[must_use]
+    pub fn with_reasoning_efforts(
+        mut self,
+        efforts: Vec<(String, String)>,
+        default_effort: Option<String>,
+    ) -> Self {
+        self.supports_reasoning = !efforts.is_empty();
+        self.reasoning_efforts = Some(efforts);
+        self.default_reasoning_effort = default_effort;
         self
     }
 }
@@ -447,6 +482,24 @@ pub fn deepseek_route(name: impl Into<String>, model: impl Into<String>) -> Rout
         .with_display_name("DeepSeek")
         // The first model becomes the default, so a request that names none still resolves.
         .with_model(ModelInfo::text(model, 64_000, 8_192))
+}
+
+/// Builds a `DeepSeek` route with an explicit list of discovered models and an explicit default.
+#[must_use]
+pub fn deepseek_route_with_models(
+    name: impl Into<String>,
+    default_model: impl Into<String>,
+    models: Vec<ModelInfo>,
+) -> Route {
+    let default_model = default_model.into();
+    let mut route = Route::new(name, "deepseek").with_display_name("DeepSeek");
+    for model in models {
+        route = route.with_model(model);
+    }
+    if route.model(&default_model).is_none() {
+        route = route.with_model(ModelInfo::text(default_model.clone(), 64_000, 8_192));
+    }
+    route.with_default(default_model)
 }
 
 #[cfg(test)]

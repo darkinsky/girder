@@ -310,9 +310,9 @@ fn the_three_shapes_partition_the_catalogue() {
     let awaited = admit_outside_bus_events();
     let unsupported = unsupported_upstream_events();
 
-    assert_eq!(native.len(), 14, "notify-only");
+    assert_eq!(native.len(), 24, "notify and waterfall");
     assert_eq!(awaited.len(), 3, "awaited");
-    assert_eq!(unsupported.len(), 10, "waterfall");
+    assert_eq!(unsupported.len(), 0, "unsupported");
     assert_eq!(
         native.len() + awaited.len() + unsupported.len(),
         SCOPED_EVENTS.len()
@@ -338,36 +338,14 @@ fn a_waterfall_is_still_a_waterfall_whatever_it_returns() {
     // `tools/execute` also returns `Promise<...>`, and it is a waterfall because it takes `next`.
     assert!(is_scoped_waterfall("tools/execute"));
     assert!(!is_scoped_waterfall("agent/created"));
-    assert_eq!(support("tools/execute"), Some(Support::Unsupported));
+    assert_eq!(support("tools/execute"), Some(Support::Native));
 }
 
 #[test]
-fn the_unwirable_set_is_exactly_the_scoped_waterfalls() {
-    // These ten are the ones where a globally registered layer would run on a sibling agent's
-    // event: `tools/execute` and `approval/request` in particular run inside a specific agent.
-    assert_eq!(
-        unsupported_upstream_events(),
-        vec![
-            "agent/pre-step",
-            "agent/request",
-            "agent/request-error",
-            "approval/request",
-            "system-prompt/assemble",
-            "tools/execute",
-            "tools/post-execute",
-            "tools/pre-execute",
-            "tools/ptc-dispatch-log",
-            "user-questions/request",
-        ]
-    );
+fn the_scoped_waterfalls_have_a_native_dispatch() {
+    assert!(unsupported_upstream_events().is_empty());
 
     for event in SCOPED_EVENTS {
-        assert_eq!(
-            event.shape == DispatchShape::Waterfall,
-            unsupported_upstream_events().contains(&event.name),
-            "{} must be classified by its shape and nothing else",
-            event.name
-        );
         assert_eq!(
             event.shape == DispatchShape::Awaited,
             admit_outside_bus_events().contains(&event.name),
@@ -400,11 +378,8 @@ fn the_support_verdicts_match_the_shapes() {
     assert_eq!(support("session/created"), Some(Support::Native));
     assert_eq!(support("goal/changed"), Some(Support::Native));
     assert_eq!(support("agent/created"), Some(Support::AdmitOutsideBus));
-    assert_eq!(support("tools/execute"), Some(Support::Unsupported));
-    assert_eq!(
-        support("user-questions/request"),
-        Some(Support::Unsupported)
-    );
+    assert_eq!(support("tools/execute"), Some(Support::Native));
+    assert_eq!(support("user-questions/request"), Some(Support::Native));
 }
 
 #[test]
@@ -424,7 +399,6 @@ fn the_catalogue_covers_every_subject_upstream_uses() {
         ]
     );
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {

@@ -400,6 +400,21 @@ pub struct LoopContext {
     /// How many output tokens the model will be asked for, which is subtracted from the window before the input is
     /// measured. A request that fills the window leaves nothing to answer with.
     pub max_output_tokens: Option<u32>,
+
+    /// The route name for `provider` on recorded messages and provider routing.
+    pub provider_name: Option<String>,
+
+    /// Model/provider catalog used to look up per-model limits and modalities across switches.
+    pub routes: Option<Arc<crate::llm::providers::RouteRegistry>>,
+
+    /// Optional attachment store used to resolve uploaded file handles on model requests.
+    pub attachments: Option<Arc<crate::attachment::FileStore>>,
+
+    /// Optional staged upload registry used to retire prompt upload receipts when queued prompts land.
+    pub staged_uploads: Option<Arc<crate::attachment::StagedUploadRegistry>>,
+
+    /// Per-route `LlmProvider` instances for routing mid-session switches across mounted providers.
+    pub route_providers: std::collections::BTreeMap<String, Arc<dyn LlmProvider>>,
 }
 
 impl LoopContext {
@@ -468,6 +483,11 @@ impl LoopContext {
             compaction: None,
             context_window: None,
             max_output_tokens: None,
+            provider_name: None,
+            attachments: None,
+            staged_uploads: None,
+            routes: None,
+            route_providers: std::collections::BTreeMap::new(),
         }
     }
 
@@ -740,6 +760,7 @@ fn compact_history(context: &LoopContext, messages: &mut Vec<Message>) {
                 crate::session::message::MessageSource::User {
                     form: None,
                     rpc_id: None,
+                    client_time_zone: None,
                 },
                 message.content.clone(),
             )
@@ -838,6 +859,7 @@ async fn goal_continuation(
         crate::session::message::MessageSource::User {
             form: Some(crate::session::message::ContextForm::Notice),
             rpc_id: None,
+            client_time_zone: None,
         },
         vec![ContentBlock::Text { text: prompt }],
     );
@@ -916,7 +938,7 @@ impl LiveParents {
     }
 }
 
-/// Runs one conversation turn by turn.
+/// Runs one conversation turn by turn from a text prompt.
 ///
 /// Returns a stream rather than a future; see the module docs.
 pub fn run(
@@ -924,7 +946,21 @@ pub fn run(
     prompt: impl Into<String> + Send + 'static,
     cancel: CancellationToken,
 ) -> impl Stream<Item = Result<LoopStep, LoopError>> + Send {
-    let prompt = prompt.into();
+    run_blocks(
+        context,
+        vec![ContentBlock::Text {
+            text: prompt.into(),
+        }],
+        cancel,
+    )
+}
+
+/// Runs one conversation turn by turn from structured user content blocks.
+pub fn run_blocks(
+    context: Arc<LoopContext>,
+    prompt_blocks: Vec<ContentBlock>,
+    cancel: CancellationToken,
+) -> impl Stream<Item = Result<LoopStep, LoopError>> + Send {
     async_stream::stream! {
         let mut messages = if !context.prior_messages.is_empty() {
             context.prior_messages.clone()
@@ -934,13 +970,22 @@ pub fn run(
                 Err(_) => Vec::new(),
             }
         };
-        // `record_prompt` means this text is not in the log yet. A runtime that already wrote it
+        let has_only_text = !prompt_blocks.is_empty()
+            && prompt_blocks
+                .iter()
+                .all(|block| matches!(block, ContentBlock::Text { .. }));
+        let prompt_text = prompt_blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // `record_prompt` means this input is not in the log yet. A runtime that already wrote it
         // leaves the flag clear, and the replay above already ends with that message.
-        if context.record_prompt || messages.is_empty() {
-            messages.push(Message::new(
-                Role::User,
-                vec![ContentBlock::Text { text: prompt.clone() }],
-            ));
+        if (context.record_prompt || messages.is_empty()) && !prompt_blocks.is_empty() {
+            messages.push(Message::new(Role::User, prompt_blocks.clone()));
         }
         reset_repeat(&context);
         let _plan_binding = context.plan_sessions.as_ref().map(|gate| {
@@ -957,7 +1002,7 @@ pub fn run(
                 std::sync::Arc::clone(&context.session),
             )
         });
-        if let Some(command) = crate::core::plan_mode::plan_command(&prompt) {
+        if has_only_text && let Some(command) = crate::core::plan_mode::plan_command(&prompt_text) {
             let _ = context
                 .session
                 .append(SessionEvent::PlanMode {
@@ -973,7 +1018,7 @@ pub fn run(
                 *last = Message::new(Role::User, vec![ContentBlock::Text { text }]);
             }
         }
-        if let Some(command) = crate::core::commands::parse(&prompt) {
+        if has_only_text && let Some(command) = crate::core::commands::parse(&prompt_text) {
             let text = crate::core::commands::execute(&context, command).await;
             yield Ok(LoopStep::Chunk(crate::llm::StreamChunk::TextDelta { index: 0, text }));
             return;
@@ -1014,13 +1059,9 @@ pub fn run(
 
             // Record the selection this turn actually uses, so "last used" reflects reality rather
             // than the last thing a caller asked for.
+            let active = active_selection(&context);
             if let Some(agent) = &context.agent {
-                agent.note_model_used(crate::core::agent::ModelSelection::new(
-                    agent
-                        .next_model()
-                        .map_or_else(|| context.model.clone(), |selection| selection.provider),
-                    context.model.clone(),
-                ));
+                agent.note_model_used(active);
             }
 
             let _ = context.session.append(SessionEvent::TurnStart { turn }).await;
@@ -1036,7 +1077,7 @@ pub fn run(
                 let prompt = crate::session::message::Message::new(
                     context.next_message_id(),
                     crate::session::message::Role::User,
-                    crate::session::message::MessageSource::User { form: None, rpc_id: None },
+                    crate::session::message::MessageSource::User { form: None, rpc_id: None, client_time_zone: None },
                     messages
                         .last()
                         .map(|message| message.content.clone())
@@ -1091,6 +1132,7 @@ pub fn run(
                                 None => match producer.await {
                                     Ok(()) => break,
                                     Err(error) => {
+                                        record_turn_failure(&context, turn, &error).await;
                                         yield Err(error);
                                         return;
                                     }
@@ -1104,6 +1146,7 @@ pub fn run(
                             match result {
                                 Ok(()) => break,
                                 Err(error) => {
+                                    record_turn_failure(&context, turn, &error).await;
                                     yield Err(error);
                                     return;
                                 }
@@ -1141,6 +1184,18 @@ pub fn run(
                     let _ = context.session.append(SessionEvent::UserMessage {
                         message: message.clone(),
                     }).await;
+                    if let Some(staged) = &context.staged_uploads {
+                        let rpc_id = match &message.source {
+                            crate::session::message::MessageSource::User { rpc_id, .. }
+                            | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
+                                rpc_id.as_deref()
+                            }
+                            _ => None,
+                        };
+                        if let Some(rpc_id) = rpc_id {
+                            staged.retire_prompt(context.agent_id.as_str(), rpc_id);
+                        }
+                    }
                     messages.push(Message::new(
                         Role::User,
                         message.content.clone(),
@@ -1179,6 +1234,93 @@ pub fn run(
 ///
 /// A child token that fires when either input fires. Needed because a turn has two cancellation
 /// sources -- the caller's and the agent's -- and a provider only accepts one token.
+async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError) {
+    if matches!(error, LoopError::Cancelled) {
+        return;
+    }
+    let code = match error {
+        LoopError::Stalled => "TIMEOUT".to_owned(),
+        LoopError::Llm(crate::llm::LlmError::Provider(msg)) => {
+            classify_provider_error(msg).unwrap_or_else(|| "UNKNOWN".to_owned())
+        }
+        _ => "UNKNOWN".to_owned(),
+    };
+    let _ = context
+        .session
+        .append(SessionEvent::TurnEnd {
+            turn,
+            reason: crate::session::TurnEndReason::Failed {
+                message: error.to_string(),
+                code,
+            },
+        })
+        .await;
+}
+
+fn classify_provider_error(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("rate_limit") {
+        Some("RATE_LIMIT".to_owned())
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        Some("TIMEOUT".to_owned())
+    } else if lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("server error")
+    {
+        Some("SERVER".to_owned())
+    } else if lower.contains("empty response") || lower.contains("empty_response") {
+        Some("EMPTY_RESPONSE".to_owned())
+    } else if lower.contains("stream closed") || lower.contains("stream_closed") {
+        Some("STREAM_CLOSED".to_owned())
+    } else if lower.contains("transport")
+        || lower.contains("connection")
+        || lower.contains("dns")
+        || lower.contains("network")
+    {
+        Some("TRANSPORT".to_owned())
+    } else {
+        None
+    }
+}
+
+fn request_time_zone_guidance(events: &[SessionEvent]) -> Option<String> {
+    let mut zones: Vec<String> = Vec::new();
+    for event in events {
+        if let SessionEvent::UserMessage { message } = event {
+            let tz = match &message.source {
+                crate::session::message::MessageSource::User {
+                    client_time_zone, ..
+                }
+                | crate::session::message::MessageSource::Retry {
+                    client_time_zone, ..
+                } => client_time_zone.as_deref(),
+                _ => None,
+            };
+            if let Some(tz) = tz
+                && !zones.iter().any(|existing| existing == tz)
+            {
+                zones.push(tz.to_owned());
+            }
+        }
+    }
+    if zones.is_empty() {
+        return None;
+    }
+    if zones.len() == 1 {
+        let zone = &zones[0];
+        Some(format!(
+            "Browser time zone for this request: {zone}. Interpret otherwise-unqualified dates and times in this zone."
+        ))
+    } else {
+        let json = serde_json::to_string(&zones).unwrap_or_default();
+        Some(format!(
+            "Browser time zone for this request: mixed {json}. Interpret otherwise-unqualified dates and times using the matching turn's zone."
+        ))
+    }
+}
+
 fn merge_cancel(first: CancellationToken, second: Option<CancellationToken>) -> CancellationToken {
     let Some(second) = second else {
         return first;
@@ -1234,7 +1376,13 @@ async fn run_steps(
         // Whether *this* step ran tools decides whether another follows.
         let mut ran_tools = false;
         let mut finished = false;
-        let mut folded = Box::pin(turn_stream(context, messages, turn, cancel.clone()));
+        let mut folded = Box::pin(turn_stream(
+            context,
+            messages,
+            turn,
+            step_index,
+            cancel.clone(),
+        ));
         while let Some(step) = folded.next().await {
             let step = step?;
             match &step {
@@ -1373,13 +1521,14 @@ fn trim_to(blocks: Vec<ContentBlock>, limit: usize) -> Vec<ContentBlock> {
 /// A free function rather than a block inside `turn_stream`, which was already at the length the linter enforces and
 /// whose job is streaming rather than arithmetic.
 fn over_budget(
-    context: &LoopContext,
+    window: Option<u64>,
+    max_output_tokens: Option<u32>,
     messages: &[crate::llm::Message],
     tools: &[crate::llm::ToolSchema],
 ) -> Option<u64> {
     // A provider whose window nobody stated cannot be checked, so it is not: refusing on a guess would make an
     // unconfigured model unusable.
-    let window = context.context_window?;
+    let window = window?;
     let usage = crate::context::budget::Usage {
         // No system prompt is assembled at this layer, so there is nothing to measure here. A caller that grows one
         // passes it through `LoopContext`.
@@ -1400,7 +1549,7 @@ fn over_budget(
     };
     let budget = crate::context::budget::Budget {
         window,
-        reserve_output: u64::from(context.max_output_tokens.unwrap_or(4096)),
+        reserve_output: u64::from(max_output_tokens.unwrap_or(4096)),
         // A margin rather than the exact allowance: the estimate is a character heuristic, and a check that refused at
         // the exact number would reject requests the model would have accepted.
         margin: window / 20,
@@ -1415,6 +1564,93 @@ fn over_budget(
 // `async_stream` body, and a `yield` cannot cross a function boundary. Splitting the surrounding code further would move
 // the model call away from the chunk loop it belongs to.
 #[allow(clippy::too_many_lines)]
+async fn record_request_metadata(
+    context: &LoopContext,
+    session_events: &[SessionEvent],
+    selection: &crate::core::agent::ModelSelection,
+    context_window: Option<u64>,
+    max_output: Option<u32>,
+    tool_schemas: &[crate::llm::ToolSchema],
+    guidance: &str,
+    turn: u64,
+    step: u64,
+) {
+    if context.routes.is_some() || context_window.is_some() {
+        let latest_context = session_events.iter().rev().find_map(|event| match event {
+            SessionEvent::RequestContext {
+                provider,
+                model,
+                context_window,
+            } => Some((provider.as_str(), model.as_str(), *context_window)),
+            _ => None,
+        });
+        if latest_context
+            != Some((
+                selection.provider.as_str(),
+                selection.model.as_str(),
+                context_window,
+            ))
+        {
+            let _ = context
+                .session
+                .append(SessionEvent::RequestContext {
+                    provider: selection.provider.clone(),
+                    model: selection.model.clone(),
+                    context_window,
+                })
+                .await;
+        }
+
+        let mut cfg = crate::llm::request_header::HeaderConfig::new(
+            selection.provider.clone(),
+            selection.model.clone(),
+        );
+        if let Some(effort) = &selection.reasoning_effort {
+            cfg = cfg.with_reasoning_effort(effort.clone());
+        }
+        if let Some(max_tokens) = max_output {
+            cfg = cfg.with_max_tokens(max_tokens);
+        }
+        let header = crate::llm::request_header::canonical_header(
+            &crate::llm::request_header::EpochHeader {
+                config: cfg,
+                adapter_defaults: None,
+                tools: (!tool_schemas.is_empty()).then_some(tool_schemas.to_vec()),
+            },
+        );
+        let header_changed = match crate::llm::request_header::request_header_of(session_events) {
+            Some(prev) => !crate::llm::request_header::header_equals(&prev, &header),
+            None => true,
+        };
+        if header_changed && let Ok(value) = serde_json::to_value(&header) {
+            let _ = context
+                .session
+                .append(SessionEvent::RequestHeader { header: value })
+                .await;
+        }
+    }
+
+    if !guidance.is_empty() {
+        let latest_system = session_events.iter().rev().find_map(|event| match event {
+            SessionEvent::SystemMessage { message, .. } => Some(message.text()),
+            _ => None,
+        });
+        if latest_system.as_deref() != Some(guidance) {
+            let _ = context
+                .session
+                .append(SessionEvent::SystemMessage {
+                    turn,
+                    step,
+                    message: crate::session::message::Message::system(
+                        context.next_message_id(),
+                        guidance,
+                    ),
+                })
+                .await;
+        }
+    }
+}
+
 fn recorded_offloads(events: &[SessionEvent]) -> std::collections::HashSet<String> {
     events
         .iter()
@@ -1455,10 +1691,45 @@ fn image_offload_count(error: &crate::llm::LlmError) -> Option<usize> {
     Some(1)
 }
 
+fn active_selection(context: &LoopContext) -> crate::core::agent::ModelSelection {
+    if let Some(selection) = context.agent.as_ref().and_then(|agent| agent.next_model()) {
+        return selection;
+    }
+    crate::core::agent::ModelSelection::new(
+        context
+            .provider_name
+            .clone()
+            .unwrap_or_else(|| context.model.clone()),
+        context.model.clone(),
+    )
+}
+
+fn active_limits(
+    context: &LoopContext,
+    selection: &crate::core::agent::ModelSelection,
+) -> (Option<u64>, Option<u32>, bool) {
+    if let Some(routes) = &context.routes
+        && let Ok((_route, info)) = routes.resolve(&selection.provider, Some(&selection.model))
+    {
+        let images = info
+            .input_modalities
+            .iter()
+            .any(|m| matches!(m, crate::llm::providers::Modality::Image));
+        let max_out = info.max_tokens.and_then(|v| u32::try_from(v).ok());
+        return (info.context_window, max_out, images);
+    }
+    (
+        context.context_window,
+        context.max_output_tokens,
+        context.accepts_images,
+    )
+}
+
 fn turn_stream<'a>(
     context: &'a Arc<LoopContext>,
     messages: &'a mut Vec<Message>,
     turn: u64,
+    step_index: u64,
     cancel: CancellationToken,
 ) -> impl Stream<Item = Result<LoopStep, LoopError>> + Send + 'a {
     async_stream::stream! {
@@ -1472,9 +1743,23 @@ fn turn_stream<'a>(
             .map(|agent| agent.cancel_token());
         let cancel = merge_cancel(cancel, agent_cancel);
 
+        let selection = active_selection(context);
+        let (active_window, active_max_output, active_accepts_images) =
+            active_limits(context, &selection);
+        let active_provider = context
+            .route_providers
+            .get(&selection.provider)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&context.provider));
+
         let tool_schemas = context.tools.schemas();
         // Checked before the request exists, because the alternative is learning from the provider.
-        if let Some(excess) = over_budget(context, messages.as_slice(), &tool_schemas) {
+        if let Some(excess) = over_budget(
+            active_window,
+            active_max_output,
+            messages.as_slice(),
+            &tool_schemas,
+        ) {
             yield Err(LoopError::OverBudget { excess });
             return;
         }
@@ -1482,7 +1767,7 @@ fn turn_stream<'a>(
         // A recorded offload stays in force for every later request. A provider that answers
         // `IMAGE_OFFLOAD_REQUIRED` drops the oldest remaining images once and is asked again.
         let mut offload_attempted = false;
-        let stream = loop {
+        let (stream, request_guidance, request_events) = loop {
             let recorded = match context.session.replay().await {
                 Ok(events) => recorded_offloads(&events),
                 Err(_) => std::collections::HashSet::new(),
@@ -1491,18 +1776,38 @@ fn turn_stream<'a>(
                 crate::session::content_projection::hide_offloaded_images(messages, &recorded);
             // A route that cannot see images must be told the image is there and omitted, rather than
             // handed a block it will silently drop.
-            if !context.accepts_images {
+            if !active_accepts_images {
                 projected =
                     crate::session::content_projection::project_images_for_text_model(&projected);
             }
-            let mut request = LlmRequest::new(context.model.clone(), projected)
+            projected = crate::session::content_projection::project_files_to_text(
+                &projected,
+                &|id| {
+                    let store = context.attachments.as_ref()?;
+                    let file = store.fetch_file(id)?;
+                    let path = store.file_host_path(id).map(|p| p.display().to_string());
+                    Some((
+                        crate::session::content_projection::FileAttachmentRef::new(
+                            file.id,
+                            file.name,
+                            file.bytes,
+                        ),
+                        path,
+                    ))
+                },
+            );
+            let mut request = LlmRequest::new(selection.model.clone(), projected)
                 .with_tools(tool_schemas.clone());
+            if let Some(max_tokens) = active_max_output {
+                request = request.with_max_tokens(max_tokens);
+            }
+            if let Some(effort) = &selection.reasoning_effort {
+                request = request.with_reasoning_effort(effort.clone());
+            }
+            let session_events = context.session.replay().await.unwrap_or_default();
             let planning =
                 crate::core::plan_mode::session_is_planning(context.session.as_ref()).await;
-            let team = match context.session.replay().await {
-                Ok(events) => crate::team::agent_teams::is_enabled(&events),
-                Err(_) => false,
-            };
+            let team = crate::team::agent_teams::is_enabled(&session_events);
             let mut guidance = String::new();
             if planning {
                 guidance.push_str(crate::core::plan_mode::SECTION);
@@ -1513,8 +1818,14 @@ fn turn_stream<'a>(
                 }
                 guidance.push_str(crate::team::tools::TEAM_POLICY);
             }
+            if let Some(zone_line) = request_time_zone_guidance(&session_events) {
+                if !guidance.is_empty() {
+                    guidance.push_str("\n\n");
+                }
+                guidance.push_str(&zone_line);
+            }
             if !guidance.is_empty() {
-                request = request.with_system_prompt(guidance);
+                request = request.with_system_prompt(guidance.clone());
             }
             // The logged prefix has to be durable before the provider is asked. A failed flush stops
             // the request: continuing would spend a model call the log cannot explain after a crash.
@@ -1526,7 +1837,7 @@ fn turn_stream<'a>(
                 yield Err(LoopError::Cancelled);
                 return;
             }
-            match context.provider.stream(request, cancel.clone()).await {
+            match active_provider.stream(request, cancel.clone()).await {
                 Ok(stream) => {
                     // A provider may return successfully after cancellation when its own future
                     // cannot observe the token while waiting for a response. Do not turn that
@@ -1535,7 +1846,7 @@ fn turn_stream<'a>(
                         yield Err(LoopError::Cancelled);
                         return;
                     }
-                    break stream;
+                    break (stream, guidance, session_events);
                 }
                 Err(error) if !offload_attempted => {
                     let Some(count) = image_offload_count(&error) else {
@@ -1612,12 +1923,24 @@ fn turn_stream<'a>(
                 return;
             }
         };
+        record_request_metadata(
+            context,
+            &request_events,
+            &selection,
+            active_window,
+            active_max_output,
+            &tool_schemas,
+            &request_guidance,
+            turn,
+            step_index,
+        )
+        .await;
         let assistant_message = crate::session::message::Message::new(
             context.next_message_id(),
             crate::session::message::Role::Assistant,
             crate::session::message::MessageSource::Model {
-                provider: context.model.clone(),
-                model: context.model.clone(),
+                provider: selection.provider.clone(),
+                model: selection.model.clone(),
                 replay_state: None,
             },
             assistant.content.clone(),
@@ -1637,7 +1960,7 @@ fn turn_stream<'a>(
             let _ = context
                 .session
                 .append(SessionEvent::ModelUsage {
-                    model: context.model.clone(),
+                    model: selection.model.clone(),
                     input_tokens: input,
                     output_tokens: output,
                 })
@@ -1881,15 +2204,26 @@ struct PendingApprover {
     pending: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     session_id: String,
     activity: Option<Arc<tokio::sync::Notify>>,
+    never_ask: bool,
 }
 
 impl crate::interaction::approval::Approver for PendingApprover {
     fn ask(
         &self,
-        request: crate::interaction::approval::Request,
+        mut request: crate::interaction::approval::Request,
     ) -> crate::core::scope::BoxFut<
         Result<crate::interaction::approval::Decision, crate::interaction::approval::ApprovalError>,
     > {
+        if self.never_ask {
+            return Box::pin(async {
+                Ok(crate::interaction::approval::Decision::denied_because(
+                    "approval policy is never",
+                ))
+            });
+        }
+        if request.session_id.is_none() {
+            request.session_id = Some(self.session_id.clone());
+        }
         let inner = Arc::clone(&self.inner);
         let pending = Arc::clone(&self.pending);
         let session_id = self.session_id.clone();
@@ -1919,23 +2253,33 @@ fn tracked_approver(
     context: &LoopContext,
     approver: Arc<dyn crate::interaction::approval::Approver>,
 ) -> Arc<dyn crate::interaction::approval::Approver> {
-    context
-        .pending_approvals
+    let never_ask = context
+        .permissions
         .as_ref()
-        .map_or(approver.clone(), |pending| {
-            Arc::new(PendingApprover {
-                inner: approver,
-                pending: Arc::clone(pending),
-                session_id: context.agent_id.as_str().to_owned(),
-                activity: context.activity.clone(),
-            })
-        })
+        .is_some_and(|p| p.knobs().approval == crate::credentials::permissions::Approval::Never);
+    match context.pending_approvals.as_ref() {
+        Some(pending) => Arc::new(PendingApprover {
+            inner: approver,
+            pending: Arc::clone(pending),
+            session_id: context.agent_id.as_str().to_owned(),
+            activity: context.activity.clone(),
+            never_ask,
+        }),
+        None => Arc::new(PendingApprover {
+            inner: approver,
+            pending: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+            session_id: context.agent_id.as_str().to_owned(),
+            activity: context.activity.clone(),
+            never_ask,
+        }),
+    }
 }
 
 async fn ask_approver(
     context: &LoopContext,
     tool: &str,
     question: &str,
+    call_id: &str,
 ) -> Result<(), crate::core::tools::ToolResult> {
     // A hook that wants a person decides the shape of the pause; without an approver there is nobody to ask, and the
     // honest answer is to refuse rather than to run the call that was supposed to be checked.
@@ -1951,6 +2295,9 @@ async fn ask_approver(
             "`{tool}` needs approval but the question was blank"
         )));
     };
+    let request = request
+        .with_session(context.agent_id.as_str())
+        .with_call_id(call_id);
     let result = match tracked_approver(context, Arc::clone(approver))
         .ask(request)
         .await
@@ -1984,12 +2331,16 @@ async fn run_with_deadline(
     let permissions = context.permissions.clone();
     let session_sandbox = context.session_sandbox;
     let working_directory = context.working_directory.clone();
-    let cwd = match &context.working_directory {
+    let session = Arc::clone(&context.session);
+    let (workspace, cwd) = match &context.working_directory {
         Some(state) => {
-            let current = state.lock().await.current().to_owned();
-            Some(std::path::PathBuf::from(current))
+            let guard = state.lock().await;
+            (
+                Some(std::path::PathBuf::from(guard.restore_target())),
+                Some(std::path::PathBuf::from(guard.current())),
+            )
         }
-        None => None,
+        None => (None, None),
     };
     let escalation = context.approver.clone().map(|approver| {
         Arc::new(crate::sandbox::policy::ApproverBridge::new(
@@ -2006,7 +2357,9 @@ async fn run_with_deadline(
                 let permissions = permissions.clone();
                 let escalation = escalation.clone();
                 let working_directory = working_directory.clone();
+                let workspace = workspace.clone();
                 let cwd = cwd.clone();
+                let session = Arc::clone(&session);
                 Box::pin(async move {
                     run_body(
                         tool,
@@ -2016,8 +2369,10 @@ async fn run_with_deadline(
                         session_sandbox,
                         outside_granted,
                         escalation,
+                        workspace,
                         cwd,
                         working_directory,
+                        Some(session),
                     )
                     .await
                 })
@@ -2171,6 +2526,32 @@ pub async fn dispatch(
             Box::pin(async move { decide_by_rules(rules.as_deref(), &call) })
         })
         .await;
+    let decision = match decision {
+        PreToolDecision::Allow
+            if context.permissions.as_ref().is_some_and(|p| {
+                p.knobs().approval == crate::credentials::permissions::Approval::Always
+            }) && matches!(
+                execution.name.as_str(),
+                "bash"
+                    | "write"
+                    | "edit"
+                    | "apply_patch"
+                    | "patch"
+                    | "move_path"
+                    | "copy_path"
+                    | "delete_path"
+                    | "make_dir"
+            ) =>
+        {
+            PreToolDecision::Ask {
+                question: format!(
+                    "approval policy requires confirmation for `{}`",
+                    execution.name
+                ),
+            }
+        }
+        other => other,
+    };
 
     let outside_granted = match decision {
         PreToolDecision::Allow => context
@@ -2187,7 +2568,14 @@ pub async fn dispatch(
             return Err(LoopError::Cancelled);
         }
         PreToolDecision::Ask { question } => {
-            if let Err(refusal) = ask_approver(context, &execution.name, &question).await {
+            if let Err(refusal) = ask_approver(
+                context,
+                &execution.name,
+                &question,
+                execution.call_id.as_str(),
+            )
+            .await
+            {
                 return Ok(refusal);
             }
             true
@@ -2296,8 +2684,10 @@ async fn run_body(
     session_sandbox: Option<crate::shell::SandboxMode>,
     outside_granted: bool,
     escalation: Option<Arc<crate::sandbox::policy::ApproverBridge>>,
+    workspace: Option<std::path::PathBuf>,
     cwd: Option<std::path::PathBuf>,
     working_directory: Option<Arc<tokio::sync::Mutex<crate::shell::working_dir::WorkingDirectory>>>,
+    session: Option<Arc<dyn crate::session::Session>>,
 ) -> ToolResult {
     if cancel.is_cancelled() {
         return ToolResult::error("cancelled before the tool started");
@@ -2334,8 +2724,10 @@ async fn run_body(
     context.session_sandbox = session_sandbox;
     context.outside_granted = outside_granted;
     context.escalation = escalation;
+    context.workspace = workspace;
     context.cwd = cwd;
     context.working_directory = working_directory;
+    context.session = session;
     match (tool.execute)(arguments, context).await {
         Ok(result) => result,
         Err(error) => ToolResult::error(error.to_string()),

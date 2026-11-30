@@ -41,13 +41,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use girder_core::{
-    Access, DEFAULT_TRANSCRIPT_BYTES, Declaration, RemoteCall, RemoteError, RemoteRegistry,
-    TerminalSize,
-};
+use girder_core::{Access, Declaration, RemoteCall, RemoteError, RemoteRegistry};
 
 /// The namespace these methods register under.
 pub const NAMESPACE: &str = "terminal";
@@ -66,47 +64,54 @@ pub const SHELLS_METHOD: &str = "shells";
 pub const WATCH_METHOD: &str = "watch";
 
 /// The programs `shells` probes, in the order a picker should prefer them.
-///
-/// Upstream's default candidate list. `sh` is deliberately absent: it is the fallback the launcher
-/// runs when the deployment names no shell, and it reaches the list through [`default_program`]
-/// instead, so the entry that is actually the default appears once and first instead of twice.
 const CANDIDATES: &[&str] = &["zsh", "bash", "fish", "pwsh", "powershell", "cmd"];
 
 /// The resource kind these methods declare to an access policy.
 const RESOURCE_KIND: &str = "terminal";
 
 /// What both methods here declare to an access policy.
-///
-/// Neither starts, writes, or ends a shell: one reads deployment constants, the other reads `PATH`.
-/// Declaring them as reads is what lets a read-only policy keep a shell picker working while it
-/// still refuses `terminal.create`.
 pub const DECLARED_ACCESS: Access = Access::Read;
 
-/// The largest width or height `terminal.create` accepts.
-///
-/// The `u16` that [`girder_core::TerminalSize`] stores, which is the real bound: `create` refuses a
-/// larger value rather than clamping it (`crate::terminal::rpc::dimension`), so the `u16` ceiling is the
-/// truthful answer. Upstream reports 500 columns and 200 rows because *its* validation refuses more;
-/// borrowing those numbers would describe a limit this build does not enforce, and a client that
-/// clamped its layout to them would draw a smaller pane than the server would have accepted.
-pub const MAX_DIMENSION: u16 = u16::MAX;
+/// Maximum terminal columns accepted by upstream `terminal-controller`.
+pub const MAX_COLS: u16 = 500;
+
+/// Maximum terminal rows accepted by upstream `terminal-controller`.
+pub const MAX_ROWS: u16 = 200;
+
+/// Alias kept for callers importing `MAX_DIMENSION`.
+pub const MAX_DIMENSION: u16 = MAX_COLS;
+
+/// Maximum UTF-8 bytes accepted per `terminal.attach` write command (`64 KiB`).
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum unacknowledged encoded client input bytes (`2 MiB`).
+pub const MAX_BUFFERED_BYTES: usize = 2 * 1024 * 1024;
+
+/// Scrollback lines retained by upstream's headless emulator (`5000`).
+pub const DEFAULT_SCROLLBACK: u64 = 5_000;
 
 /// Registers `terminal.environment` and `terminal.shells`.
-///
-/// A free function taking only the registry, like the other `register_*` functions: the host decides
-/// which capabilities exist, and a module that registered itself would make that decision for it.
-///
-/// No [`girder_core::TerminalRegistry`] is taken, deliberately. Neither method reads session state:
-/// one reports deployment constants, the other probes the host's `PATH`. Taking a registry they do
-/// not read would suggest a coupling that does not exist, and would invite a later reader to look
-/// for the session lookup that was never there. The function that registers a method that *does*
-/// need sessions is `crate::terminal::rpc::register_terminal_methods`, which owns that argument.
 pub fn register_terminal_extra_methods(registry: &mut RemoteRegistry) {
-    registry.register(NAMESPACE, ENVIRONMENT_METHOD, |_call: RemoteCall| {
-        Box::pin(async { environment() })
+    register_terminal_extra_methods_with_sessions(registry, None, None);
+}
+
+/// Registers `terminal.environment` and `terminal.shells` with Session workspace lookup.
+pub fn register_terminal_extra_methods_with_sessions(
+    registry: &mut RemoteRegistry,
+    sessions: Option<Arc<dyn girder_core::SessionCatalog>>,
+    fallback: Option<PathBuf>,
+) {
+    let env_sessions = sessions.clone();
+    let env_fallback = fallback.clone();
+    registry.register(NAMESPACE, ENVIRONMENT_METHOD, move |call: RemoteCall| {
+        let sessions = env_sessions.clone();
+        let fallback = env_fallback.clone();
+        Box::pin(
+            async move { environment_for(sessions.as_deref(), fallback.as_deref(), &call.args) },
+        )
     });
     registry.register(NAMESPACE, SHELLS_METHOD, |_call: RemoteCall| {
-        Box::pin(async { Ok(shells()) })
+        Box::pin(async { Ok(shells_array()) })
     });
 
     registry.declare(NAMESPACE, ENVIRONMENT_METHOD, declaration());
@@ -114,9 +119,6 @@ pub fn register_terminal_extra_methods(registry: &mut RemoteRegistry) {
 }
 
 /// What both registrations declare.
-///
-/// Built from [`DECLARED_ACCESS`] rather than spelling [`Declaration::read`] twice, so the constant
-/// and what the registry was told cannot say different things.
 fn declaration() -> Declaration {
     match DECLARED_ACCESS {
         Access::Write => Declaration::write(RESOURCE_KIND),
@@ -125,49 +127,52 @@ fn declaration() -> Declaration {
     }
 }
 
-/// Answers the defaults a client needs before it opens a pane.
-///
-/// The working directory is read from the process rather than from a request, because that is where
-/// a `terminal.create` with no `cwd` actually starts: the launcher passes no `current_dir` to the
-/// child, so the child inherits this process's directory. Reporting anything else — a workspace
-/// root, a remembered path — would name a directory the next shell would not be in.
-fn environment() -> Result<Value, RemoteError> {
+/// Resolves the initial `cwd` for one session or deployment fallback.
+pub(crate) fn resolve_session_cwd(
+    sessions: Option<&dyn girder_core::SessionCatalog>,
+    fallback: Option<&Path>,
+    args: &Value,
+) -> Result<String, RemoteError> {
+    let session_id = args
+        .get("agentId")
+        .or_else(|| args.get("sessionId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    if let (Some(catalog), Some(id)) = (sessions, session_id)
+        && let Some(cwd) = catalog.working_directory(id).filter(|cwd| !cwd.is_empty())
+    {
+        return Ok(cwd);
+    }
+    if let Some(root) = fallback {
+        return Ok(root.to_string_lossy().into_owned());
+    }
     let cwd = std::env::current_dir().map_err(|error| {
-        // Reachable on a host whose working directory was deleted underneath it. Reporting an empty
-        // or invented path would send the client to a directory nobody can open, so the reason is
-        // forwarded instead.
         RemoteError::Failed(format!(
             "cannot read the directory a shell would start in: {error}"
         ))
     })?;
-    let headless = TerminalSize::headless();
+    Ok(cwd.to_string_lossy().into_owned())
+}
 
+/// Answers the defaults a client needs before it opens a pane (matching `TerminalEnvironment`).
+pub(crate) fn environment_for(
+    sessions: Option<&dyn girder_core::SessionCatalog>,
+    fallback: Option<&Path>,
+    args: &Value,
+) -> Result<Value, RemoteError> {
+    let cwd = resolve_session_cwd(sessions, fallback, args)?;
     Ok(json!({
-        // Lossy, because `cwd` goes back to `terminal.create` as a JSON string and a path that is
-        // not UTF-8 cannot make that round trip. The lossy form is the closest thing a client can
-        // send back, and it is what a shell's own `pwd` would print for the same directory on most
-        // hosts.
-        "cwd": cwd.to_string_lossy(),
-        "defaultCols": headless.columns,
-        "defaultRows": headless.rows,
-        "maxCols": MAX_DIMENSION,
-        "maxRows": MAX_DIMENSION,
-        "maxTranscriptBytes": DEFAULT_TRANSCRIPT_BYTES,
+        "cwd": cwd,
+        "maxInputBytes": MAX_INPUT_BYTES,
+        "maxBufferedBytes": MAX_BUFFERED_BYTES,
+        "maxCols": MAX_COLS,
+        "maxRows": MAX_ROWS,
+        "scrollback": DEFAULT_SCROLLBACK,
     }))
 }
 
-/// Answers which programs on this host can be run as a shell.
-///
-/// The response wraps the array — `{"default": …, "shells": […]}` — rather than returning a bare
-/// array as upstream does, because `terminal.list` already answers `{"terminals": […]}` in this
-/// build and a client reading two listings should not have to remember which one is unwrapped.
-///
-/// The first entry is the program the launcher runs when a request names no shell, whenever that
-/// program resolves. When it does not resolve it is absent from the array while `default` still
-/// names it, and that difference is the honest signal that `terminal.create` without a `shell` will
-/// fail on this host — as opposed to upstream, which refuses the whole call when its declared
-/// default is missing.
-fn shells() -> Value {
+/// Answers which programs on this host can be run as a shell (matching `TerminalShell[]`).
+pub(crate) fn shells_array() -> Value {
     let default = default_program();
     let discovered = discover_shells(&default, CANDIDATES);
     let entries: Vec<Value> = discovered
@@ -175,18 +180,13 @@ fn shells() -> Value {
         .map(|shell| {
             json!({
                 "path": shell.path.to_string_lossy(),
-                "name": &shell.name,
-                // Empty on purpose. Upstream's profiles carry launch arguments (`-i`,
-                // `-NoLogo`); `terminal.create` here takes a program and nothing else, so a
-                // non-empty list would advertise flags no request could send. A client that needs
-                // them is better served by an empty, true array than by a promise the launcher
-                // does not keep.
                 "args": [],
+                "name": &shell.name,
             })
         })
         .collect();
 
-    json!({ "default": default, "shells": entries })
+    Value::Array(entries)
 }
 
 /// One shell this host can run.

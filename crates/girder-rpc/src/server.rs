@@ -31,7 +31,7 @@ use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use girder_core::EventBus;
 use girder_core::api::gateway::{
-    Connection, ConnectionOutcome, Credential, Peer, PeerDirectory, Rejection,
+    Connection, ConnectionOutcome, Credential, EventStreams, Peer, PeerDirectory, Rejection,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -254,14 +254,35 @@ pub struct RpcServer {
     local_owner: bool,
     /// Optional browser frontend served from the router's fallback seat.
     static_frontend: Option<girder_core::host::webserver::StaticConfig>,
+    /// Client plugin graph injected into the frontend index, when the dist lives in a harness checkout.
+    client_boot: Option<Arc<crate::client_boot::ClientBoot>>,
     /// Optional browser-session authenticator for the frontend index.
     browser_auth: Option<Arc<crate::BrowserAuth>>,
     /// Waterfall results shared by the WebSocket event stream and `/api` RPC.
     event_pending: crate::mux::PendingEvents,
+    /// Active `$events` generations, bound to their admitted Peer.
+    event_streams: Arc<EventStreams>,
+    /// Cancels active WebSocket connections during server shutdown.
+    shutdown: CancellationToken,
     /// gzip level and minimum body size, when this listener compresses responses.
     gzip: Option<(u8, usize)>,
     /// PEM certificate chain and private key, when this listener speaks HTTPS.
     tls: Option<(String, String)>,
+    /// Optional binary upload route (`/api/session/uploadFileBinary`).
+    file_uploads: Option<FileUploadsContext>,
+    /// Host open-in-app catalog, icon, and launch service.
+    open_in_app: Arc<girder_core::OpenInAppService>,
+}
+
+/// Dependencies for `POST /api/session/uploadFileBinary`.
+#[derive(Clone)]
+pub struct FileUploadsContext {
+    /// Session catalog used to verify ordinary, non-subagent sessions.
+    pub catalog: Arc<dyn girder_core::SessionCatalog>,
+    /// Durable attachment storage shared with `session.attachment` and `session.prompt`.
+    pub attachments: Arc<girder_core::AttachmentFileStore>,
+    /// Staged upload receipt registry shared with `session.prompt` and `session.updateQueue`.
+    pub staged: Arc<girder_core::StagedUploadRegistry>,
 }
 
 impl RpcServer {
@@ -276,10 +297,15 @@ impl RpcServer {
             trusted_origins: Arc::new(Vec::new()),
             local_owner: false,
             static_frontend: None,
+            client_boot: None,
             browser_auth: None,
             event_pending: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            event_streams: Arc::new(EventStreams::new()),
+            shutdown: CancellationToken::new(),
             gzip: None,
             tls: None,
+            file_uploads: None,
+            open_in_app: girder_core::OpenInAppService::from_process(),
         }
     }
 
@@ -355,6 +381,13 @@ impl RpcServer {
         self
     }
 
+    /// Injects a discovered DSH client boot graph into the frontend index and `/plugins` routes.
+    #[must_use]
+    pub fn with_client_boot(mut self, boot: Arc<crate::client_boot::ClientBoot>) -> Self {
+        self.client_boot = Some(boot);
+        self
+    }
+
     /// Protects the frontend index with the browser launch-token exchange.
     #[must_use]
     pub fn with_browser_auth(mut self, auth: Arc<crate::BrowserAuth>) -> Self {
@@ -379,6 +412,36 @@ impl RpcServer {
         self
     }
 
+    /// Cancels active connections when the listener begins graceful shutdown.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Enables `POST /api/session/uploadFileBinary` using the shared attachment store and staged receipts.
+    #[must_use]
+    pub fn with_file_uploads(
+        mut self,
+        catalog: Arc<dyn girder_core::SessionCatalog>,
+        attachments: Arc<girder_core::AttachmentFileStore>,
+        staged: Arc<girder_core::StagedUploadRegistry>,
+    ) -> Self {
+        self.file_uploads = Some(FileUploadsContext {
+            catalog,
+            attachments,
+            staged,
+        });
+        self
+    }
+
+    /// Replaces the host open-in-app service (primarily for deterministic testing).
+    #[must_use]
+    pub fn with_open_in_app(mut self, service: Arc<girder_core::OpenInAppService>) -> Self {
+        self.open_in_app = service;
+        self
+    }
+
     /// Builds the axum router.
     ///
     /// The mux route is upstream's exact path; a second WebSocket path would let a client connect to
@@ -387,16 +450,46 @@ impl RpcServer {
     pub fn router(self) -> Router {
         let mut router = Router::new().route(REMOTE_STREAM_MUX_PATH, get(upgrade));
         if self.remote.is_some() {
-            router = router
-                .route(INVOKE_PATH, axum::routing::post(invoke))
-                .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES));
+            router = router.route(
+                INVOKE_PATH,
+                axum::routing::post(invoke)
+                    .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            );
+        }
+        if self.file_uploads.is_some() {
+            router = router.route(
+                "/api/session/uploadFileBinary",
+                axum::routing::any(upload_file_binary_http)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            );
         }
         // The browser Connection transport uses one envelope for every `/api/<endpoint>` call.
         // Keep the older `remote.invoke` shape mounted for existing callers, but reserve the
         // endpoint namespace so `$events/result` and generated Remote methods share one contract.
+        router = router.route(
+            "/api/{*endpoint}",
+            axum::routing::post(rpc_call)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        );
         router = router
-            .route("/api/{*endpoint}", axum::routing::post(rpc_call))
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES));
+            .route("/open-in-app/apps", axum::routing::any(open_in_app_apps))
+            .route(
+                "/open-in-app/icon",
+                axum::routing::any(open_in_app_icon_empty),
+            )
+            .route(
+                "/open-in-app/icon/",
+                axum::routing::any(open_in_app_icon_empty),
+            )
+            .route(
+                "/open-in-app/icon/{*id}",
+                axum::routing::any(open_in_app_icon),
+            )
+            .route(
+                "/open-in-app/open",
+                axum::routing::any(open_in_app_open)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            );
         if self.browser_auth.is_some() {
             router = router.route("/connect", get(connect_operator));
         }
@@ -559,6 +652,24 @@ async fn rpc_call(
                     "only the owner Peer may answer forwarded Remote events",
                 );
             }
+            if let Err(error) = peer.require_interactions("$events/result") {
+                return rpc_error_response(rpc_id, error.code(), &error.to_string());
+            }
+            if let Err(error) = peer.assert_live("$events/result") {
+                return rpc_error_response(rpc_id, error.code(), &error.to_string());
+            }
+            let client_id = payload
+                .get("args")
+                .and_then(|args| args.get("clientId"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if let Err(error) =
+                server
+                    .event_streams
+                    .assert_answers(&peer, client_id, "$events/result")
+            {
+                return rpc_error_response(rpc_id, error.code(), &error.to_string());
+            }
         }
         return match crate::mux::settle_result(&server.event_pending, &payload) {
             Ok(()) => rpc_success_response(rpc_id, serde_json::Value::Null),
@@ -610,9 +721,17 @@ async fn rpc_call(
             }
         }
     };
-    match remote.dispatch_binary(namespace, method_name, call).await {
-        Ok(result) if result.attachments.is_empty() => rpc_success_response(rpc_id, result.value),
-        Ok(result) => rpc_binary_response(rpc_id, result),
+    match remote.dispatch_rpc(namespace, method_name, call).await {
+        Ok(None) => axum::Json(serde_json::json!({
+            "type": "server-response",
+            "rpcId": rpc_id,
+            "result": {"ok": true},
+        }))
+        .into_response(),
+        Ok(Some(result)) if result.attachments.is_empty() => {
+            rpc_success_response(rpc_id, result.value)
+        }
+        Ok(Some(result)) => rpc_binary_response(rpc_id, result),
         Err(error) => rpc_error_response(rpc_id, &error.wire_code(), &error.to_string()),
     }
 }
@@ -718,6 +837,423 @@ fn rpc_error_response(rpc_id: &str, code: &str, message: &str) -> Response {
     .into_response()
 }
 
+const MAX_FILE_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+fn upload_json_response(payload: serde_json::Value) -> Response {
+    let body = serde_json::to_string(&payload).unwrap_or_else(|_| {
+        r#"{"ok":false,"error":{"code":"gateway/internal","message":"serialization error","details":{}}}"#.to_owned()
+    });
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn upload_error_json(code: &str, message: &str) -> Response {
+    upload_json_response(serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": code,
+            "message": message,
+            "details": {},
+        },
+    }))
+}
+
+async fn upload_file_binary_http(
+    State(server): State<RpcServer>,
+    request: axum::extract::Request,
+) -> Response {
+    use futures::StreamExt as _;
+
+    if request.method() != axum::http::Method::POST {
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        response.headers_mut().insert(
+            axum::http::header::ALLOW,
+            axum::http::HeaderValue::from_static("POST"),
+        );
+        return response;
+    }
+
+    let (parts, body) = request.into_parts();
+    let media_type_header = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase());
+    if media_type_header.as_deref() != Some("application/octet-stream") {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content type must be application/octet-stream",
+        )
+            .into_response();
+    }
+
+    let query = parts.uri.query().unwrap_or("");
+    let mut session_id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut image_media_type: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "sessionId" => session_id = Some(v.into_owned()),
+            "name" => name = Some(v.into_owned()),
+            "mediaType" => image_media_type = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "sessionId is required").into_response();
+    };
+
+    if let Some(directory) = &server.directory {
+        let peer = match admit(directory, &server, &parts.headers) {
+            Ok(peer) => peer,
+            Err(rejection) => {
+                return (status_of(rejection), format!("{rejection:?}")).into_response();
+            }
+        };
+        if let Err(error) = peer.assert_live("session/uploadFileBinary") {
+            return (StatusCode::FORBIDDEN, error.to_string()).into_response();
+        }
+        if !peer.principal().is_owner() {
+            let grants = directory.grants(peer.id());
+            let allowed = grants.iter().any(|grant| {
+                grant.kind == "session"
+                    && grant.actions.iter().any(|action| {
+                        action == "fileUploads/upload" || action == "session/uploadAttachment"
+                    })
+                    && grant
+                        .id
+                        .as_deref()
+                        .is_none_or(|granted| granted == session_id)
+            });
+            if !allowed {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "peer lacks upload permission for this session",
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let Some(uploads) = server.file_uploads.as_ref() else {
+        return upload_error_json(
+            "gateway/service-unavailable",
+            "file uploads are not configured",
+        );
+    };
+
+    let limits = girder_core::AttachmentLimits::default();
+    let max_bytes = if image_media_type.is_some() {
+        usize::try_from(limits.max_image_bytes.min(limits.max_batch_bytes)).unwrap_or(usize::MAX)
+    } else {
+        MAX_FILE_UPLOAD_BYTES
+    };
+
+    let mut bytes = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                return upload_error_json("gateway/bad-request", &error.to_string());
+            }
+        };
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            let message = if image_media_type.is_some() {
+                "Image exceeds the configured byte limit."
+            } else {
+                "File upload exceeds the configured byte limit."
+            };
+            return upload_error_json("session/attachment-invalid", message);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let result = match image_media_type.as_deref() {
+        Some(media_type) => {
+            girder_core::attachment::rpc::upload_image_binary(
+                uploads.catalog.as_ref(),
+                uploads.attachments.as_ref(),
+                uploads.staged.as_ref(),
+                &session_id,
+                &bytes,
+                media_type,
+                name.as_deref(),
+            )
+            .await
+        }
+        None => {
+            girder_core::attachment::rpc::upload_file_binary(
+                uploads.catalog.as_ref(),
+                uploads.attachments.as_ref(),
+                uploads.staged.as_ref(),
+                &session_id,
+                &bytes,
+                name.as_deref(),
+            )
+            .await
+        }
+    };
+
+    match result {
+        Ok(value) => upload_json_response(serde_json::json!({
+            "ok": true,
+            "value": value,
+        })),
+        Err(error) => upload_error_json(&error.wire_code(), &error.to_string()),
+    }
+}
+
+const OPEN_IN_APP_MAX_BODY_BYTES: usize = 64 * 1024;
+
+fn open_in_app_json(status: StatusCode, payload: serde_json::Value) -> Response {
+    let body = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| r#"{"code":"internal","message":"serialization error"}"#.to_owned());
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn open_in_app_method_not_allowed(allow: &'static str) -> Response {
+    let mut response = Response::new(axum::body::Body::empty());
+    *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+    response.headers_mut().insert(
+        axum::http::header::ALLOW,
+        axum::http::HeaderValue::from_static(allow),
+    );
+    response
+}
+
+fn require_open_in_app_owner(server: &RpcServer, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(directory) = &server.directory else {
+        return Ok(());
+    };
+    let peer = match admit(directory, server, headers) {
+        Ok(peer) => peer,
+        Err(rejection) => {
+            return Err((status_of(rejection), format!("{rejection:?}")).into_response());
+        }
+    };
+    if !peer.principal().is_owner() || peer.assert_live("open-in-app").is_err() {
+        return Err(open_in_app_json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "code": "forbidden",
+                "message": "owner access required",
+            }),
+        ));
+    }
+    Ok(())
+}
+
+async fn open_in_app_apps(
+    State(server): State<RpcServer>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = require_open_in_app_owner(&server, request.headers()) {
+        return response;
+    }
+    if request.method() != axum::http::Method::GET {
+        return open_in_app_method_not_allowed("GET");
+    }
+    let apps = server.open_in_app.available_apps().await;
+    open_in_app_json(StatusCode::OK, serde_json::json!({ "apps": apps }))
+}
+
+async fn open_in_app_icon_empty(
+    State(server): State<RpcServer>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = require_open_in_app_owner(&server, request.headers()) {
+        return response;
+    }
+    if request.method() != axum::http::Method::GET {
+        return open_in_app_method_not_allowed("GET");
+    }
+    open_in_app_json(
+        StatusCode::NOT_FOUND,
+        serde_json::json!({
+            "code": "not-found",
+            "message": "no icon for ",
+        }),
+    )
+}
+
+async fn open_in_app_icon(
+    State(server): State<RpcServer>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(response) = require_open_in_app_owner(&server, request.headers()) {
+        return response;
+    }
+    if request.method() != axum::http::Method::GET {
+        return open_in_app_method_not_allowed("GET");
+    }
+    let trimmed_id = id.trim_start_matches('/');
+    let Some(icon) = server.open_in_app.icon(trimmed_id).await else {
+        return open_in_app_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({
+                "code": "not-found",
+                "message": format!("no icon for {trimmed_id}"),
+            }),
+        );
+    };
+    let mut response = Response::new(axum::body::Body::from(icon.bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(icon.content_type),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=3600"),
+    );
+    response
+}
+
+async fn open_in_app_open(
+    State(server): State<RpcServer>,
+    request: axum::extract::Request,
+) -> Response {
+    use futures::StreamExt as _;
+
+    if let Err(response) = require_open_in_app_owner(&server, request.headers()) {
+        return response;
+    }
+    if request.method() != axum::http::Method::POST {
+        return open_in_app_method_not_allowed("POST");
+    }
+    let essence = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase());
+    if essence.as_deref() != Some("application/json") {
+        return open_in_app_json(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            serde_json::json!({
+                "code": "unsupported-media-type",
+                "message": "content-type must be application/json",
+            }),
+        );
+    }
+    let mut bytes = Vec::new();
+    let mut stream = request.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return open_in_app_json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "code": "bad-request",
+                    "message": "request body unreadable",
+                }),
+            );
+        };
+        if bytes.len().saturating_add(chunk.len()) > OPEN_IN_APP_MAX_BODY_BYTES {
+            return open_in_app_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({
+                    "code": "payload-too-large",
+                    "message": "request body is too large",
+                }),
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return open_in_app_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "code": "bad-request",
+                "message": "request body must be JSON with string \"app\" and \"path\"",
+            }),
+        );
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            let obj = value.as_object()?;
+            let app = obj.get("app")?.as_str()?.to_owned();
+            let path = obj.get("path")?.as_str()?.to_owned();
+            Some((app, path))
+        });
+    let Some((app_id, dir_path)) = parsed else {
+        return open_in_app_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "code": "bad-request",
+                "message": "request body must be JSON with string \"app\" and \"path\"",
+            }),
+        );
+    };
+    if !server.open_in_app.is_available(&app_id).await {
+        return open_in_app_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "code": "bad-request",
+                "message": format!("unknown or unavailable app: {app_id}"),
+            }),
+        );
+    }
+    let path_obj = std::path::Path::new(&dir_path);
+    if dir_path.is_empty() || !path_obj.is_absolute() {
+        return open_in_app_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "code": "bad-request",
+                "message": "path must be an absolute directory path",
+            }),
+        );
+    }
+    let is_dir = tokio::fs::metadata(path_obj)
+        .await
+        .is_ok_and(|meta| meta.is_dir());
+    if !is_dir {
+        return open_in_app_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({
+                "code": "not-found",
+                "message": format!("directory does not exist: {dir_path}"),
+            }),
+        );
+    }
+    match server.open_in_app.open(&app_id, path_obj).await {
+        girder_core::OpenInAppLaunchOutcome::Launched => {
+            open_in_app_json(StatusCode::OK, serde_json::json!({ "ok": true }))
+        }
+        girder_core::OpenInAppLaunchOutcome::Missing
+        | girder_core::OpenInAppLaunchOutcome::Failed => open_in_app_json(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({
+                "code": "launch-failed",
+                "message": format!("failed to launch {app_id}"),
+            }),
+        ),
+    }
+}
+
 /// Answers a frontend fallback request through the same static-serving contract used by the host
 /// implementation. The index gets the readiness marker and a relative base so a dist bundle works
 /// at both `/` and a mounted path.
@@ -728,18 +1264,25 @@ async fn static_frontend(
     let Some(config) = server.static_frontend.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or("/", axum::http::uri::PathAndQuery::as_str);
+    if let Some(boot) = server.client_boot.as_ref()
+        && (target.starts_with("/plugins/") || target.starts_with("/plugins?"))
+    {
+        if let Some(response) = boot.respond(request.method().as_str(), target) {
+            return response;
+        }
+    }
     if let Some(auth) = server.browser_auth.as_ref()
         && is_static_index_path(config, request.uri().path())
     {
-        let target = request
-            .uri()
-            .path_and_query()
-            .map_or("/", axum::http::uri::PathAndQuery::as_str);
         match auth.authorize_index(
             request.method(),
             target,
             request.headers(),
-            false,
+            server.tls.is_some(),
             now_millis(),
         ) {
             crate::IndexAuth::Serve => {}
@@ -788,8 +1331,10 @@ async fn static_frontend(
         path: request.uri().path(),
         if_none_match,
     };
-    let render_index = |html: &str| {
-        let rendered = girder_core::host::webserver::render_index_injections(html, &[]);
+    let boot = server.client_boot.clone();
+    let render_index = move |html: &str| {
+        let rows = boot.as_ref().map(|boot| boot.injections()).unwrap_or(&[]);
+        let rendered = girder_core::host::webserver::render_index_injections(html, rows);
         rendered.replacen("<head>", "<head><base href=\"./\">", 1)
     };
     match girder_core::host::webserver::serve_static(&static_request, config, &render_index) {
@@ -841,7 +1386,7 @@ async fn connect_operator(
         request.method(),
         target,
         request.headers(),
-        false,
+        server.tls.is_some(),
         now_millis(),
         |interactions| {
             directory
@@ -909,7 +1454,24 @@ fn connect_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
     }
     let hostname = hostname_of(host);
     let named = trusted_origins.iter().any(|allowed| {
-        allowed.eq_ignore_ascii_case(host) || allowed.eq_ignore_ascii_case(hostname)
+        let allowed = allowed.trim_end_matches('/');
+        if allowed.contains("://") {
+            url::Url::parse(allowed)
+                .ok()
+                .and_then(|url| {
+                    let authority = match url.port() {
+                        Some(port) => format!("{}:{port}", url.host_str()?),
+                        None => url.host_str()?.to_owned(),
+                    };
+                    Some(authority)
+                })
+                .is_some_and(|authority| {
+                    authority.eq_ignore_ascii_case(host)
+                        || hostname_of(&authority).eq_ignore_ascii_case(hostname)
+                })
+        } else {
+            allowed.eq_ignore_ascii_case(host) || allowed.eq_ignore_ascii_case(hostname)
+        }
     });
     if !hostname.eq_ignore_ascii_case("localhost")
         && !girder_core::is_loopback_host(hostname)
@@ -1150,10 +1712,10 @@ enum PresentedCredential {
 fn presented_credential(server: &RpcServer, headers: &HeaderMap) -> PresentedCredential {
     if let Some(auth) = &server.browser_auth {
         let now = now_millis();
-        if auth.is_authenticated(headers, false, now) {
+        if auth.is_authenticated(headers, server.tls.is_some(), now) {
             return PresentedCredential::Browser;
         }
-        if let Some(id) = auth.authenticate_api(headers, false, now) {
+        if let Some(id) = auth.authenticate_api(headers, server.tls.is_some(), now) {
             return PresentedCredential::Api(id);
         }
         if server.local_owner {
@@ -1196,13 +1758,14 @@ fn origin_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
     let Some((_scheme, authority)) = trimmed.split_once("://") else {
         return false;
     };
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _port)| host);
+    let host = url::Url::parse(trimmed)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| hostname_of(authority).to_owned());
     // `localhost` is a name, not an address, so the literal parser does not accept it — but it is
     // the spelling a page served from this machine most often sends, and refusing it would make the
     // loopback rule unusable in practice.
-    host.eq_ignore_ascii_case("localhost") || girder_core::is_loopback_host(host)
+    host.eq_ignore_ascii_case("localhost") || girder_core::is_loopback_host(&host)
 }
 
 /// Rewrites one uplink control to speak for the admitted Peer, or refuses it.
@@ -1310,6 +1873,8 @@ async fn upgrade(
                     server.remote.clone(),
                     connection,
                     Arc::clone(&server.event_pending),
+                    Arc::clone(&server.event_streams),
+                    server.shutdown.clone(),
                 )
                 .await;
             } else {
@@ -1566,6 +2131,36 @@ pub async fn serve_with_options(
     tls: Option<(String, String)>,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
+    serve_with_options_and_uploads(
+        listener,
+        bus,
+        watch,
+        remote,
+        directory,
+        static_frontend,
+        browser_auth,
+        gzip,
+        tls,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// Like [`serve_with_options`], also enabling `POST /api/session/uploadFileBinary` when `file_uploads` is provided.
+pub async fn serve_with_options_and_uploads(
+    listener: tokio::net::TcpListener,
+    bus: Arc<EventBus>,
+    watch: Vec<&'static str>,
+    remote: Option<Arc<girder_core::RemoteRegistry>>,
+    directory: Option<Arc<girder_core::api::gateway::PeerDirectory>>,
+    static_frontend: Option<girder_core::host::webserver::StaticConfig>,
+    browser_auth: Option<Arc<crate::BrowserAuth>>,
+    gzip: Option<(u8, usize)>,
+    tls: Option<(String, String)>,
+    file_uploads: Option<FileUploadsContext>,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
     let mut server = RpcServer::new(bus).watching(watch);
     if let Some(remote) = remote {
         server = server.with_remote(remote);
@@ -1574,6 +2169,10 @@ pub async fn serve_with_options(
         server = server.with_peer_directory(directory);
     }
     if let Some(static_frontend) = static_frontend {
+        if let Some(boot) = crate::client_boot::discover_from_dist(&static_frontend.dist_index) {
+            eprintln!("girder web client modules: {} package(s)", boot.len());
+            server = server.with_client_boot(Arc::new(boot));
+        }
         server = server.with_static_frontend(static_frontend);
     }
     if let Some(browser_auth) = browser_auth {
@@ -1585,25 +2184,36 @@ pub async fn serve_with_options(
     if let Some((cert_pem, key_pem)) = tls {
         server = server.with_tls(cert_pem, key_pem);
     }
+    if let Some(uploads) = file_uploads {
+        server = server.with_file_uploads(uploads.catalog, uploads.attachments, uploads.staged);
+    }
     serve_server(listener, server, cancel).await
 }
 
 /// Runs one assembled server to graceful shutdown.
-async fn serve_server(
+pub async fn serve_server(
     listener: tokio::net::TcpListener,
     server: RpcServer,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
+    let server = server.with_shutdown(cancel.clone());
     let tls = server.tls.clone();
+    let directory = server.directory.clone();
+    let shutdown = async move {
+        cancel.cancelled().await;
+        if let Some(directory) = directory {
+            directory.dispose();
+        }
+    };
     let router = server.router();
     if let Some((cert_pem, key_pem)) = tls {
         let listener = crate::tls::TlsListener::new(listener, &cert_pem, &key_pem)?;
         axum::serve(listener, router)
-            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .with_graceful_shutdown(shutdown)
             .await
     } else {
         axum::serve(listener, router)
-            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .with_graceful_shutdown(shutdown)
             .await
     }
 }

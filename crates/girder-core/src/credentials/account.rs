@@ -660,7 +660,7 @@ fn describe(args: &Value, source: &Arc<dyn CredentialSource>) -> Result<Value, R
     for reference in &request.refs {
         items.insert(reference.clone(), source.describe(reference).to_json());
     }
-    Ok(json!({ "items": Value::Object(items) }))
+    Ok(Value::Object(items))
 }
 
 /// Runs one `credentials.set`.

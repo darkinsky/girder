@@ -1026,13 +1026,11 @@ async fn a_torn_tail_is_diagnosed_and_repaired_until_the_log_reads_again() {
     // to: frames are written one per append, so the first three frames of a four-event log are
     // byte-identical to a log that only ever had three events.
     let reference = harness.dir().join("reference.jsonl.zst");
-    let reference_store = SessionStore::new(&reference);
-    reference_store.touch().expect("created");
     for index in 1..=3u64 {
         let event = SessionEvent::user_text(&format!("m{index}"), format!("body {index}"));
         store.append(&event).expect("appends");
-        reference_store.append(&event).expect("appends");
     }
+    std::fs::copy(&path, &reference).expect("copies three-frame prefix");
     // The fourth event is written only to the log under test.
     store
         .append(&SessionEvent::user_text("m4", "body 4"))

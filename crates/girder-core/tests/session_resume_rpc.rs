@@ -418,7 +418,7 @@ async fn a_prompt_records_the_browser_request_id() {
     };
     assert!(matches!(
         &message.source,
-        girder_core::MessageSource::User { form: None, rpc_id: Some(id) } if id == "req-1"
+        girder_core::MessageSource::User { form: None, rpc_id: Some(id), .. } if id == "req-1"
     ));
     let wire = girder_core::api::remote::session_wire_record_at(&record.events, 0).expect("wire");
     assert_eq!(wire["event"]["data"]["source"]["kind"], "user");

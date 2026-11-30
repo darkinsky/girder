@@ -105,7 +105,7 @@ async fn describe_prices_every_row_it_was_asked_about() {
     )
     .await;
 
-    let items = answer["items"].as_object().expect("an object keyed by ref");
+    let items = answer.as_object().expect("an object keyed by ref");
     assert_eq!(items.len(), 3);
     assert_eq!(items["OPENAI_API_KEY"]["configured"], json!(true));
     assert_eq!(items["OPENAI_API_KEY"]["writable"], json!(true));
@@ -156,7 +156,7 @@ async fn exactly_the_bound_is_accepted() {
     let answer = ok(&registry, DESCRIBE_METHOD, json!({"refs": refs})).await;
 
     assert_eq!(
-        answer["items"].as_object().expect("an object").len(),
+        answer.as_object().expect("an object").len(),
         MAX_DESCRIBE_REFS
     );
 }
@@ -204,7 +204,7 @@ async fn no_response_ever_carries_the_stored_value() {
         );
     }
     // And the view itself has no field it could have ridden in.
-    let row = &described["items"]["OPENAI_API_KEY"];
+    let row = &described["OPENAI_API_KEY"];
     let mut fields: Vec<&String> = row.as_object().expect("an object").keys().collect();
     fields.sort();
     assert_eq!(fields, vec!["configured", "source", "writable"]);
@@ -246,19 +246,16 @@ async fn a_provider_preview_is_carried_verbatim_but_a_missing_one_is_omitted() {
     )
     .await;
 
-    assert_eq!(
-        answer["items"]["HAS_PREVIEW"]["masked"],
-        json!("sk-abcd...")
-    );
+    assert_eq!(answer["HAS_PREVIEW"]["masked"], json!("sk-abcd..."));
     assert!(
-        answer["items"]["NO_PREVIEW"].get("masked").is_none(),
+        answer["NO_PREVIEW"].get("masked").is_none(),
         "an absent preview must be omitted, not null: {}",
-        answer["items"]["NO_PREVIEW"]
+        answer["NO_PREVIEW"]
     );
     assert!(
-        answer["items"]["NO_PREVIEW"].get("source").is_none(),
+        answer["NO_PREVIEW"].get("source").is_none(),
         "an unconfigured row has no source: {}",
-        answer["items"]["NO_PREVIEW"]
+        answer["NO_PREVIEW"]
     );
 }
 
@@ -396,7 +393,7 @@ async fn the_default_source_refuses_writes_and_reports_why() {
 
     // Its read half reports nothing configured, which is true of a source that holds nothing.
     let answer = ok(&registry, DESCRIBE_METHOD, json!({"refs": ["K"]})).await;
-    assert_eq!(answer["items"]["K"]["configured"], json!(false));
+    assert_eq!(answer["K"]["configured"], json!(false));
 }
 
 // ---- access -----------------------------------------------------------------------------------
@@ -489,7 +486,6 @@ async fn every_declared_method_dispatches_rather_than_reporting_a_gap() {
         );
     }
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod credentials {

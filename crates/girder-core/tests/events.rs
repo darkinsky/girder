@@ -249,6 +249,49 @@ async fn waterfall_delegates_through_every_layer() {
 }
 
 #[tokio::test]
+async fn scoped_waterfall_excludes_siblings_and_keeps_global_layers() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let bus = EventBus::new();
+    let parent = girder_core::child_scope(0, 1);
+    let current = girder_core::child_scope(parent, 1);
+    let sibling = girder_core::child_scope(parent, 2);
+
+    {
+        let log = Arc::clone(&log);
+        bus.on_waterfall_scoped::<Transform, _>("parent", Order::Append, parent, move |_, next| {
+            log.lock().unwrap().push("parent");
+            Box::pin(async move { next().await })
+        });
+    }
+    {
+        let log = Arc::clone(&log);
+        bus.on_waterfall_scoped::<Transform, _>(
+            "sibling",
+            Order::Append,
+            sibling,
+            move |_, next| {
+                log.lock().unwrap().push("sibling");
+                Box::pin(async move { next().await })
+            },
+        );
+    }
+    {
+        let log = Arc::clone(&log);
+        bus.on_waterfall::<Transform, _>("global", Order::Append, move |_, next| {
+            log.lock().unwrap().push("global");
+            Box::pin(async move { next().await })
+        });
+    }
+
+    let result = bus
+        .waterfall_scoped::<Transform, _>(current, 10, |value| Box::pin(async move { value + 1 }))
+        .await;
+
+    assert_eq!(result, 11);
+    assert_eq!(*log.lock().unwrap(), vec!["parent", "global"]);
+}
+
+#[tokio::test]
 async fn waterfall_short_circuits_when_a_layer_skips_next() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let bus = EventBus::new();

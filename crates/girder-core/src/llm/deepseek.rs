@@ -296,7 +296,11 @@ impl DeepSeekProvider {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Reasoning { .. }))
         });
-        let route = route.with_thinking_enabled(carries_reasoning);
+        let asks_reasoning = request
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| effort != "off");
+        let route = route.with_thinking_enabled(carries_reasoning || asks_reasoning);
         let images = |id: &str| self.stored_image(id);
         crate::llm::deepseek_serialize::serialize_llm_request_with_images(route, request, &images)
     }
@@ -1143,13 +1147,15 @@ fn finish_reason(reason: &str) -> FinishReason {
     }
 }
 
-/// Builds a provider from the environment, or reports why it cannot.
+/// Builds a provider from a credential/environment lookup function, or reports why it cannot.
 ///
 /// # Errors
 ///
 /// Returns [`LlmError::Provider`] when `DEEPSEEK_API_KEY` is unset or the client cannot be built.
-pub fn provider_from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
-    let config = DeepSeekConfig::from_env().ok_or_else(|| {
+pub fn provider_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn LlmProvider>, LlmError> {
+    let config = DeepSeekConfig::from_values(lookup).ok_or_else(|| {
         LlmError::Provider(
             "DEEPSEEK_API_KEY is not set; set it to use the live provider".to_owned(),
         )
@@ -1157,6 +1163,15 @@ pub fn provider_from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
     Ok(Arc::new(DeepSeekProvider::new(config)?.with_attachments(
         crate::attachment::file::environment_root(),
     )))
+}
+
+/// Builds a provider from the environment, or reports why it cannot.
+///
+/// # Errors
+///
+/// Returns [`LlmError::Provider`] when `DEEPSEEK_API_KEY` is unset or the client cannot be built.
+pub fn provider_from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
+    provider_from_lookup(|name| std::env::var(name).ok())
 }
 
 #[cfg(test)]

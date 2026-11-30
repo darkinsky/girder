@@ -15,7 +15,7 @@ use girder_core::api::extra::{
     ClientMessage, Heartbeat, ServerMessage, StreamFailure, StreamTable, UplinkViolation,
     parse_client_message,
 };
-use girder_core::api::gateway::Peer;
+use girder_core::api::gateway::{EventStreams, Peer, PeerDirectory};
 use girder_core::{EventBus, ForwardDelivery, RemoteCall, RemoteError, RemoteRegistry, StreamOpen};
 use tokio::sync::mpsc;
 
@@ -67,10 +67,13 @@ pub async fn serve(
     remote: Option<Arc<RemoteRegistry>>,
     connection: Option<Connection>,
     pending: PendingEvents,
+    event_streams: Arc<EventStreams>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     let peer = connection
         .as_ref()
         .map(|connection| connection.peer().clone());
+    let directory = connection.as_ref().map(Connection::directory);
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(256);
     let mut writer = tokio::spawn(async move {
@@ -95,6 +98,13 @@ pub async fn serve(
     let mut table = StreamTable::new(STREAM_INBOX_BYTES);
     let mut tasks: BTreeMap<String, Running> = BTreeMap::new();
     let mut heartbeat = Heartbeat::new();
+    let peer_disposed = async {
+        match peer.as_ref() {
+            Some(peer) => peer.disposed_notify().notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(peer_disposed);
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ticker.tick().await;
 
@@ -135,6 +145,8 @@ pub async fn serve(
                             &bus,
                             &watch,
                             &pending,
+                            &event_streams,
+                            directory.as_ref(),
                         )
                         .await
                         {
@@ -155,6 +167,18 @@ pub async fn serve(
                     }
                     Message::Close(_) => break,
                 }
+            }
+            _ = shutdown.cancelled() => {
+                break 'connection;
+            }
+            _ = &mut peer_disposed => {
+                let _ = out_tx
+                    .send(Outbound::Close {
+                        code: 1001,
+                        reason: "peer left",
+                    })
+                    .await;
+                break 'connection;
             }
             done = done_rx.recv() => {
                 if let Some(Done::Stream(stream_id)) = done {
@@ -184,6 +208,7 @@ pub async fn serve(
                         }
                     }
                     girder_core::api::extra::Tick::Verify => {
+                        tokio::task::yield_now().await;
                         if heartbeat.verify() {
                             let _ = out_tx.send(Outbound::Close {
                                 code: 1001,
@@ -201,6 +226,10 @@ pub async fn serve(
     for (_, running) in tasks {
         running.cancel.cancel();
         running.task.abort();
+    }
+    table.shutdown();
+    if let Some(peer) = peer.as_ref() {
+        event_streams.revoke(peer.id());
     }
     if let Some(connection) = connection {
         connection.release();
@@ -225,6 +254,8 @@ async fn receive(
     bus: &Arc<EventBus>,
     watch: &[&'static str],
     pending: &PendingEvents,
+    event_streams: &Arc<EventStreams>,
+    directory: Option<&PeerDirectory>,
 ) -> bool {
     let stream_id = message.stream_id().to_owned();
     if matches!(message, ClientMessage::Open { .. }) {
@@ -270,9 +301,29 @@ async fn receive(
             }
             let selected = event_names(watch);
             let mut observed = bus.observe(Some(selected));
-            let client_id = next_event_client_id();
+            let client_id = match peer {
+                Some(peer) => match event_streams.open(peer, "$events", &payload) {
+                    Ok(opened) => opened.client_id,
+                    Err(error) => {
+                        send_failure(
+                            out_tx,
+                            &stream_id,
+                            error.code(),
+                            &error.to_string(),
+                            "$events",
+                        )
+                        .await;
+                        let _ = table.finish(&stream_id, false);
+                        return true;
+                    }
+                },
+                None => next_event_client_id(),
+            };
             let wire_stream_id = stream_id.clone();
+            let event_streams_for_task = Arc::clone(event_streams);
             let owner = peer.is_none_or(|peer| peer.principal().is_owner());
+            let peer_for_task = peer.cloned();
+            let directory_for_task = directory.cloned();
             let out_tx = out_tx.clone();
             let done_tx = done_tx.clone();
             let pending = Arc::clone(pending);
@@ -314,9 +365,15 @@ async fn receive(
                 }
                 let mut sequence = 0_u64;
                 while let Some(event) = observed.recv().await {
-                    let Some(value) =
-                        forward_event(&pending, &client_id, &mut sequence, &event, owner)
-                    else {
+                    let Some(value) = forward_event(
+                        &pending,
+                        &client_id,
+                        &mut sequence,
+                        &event,
+                        owner,
+                        peer_for_task.as_ref(),
+                        directory_for_task.as_ref(),
+                    ) else {
                         continue;
                     };
                     if out_tx
@@ -330,6 +387,7 @@ async fn receive(
                         break;
                     }
                 }
+                event_streams_for_task.close(&client_id);
                 let _ = done_tx.send(Done::Stream(wire_stream_id));
             });
             tasks.insert(
@@ -342,6 +400,26 @@ async fn receive(
             return true;
         }
         if endpoint == "$events/result" {
+            if let Some(peer) = peer {
+                let client_id = payload
+                    .get("args")
+                    .and_then(|args| args.get("clientId"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if let Err(error) = event_streams.assert_answers(peer, client_id, "$events/result")
+                {
+                    send_failure(
+                        out_tx,
+                        &stream_id,
+                        error.code(),
+                        &error.to_string(),
+                        "$events/result",
+                    )
+                    .await;
+                    let _ = table.finish(&stream_id, false);
+                    return true;
+                }
+            }
             match settle_result(pending, &payload) {
                 Ok(()) => {
                     let _ = out_tx
@@ -399,9 +477,35 @@ async fn receive(
         let stream_id_for_task = stream_id.clone();
         let out_tx = out_tx.clone();
         let done_tx = done_tx.clone();
-        let call = RemoteCall {
-            args: business_args(payload),
-            peer: peer.map_or_else(String::new, |peer| peer.id().as_str().to_owned()),
+        let args = match strict_business_args(&payload) {
+            Ok(args) => args,
+            Err(message) => {
+                send_failure(&out_tx, &stream_id, "INVALID_ARGUMENTS", message, &endpoint).await;
+                let _ = table.finish(&stream_id, false);
+                return true;
+            }
+        };
+        let call = match peer {
+            Some(peer) => match girder_core::api::gateway::admitted_call_for(peer, &endpoint, args)
+            {
+                Ok(call) => call,
+                Err(error) => {
+                    send_failure(
+                        &out_tx,
+                        &stream_id,
+                        error.code(),
+                        &error.to_string(),
+                        &endpoint,
+                    )
+                    .await;
+                    let _ = table.finish(&stream_id, false);
+                    return true;
+                }
+            },
+            None => RemoteCall {
+                args,
+                peer: String::new(),
+            },
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = if remote.is_streaming(&namespace, &method) {
@@ -423,14 +527,20 @@ async fn receive(
                     tokio::spawn(async move {
                         let (open, mut items) =
                             StreamOpen::pair(call, uplink, cancel_for_open.clone());
-                        let producer = tokio::spawn(async move {
-                            handler(open).await;
-                        });
+                        let producer = handler(open);
+                        tokio::pin!(producer);
                         loop {
                             tokio::select! {
                                 () = cancel_for_open.cancelled() => {
-                                    producer.abort();
                                     return;
+                                }
+                                () = &mut producer => {
+                                    let _ = out_tx
+                                        .send(Outbound::Frame(ServerMessage::End {
+                                            stream_id: stream_id_for_task.clone(),
+                                        }))
+                                        .await;
+                                    break;
                                 }
                                 item = items.recv() => {
                                     match item {
@@ -455,7 +565,6 @@ async fn receive(
                                                 &method,
                                             )
                                             .await;
-                                            producer.abort();
                                             let _ = done_tx.send(Done::Stream(stream_id_for_task));
                                             return;
                                         }
@@ -471,7 +580,6 @@ async fn receive(
                                 }
                             }
                         }
-                        producer.abort();
                         let _ = done_tx.send(Done::Stream(stream_id_for_task));
                     })
                 }
@@ -483,12 +591,12 @@ async fn receive(
             }
         } else {
             tokio::spawn(async move {
-                match remote.dispatch(&namespace, &method, call).await {
-                    Ok(value) => {
+                match remote.dispatch_rpc(&namespace, &method, call).await {
+                    Ok(maybe) => {
                         let _ = out_tx
                             .send(Outbound::Frame(ServerMessage::Item {
                                 stream_id: stream_id_for_task.clone(),
-                                value: Some(value),
+                                value: maybe.map(|r| r.value),
                             }))
                             .await;
                         let _ = out_tx
@@ -567,6 +675,23 @@ pub(crate) fn business_args(payload: serde_json::Value) -> serde_json::Value {
     payload
 }
 
+fn strict_business_args(payload: &serde_json::Value) -> Result<serde_json::Value, &'static str> {
+    let Some(object) = payload.as_object() else {
+        return Err("Remote stream payload must contain exactly one args object");
+    };
+    if object.contains_key("args") {
+        if object.len() != 1 {
+            return Err("Remote stream payload must contain exactly one args object");
+        }
+        return object
+            .get("args")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or("Remote stream payload must contain exactly one args object");
+    }
+    Ok(payload.clone())
+}
+
 fn event_names(watch: &[&'static str]) -> Vec<&'static str> {
     let allowlisted = girder_core::forwarded_event_names();
     let selected: Vec<&'static str> = allowlisted
@@ -583,6 +708,8 @@ fn forward_event(
     sequence: &mut u64,
     event: &girder_core::ObservedEvent,
     owner: bool,
+    peer: Option<&Peer>,
+    directory: Option<&PeerDirectory>,
 ) -> Option<serde_json::Value> {
     let entry = girder_core::forwarded_event(event.name)?;
     let args = match &event.args {
@@ -591,7 +718,14 @@ fn forward_event(
     };
     girder_core::validate_args(event.name, &args).ok()?;
     let resources = girder_core::resources_of(event.name, &args).ok()?;
-    if !owner && resources.iter().any(|resource| !resource.is_global()) {
+    let restricted = resources.iter().any(|resource| !resource.is_global());
+    if !owner
+        && restricted
+        && (peer.is_none()
+            || directory.is_none_or(|directory| {
+                !directory.allows_resources(peer.expect("checked above"), event.name, &resources)
+            }))
+    {
         return None;
     }
     match entry.delivery() {
@@ -664,7 +798,47 @@ pub(crate) fn settle_result(
         // remove it or fail the call.
         return Ok(());
     }
-    pending.remove(event_id);
+    let frame = pending.remove(event_id).map(|record| record.frame);
+    if let Some(call_id) = frame
+        .as_ref()
+        .and_then(|frame| frame.get("request"))
+        .and_then(|request| request.get("wait"))
+        .and_then(|wait| wait.get("callId"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let value = if kind == "result" {
+            args.get("outcome")
+                .and_then(|outcome| outcome.get("value"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        let _ = girder_core::complete_user_question(call_id, value);
+    } else if frame
+        .as_ref()
+        .and_then(|frame| frame.get("event"))
+        .and_then(serde_json::Value::as_str)
+        == Some("approval/request")
+    {
+        if let Some(call_id) = frame
+            .as_ref()
+            .and_then(|frame| frame.get("request"))
+            .and_then(|request| request.get("callId"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let outcome = match kind {
+                "result" => args
+                    .get("outcome")
+                    .and_then(|outcome| outcome.get("value"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("rejected"),
+                "next" => "next",
+                _ => "rejected",
+            };
+            let _ = girder_core::complete_approval(call_id, outcome);
+        }
+    }
     Ok(())
 }
 
@@ -861,5 +1035,33 @@ mod tests {
         let remaining = pending.lock().expect("pending lock");
         assert!(!remaining.contains_key("events-1-1"));
         assert!(remaining.contains_key("events-2-1"));
+    }
+
+    #[test]
+    fn a_result_delivers_the_answer_to_the_waiting_question() {
+        let (id, mut event) = pending_with("events-4-1", Some("events-4"));
+        event.frame["request"] = serde_json::json!({
+            "questions": [{"id": "q1", "question": "Continue?"}],
+            "wait": {"callId": "call-question"},
+        });
+        let pending: PendingEvents = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeMap::from([(id, event)]),
+        ));
+        let receiver = girder_core::wait_user_question("call-question");
+        settle_result(
+            &pending,
+            &serde_json::json!({
+                "args": {
+                    "clientId": "events-4",
+                    "eventId": "events-4-1",
+                    "outcome": {"kind": "result", "value": {"answers": [{"id": "q1", "selected": ["Yes"]}]}}
+                }
+            }),
+        )
+        .expect("the owner settles the question");
+        let answer = receiver
+            .blocking_recv()
+            .expect("the tool receives the answer");
+        assert_eq!(answer["answers"][0]["selected"][0], "Yes");
     }
 }

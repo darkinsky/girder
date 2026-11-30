@@ -526,6 +526,13 @@ pub enum SessionEvent {
         /// The message whose feedback was withdrawn.
         message_id: String,
     },
+
+    /// The session's whole-list todo snapshot written by `todo_write`.
+    #[serde(rename = "todo/write")]
+    TodoWrite {
+        /// The full replacement todo list in order.
+        todos: Vec<crate::todo::tool::Todo>,
+    },
 }
 
 impl SessionEvent {
@@ -562,6 +569,7 @@ impl SessionEvent {
             Self::TeamMode { .. } => "team/mode",
             Self::TeamTask { .. } => "team/task",
             Self::ActionCardsDecision { .. } => "action-cards/decision",
+            Self::TodoWrite { .. } => "todo/write",
         }
     }
 
@@ -600,7 +608,8 @@ impl SessionEvent {
             | Self::ImageOffload { .. }
             | Self::TeamMode { .. }
             | Self::TeamTask { .. }
-            | Self::ActionCardsDecision { .. } => None,
+            | Self::ActionCardsDecision { .. }
+            | Self::TodoWrite { .. } => None,
         }
     }
 }
@@ -697,8 +706,9 @@ struct Cached {
     /// A size rather than a modification time: an append always changes the size, and a rewrite that kept the size
     /// would also keep the content this cache holds.
     len: u64,
-    /// The events, as a chunked list so a clone shares the chunks rather than copying the vector.
-    events: crate::util::chunked_list::List<SessionEvent>,
+    /// The events and optional durable millisecond timestamps, as a chunked list so a clone shares
+    /// the chunks rather than copying the vector.
+    events: crate::util::chunked_list::List<(SessionEvent, Option<u64>)>,
 }
 
 /// One lock per log path, process-wide.
@@ -922,7 +932,15 @@ impl SessionStore {
             }
         }
 
-        let line = serde_json::to_string(event).map_err(|error| {
+        let mut value = serde_json::to_value(event).map_err(|error| {
+            SessionError::Compression(format!("failed to encode event: {error}"))
+        })?;
+        if let Some(object) = value.as_object_mut() {
+            object
+                .entry("time")
+                .or_insert_with(|| serde_json::Value::from(crate::now_millis()));
+        }
+        let line = serde_json::to_string(&value).map_err(|error| {
             SessionError::Compression(format!("failed to encode event: {error}"))
         })?;
         let mut payload = line.into_bytes();
@@ -956,6 +974,12 @@ impl SessionStore {
     /// A missing file reads as an empty session rather than an error: a store that has never been
     /// written is not corrupt.
     pub fn read_all(&self) -> Result<Vec<SessionEvent>, SessionError> {
+        self.read_timed()
+            .map(|items| items.into_iter().map(|(event, _)| event).collect())
+    }
+
+    /// Reads every event along with its durable `"time"` timestamp (in unix milliseconds), if recorded.
+    pub fn read_timed(&self) -> Result<Vec<(SessionEvent, Option<u64>)>, SessionError> {
         // A cached read is returned while the file has not grown. The check is one `metadata` call, and the
         // alternative is decompressing the whole log again to learn nothing new — which the loop does once per
         // step, so a long turn paid for it dozens of times.
@@ -995,20 +1019,21 @@ impl SessionStore {
             if value.get("type").and_then(serde_json::Value::as_str) == Some("session") {
                 continue;
             }
+            let time = value.get("time").and_then(serde_json::Value::as_u64);
             let event: SessionEvent =
                 serde_json::from_value(value).map_err(|source| SessionError::Corrupt {
                     line: index + 1,
                     source,
                 })?;
-            events.push(event);
+            events.push((event, time));
         }
 
         // Stored as a chunked list so a later append shares every chunk it can rather than copying the vector:
         // the cached value is read far more often than it is written.
         let list = events
             .iter()
-            .fold(crate::util::chunked_list::List::new(), |list, event| {
-                list.push(event.clone())
+            .fold(crate::util::chunked_list::List::new(), |list, item| {
+                list.push(item.clone())
             });
         if let Ok(mut cached) = self.cached.write() {
             *cached = Some(Cached {
@@ -1103,6 +1128,11 @@ pub trait Session: Send + Sync {
     /// Reads every event.
     fn replay(&self) -> BoxFut<Result<Vec<SessionEvent>, SessionError>>;
 
+    /// Reads the durable millisecond timestamps recorded per event, when available.
+    fn replay_times(&self) -> BoxFut<Vec<Option<u64>>> {
+        Box::pin(async { Vec::new() })
+    }
+
     /// Returns the original working directory from the durable session header, when present.
     ///
     /// The runtime combines this with replayed `workspace-root/change` events to construct a
@@ -1153,6 +1183,25 @@ impl Session for SessionStore {
         })
     }
 
+    fn replay_times(&self) -> BoxFut<Vec<Option<u64>>> {
+        let path = self.path.clone();
+        let level = self.level;
+        let lease = self.lease.clone();
+        Box::pin(async move {
+            SessionStore {
+                path,
+                level,
+                lease,
+                cached: Arc::new(std::sync::RwLock::new(None)),
+            }
+            .read_timed()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, time)| time)
+            .collect()
+        })
+    }
+
     fn working_directory(&self) -> Option<String> {
         crate::session::read_session_header(&self.path)
             .ok()
@@ -1175,7 +1224,7 @@ impl Session for SessionStore {
 /// An in-memory session, for tests and for a run with no persistence.
 #[derive(Default)]
 pub struct MemorySession {
-    events: std::sync::Mutex<Vec<SessionEvent>>,
+    events: std::sync::Mutex<Vec<(SessionEvent, u64)>>,
 }
 
 impl MemorySession {
@@ -1191,7 +1240,9 @@ impl MemorySession {
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|(event, _)| event.clone())
+            .collect()
     }
 }
 
@@ -1200,7 +1251,7 @@ impl Session for MemorySession {
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event);
+            .push((event, crate::now_millis()));
         Box::pin(async { Ok(()) })
     }
 
@@ -1209,8 +1260,21 @@ impl Session for MemorySession {
             .events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .iter()
+            .map(|(event, _)| event.clone())
+            .collect();
         Box::pin(async move { Ok(events) })
+    }
+
+    fn replay_times(&self) -> BoxFut<Vec<Option<u64>>> {
+        let times = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(_, time)| Some(*time))
+            .collect();
+        Box::pin(async move { times })
     }
 
     fn flush(&self) -> BoxFut<Result<(), SessionError>> {
@@ -1261,7 +1325,14 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
         match event {
             SessionEvent::UserMessage { message }
             | SessionEvent::DeveloperMessage { message, .. } => {
-                if shadowed.contains(message.id.as_str()) || harness_command(message) {
+                if shadowed.contains(message.id.as_str())
+                    || harness_command(message)
+                    || (message.content.is_empty()
+                        && matches!(
+                            message.source,
+                            crate::session::message::MessageSource::Retry { .. }
+                        ))
+                {
                     continue;
                 }
                 turns.push(VisibleTurn {
@@ -1536,6 +1607,7 @@ impl SessionEvent {
             crate::session::message::MessageSource::User {
                 form: None,
                 rpc_id: None,
+                client_time_zone: None,
             },
             vec![ContentBlock::Text { text: text.into() }],
         );
@@ -1705,6 +1777,46 @@ mod flush_tests {
         assert_eq!(
             crate::api::remote::SessionCatalog::working_directory(&reopened, "s1"),
             Some("/moved".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appended_events_persist_durable_timestamps_across_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "girder-timed-log-{}-{}",
+            std::process::id(),
+            crate::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("s1.jsonl.zst");
+        let store = SessionStore::new(&path);
+        store
+            .append(&SessionEvent::TurnStart { turn: 1 })
+            .expect("turn start");
+        store
+            .append(&SessionEvent::user_text("u1", "hi"))
+            .expect("user");
+        let timed = store.read_timed().expect("read_timed");
+        assert_eq!(timed.len(), 2);
+        let t0 = timed[0].1.expect("first timestamp persisted");
+        let t1 = timed[1].1.expect("second timestamp persisted");
+        assert!(t0 > 1_700_000_000_000);
+        assert!(t1 >= t0);
+
+        let events: Vec<_> = timed.iter().map(|(e, _)| e.clone()).collect();
+        let times: Vec<_> = timed.iter().map(|(_, t)| *t).collect();
+        let wire = crate::api::remote::session_wire_record_at_time(&events, &times, 1)
+            .expect("wire record");
+        assert_eq!(wire["event"]["time"], serde_json::json!(t1));
+
+        let registry = crate::session::projection_setup::assemble().expect("assembled");
+        let projected =
+            crate::session::projection_setup::project_with_times(&registry, &events, &times);
+        assert_eq!(
+            projected.values["sessionListMetadata"]["lastPromptAt"],
+            serde_json::json!(t1)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

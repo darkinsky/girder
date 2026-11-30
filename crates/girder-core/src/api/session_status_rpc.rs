@@ -103,6 +103,7 @@ pub fn register_session_status_methods(
             if !open.push(json!({ "type": "baseline", "items": baseline })) {
                 return;
             }
+            let mut uplink_open = true;
             loop {
                 let notified = store.changed.notified();
                 tokio::pin!(notified);
@@ -116,9 +117,11 @@ pub fn register_session_status_methods(
                     tokio::select! {
                         () = open.cancel.cancelled() => return,
                         () = &mut notified => continue,
-                        incoming = open.uplink.recv() => {
-                            if !matches!(incoming, Ok(Some(_))) {
-                                return;
+                        incoming = open.uplink.recv(), if uplink_open => {
+                            match incoming {
+                                Ok(Some(_)) => {}
+                                Ok(None) => uplink_open = false,
+                                Err(_) => return,
                             }
                         }
                     }

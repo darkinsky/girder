@@ -57,8 +57,8 @@ pub fn present_tool(
             },
             "required": ["path", "title"]
         }),
-        Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
-            let workspace = workspace.clone();
+        Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
+            let workspace = ctx.path_base(ctx.workspace_root(&workspace)).to_path_buf();
             let set = Arc::clone(&set);
             Box::pin(async move { Ok(present(&args, &workspace, &set)) })
         }),

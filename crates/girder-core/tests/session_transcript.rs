@@ -485,7 +485,11 @@ fn developer_messages_are_not_exported() {
             message: ChatMessage::new(
                 MessageId::new("dev-1").expect("valid message id"),
                 ChatRole::Developer,
-                MessageSource::User { form: None, rpc_id: None },
+                MessageSource::User {
+                    form: None,
+                    rpc_id: None,
+                    client_time_zone: None,
+                },
                 vec![ContentBlock::Text {
                     text: "tool `read_file` was added".to_owned(),
                 }],
@@ -700,7 +704,6 @@ fn a_transcript_built_by_hand_keeps_its_roles_verbatim() {
 
     assert_eq!(body["messages"][0]["role"], "tool");
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {

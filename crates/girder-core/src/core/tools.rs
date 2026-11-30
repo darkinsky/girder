@@ -45,7 +45,7 @@ pub struct ToolExecution {
 }
 
 /// The context handed to a tool body.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ToolRunContext {
     /// The call being run.
     pub execution: ToolExecution,
@@ -86,6 +86,26 @@ pub struct ToolRunContext {
     pub outside_granted: bool,
     /// Who can approve a sandbox widening, when this turn has a person to ask.
     pub escalation: Option<Arc<crate::sandbox::policy::ApproverBridge>>,
+    /// The session log for tools that persist session-scoped events (`todo_write`).
+    pub session: Option<Arc<dyn crate::session::Session>>,
+}
+
+impl std::fmt::Debug for ToolRunContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolRunContext")
+            .field("execution", &self.execution)
+            .field("cancel", &self.cancel)
+            .field("permissions", &self.permissions)
+            .field("session_sandbox", &self.session_sandbox)
+            .field("workspace", &self.workspace)
+            .field("cwd", &self.cwd)
+            .field("working_directory", &self.working_directory)
+            .field("observations", &self.observations)
+            .field("outside_granted", &self.outside_granted)
+            .field("escalation", &self.escalation)
+            .field("has_session", &self.session.is_some())
+            .finish()
+    }
 }
 
 impl Default for ToolRunContext {
@@ -110,6 +130,7 @@ impl Default for ToolRunContext {
             observations: None,
             outside_granted: false,
             escalation: None,
+            session: None,
         }
     }
 }
@@ -129,6 +150,7 @@ impl ToolRunContext {
             observations: None,
             outside_granted: false,
             escalation: None,
+            session: None,
         }
     }
 
@@ -174,12 +196,22 @@ impl ToolRunContext {
         self
     }
 
+    /// The workspace boundary for this call.
+    ///
+    /// The session's original workspace when one was set for this call, otherwise `workspace`.
+    #[must_use]
+    pub fn workspace_root<'a>(&'a self, workspace: &'a std::path::Path) -> &'a std::path::Path {
+        self.workspace.as_deref().unwrap_or(workspace)
+    }
+
     /// The directory a relative path is resolved against.
     ///
     /// The session directory when one was set for this call, otherwise `workspace`.
     #[must_use]
     pub fn path_base<'a>(&'a self, workspace: &'a std::path::Path) -> &'a std::path::Path {
-        self.cwd.as_deref().unwrap_or(workspace)
+        self.cwd
+            .as_deref()
+            .unwrap_or_else(|| self.workspace_root(workspace))
     }
 
     /// Records what this session has now seen of a path.

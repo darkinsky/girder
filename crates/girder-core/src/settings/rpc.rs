@@ -421,17 +421,20 @@ pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn 
     // Upstream's `hasDocument: true` is unconditional because its provider always has one; here it is
     // the store's own answer, because a deployment with no file behind it would otherwise tell a
     // client to open a document that does not exist.
+    let revisions = Arc::new(Revisions::default());
     let describe_store = Arc::clone(store);
+    let describe_revisions = Arc::clone(&revisions);
     registry.declare(NAMESPACE, DESCRIBE_METHOD, Declaration::read(RESOURCE_KIND));
     registry.register(NAMESPACE, DESCRIBE_METHOD, move |_call: RemoteCall| {
         let store = Arc::clone(&describe_store);
+        let revisions = Arc::clone(&describe_revisions);
         Box::pin(async move {
             Ok(serde_json::json!({
                 // A `FileSettingsStore` accepts writes; a read-only deployment would answer false.
                 // Stated here rather than probed, because probing would mean writing.
                 "writable": true,
                 "hasDocument": true,
-                "namespaces": describe_namespaces(&store),
+                "namespaces": describe_namespaces(&store, &revisions),
             }))
         })
     });
@@ -496,21 +499,27 @@ pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn 
     });
 
     let update_store = Arc::clone(store);
+    let update_revisions = Arc::clone(&revisions);
     registry.register(NAMESPACE, UPDATE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&update_store);
-        Box::pin(async move { update(&call.args, &store) })
+        let revisions = Arc::clone(&update_revisions);
+        Box::pin(async move { update(&call.args, &store, &revisions) })
     });
 
     let replace_store = Arc::clone(store);
+    let replace_revisions = Arc::clone(&revisions);
     registry.register(NAMESPACE, REPLACE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&replace_store);
-        Box::pin(async move { replace(&call.args, &store) })
+        let revisions = Arc::clone(&replace_revisions);
+        Box::pin(async move { replace(&call.args, &store, &revisions) })
     });
 
     let mutate_store = Arc::clone(store);
+    let mutate_revisions = Arc::clone(&revisions);
     registry.register(NAMESPACE, MUTATE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&mutate_store);
-        Box::pin(async move { mutate(&call.args, &store) })
+        let revisions = Arc::clone(&mutate_revisions);
+        Box::pin(async move { mutate(&call.args, &store, &revisions) })
     });
 }
 
@@ -556,10 +565,7 @@ struct WriteRequest {
     /// The path-addressed edits; used by `mutate`.
     #[serde(default)]
     ops: Option<Vec<Value>>,
-    /// The revision the caller read.
-    ///
-    /// Refused when present: this store keeps no revisions, so a stale write cannot be detected.
-    /// See the module documentation.
+    /// The revision the caller read. A mismatch is refused; a match advances the namespace.
     #[serde(default)]
     expected_revision: Option<u64>,
 }
@@ -653,10 +659,14 @@ fn delete(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteE
 }
 
 /// Runs one `settings.update`.
-fn update(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
+fn update(
+    args: &Value,
+    store: &Arc<dyn SettingsStore>,
+    revisions: &Revisions,
+) -> Result<Value, RemoteError> {
     let request: WriteRequest = parse_request(args, UPDATE_METHOD)?;
     let ns = require_namespace(request.ns.as_deref(), UPDATE_METHOD)?;
-    refuse_revision(request.expected_revision, UPDATE_METHOD)?;
+    check_revision(revisions, &ns, request.expected_revision, UPDATE_METHOD)?;
     let Some(patch) = request.patch else {
         return Err(invalid(UPDATE_METHOD, "`patch` is required"));
     };
@@ -672,25 +682,45 @@ fn update(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteE
     for (field, value) in patch {
         current.insert(field, value);
     }
-    store_section(store, UPDATE_METHOD, &ns, &Value::Object(current))
+    store_section(
+        store,
+        revisions,
+        UPDATE_METHOD,
+        &ns,
+        &Value::Object(current),
+    )
 }
 
 /// Runs one `settings.replace`.
-fn replace(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
+fn replace(
+    args: &Value,
+    store: &Arc<dyn SettingsStore>,
+    revisions: &Revisions,
+) -> Result<Value, RemoteError> {
     let request: WriteRequest = parse_request(args, REPLACE_METHOD)?;
     let ns = require_namespace(request.ns.as_deref(), REPLACE_METHOD)?;
-    refuse_revision(request.expected_revision, REPLACE_METHOD)?;
+    check_revision(revisions, &ns, request.expected_revision, REPLACE_METHOD)?;
     let Some(section) = request.section else {
         return Err(invalid(REPLACE_METHOD, "`section` is required"));
     };
-    store_section(store, REPLACE_METHOD, &ns, &Value::Object(section))
+    store_section(
+        store,
+        revisions,
+        REPLACE_METHOD,
+        &ns,
+        &Value::Object(section),
+    )
 }
 
 /// Runs one `settings.mutate`.
-fn mutate(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
+fn mutate(
+    args: &Value,
+    store: &Arc<dyn SettingsStore>,
+    revisions: &Revisions,
+) -> Result<Value, RemoteError> {
     let request: WriteRequest = parse_request(args, MUTATE_METHOD)?;
     let ns = require_namespace(request.ns.as_deref(), MUTATE_METHOD)?;
-    refuse_revision(request.expected_revision, MUTATE_METHOD)?;
+    check_revision(revisions, &ns, request.expected_revision, MUTATE_METHOD)?;
     let Some(raw_ops) = request.ops else {
         return Err(invalid(MUTATE_METHOD, "`ops` is required"));
     };
@@ -711,7 +741,7 @@ fn mutate(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteE
         apply_op(&mut section, &op)
             .map_err(|message| invalid(MUTATE_METHOD, format!("`ops[{index}]`: {message}")))?;
     }
-    store_section(store, MUTATE_METHOD, &ns, &section)
+    store_section(store, revisions, MUTATE_METHOD, &ns, &section)
 }
 
 // ---- path edits -------------------------------------------------------------------------------
@@ -860,17 +890,448 @@ fn require_namespace(raw: Option<&str>, method: &str) -> Result<String, RemoteEr
 ///
 /// Ignoring it would be the one failure a client cannot see: it would believe a stale write was
 /// detected when the last writer simply won.
-fn refuse_revision(expected: Option<u64>, method: &str) -> Result<(), RemoteError> {
+/// Monotonic per-namespace revisions. A namespace that has never been written is revision 0, which
+/// is the value `settings.describe` reports and the value a client sends back on its first write.
+#[derive(Debug, Default)]
+struct Revisions {
+    current: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Revisions {
+    fn current(&self, ns: &str) -> u64 {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(ns)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump(&self, ns: &str) -> u64 {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = current.get(ns).copied().unwrap_or(0).saturating_add(1);
+        current.insert(ns.to_owned(), next);
+        next
+    }
+}
+
+/// Namespaces the browser reads before any value has been stored. An absent row makes the form
+/// `unavailable`, which is how the welcome notice gets stuck on its error state.
+const GUI_NAMESPACES: &[&str] = &[
+    "action-cards",
+    "llm-deepseek",
+    "llm-pi-ai",
+    "locale",
+    "ui-chat",
+    "ui-conversation",
+    "ui-settings",
+    "ui-settings-general",
+    "ui-theme",
+];
+
+/// A schemastery object schema that accepts any field. The browser rehydrates this envelope and
+/// validates the section before it will treat the form as ready.
+fn loose_object_schema() -> Value {
+    json!({
+        "uid": 0,
+        "refs": {
+            "0": {"type": "object", "meta": {"default": {}}, "dict": {}}
+        }
+    })
+}
+
+/// Inserts the shared `RetryPolicySchema` nodes into `refs` starting at UID 50 and returns the
+/// union node UID (`67`).
+fn insert_retry_policy_refs(refs: &mut Map<String, Value>) -> u64 {
+    let items: [(&str, u64); 8] = [
+        ("EMPTY_RESPONSE", 51),
+        ("RATE_LIMIT", 52),
+        ("SERVER", 53),
+        ("TIMEOUT", 54),
+        ("TRANSPORT", 55),
+        ("STREAM_CLOSED", 56),
+        ("MALFORMED_RESPONSE", 57),
+        ("QUOTA", 58),
+    ];
+    for (code, uid) in items {
+        refs.insert(
+            uid.to_string(),
+            json!({"type": "const", "meta": {"required": true}, "value": code}),
+        );
+    }
+    refs.insert(
+        "59".to_owned(),
+        json!({"type": "string", "meta": {"min": 1}}),
+    );
+    refs.insert(
+        "60".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [51, 52, 53, 54, 55, 56, 57, 58, 59]}),
+    );
+    refs.insert(
+        "61".to_owned(),
+        json!({
+            "type": "array",
+            "meta": {
+                "min": 1,
+                "default": ["EMPTY_RESPONSE", "RATE_LIMIT", "SERVER", "TIMEOUT", "TRANSPORT"]
+            },
+            "inner": 60
+        }),
+    );
+    refs.insert(
+        "62".to_owned(),
+        json!({"type": "number", "meta": {"min": 5e-324, "max": 2_147_483_647, "default": 500}}),
+    );
+    refs.insert(
+        "63".to_owned(),
+        json!({"type": "number", "meta": {"min": 5e-324, "max": 2_147_483_647, "default": 10_000}}),
+    );
+    refs.insert(
+        "64".to_owned(),
+        json!({"type": "number", "meta": {"min": 0, "max": 1, "default": 0.1}}),
+    );
+    refs.insert(
+        "65".to_owned(),
+        json!({
+            "type": "object",
+            "meta": {},
+            "dict": {"initialDelayMs": 62, "maxDelayMs": 63, "jitterRatio": 64}
+        }),
+    );
+    refs.insert(
+        "66".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "normal"}),
+    );
+    refs.insert(
+        "68".to_owned(),
+        json!({"type": "number", "meta": {"step": 1, "min": 0, "max": 9_007_199_254_740_991_i64, "default": 5}}),
+    );
+    refs.insert(
+        "69".to_owned(),
+        json!({
+            "type": "object",
+            "meta": {},
+            "dict": {"mode": 66, "maxRetries": 68, "retryableCodes": 61, "backoff": 65}
+        }),
+    );
+    refs.insert(
+        "70".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "always"}),
+    );
+    refs.insert(
+        "71".to_owned(),
+        json!({"type": "object", "meta": {}, "dict": {"mode": 70, "backoff": 65}}),
+    );
+    refs.insert(
+        "67".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [69, 71]}),
+    );
+    67
+}
+
+/// The `llm-deepseek` Schemastery schema (`packages/llm/llm-deepseek-api-key`).
+fn llm_deepseek_schema() -> Value {
+    let mut refs = Map::new();
+    let retry_uid = insert_retry_policy_refs(&mut refs);
+    refs.insert(
+        "0".to_owned(),
+        json!({"type": "string", "meta": {"default": "DEEPSEEK_API_KEY", "role": "credential-ref"}}),
+    );
+    refs.insert("1".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "2".to_owned(),
+        json!({"type": "string", "meta": {"required": true}}),
+    );
+    refs.insert("3".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert("4".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "5".to_owned(),
+        json!({"type": "number", "meta": {"step": 1, "min": 1}}),
+    );
+    refs.insert(
+        "6".to_owned(),
+        json!({"type": "number", "meta": {"step": 1, "min": 1}}),
+    );
+    refs.insert(
+        "7".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "text"}),
+    );
+    refs.insert(
+        "8".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "image"}),
+    );
+    refs.insert(
+        "9".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [7, 8]}),
+    );
+    refs.insert(
+        "10".to_owned(),
+        json!({"type": "array", "meta": {"min": 1, "default": ["text"]}, "inner": 9}),
+    );
+    refs.insert(
+        "11".to_owned(),
+        json!({
+            "type": "object",
+            "meta": {"default": {}},
+            "dict": {
+                "id": 2,
+                "name": 3,
+                "description": 4,
+                "contextWindow": 5,
+                "maxTokens": 6,
+                "inputModalities": 10
+            }
+        }),
+    );
+    refs.insert(
+        "12".to_owned(),
+        json!({
+            "type": "array",
+            "meta": {
+                "default": [
+                    {
+                        "id": "deepseek-flash",
+                        "name": "DeepSeek-V4.1-Flash",
+                        "contextWindow": 1_048_576,
+                        "inputModalities": ["text", "image"]
+                    },
+                    {
+                        "id": "deepseek-v4-pro",
+                        "name": "DeepSeek-V4-Pro",
+                        "description": "Stronger agentic coding, knowledge, and difficult reasoning; suited to complex or quality-critical tasks at higher cost.",
+                        "contextWindow": 1_048_576
+                    }
+                ]
+            },
+            "inner": 11
+        }),
+    );
+    refs.insert(
+        "13".to_owned(),
+        json!({
+            "type": "object",
+            "meta": {"default": {}},
+            "dict": {
+                "apiKeyEnv": 0,
+                "baseURL": 1,
+                "models": 12,
+                "retryPolicy": retry_uid
+            }
+        }),
+    );
+    json!({
+        "uid": 13,
+        "refs": Value::Object(refs),
+    })
+}
+
+/// The `llm-pi-ai` Schemastery schema preserving protocol choices and reasoning effort keys
+/// read by `ui-settings-models` (`protocolChoices` and `reasoningLevelChoices`).
+fn llm_pi_ai_schema() -> Value {
+    let mut refs = Map::new();
+    let retry_uid = insert_retry_policy_refs(&mut refs);
+    refs.insert("0".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert("1".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "2".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [4, 6, 8, 10]}),
+    );
+    refs.insert(
+        "4".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "openai-completions"}),
+    );
+    refs.insert(
+        "6".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "openai-responses"}),
+    );
+    refs.insert(
+        "8".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "anthropic-messages"}),
+    );
+    refs.insert(
+        "10".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "google-generative-ai"}),
+    );
+    refs.insert("11".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "13".to_owned(),
+        json!({"type": "string", "meta": {"required": true}}),
+    );
+    refs.insert("14".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "15".to_owned(),
+        json!({"type": "const", "meta": {}, "value": false}),
+    );
+    refs.insert("16".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "17".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [19, 21, 23, 25, 27, 29]}),
+    );
+    refs.insert(
+        "19".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "off"}),
+    );
+    refs.insert(
+        "21".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "low"}),
+    );
+    refs.insert(
+        "23".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "medium"}),
+    );
+    refs.insert(
+        "25".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "high"}),
+    );
+    refs.insert(
+        "27".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "xhigh"}),
+    );
+    refs.insert(
+        "29".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "max"}),
+    );
+    refs.insert(
+        "30".to_owned(),
+        json!({"type": "dict", "meta": {"default": {}}, "inner": 16, "sKey": 17}),
+    );
+    refs.insert(
+        "31".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [15, 30]}),
+    );
+    refs.insert(
+        "38".to_owned(),
+        json!({"type": "number", "meta": {"step": 1, "min": 1}}),
+    );
+    refs.insert(
+        "39".to_owned(),
+        json!({"type": "number", "meta": {"step": 1, "min": 1}}),
+    );
+    refs.insert(
+        "40".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "text"}),
+    );
+    refs.insert(
+        "41".to_owned(),
+        json!({"type": "const", "meta": {"required": true}, "value": "image"}),
+    );
+    refs.insert(
+        "42".to_owned(),
+        json!({"type": "union", "meta": {}, "list": [40, 41]}),
+    );
+    refs.insert(
+        "43".to_owned(),
+        json!({"type": "array", "meta": {"min": 1, "default": ["text"]}, "inner": 42}),
+    );
+    refs.insert(
+        "32".to_owned(),
+        json!({
+            "type": "object",
+            "meta": {"default": {}},
+            "dict": {
+                "id": 13,
+                "name": 14,
+                "contextWindow": 38,
+                "maxTokens": 39,
+                "input": 43,
+                "reasoningEfforts": 31
+            }
+        }),
+    );
+    refs.insert(
+        "33".to_owned(),
+        json!({"type": "array", "meta": {"default": []}, "inner": 32}),
+    );
+    refs.insert(
+        "34".to_owned(),
+        json!({
+            "type": "object",
+            "meta": {"default": {}},
+            "dict": {
+                "displayName": 0,
+                "apiKeyEnv": 1,
+                "api": 2,
+                "baseURL": 11,
+                "models": 33,
+                "retryPolicy": retry_uid
+            }
+        }),
+    );
+    refs.insert(
+        "35".to_owned(),
+        json!({"type": "dict", "meta": {"default": {}}, "inner": 34, "sKey": 36}),
+    );
+    refs.insert("36".to_owned(), json!({"type": "string", "meta": {}}));
+    refs.insert(
+        "37".to_owned(),
+        json!({"type": "object", "meta": {"default": {}}, "dict": {"providers": 35}}),
+    );
+    json!({
+        "uid": 37,
+        "refs": Value::Object(refs),
+    })
+}
+
+fn schema_for_namespace(ns: &str) -> Value {
+    match ns {
+        "llm-deepseek" => llm_deepseek_schema(),
+        "llm-pi-ai" => llm_pi_ai_schema(),
+        _ => loose_object_schema(),
+    }
+}
+
+fn base_for_namespace(ns: &str) -> Value {
+    match ns {
+        "llm-deepseek" => json!({"apiKeyEnv": "DEEPSEEK_API_KEY"}),
+        _ => json!({}),
+    }
+}
+
+fn effective_namespace_value(base: &Value, user: &Value) -> Value {
+    let Some(base_obj) = base.as_object() else {
+        return user.clone();
+    };
+    let Some(user_obj) = user.as_object() else {
+        return user.clone();
+    };
+    let mut merged = base_obj.clone();
+    for (k, v) in user_obj {
+        merged.insert(k.clone(), v.clone());
+    }
+    Value::Object(merged)
+}
+
+fn namespace_view(ns: &str, user_value: &Value, revision: u64) -> Value {
+    let base = base_for_namespace(ns);
+    let value = effective_namespace_value(&base, user_value);
+    json!({
+        "autoGenerate": false,
+        "ns": ns,
+        "schema": schema_for_namespace(ns),
+        "value": value,
+        "base": base,
+        "user": user_value,
+        "applies": "live",
+        "secrets": [],
+        "revision": revision,
+    })
+}
+
+fn check_revision(
+    revisions: &Revisions,
+    ns: &str,
+    expected: Option<u64>,
+    method: &str,
+) -> Result<u64, RemoteError> {
+    let current = revisions.current(ns);
     match expected {
-        None => Ok(()),
-        Some(revision) => Err(invalid(
+        Some(expected) if expected != current => Err(invalid(
             method,
             format!(
-                "`expectedRevision` ({revision}) cannot be honoured: this store keeps no revisions, \
-                 so a stale write cannot be detected. Omit it to write unconditionally, and do not \
-                 send it again until the store reports one."
+                "`expectedRevision` ({expected}) does not match the current revision ({current})"
             ),
         )),
+        _ => Ok(current),
     }
 }
 
@@ -880,6 +1341,7 @@ fn refuse_revision(expected: Option<u64>, method: &str) -> Result<(), RemoteErro
 /// would otherwise hand over ownership only to have it copied back out.
 fn store_section(
     store: &Arc<dyn SettingsStore>,
+    revisions: &Revisions,
     method: &str,
     ns: &str,
     value: &Value,
@@ -887,7 +1349,13 @@ fn store_section(
     store
         .set(ns, value.clone())
         .map_err(|error| store_failure(method, ns, &error))?;
-    Ok(json!({"ns": ns, "value": value}))
+    let revision = revisions.bump(ns);
+    let mut view = namespace_view(ns, value, revision);
+    // `ns` stays beside the browser view so existing callers that read the short answer still can.
+    if let Some(object) = view.as_object_mut() {
+        object.insert("ns".to_owned(), Value::String(ns.to_owned()));
+    }
+    Ok(view)
 }
 
 /// The error a stored value reports when a write mode needed an object and found something else.
@@ -944,12 +1412,17 @@ fn store_failure(method: &str, key: &str, error: &str) -> RemoteError {
 /// Upstream's `namespaceView`, reduced to what this store can answer: a key and the value it holds.
 /// Secrets are not redacted because this store has no notion of a secret field -- a deployment that
 /// stored one under a key would see it here, which is stated rather than silently assumed safe.
-fn describe_namespaces(store: &Arc<dyn SettingsStore>) -> Vec<serde_json::Value> {
-    // `list` already carries the values, so this does not read again: a store that changed between
-    // the two calls would otherwise describe a key with a value it no longer holds.
-    let mut rows = store.list();
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
+fn describe_namespaces(store: &Arc<dyn SettingsStore>, revisions: &Revisions) -> Vec<Value> {
+    let mut rows: BTreeMap<String, Value> = store
+        .list()
+        .into_iter()
+        .map(|(namespace, value)| (namespace, value))
+        .collect();
+    for namespace in GUI_NAMESPACES {
+        rows.entry((*namespace).to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
     rows.into_iter()
-        .map(|(namespace, value)| serde_json::json!({ "namespace": namespace, "value": value }))
+        .map(|(namespace, value)| namespace_view(&namespace, &value, revisions.current(&namespace)))
         .collect()
 }

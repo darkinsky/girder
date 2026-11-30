@@ -543,6 +543,7 @@ impl From<&str> for PeerId {
 #[derive(Debug)]
 struct Lifetime {
     disposed: AtomicBool,
+    disposed_notify: Arc<tokio::sync::Notify>,
 }
 
 /// One party admitted to this Host, as the Gateway sees it.
@@ -569,6 +570,7 @@ impl Peer {
             interactions: Interactions::Answer,
             lifetime: Arc::new(Lifetime {
                 disposed: AtomicBool::new(false),
+                disposed_notify: Arc::new(tokio::sync::Notify::new()),
             }),
         }
     }
@@ -618,6 +620,12 @@ impl Peer {
         }
     }
 
+    /// Wakes when this peer is disposed.
+    #[must_use]
+    pub fn disposed_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.lifetime.disposed_notify)
+    }
+
     /// Refuses a Peer that may not take part in forwarded interactions.
     pub fn require_interactions(&self, endpoint: &str) -> Result<(), GatewayError> {
         if self.interactions.allows_events() {
@@ -634,7 +642,11 @@ impl Peer {
     /// Returns whether this call was the one that disposed it, so a teardown path can be idempotent
     /// without a second flag.
     pub fn dispose(&self) -> bool {
-        !self.lifetime.disposed.swap(true, Ordering::AcqRel)
+        let newly_disposed = !self.lifetime.disposed.swap(true, Ordering::AcqRel);
+        if newly_disposed {
+            self.lifetime.disposed_notify.notify_waiters();
+        }
+        newly_disposed
     }
 }
 
@@ -665,6 +677,15 @@ pub fn assert_no_identity_fields(endpoint: &str, args: &Value) -> Result<(), Gat
 /// drops the wire field.
 pub fn admitted_call(peer: &Peer, args: Value) -> Result<girder_core::RemoteCall, GatewayError> {
     let endpoint = "*";
+    admitted_call_for(peer, endpoint, args)
+}
+
+/// Builds a call while preserving the endpoint in admission failures.
+pub fn admitted_call_for(
+    peer: &Peer,
+    endpoint: &str,
+    args: Value,
+) -> Result<girder_core::RemoteCall, GatewayError> {
     peer.assert_live(endpoint)?;
     assert_no_identity_fields(endpoint, &args)?;
     Ok(girder_core::RemoteCall {
@@ -874,12 +895,46 @@ impl Connection {
         &self.peer
     }
 
+    /// Returns the directory that admitted this connection.
+    #[must_use]
+    pub fn directory(&self) -> PeerDirectory {
+        self.directory.clone()
+    }
+
     /// Gives up the claim and disposes the Peer.
     ///
     /// Idempotent: the second call finds no record and disposes nothing, mirroring upstream's
     /// `release` returning one shared completion.
     pub fn release(&self) -> bool {
         self.directory.retire(self.peer.id())
+    }
+}
+
+impl PeerDirectory {
+    /// Checks whether a non-owner peer may receive an event for these resources.
+    #[must_use]
+    pub fn allows_resources(
+        &self,
+        peer: &Peer,
+        method: &str,
+        resources: &[girder_core::api::remotes::Resource],
+    ) -> bool {
+        if peer.principal().is_owner() {
+            return true;
+        }
+        let action = method.replace('.', "/");
+        let grants = self.grants(peer.id());
+        resources.iter().all(|resource| {
+            grants.iter().any(|grant| {
+                grant.kind == resource.kind()
+                    && grant.actions.iter().any(|candidate| candidate == &action)
+                    && match (&grant.id, resource.id()) {
+                        (_, None) => grant.id.is_none(),
+                        (None, Some(_)) => true,
+                        (Some(id), Some(resource_id)) => id == resource_id,
+                    }
+            })
+        })
     }
 }
 
@@ -1254,6 +1309,11 @@ impl EventStreams {
         lock(&self.inner.clients)
             .get(client_id)
             .map(|record| record.peer.clone())
+    }
+
+    /// Closes one event generation after its socket or logical stream ends.
+    pub fn close(&self, client_id: &str) -> bool {
+        lock(&self.inner.clients).remove(client_id).is_some()
     }
 
     /// Drops every generation belonging to `peer`, returning how many were dropped.

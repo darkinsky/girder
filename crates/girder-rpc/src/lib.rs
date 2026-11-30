@@ -25,6 +25,7 @@
 
 pub mod bounded_transport;
 pub mod browser_auth;
+mod client_boot;
 mod mux;
 pub mod server;
 mod stream;
@@ -33,8 +34,9 @@ mod web;
 
 pub use browser_auth::{BrowserAuth, ConnectAuth, IndexAuth};
 pub use server::{
-    ClientAnswer, ClientHandle, INVOKE_PATH, RpcServer, TransportError, forward_events, serve,
-    serve_on, serve_with, serve_with_options, serve_with_peers,
+    ClientAnswer, ClientHandle, FileUploadsContext, INVOKE_PATH, RpcServer, TransportError,
+    forward_events, serve, serve_on, serve_server, serve_with, serve_with_options,
+    serve_with_options_and_uploads, serve_with_peers,
 };
 
 use std::collections::HashMap;
@@ -503,6 +505,8 @@ pub fn known_events() -> Vec<&'static str> {
         <girder_core::AgentTurn as girder_core::Event>::NAME,
         <girder_core::SessionActivity as girder_core::Event>::NAME,
         <girder_core::SessionAgentError as girder_core::Event>::NAME,
+        <girder_core::SessionAdded as girder_core::Event>::NAME,
+        <girder_core::SessionRemoved as girder_core::Event>::NAME,
         <girder_core::SessionStatus as girder_core::Event>::NAME,
     ]
 }

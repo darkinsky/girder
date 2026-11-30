@@ -248,7 +248,7 @@ impl Harness {
 
 /// The ids a listing reports, in order.
 fn ids(value: &Value) -> Vec<String> {
-    value["terminals"]
+    value
         .as_array()
         .expect("an array of terminals")
         .iter()
@@ -268,7 +268,7 @@ async fn an_empty_registry_lists_no_terminals() {
     assert!(dir.is_dir());
     let value = harness.ok("list", json!({})).await;
 
-    assert_eq!(value, json!({ "terminals": [] }));
+    assert_eq!(value, json!([]));
 }
 
 #[tokio::test]
@@ -279,10 +279,46 @@ async fn creating_a_terminal_puts_it_in_the_listing() {
     let created = harness.ok("create", json!({"id": "t1"})).await;
     assert_eq!(created["id"], "t1");
     assert_eq!(created["state"], "running");
+    assert!(created["title"].is_string(), "{created}");
+    assert!(created["shell"]["path"].is_string(), "{created}");
+    assert!(created["cwd"].is_string(), "{created}");
+    assert_eq!(created["exitCode"], Value::Null);
+    assert_eq!(created["origin"], "user");
+    assert_eq!(created["control"], "user");
 
     let listed = harness.ok("list", json!({})).await;
     assert_eq!(ids(&listed), vec!["t1".to_owned()]);
-    assert_eq!(listed["terminals"][0]["state"], "running");
+    assert_eq!(listed[0]["state"], "running");
+}
+
+#[tokio::test]
+async fn create_accepts_upstream_nested_request_and_agent_id() {
+    let _dir = scratch("upstream-create");
+    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
+
+    let created = harness
+        .ok(
+            "create",
+            json!({
+                "agentId": "sess-1",
+                "request": {
+                    "id": "tab-1",
+                    "shellPath": "/bin/sh",
+                    "cols": 100,
+                    "rows": 32,
+                }
+            }),
+        )
+        .await;
+    assert_eq!(created["id"], "tab-1");
+    assert_eq!(created["title"], "sh");
+    assert_eq!(created["shell"]["path"], "/bin/sh");
+    assert_eq!(created["shell"]["name"], "sh");
+    assert_eq!(created["cols"], 100);
+    assert_eq!(created["rows"], 32);
+
+    let listed = harness.ok("list", json!({ "sessionId": "sess-1" })).await;
+    assert_eq!(ids(&listed), vec!["tab-1".to_owned()]);
 }
 
 #[tokio::test]
@@ -653,7 +689,7 @@ async fn rename_updates_the_terminal_listing() {
     assert_eq!(renamed, json!({ "id": "t1", "title": "Build shell" }));
 
     let listed = harness.call("list", json!({})).await.expect("listed");
-    assert_eq!(listed["terminals"][0]["title"], "Build shell");
+    assert_eq!(listed[0]["title"], "Build shell");
 }
 
 #[tokio::test]
@@ -734,6 +770,7 @@ async fn attach_stream_starts_with_a_snapshot_and_pushes_output() {
     assert_eq!(snapshot["type"], "snapshot");
     assert_eq!(snapshot["info"]["id"], "t1");
     assert_eq!(snapshot["screen"], "");
+    assert_eq!(snapshot["inputWindow"]["maxBytes"], 65_536);
 
     let output = tokio::time::timeout(Duration::from_secs(1), frames.recv())
         .await
@@ -898,6 +935,146 @@ async fn retain_stream_persists_the_transcript_then_stays_open() {
         store.load("t1").expect("stored").as_deref(),
         Some("persist me\n")
     );
+
+    cancel.cancel();
+    let _ = running.await;
+}
+
+#[tokio::test]
+async fn retain_stream_handles_empty_transcript_uplink_end_and_terminal_close() {
+    let _dir = scratch("retain-empty");
+    let shell = Arc::new(FakeShell::new(None));
+    let mut harness = Harness::serving(Arc::clone(&shell));
+    harness
+        .ok("create", json!({"id": "t1", "sessionId": "s1"}))
+        .await;
+
+    let store = Arc::new(TerminalPersistStore::new(_dir.join("retained")));
+    register_terminal_retain_method(&mut harness.registry, store.clone(), &harness.terminals);
+    let call = RemoteCall {
+        args: json!({"id": "t1", "sessionId": "s1"}),
+        peer: "test".to_owned(),
+    };
+    let handler = harness
+        .registry
+        .stream_method("terminal", "retain", &call)
+        .expect("retain is a stream");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let inbox = Arc::new(girder_core::api::extra::UplinkInbox::new(
+        1024,
+        "terminal/retain",
+    ));
+    // Simulate a downlink-only client ending its uplink immediately (like mux.ts does).
+    inbox.end();
+    let (open, mut frames) = girder_core::StreamOpen::pair(call, inbox, cancel.clone());
+    let running = tokio::spawn(async move {
+        handler(open).await;
+    });
+
+    let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("retained frame")
+        .expect("stream still open")
+        .expect("retained payload");
+    assert_eq!(frame, json!({"type": "retained"}));
+    assert_eq!(store.load("t1").expect("store readable"), None);
+
+    // Stay open across a short delay even though uplink is closed.
+    let early = tokio::time::timeout(Duration::from_millis(50), frames.recv()).await;
+    assert!(early.is_err(), "retain stream must stay open: {early:?}");
+
+    // Closing the terminal removes it and ends the hold cleanly.
+    harness
+        .ok("close", json!({"id": "t1", "sessionId": "s1"}))
+        .await;
+    let end = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("stream ends on close");
+    assert!(end.is_none(), "expected hold stream to close, got {end:?}");
+    let _ = running.await;
+}
+
+#[tokio::test]
+async fn attach_stream_hands_control_to_user_when_typed_is_true() {
+    let shell = Arc::new(FakeShell::new(None));
+    let harness = Harness::serving(Arc::clone(&shell));
+    harness
+        .ok("create", json!({"id": "t-agent", "sessionId": "s1"}))
+        .await;
+    let session = harness.terminals.get("t-agent").expect("t-agent exists");
+    session.set_launch_metadata(
+        session.shell_metadata(),
+        session.cwd(),
+        "agent",
+        "agent",
+        None,
+    );
+    let listed = harness.ok("list", json!({"sessionId": "s1"})).await;
+    assert_eq!(listed[0]["origin"], json!("agent"));
+    assert_eq!(listed[0]["control"], json!("agent"));
+
+    let call = RemoteCall {
+        args: json!({"id": "t-agent", "sessionId": "s1"}),
+        peer: "test".to_owned(),
+    };
+    let handler = harness
+        .registry
+        .stream_method("terminal", "attach", &call)
+        .expect("attach is a stream");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let inbox = Arc::new(girder_core::api::extra::UplinkInbox::new(
+        1024,
+        "terminal/attach",
+    ));
+    let (open, mut frames) = girder_core::StreamOpen::pair(call, inbox.clone(), cancel.clone());
+    let running = tokio::spawn(async move {
+        handler(open).await;
+    });
+
+    let snap = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("snapshot")
+        .expect("open")
+        .expect("ok");
+    assert_eq!(snap["type"], json!("snapshot"));
+    assert_eq!(
+        snap["inputWindow"],
+        json!({"maxBytes": 65536, "frameOverheadBytes": 42})
+    );
+
+    inbox
+        .push(
+            json!({"type": "write", "data": "ls\n", "sequence": 1, "typed": true}),
+            64,
+        )
+        .expect("push input");
+
+    let mut saw_user_state = false;
+    let mut saw_ack = false;
+    for _ in 0..4 {
+        let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+            .await
+            .expect("frame")
+            .expect("open")
+            .expect("ok");
+        match frame["type"].as_str() {
+            Some("state") if frame["info"]["control"] == json!("user") => {
+                saw_user_state = true;
+            }
+            Some("ack") if frame["sequence"] == json!(1) => {
+                saw_ack = true;
+            }
+            _ => {}
+        }
+        if saw_user_state && saw_ack {
+            break;
+        }
+    }
+    assert!(saw_user_state, "expected state push with control=user");
+    assert!(saw_ack, "expected ack for seq 1");
+
+    let listed = harness.ok("list", json!({"sessionId": "s1"})).await;
+    assert_eq!(listed[0]["control"], json!("user"));
 
     cancel.cancel();
     let _ = running.await;

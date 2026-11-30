@@ -64,7 +64,11 @@ fn human(text_blocks: &[&str]) -> SessionEvent {
         message: girder_core::ChatMessage::new(
             girder_core::MessageId::new("m").expect("valid id"),
             girder_core::ChatRole::User,
-            MessageSource::User { form: None, rpc_id: None },
+            MessageSource::User {
+                form: None,
+                rpc_id: None,
+                client_time_zone: None,
+            },
             text_blocks.iter().map(|value| text(value)).collect(),
         ),
     }
@@ -91,6 +95,7 @@ fn injected(value: &str) -> SessionEvent {
             MessageSource::User {
                 form: Some(girder_core::ContextForm::Notice),
                 rpc_id: None,
+                client_time_zone: None,
             },
             vec![text(value)],
         ),
@@ -424,7 +429,11 @@ fn a_blank_or_non_text_prompt_leaves_the_row_empty() {
             message: girder_core::ChatMessage::new(
                 girder_core::MessageId::new("m").expect("valid id"),
                 girder_core::ChatRole::User,
-                MessageSource::User { form: None, rpc_id: None },
+                MessageSource::User {
+                    form: None,
+                    rpc_id: None,
+                    client_time_zone: None,
+                },
                 vec![ContentBlock::Reasoning {
                     text: "hidden".to_owned(),
                 }],
@@ -876,7 +885,6 @@ fn an_empty_log_has_an_empty_outline() {
     assert!(state.last_turn().is_none());
     assert!(state.entry(1).is_none());
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {

@@ -209,7 +209,7 @@ impl Harness {
 
 /// The `workspace_ids` of an order response.
 fn ids_of(value: &serde_json::Value) -> Vec<String> {
-    value["workspace_ids"]
+    value["workspaceIds"]
         .as_array()
         .expect("`workspace_ids` is an array")
         .iter()
@@ -219,7 +219,7 @@ fn ids_of(value: &serde_json::Value) -> Vec<String> {
 
 /// The `workspace.session_ids` of a `WorkspaceValue`.
 fn session_ids_of(value: &serde_json::Value) -> Vec<String> {
-    value["workspace"]["session_ids"]
+    value["workspace"]["sessionIds"]
         .as_array()
         .expect("`session_ids` is an array")
         .iter()
@@ -229,7 +229,7 @@ fn session_ids_of(value: &serde_json::Value) -> Vec<String> {
 
 /// The `pinned_session_ids` of a `WorkspacePinValue`.
 fn pinned_of(value: &serde_json::Value) -> Vec<String> {
-    value["pinned_session_ids"]
+    value["pinnedSessionIds"]
         .as_array()
         .expect("`pinned_session_ids` is an array")
         .iter()
@@ -239,7 +239,7 @@ fn pinned_of(value: &serde_json::Value) -> Vec<String> {
 
 /// The `archived_session_ids` of a `WorkspaceArchiveValue`.
 fn archived_of(value: &serde_json::Value) -> Vec<String> {
-    value["archived_session_ids"]
+    value["archivedSessionIds"]
         .as_array()
         .expect("`archived_session_ids` is an array")
         .iter()
@@ -346,7 +346,7 @@ async fn rename_of_an_unchanged_title_does_not_move_updated_at() {
         .expect("the rename succeeds");
 
     assert_eq!(
-        value["workspace"]["updated_at"], 1_000,
+        value["workspace"]["updatedAt"], "1970-01-01T00:00:01.000Z",
         "a no-op must not report that the workspace changed"
     );
 }

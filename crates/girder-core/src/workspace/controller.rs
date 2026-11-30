@@ -366,13 +366,42 @@ fn project_workspace(
         .cloned()
         .collect();
     json!({
-        "workspace_id": workspace.id,
+        "workspaceId": workspace.id,
         "path": workspace.path.display().to_string(),
         "title": workspace.title,
-        "session_ids": session_ids,
-        "created_at": workspace.created_at,
-        "updated_at": workspace.updated_at,
+        "sessionIds": session_ids,
+        "createdAt": iso_millis(workspace.created_at),
+        "updatedAt": iso_millis(workspace.updated_at),
     })
+}
+
+/// Formats a unix millisecond instant as UTC ISO-8601, which is what a workspace view carries.
+#[must_use]
+pub fn iso_millis(millis: u64) -> String {
+    let secs = millis / 1000;
+    let fraction = millis % 1000;
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let second = tod % 60;
+    let (year, month, day) = civil_from_unix_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{fraction:03}Z")
+}
+
+/// Howard Hinnant's `civil_from_days`, shifted so day 0 is 1970-01-01.
+fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
 }
 
 /// Filters one session-id list to what a caller may see.
@@ -395,8 +424,8 @@ fn baseline_value(state: &FeedState, access: &dyn FollowAccess) -> Value {
         .collect();
     json!({
         "items": items,
-        "archived_session_ids": visible_sessions(&state.archived, access),
-        "pinned_session_ids": visible_sessions(&state.pinned, access),
+        "archivedSessionIds": visible_sessions(&state.archived, access),
+        "pinnedSessionIds": visible_sessions(&state.pinned, access),
     })
 }
 
@@ -438,7 +467,7 @@ fn project_increment(
             // was hidden from this caller was never delivered, so reporting its deletion would tell
             // the caller that a row it never saw had existed.
             if delivered.remove(workspace_id) {
-                Emitted::Frame(json!({ "type": "remove", "workspace_id": workspace_id }))
+                Emitted::Frame(json!({ "type": "remove", "workspaceId": workspace_id }))
             } else {
                 Emitted::Skip
             }
@@ -454,16 +483,16 @@ fn project_increment(
                     .filter(|workspace_id| access.allows_workspace(workspace_id))
                     .cloned()
                     .collect();
-                Emitted::Frame(json!({ "type": "order", "workspace_ids": visible }))
+                Emitted::Frame(json!({ "type": "order", "workspaceIds": visible }))
             }
         }
         Increment::Archived(session_ids) => Emitted::Frame(json!({
             "type": "archived",
-            "archived_session_ids": visible_sessions(session_ids, access),
+            "archivedSessionIds": visible_sessions(session_ids, access),
         })),
         Increment::Pinned(session_ids) => Emitted::Frame(json!({
             "type": "pinned",
-            "pinned_session_ids": visible_sessions(session_ids, access),
+            "pinnedSessionIds": visible_sessions(session_ids, access),
         })),
     }
 }
@@ -799,6 +828,7 @@ pub fn register_workspace_follow(
                 .get("afterSeq")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let mut uplink_open = true;
             loop {
                 let notified = workspaces.notified();
                 tokio::pin!(notified);
@@ -812,9 +842,11 @@ pub fn register_workspace_follow(
                 cursor = page.next_seq;
                 tokio::select! {
                     () = open.cancel.cancelled() => return,
-                    incoming = open.uplink.recv() => {
-                        if !matches!(incoming, Ok(Some(_))) {
-                            return;
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
                         }
                     }
                     () = &mut notified => {}
@@ -1098,14 +1130,105 @@ pub fn register_initialize_default(
                 let view = workspace.view(now);
                 Ok(json!({
                     "workspace": {
-                        "workspace_id": view.workspace_id,
+                        "workspaceId": view.workspace_id,
                         "path": view.path,
                         "title": view.title,
-                        "session_ids": view.session_ids,
-                        "created_at": view.created_at,
-                        "updated_at": view.updated_at,
+                        "sessionIds": view.session_ids,
+                        "createdAt": iso_millis(view.created_at),
+                        "updatedAt": iso_millis(view.updated_at),
                     }
                 }))
+            })
+        },
+    );
+}
+
+/// Registers `workspace.initializeDefault` with DSH full first-use checks and optional wire semantics.
+pub fn register_initialize_default_with_sessions(
+    registry: &mut RemoteRegistry,
+    workspaces: &Arc<WorkspaceRegistry>,
+    documents: Arc<dyn DocumentsDirectory>,
+    sessions: Option<Arc<dyn girder_core::SessionCatalog>>,
+    preferences: Option<Arc<dyn WorkspacePreferences>>,
+) {
+    let workspaces = Arc::clone(workspaces);
+    registry.declare(
+        NAMESPACE,
+        INITIALIZE_DEFAULT_METHOD,
+        Declaration::write(NAMESPACE),
+    );
+    registry.register_optional(
+        NAMESPACE,
+        INITIALIZE_DEFAULT_METHOD,
+        move |_call: RemoteCall| {
+            let workspaces = Arc::clone(&workspaces);
+            let documents = Arc::clone(&documents);
+            let sessions = sessions.clone();
+            let preferences = preferences.clone();
+            Box::pin(async move {
+                if !workspaces.list().is_empty() || workspaces.default_workspace_id().is_some() {
+                    return Ok(None);
+                }
+                if preferences
+                    .as_ref()
+                    .is_some_and(|prefs| !prefs.archived_session_ids().is_empty())
+                {
+                    return Ok(None);
+                }
+                if let Some(catalog) = &sessions {
+                    if !catalog.list().await.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                let root = documents.resolve().map_err(|reason| {
+                    RemoteError::Failed(format!(
+                        "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot locate a Documents \
+                         directory: {reason}"
+                    ))
+                })?;
+                let path = default_workspace_path(&root);
+                tokio::fs::create_dir_all(&path).await.map_err(|error| {
+                    RemoteError::Failed(format!(
+                        "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot create `{}`: {error}",
+                        path.display()
+                    ))
+                })?;
+                let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let path_text = canonical.display().to_string();
+                let mut hash: u32 = 2_166_136_261;
+                for byte in path_text.as_bytes() {
+                    hash ^= u32::from(*byte);
+                    hash = hash.wrapping_mul(16_777_619);
+                }
+                let id = format!("ws-{hash:08x}");
+                let now = now_millis();
+                let workspace = match workspaces.register(
+                    &id,
+                    &canonical,
+                    Some(DEFAULT_WORKSPACE_DIRECTORY.to_owned()),
+                    now,
+                ) {
+                    Ok(created) => {
+                        workspaces.mark_default_workspace(&created.id);
+                        created
+                    }
+                    Err(existing) => workspaces.get(&existing).ok_or_else(|| {
+                        RemoteError::Failed(format!(
+                            "workspace registry reported `{existing}` for `{path_text}` but holds no such row"
+                        ))
+                    })?,
+                };
+                let view = workspace.view(now);
+                Ok(Some(json!({
+                    "workspace": {
+                        "workspaceId": view.workspace_id,
+                        "path": view.path,
+                        "title": view.title,
+                        "sessionIds": view.session_ids,
+                        "createdAt": iso_millis(view.created_at),
+                        "updatedAt": iso_millis(view.updated_at),
+                    }
+                })))
             })
         },
     );

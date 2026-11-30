@@ -28,6 +28,19 @@ pub async fn fetch_models(
     settings: &ListingSettings,
     credential: &str,
 ) -> Result<Vec<String>, String> {
+    Ok(ids_of(
+        fetch_model_listing(cache, settings, credential)
+            .await?
+            .as_ref(),
+    ))
+}
+
+/// Fetches `/models` once through the listing cache and returns the full decoded [`ModelListing`].
+pub async fn fetch_model_listing(
+    cache: &mut ListingCacheState<ModelListing>,
+    settings: &ListingSettings,
+    credential: &str,
+) -> Result<Option<ModelListing>, String> {
     let now = now_millis();
     let load = match cache.access(settings, Some(credential), now) {
         Access::Closed => return Err("the model listing cache is closed".to_owned()),
@@ -35,7 +48,7 @@ pub async fn fetch_models(
         Access::Wait { load } | Access::Immediate { refresh: load } => load,
     };
     let Some(load) = load else {
-        return Ok(ids_of(cache.current().listing));
+        return Ok(cache.current().listing.cloned());
     };
 
     let timeout = Duration::from_millis(load.timeout_ms.max(1.0) as u64);
@@ -65,7 +78,28 @@ pub async fn fetch_models(
     if let Some(message) = failed {
         return Err(settlement.warning.unwrap_or(message));
     }
-    Ok(ids_of(cache.current().listing))
+    Ok(cache.current().listing.cloned())
+}
+
+/// Discovers models from a credential/env lookup with a bounded 3s startup timeout.
+pub async fn discover_listing_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ModelListing>, String> {
+    let Some((credential, base)) = credential_and_base_from(lookup) else {
+        return Ok(None);
+    };
+    let settings = ListingSettings {
+        url: base,
+        timeout_ms: 3_000.0,
+        max_age_ms: DEFAULT_MAX_AGE_MS,
+    };
+    let mut cache = ListingCacheState::new();
+    fetch_model_listing(&mut cache, &settings, &credential).await
+}
+
+/// Discovers models from the environment with a bounded 3s startup timeout.
+pub async fn discover_listing_from_env() -> Result<Option<ModelListing>, String> {
+    discover_listing_from_lookup(|name| std::env::var(name).ok()).await
 }
 
 /// Reads the deployment's key and base URL, fetches `/models`, and prints how many came back.
@@ -97,21 +131,23 @@ pub async fn refresh_from_env() -> Result<(), String> {
 }
 
 fn credential_and_base() -> Option<(String, String)> {
+    credential_and_base_from(|name| std::env::var(name).ok())
+}
+
+fn credential_and_base_from(lookup: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
     // The same choice `provider_from_env` makes. A listing that used a different key or a different
     // origin would report models the turn cannot call.
-    let protocol = std::env::var("GIRDER_PROTOCOL").unwrap_or_else(|_| "anthropic".to_owned());
+    let protocol = lookup("GIRDER_PROTOCOL").unwrap_or_else(|| "anthropic".to_owned());
     if protocol == "openai" {
-        let key = std::env::var("OPENAI_API_KEY")
-            .or_else(|_| std::env::var("GIRDER_OPENAI_API_KEY"))
-            .ok()?;
+        let key = lookup("OPENAI_API_KEY").or_else(|| lookup("GIRDER_OPENAI_API_KEY"))?;
         if key.trim().is_empty() {
             return None;
         }
-        let base = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
+        let base =
+            lookup("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
         return Some((key, listing_url(&base, "openai-completions")));
     }
-    let config = girder_core::llm::deepseek::DeepSeekConfig::from_env()?;
+    let config = girder_core::llm::deepseek::DeepSeekConfig::from_values(lookup)?;
     Some((config.api_key, deepseek_models_url(&config.base_url)))
 }
 

@@ -562,6 +562,16 @@ impl Projection for TitleProjection {
         }
         state
     }
+
+    /// The list and follow baseline read this key as a string. The fold keeps the source beside
+    /// the text so the next event can see who wrote it; that object is not what a row renders.
+    fn wire(&self, state: &serde_json::Value) -> serde_json::Value {
+        state
+            .get("title")
+            .filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    }
 }
 
 // ---- the projection-aware session -------------------------------------------------------------

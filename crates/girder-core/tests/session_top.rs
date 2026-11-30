@@ -86,7 +86,14 @@ fn chat(source: MessageSource, blocks: Vec<ContentBlock>) -> ChatMessage {
 
 fn user_message(text: &str) -> SessionEvent {
     SessionEvent::UserMessage {
-        message: chat(MessageSource::User { form: None, rpc_id: None }, vec![text_block(text)]),
+        message: chat(
+            MessageSource::User {
+                form: None,
+                rpc_id: None,
+                client_time_zone: None,
+            },
+            vec![text_block(text)],
+        ),
     }
 }
 
@@ -1002,7 +1009,11 @@ fn the_block_and_the_content_helpers_are_public_surface() {
     // A compile-level check that the helpers accept the values a caller actually holds: a `Message`
     // carries its blocks as a `Vec<ContentBlock>`, and the continuation fold counts them.
     let message = chat(
-        MessageSource::User { form: None, rpc_id: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
         vec![text_block("a"), text_block("b")],
     );
     let event = SessionEvent::UserMessage { message };

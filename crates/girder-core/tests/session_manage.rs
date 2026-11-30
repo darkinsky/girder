@@ -383,3 +383,70 @@ async fn a_forked_session_appears_in_the_list() {
     assert!(records.iter().any(|record| record.id == forked));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_fork_at_zero_based_turn_end_index_includes_that_turn_and_attaches_workspace() {
+    let dir = scratch("fork-zero-based");
+    seed_two_turns(&dir, "s1");
+    let ws_root = dir.join("ws");
+    std::fs::create_dir_all(&ws_root).expect("ws dir");
+
+    let catalog = Arc::new(DirectoryCatalog::new(&dir));
+    let places = Arc::new(std::sync::Mutex::new(
+        girder_core::session::workspace::Index::new(),
+    ));
+    let workspaces = Arc::new(girder_core::WorkspaceRegistry::new());
+    let workspace = workspaces
+        .register("ws-test", &ws_root, None, 1)
+        .expect("register workspace");
+    workspaces
+        .attach_session(&workspace.id, "s1", 2)
+        .expect("attach parent");
+
+    let bus = Arc::new(girder_core::EventBus::new());
+    let mut registry = girder_core::RemoteRegistry::new();
+    girder_core::bind_session_places_with_bus_and_archive(
+        &mut registry,
+        &(catalog.clone() as Arc<dyn SessionCatalog>),
+        &places,
+        Some(&workspaces),
+        None,
+        Some(&bus),
+        None,
+    );
+
+    // Events 0..=3 are turn 1 (TurnStart, User, Assistant, TurnEnd).
+    // The UI passes 0-based `atSeq: 3` for the end of turn 1.
+    let reply = registry
+        .dispatch(
+            "session",
+            "fork",
+            call(json!({ "sessionId": "s1", "atSeq": 3 })),
+        )
+        .await
+        .expect("fork");
+    let forked_id = reply["sessionId"].as_str().expect("forked id");
+
+    let forked_events = girder_core::read_session_file(dir.join(format!("{forked_id}.jsonl.zst")))
+        .expect("read forked");
+    assert_eq!(
+        forked_events.len(),
+        4,
+        "must include 0..=3: {forked_events:?}"
+    );
+    let updated_ws = workspaces.get(&workspace.id).expect("workspace");
+    assert!(
+        updated_ws.session_ids.iter().any(|id| id == forked_id),
+        "forked session must attach to parent's workspace: {:?}",
+        updated_ws.session_ids
+    );
+    assert_eq!(
+        places
+            .lock()
+            .unwrap()
+            .workspace_of(forked_id)
+            .map(|w| w.as_str()),
+        Some(ws_root.to_string_lossy().as_ref())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

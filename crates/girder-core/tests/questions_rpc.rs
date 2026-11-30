@@ -1301,6 +1301,48 @@ async fn a_continued_question_steers_one_late_reply() {
     assert_eq!(missing, json!(false));
 }
 
+#[tokio::test]
+async fn external_question_registration_syncs_list_and_waiters() {
+    let queue = Arc::new(QuestionQueue::in_memory());
+    let mut registry = RemoteRegistry::new();
+    register_question_methods(&mut registry, Arc::clone(&queue));
+
+    let call_id = format!("ext-call-{}", std::process::id());
+    let waiter = questions_rpc::wait_user_question(&call_id);
+    queue.register_external_open(
+        call_id.clone(),
+        Question::new(QuestionShape::Choice {
+            label: "Approve plan?".to_owned(),
+            options: vec![
+                QuestionOption::new("Approve").labelled("Approve"),
+                QuestionOption::new("Keep planning").labelled("Keep planning"),
+            ],
+        }),
+        Some("s-ext".to_owned()),
+        Some(call_id.clone()),
+    );
+
+    let listed = dispatch(&registry, LIST_METHOD, json!({}))
+        .await
+        .expect("list");
+    assert_eq!(item(&listed, &call_id)["state"], json!("open"));
+
+    let _ = dispatch(
+        &registry,
+        ANSWER_METHOD,
+        json!({
+            "id": call_id,
+            "answer": { "selected": ["Approve"] }
+        }),
+    )
+    .await
+    .expect("answer via userQuestions.answer");
+
+    let resolved = waiter.await.expect("waiter released by settle");
+    assert_eq!(resolved["answers"][0]["id"], json!("review"));
+    assert_eq!(resolved["answers"][0]["selected"], json!(["Approve"]));
+}
+
 struct FixedLog {
     id: String,
     events: Vec<girder_core::SessionEvent>,

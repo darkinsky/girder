@@ -733,22 +733,26 @@ async fn follow_changes(
         return;
     }
     let mut previous = fingerprint(&plan.process_path);
-    let native = girder_core::workspace::native_watch::NativeWatcher::open(
+    let native = girder_core::workspace::native_watch::NativeWatcher::open_paths(
         &plan.process_path,
         plan.kind == girder_core::FsType::Directory,
     );
     let (_native_guard, mut native_rx) = native.map_or((None, None), |(guard, receiver)| {
         (Some(guard), Some(receiver))
     });
+    let mut changed_path = None;
+    let mut uplink_open = true;
     loop {
         // A kernel event is an invalidation by itself. Polling has no such
         // event, so it stays quiet until the tree fingerprint actually moves.
         let kernel_event = if let Some(receiver) = native_rx.as_mut() {
             tokio::select! {
                 () = open.cancel.cancelled() => return,
-                incoming = open.uplink.recv() => {
-                    if !matches!(incoming, Ok(Some(_))) {
-                        return;
+                incoming = open.uplink.recv(), if uplink_open => {
+                    match incoming {
+                        Ok(Some(_)) => {}
+                        Ok(None) => uplink_open = false,
+                        Err(_) => return,
                     }
                     None
                 }
@@ -757,6 +761,7 @@ async fn follow_changes(
                         native_rx = None;
                         None
                     } else {
+                        changed_path = notification;
                         Some(true)
                     }
                 }
@@ -764,9 +769,11 @@ async fn follow_changes(
         } else {
             tokio::select! {
                 () = open.cancel.cancelled() => return,
-                incoming = open.uplink.recv() => {
-                    if !matches!(incoming, Ok(Some(_))) {
-                        return;
+                incoming = open.uplink.recv(), if uplink_open => {
+                    match incoming {
+                        Ok(Some(_)) => {}
+                        Ok(None) => uplink_open = false,
+                        Err(_) => return,
                     }
                     None
                 }
@@ -776,23 +783,34 @@ async fn follow_changes(
         let Some(from_kernel) = kernel_event else {
             continue;
         };
+        let event_path = changed_path.take();
+        let reported = if plan.kind == girder_core::FsType::Directory {
+            plan.process_path.clone()
+        } else {
+            event_path
+                .filter(|path| path == std::path::Path::new(&plan.process_path))
+                .map_or_else(
+                    || plan.process_path.clone(),
+                    |path| path.to_string_lossy().into_owned(),
+                )
+        };
         let next = fingerprint(&plan.process_path);
         if !from_kernel && next == previous {
             continue;
         }
         previous = next;
-        let frame = match stat_version(&plan.process_path) {
+        let frame = match stat_version(&reported) {
             Some(version) => json!({
                 "kind": "change",
                 "change": {
-                    "absolutePath": reported_path(&plan.process_path),
+                    "absolutePath": reported_path(&reported),
                     "version": version,
                 },
             }),
             None => json!({
                 "kind": "change",
                 "change": {
-                    "absolutePath": reported_path(&plan.process_path),
+                    "absolutePath": reported_path(&reported),
                     "absent": true,
                 }
             }),

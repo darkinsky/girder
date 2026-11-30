@@ -34,7 +34,11 @@ fn injected(id: &str, text: &str, form: ContextForm) -> SessionEvent {
         message: ChatMessage::new(
             MessageId::new(id).expect("valid id"),
             ChatRole::User,
-            MessageSource::User { form: Some(form), rpc_id: None },
+            MessageSource::User {
+                form: Some(form),
+                rpc_id: None,
+                client_time_zone: None,
+            },
             vec![girder_core::ContentBlock::Text {
                 text: text.to_owned(),
             }],
@@ -468,7 +472,6 @@ fn a_digest_survives_a_round_trip_through_json() {
 
     assert_eq!(back, summary);
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {

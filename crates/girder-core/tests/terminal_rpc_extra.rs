@@ -152,33 +152,31 @@ async fn environment_reports_the_directory_a_new_shell_starts_in() {
 }
 
 #[tokio::test]
-async fn environment_reports_the_size_a_create_falls_back_to() {
-    // A client with no saved layout pre-sizes its pane from these numbers. A `create` that used a
-    // different fallback would render the shell into a grid the client had already drawn.
+async fn environment_reports_upstream_terminal_limits_and_bounds() {
     let harness = Harness::local();
     let reported = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
-    let cols = reported["defaultCols"].as_u64().expect("a width");
-    let rows = reported["defaultRows"].as_u64().expect("a height");
+    assert_eq!(reported["maxInputBytes"].as_u64(), Some(65_536));
+    assert_eq!(reported["maxBufferedBytes"].as_u64(), Some(2 * 1024 * 1024));
+    assert_eq!(reported["maxCols"].as_u64(), Some(500));
+    assert_eq!(reported["maxRows"].as_u64(), Some(200));
+    assert_eq!(reported["scrollback"].as_u64(), Some(5_000));
 
-    // A real process: the fallback is what the launcher was handed, not just what the answer said.
+    // A real process: `create` falls back to headless 80x24 when no size is supplied.
     let created = harness.ok("create", json!({"id": "env-size"})).await;
-    assert_eq!(created["cols"].as_u64(), Some(cols));
-    assert_eq!(created["rows"].as_u64(), Some(rows));
+    assert_eq!(created["cols"].as_u64(), Some(80));
+    assert_eq!(created["rows"].as_u64(), Some(24));
 
     harness.ok("close", json!({"id": "env-size"})).await;
 }
 
 #[tokio::test]
 async fn the_reported_maximum_is_the_maximum_create_enforces() {
-    // Too low and a client draws a pane smaller than the server would have accepted; too high and
-    // the client builds a request the server refuses. So both sides of the boundary are checked
-    // against the real `create`, which is the only authority on the limit.
     let harness = Harness::local();
     let reported = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
     let max_cols = reported["maxCols"].as_u64().expect("a maximum");
     let max_rows = reported["maxRows"].as_u64().expect("a maximum");
     assert_eq!(max_cols, u64::from(MAX_DIMENSION));
-    assert_eq!(max_rows, u64::from(MAX_DIMENSION));
+    assert_eq!(max_rows, 200);
 
     let created = harness
         .ok(
@@ -205,31 +203,7 @@ async fn the_reported_maximum_is_the_maximum_create_enforces() {
 }
 
 #[tokio::test]
-async fn environment_reports_a_transcript_bound_it_actually_retains() {
-    // The bound is reported in bytes because that is the unit the transcript enforces. A client that
-    // planned a scrollback in lines would be converting through a rule this build does not have.
-    let harness = Harness::local();
-    let reported = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
-    let bound = reported["maxTranscriptBytes"]
-        .as_u64()
-        .expect("a transcript bound");
-    assert_eq!(bound, girder_core::DEFAULT_TRANSCRIPT_BYTES as u64);
-
-    // The limits this build does not enforce are absent rather than invented. A `null` under a key a
-    // client formats as a number is how a UI renders the word "null".
-    for absent in ["maxInputBytes", "maxBufferedBytes", "scrollback"] {
-        assert!(
-            reported.get(absent).is_none(),
-            "`{absent}` describes a limit this build does not enforce and must not be reported"
-        );
-    }
-}
-
-#[tokio::test]
 async fn environment_ignores_an_unknown_agent_and_creates_nothing() {
-    // These methods take no terminal id: upstream's `agent` selects an execution environment, and
-    // this build has one. An unknown `agentId` must therefore be answered rather than rejected — a
-    // refusal would claim the caller named something that exists — and it must not allocate.
     let harness = Harness::local();
     let bare = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
     let with_agent = harness
@@ -239,7 +213,7 @@ async fn environment_ignores_an_unknown_agent_and_creates_nothing() {
 
     let listed = harness.ok("list", json!({})).await;
     assert_eq!(
-        listed["terminals"].as_array().map(Vec::len),
+        listed.as_array().map(Vec::len),
         Some(0),
         "a query must not allocate a terminal: {listed}"
     );
@@ -249,18 +223,10 @@ async fn environment_ignores_an_unknown_agent_and_creates_nothing() {
 
 #[tokio::test]
 async fn shells_lists_only_entries_that_look_runnable() {
-    // Whatever this host has, the answer must be internally consistent: every entry is a real file,
-    // its name is that file's name, and no two entries are the same shell reached by two paths.
     let harness = Harness::local();
     let reported = harness.ok(SHELLS_METHOD, json!({})).await;
 
-    let default = reported["default"].as_str().expect("a default program");
-    assert!(!default.is_empty());
-
-    let entries = reported["shells"]
-        .as_array()
-        .expect("an array of shells")
-        .clone();
+    let entries = reported.as_array().expect("a bare array of shells").clone();
     let mut kinds: Vec<String> = Vec::new();
     for entry in &entries {
         let path = entry["path"].as_str().expect("a path");
@@ -268,8 +234,6 @@ async fn shells_lists_only_entries_that_look_runnable() {
             std::path::Path::new(path).is_file(),
             "`{path}` is offered as a shell but is not a file"
         );
-        // Upstream's profiles carry launch arguments. `terminal.create` here takes a program and
-        // nothing else, so a non-empty list would advertise flags no request could send.
         assert_eq!(
             entry["args"].as_array().map(Vec::len),
             Some(0),
@@ -288,25 +252,9 @@ async fn shells_lists_only_entries_that_look_runnable() {
         kinds.push(kind);
     }
 
-    // The default is first whenever it resolves. A client that opens its first entry gets the shell
-    // `create` would have chosen anyway.
-    if let Some(first) = entries.first() {
-        let first_path = first["path"].as_str().expect("a path");
-        let mut expected = false;
-        for candidate in [default.to_owned(), format!("{default}.exe")] {
-            if first_path == candidate || first_path.ends_with(&format!("/{candidate}")) {
-                expected = true;
-            }
-        }
-        assert!(
-            expected || !std::path::Path::new(first_path).is_file(),
-            "the default shell must lead the list: {reported}"
-        );
-    }
-
     let listed = harness.ok("list", json!({})).await;
     assert_eq!(
-        listed["terminals"].as_array().map(Vec::len),
+        listed.as_array().map(Vec::len),
         Some(0),
         "discovery must not allocate a terminal: {listed}"
     );
@@ -458,9 +406,9 @@ async fn both_queries_are_reads_a_read_only_policy_still_allows() {
     let environment = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
     assert!(environment["cwd"].is_string(), "{environment}");
     // The read-only answer is still a real answer, not an empty shell of one.
-    assert!(environment["defaultCols"].is_number(), "{environment}");
+    assert!(environment["maxCols"].is_number(), "{environment}");
 
-    assert!(harness.ok(SHELLS_METHOD, json!({})).await["default"].is_string());
+    assert!(harness.ok(SHELLS_METHOD, json!({})).await.is_array());
 
     // `terminal_rpc` does not declare `create` — its methods predate the policy declarations here —
     // so it is treated as a read of its own namespace and a read-only policy allows it. That is the

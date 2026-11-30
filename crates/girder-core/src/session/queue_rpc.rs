@@ -307,8 +307,19 @@ pub fn register_session_queue_methods(
     catalog: &Arc<dyn SessionCatalog>,
     queues: &Arc<dyn QueueAgentSource>,
 ) {
+    register_session_queue_methods_with_uploads(registry, catalog, queues, None);
+}
+
+/// Registers `session.updateQueue` and retires staged upload receipts on `remove`.
+pub fn register_session_queue_methods_with_uploads(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    queues: &Arc<dyn QueueAgentSource>,
+    staged: Option<&Arc<girder_core::StagedUploadRegistry>>,
+) {
     let catalog = Arc::clone(catalog);
     let queues = Arc::clone(queues);
+    let staged = staged.cloned();
 
     // Declared before the handler, so the policy judges a call the handler would otherwise accept.
     // A mutation of a user's pending prompt is a write to that session, not a read of it.
@@ -317,7 +328,10 @@ pub fn register_session_queue_methods(
     registry.register(NAMESPACE, METHOD, move |call: RemoteCall| {
         let catalog = Arc::clone(&catalog);
         let queues = Arc::clone(&queues);
-        Box::pin(async move { update_queue(&call.args, &catalog, &queues).await })
+        let staged = staged.clone();
+        Box::pin(
+            async move { update_queue(&call.args, &catalog, &queues, staged.as_deref()).await },
+        )
     });
 }
 
@@ -326,6 +340,7 @@ async fn update_queue(
     args: &Value,
     catalog: &Arc<dyn SessionCatalog>,
     queues: &Arc<dyn QueueAgentSource>,
+    staged: Option<&girder_core::StagedUploadRegistry>,
 ) -> Result<Value, RemoteError> {
     let request: UpdateQueueRequest =
         serde_json::from_value(args.clone()).map_err(|error| RemoteError::InvalidArguments {
@@ -406,8 +421,19 @@ async fn update_queue(
                 .map_err(QueueError::into_remote)?;
         }
         QueueAction::Remove => {
+            let removed_rpc_id =
+                queue_of(&pending, target)
+                    .get(index)
+                    .and_then(|msg| match &msg.source {
+                        girder_core::MessageSource::User { rpc_id, .. }
+                        | girder_core::MessageSource::Retry { rpc_id, .. } => rpc_id.clone(),
+                        _ => None,
+                    });
             replace_pending(&agent, target, index, &request.item_id, None)
                 .map_err(QueueError::into_remote)?;
+            if let (Some(staged), Some(rpc_id)) = (staged, removed_rpc_id.as_deref()) {
+                staged.retire_prompt(&request.session_id, rpc_id);
+            }
         }
         QueueAction::Steer => {
             steer_pending(&agent, target, index, &request.item_id)?;

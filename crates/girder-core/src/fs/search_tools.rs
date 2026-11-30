@@ -79,7 +79,7 @@ pub fn glob_tool(workspace: PathBuf) -> ToolDefinition {
             "required": ["pattern"]
         }),
         std::sync::Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
-            let workspace = workspace.clone();
+            let workspace = ctx.workspace_root(&workspace).to_path_buf();
             let start = ctx.path_base(&workspace).to_path_buf();
             Box::pin(async move { Ok(glob(&args, &start, &workspace)) })
         }),
@@ -290,7 +290,7 @@ pub fn grep_tool(workspace: PathBuf) -> ToolDefinition {
             "required": ["pattern"]
         }),
         std::sync::Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
-            let workspace = workspace.clone();
+            let workspace = ctx.workspace_root(&workspace).to_path_buf();
             let base = ctx.path_base(&workspace).to_path_buf();
             Box::pin(async move { Ok(grep(&args, &base, &workspace)) })
         }),

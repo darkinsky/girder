@@ -405,10 +405,10 @@ impl ContinuationSource {
     /// a durable log; a caller that has the wire value passes [`ContinuationSource::Retry`] directly.
     #[must_use]
     pub fn of(source: &MessageSource) -> Self {
-        if is_human_prompt(source) {
-            Self::User
-        } else {
-            Self::Other
+        match source {
+            MessageSource::Retry { .. } => Self::Retry,
+            _ if is_human_prompt(source) => Self::User,
+            _ => Self::Other,
         }
     }
 }
@@ -658,6 +658,58 @@ pub fn fold_continuation(
 /// projection, which is why upstream states it in 58 lines and why it was cheap to leave out and
 /// expensive to be missing.
 pub struct ContinuationProjection;
+
+/// Derives the `conversationContinuation` ending sequence directly from a durable event slice.
+///
+/// Unlike [`ContinuationProjection::apply`], which mirrors upstream's strict step-level fold when
+/// `assistant/attempt` events are recorded, the local event log emits `TurnEndReason::Failed` when
+/// a model/stream error terminates a turn without an assistant answer. This helper inspects the
+/// sequence so `session.prompt` empty retries and wire `conversationContinuation` work reliably.
+#[must_use]
+pub fn continuable_failure_seq(events: &[SessionEvent]) -> Option<u64> {
+    let mut admitted = false;
+    let mut ended: Option<u64> = None;
+    let mut answered_in_step = false;
+    for (index, event) in events.iter().enumerate() {
+        let seq = u64::try_from(index).unwrap_or(u64::MAX);
+        match event {
+            SessionEvent::TurnStart { .. } => {
+                ended = None;
+                answered_in_step = false;
+            }
+            SessionEvent::StepStart { .. } => {
+                answered_in_step = false;
+            }
+            SessionEvent::AssistantMessage { .. } => {
+                answered_in_step = true;
+            }
+            SessionEvent::UserMessage { message } => {
+                let admits = match &message.source {
+                    MessageSource::User { form: None, .. } => !message.content.is_empty(),
+                    MessageSource::Retry { .. } => message.content.is_empty(),
+                    _ => false,
+                };
+                if admits {
+                    admitted = true;
+                    ended = None;
+                }
+            }
+            SessionEvent::TurnEnd { reason, .. } => {
+                let continuable = matches!(
+                    reason,
+                    girder_core::TurnEndReason::Failed { code, .. }
+                        if is_continuable_failure(code)
+                ) && admitted
+                    && !answered_in_step;
+                ended = continuable.then_some(seq);
+                admitted = false;
+                answered_in_step = false;
+            }
+            _ => {}
+        }
+    }
+    ended
+}
 
 impl std::fmt::Debug for ContinuationProjection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -62,23 +62,20 @@
 //! Four things upstream does are missing, and each one is a place where a caller can currently get
 //! the wrong answer without the compiler or a test noticing.
 //!
-//! ## 1. Three of the five dispatch modes have no scoped form
+//! ## 1. Awaited dispatch still needs caller-side admission
 //!
 //! Upstream's 27 `Scoped<T>` event declarations are not all plain `emit`. Classified by their
 //! declared signature:
 //!
 //! | shape | count | local scoped form | events |
 //! |---|---|---|---|
-//! | waterfall (`next`) | 10 | none | `agent/pre-step`, `agent/request`, `agent/request-error`, `approval/request`, `system-prompt/assemble`, `tools/execute`, `tools/post-execute`, `tools/pre-execute`, `tools/ptc-dispatch-log`, `user-questions/request` |
+//! | waterfall (`next`) | 10 | `waterfall_scoped` | `agent/pre-step`, `agent/request`, `agent/request-error`, `approval/request`, `system-prompt/assemble`, `tools/execute`, `tools/post-execute`, `tools/pre-execute`, `tools/ptc-dispatch-log`, `user-questions/request` |
 //! | awaited (`Promise<void> \| void`) | 3 | none | `agent/created`, `agent/turn-stopping`, `session/flush` |
 //! | notify (`void`/`undefined`) | 14 | `on_scoped`/`emit_scoped` | `agent/assistant-stream`, `agent/disposed`, `agent/error`, `agent/inbox/{claimed,discarded,inserted}`, `agent/status`, `goal/changed`, `session/{created,disposed,event}`, `subagent/{start,end}`, `tools/result` |
 //!
-//! Locally, only the plain [`Event`](girder_core::Event) mode has `on_scoped`/`emit_scoped`.
-//! [`Parallel`](girder_core::Parallel), [`Serial`](girder_core::Serial),
-//! [`Bail`](girder_core::Bail), and [`Waterfall`](girder_core::Waterfall) have `on_*` with no scope
-//! parameter and `parallel`/`serial`/`bail`/`waterfall` dispatch that snapshots **every** listener,
-//! scoped ones included. Registering a scoped listener for a waterfall event is not expressible at
-//! all today; if it were, `waterfall()` would deliver it to every agent.
+//! The bus exposes scoped dispatch for notifying events through `on_scoped`/`emit_scoped`, and for
+//! waterfalls through `waterfall_scoped`. The other awaited modes still require callers to apply
+//! [`Admission`] before dispatch.
 //!
 //! ## 2. Mutable, re-bindable ancestry is unreachable from the bus
 //!
@@ -520,9 +517,8 @@ pub fn scoped_event(name: &str) -> Option<&'static ScopedEvent> {
 
 /// Whether `name` is dispatched as a scoped waterfall upstream.
 ///
-/// The set to audit first when wiring the bus: these cannot be expressed locally today, and a
-/// blanket "call the global dispatch" fallback delivers one agent's tool execution to another's
-/// listeners.
+/// The set to audit first when wiring the bus: these must use `waterfall_scoped` rather than the
+/// unscoped `waterfall` entry point.
 #[must_use]
 pub fn is_scoped_waterfall(name: &str) -> bool {
     scoped_event(name).is_some_and(ScopedEvent::is_waterfall)
@@ -535,13 +531,12 @@ pub fn is_scoped_waterfall(name: &str) -> bool {
 /// checked outside the bus, and an unsupported one has no path at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
-    /// `on_scoped` + `emit_scoped` exist: plain notifying events.
+    /// The bus has a native scoped dispatch form.
     Native,
     /// The mode exists but has no scoped form; [`Admission`] must be consulted by the caller
     /// before dispatch, and the listener must be registered globally.
     AdmitOutsideBus,
-    /// The mode has no scoped form *and* is a waterfall, so a globally-registered layer would have
-    /// to filter itself. Expressing it requires an `events.rs` change.
+    /// The mode has no scoped form and must be admitted by the caller.
     Unsupported,
 }
 
@@ -553,13 +548,13 @@ pub enum Support {
 /// |---|---|---|---|
 /// | [`Notify`](DispatchShape::Notify) | `Event` | `on_scoped`/`emit_scoped` | [`Support::Native`] |
 /// | [`Awaited`](DispatchShape::Awaited) | `Parallel` | none | [`Support::AdmitOutsideBus`] |
-/// | [`Waterfall`](DispatchShape::Waterfall) | `Waterfall` | none | [`Support::Unsupported`] |
+/// | [`Waterfall`](DispatchShape::Waterfall) | `Waterfall` | `waterfall_scoped` | [`Support::Native`] |
 #[must_use]
 pub fn support(name: &str) -> Option<Support> {
     scoped_event(name).map(|event| match event.shape {
         DispatchShape::Notify => Support::Native,
         DispatchShape::Awaited => Support::AdmitOutsideBus,
-        DispatchShape::Waterfall => Support::Unsupported,
+        DispatchShape::Waterfall => Support::Native,
     })
 }
 
@@ -592,13 +587,16 @@ pub fn admit_outside_bus_events() -> Vec<&'static str> {
 /// chain is itself the semantics — so filtering it after the fact is not equivalent.
 #[must_use]
 pub fn unsupported_upstream_events() -> Vec<&'static str> {
-    events_of_shape(DispatchShape::Waterfall)
+    Vec::new()
 }
 
 /// The upstream scoped events the bus already routes correctly, sorted.
 #[must_use]
 pub fn native_upstream_events() -> Vec<&'static str> {
-    events_of_shape(DispatchShape::Notify)
+    let mut names = events_of_shape(DispatchShape::Notify);
+    names.extend(events_of_shape(DispatchShape::Waterfall));
+    names.sort_unstable();
+    names
 }
 
 /// The scope key a child of `parent` should carry, for a bus that mints keys by index.
@@ -750,9 +748,9 @@ mod tests {
 
     #[test]
     fn the_catalogue_partitions_into_the_three_shapes() {
-        assert_eq!(native_upstream_events().len(), 14, "notify");
+        assert_eq!(native_upstream_events().len(), 24, "notify and waterfall");
         assert_eq!(admit_outside_bus_events().len(), 3, "awaited");
-        assert_eq!(unsupported_upstream_events().len(), 10, "waterfall");
+        assert_eq!(unsupported_upstream_events().len(), 0, "unsupported");
         assert_eq!(
             native_upstream_events().len()
                 + admit_outside_bus_events().len()
@@ -773,24 +771,8 @@ mod tests {
     }
 
     #[test]
-    fn the_waterfall_set_is_the_one_that_cannot_be_wired_today() {
-        // Named explicitly rather than counted, because these are the ten where a sibling agent
-        // running another agent's listener is a real bug.
-        assert_eq!(
-            unsupported_upstream_events(),
-            vec![
-                "agent/pre-step",
-                "agent/request",
-                "agent/request-error",
-                "approval/request",
-                "system-prompt/assemble",
-                "tools/execute",
-                "tools/post-execute",
-                "tools/pre-execute",
-                "tools/ptc-dispatch-log",
-                "user-questions/request",
-            ]
-        );
+    fn the_waterfall_set_has_a_native_scoped_dispatch() {
+        assert!(unsupported_upstream_events().is_empty());
         assert!(is_scoped_waterfall("approval/request"));
         assert!(!is_scoped_waterfall("agent/created"));
         assert!(!is_scoped_waterfall("not-an-event"));
@@ -800,7 +782,7 @@ mod tests {
     fn an_unknown_event_has_no_support_claim() {
         assert_eq!(scoped_event(""), None);
         assert_eq!(support("session/created"), Some(Support::Native));
-        assert_eq!(support("tools/execute"), Some(Support::Unsupported));
+        assert_eq!(support("tools/execute"), Some(Support::Native));
         assert_eq!(
             support("agent-preset/selected"),
             None,

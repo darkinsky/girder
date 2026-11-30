@@ -569,6 +569,38 @@ impl EventBus {
         self.push(W::NAME, &slots, owner, order, Arc::new(layer))
     }
 
+    /// Registers a waterfall layer at a scope.
+    pub fn on_waterfall_scoped<W, F>(
+        &self,
+        owner: &'static str,
+        order: Order,
+        scope: ScopeKey,
+        layer: F,
+    ) -> ListenerId
+    where
+        W: Waterfall,
+        F: Fn(W::Args, Next<W::Out>) -> BoxFut<W::Out> + Send + Sync + 'static,
+    {
+        let slots =
+            self.slots::<dyn Fn(W::Args, Next<W::Out>) -> BoxFut<W::Out> + Send + Sync>(W::NAME);
+        let id = self
+            .lock()
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_with_scope(
+                id,
+                owner,
+                order,
+                ListenerScope::Scoped(scope),
+                Arc::new(layer),
+            );
+        self.bump(W::NAME, 1);
+        id
+    }
+
     /// Returns the typed list for `name`, creating it on first use.
     ///
     /// Panics when the name is already held by a different listener type: registering one event
@@ -770,6 +802,40 @@ impl EventBus {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .snapshot();
+        self.announce(W::NAME, &args);
+        Chain::new(layers.into(), Arc::new(terminal)).run(args)
+    }
+
+    /// Dispatches a [`Waterfall`] event inside a scope.
+    ///
+    /// Global layers and layers registered at the dispatch scope or one of its ancestors run in
+    /// their registration order. A sibling layer is omitted before the chain is built, so it
+    /// cannot observe or consume another agent's request.
+    pub fn waterfall_scoped<W: Waterfall, F>(
+        &self,
+        scope: ScopeKey,
+        args: W::Args,
+        terminal: F,
+    ) -> BoxFut<W::Out>
+    where
+        F: Fn(W::Args) -> BoxFut<W::Out> + Send + Sync + 'static,
+    {
+        let slots =
+            self.slots::<dyn Fn(W::Args, Next<W::Out>) -> BoxFut<W::Out> + Send + Sync>(W::NAME);
+        let layers: Vec<Layer<W::Out, W::Args>> = slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_scoped()
+            .into_iter()
+            .filter_map(|(listener_scope, listener)| {
+                let admitted = crate::core::scoped_events::Admission::scoped(
+                    scope,
+                    crate::core::scoped_events::Ancestry::Encoded,
+                )
+                .admits(listener_scope);
+                admitted.then_some(listener)
+            })
+            .collect();
         self.announce(W::NAME, &args);
         Chain::new(layers.into(), Arc::new(terminal)).run(args)
     }

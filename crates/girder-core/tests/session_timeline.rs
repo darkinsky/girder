@@ -33,7 +33,11 @@ fn injected(id: &str, text: &str, form: ContextForm) -> SessionEvent {
         message: ChatMessage::new(
             MessageId::new(id).expect("valid id"),
             ChatRole::User,
-            MessageSource::User { form: Some(form), rpc_id: None },
+            MessageSource::User {
+                form: Some(form),
+                rpc_id: None,
+                client_time_zone: None,
+            },
             vec![girder_core::ContentBlock::Text {
                 text: text.to_owned(),
             }],

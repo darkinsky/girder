@@ -308,6 +308,7 @@ fn a_notice_is_a_user_message_marked_as_a_notice() {
         MessageSource::User {
             form: Some(ContextForm::Notice),
             rpc_id: None,
+            client_time_zone: None,
         }
     );
     let text = message.text();
@@ -841,7 +842,6 @@ fn a_range_slices_the_original_text() {
     assert_eq!(range.slice(text), "> 中文引用");
     assert_eq!(quote_text(range.slice(text)), "中文引用");
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod shell {

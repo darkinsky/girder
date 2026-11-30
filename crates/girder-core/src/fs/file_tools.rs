@@ -62,6 +62,7 @@ async fn read(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
+    let workspace = ctx.workspace_root(workspace);
     // The resolver's own message, not `path` is required: a refused escape and a missing argument are different answers,
     // and collapsing them told a caller their argument was absent when it was present and out of bounds.
     let path = match resolve(
@@ -71,7 +72,13 @@ async fn read(
         ctx.allows_outside_workspace(),
     ) {
         Ok(path) => path,
-        Err(error) => return Ok(ToolResult::error(error)),
+        Err(error) => {
+            if let Some(attachment_path) = resolve_read_only_attachment(args).await {
+                attachment_path
+            } else {
+                return Ok(ToolResult::error(error));
+            }
+        }
     };
     // A document is refused with an explanation rather than decoded as text: a .docx is a zip, and showing its bytes
     // as text gives a model a screenful of noise it will try to reason about.
@@ -182,17 +189,21 @@ async fn write(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    if let Some(message) = ctx.refuses_writes() {
+    let workspace = ctx.workspace_root(workspace);
+    let escalated = match escalate_fs("write", args, ctx).await {
+        Ok(mode) => mode,
+        Err(message) => return Ok(ToolResult::error(message)),
+    };
+    if escalated.is_none()
+        && let Some(message) = ctx.refuses_writes()
+    {
         return Ok(ToolResult::error(message));
     }
+    let allow_outside =
+        ctx.allows_outside_workspace() || escalated == Some(crate::shell::SandboxMode::Full);
     // The resolver's own message, not `path` is required: a refused escape and a missing argument are different answers,
     // and collapsing them told a caller their argument was absent when it was present and out of bounds.
-    let path = match resolve(
-        args,
-        workspace,
-        ctx.path_base(workspace),
-        ctx.allows_outside_workspace(),
-    ) {
+    let path = match resolve(args, workspace, ctx.path_base(workspace), allow_outside) {
         Ok(path) => path,
         Err(error) => return Ok(ToolResult::error(error)),
     };
@@ -295,17 +306,21 @@ async fn edit(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    if let Some(message) = ctx.refuses_writes() {
+    let workspace = ctx.workspace_root(workspace);
+    let escalated = match escalate_fs("edit", args, ctx).await {
+        Ok(mode) => mode,
+        Err(message) => return Ok(ToolResult::error(message)),
+    };
+    if escalated.is_none()
+        && let Some(message) = ctx.refuses_writes()
+    {
         return Ok(ToolResult::error(message));
     }
+    let allow_outside =
+        ctx.allows_outside_workspace() || escalated == Some(crate::shell::SandboxMode::Full);
     // The resolver's own message, not `path` is required: a refused escape and a missing argument are different answers,
     // and collapsing them told a caller their argument was absent when it was present and out of bounds.
-    let path = match resolve(
-        args,
-        workspace,
-        ctx.path_base(workspace),
-        ctx.allows_outside_workspace(),
-    ) {
+    let path = match resolve(args, workspace, ctx.path_base(workspace), allow_outside) {
         Ok(path) => path,
         Err(error) => return Ok(ToolResult::error(error)),
     };
@@ -426,12 +441,19 @@ async fn apply(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
+    let workspace = ctx.workspace_root(workspace);
     let text = args
         .get("patch")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    if let Some(message) = ctx.refuses_writes() {
+    let escalated = match escalate_fs("apply_patch", args, ctx).await {
+        Ok(mode) => mode,
+        Err(message) => return Ok(ToolResult::error(message)),
+    };
+    if escalated.is_none()
+        && let Some(message) = ctx.refuses_writes()
+    {
         return Ok(ToolResult::error(message));
     }
     if text.trim().is_empty() {
@@ -502,7 +524,9 @@ async fn apply(
         }
     }
 
-    if !ctx.allows_outside_workspace() {
+    let allow_outside =
+        ctx.allows_outside_workspace() || escalated == Some(crate::shell::SandboxMode::Full);
+    if !allow_outside {
         for (path, _) in &planned {
             if !crate::workspace::path::contains(workspace, path) {
                 return Ok(ToolResult::error(format!(
@@ -599,6 +623,80 @@ fn resolve(
         }
     }
     Ok(lexical)
+}
+
+async fn resolve_read_only_attachment(args: &serde_json::Value) -> Option<std::path::PathBuf> {
+    let raw = args.get("path").and_then(serde_json::Value::as_str)?;
+    let requested = std::path::Path::new(raw);
+    if !requested.is_absolute() {
+        return None;
+    }
+    let objects_root = crate::attachment::file::environment_root().join("objects");
+    let canonical_root = tokio::fs::canonicalize(&objects_root).await.ok()?;
+    let canonical_target = tokio::fs::canonicalize(requested).await.ok()?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return None;
+    }
+    if canonical_target
+        .extension()
+        .is_some_and(|ext| ext == "meta" || ext == "filemeta" || ext == "partial")
+    {
+        return None;
+    }
+    let meta = tokio::fs::metadata(&canonical_target).await.ok()?;
+    meta.is_file().then_some(canonical_target)
+}
+
+async fn escalate_fs(
+    tool_name: &'static str,
+    args: &serde_json::Value,
+    ctx: &ToolRunContext,
+) -> Result<Option<crate::shell::SandboxMode>, String> {
+    let requested_name = args
+        .get("sandbox_permissions")
+        .and_then(serde_json::Value::as_str);
+    let justification = args
+        .get("justification")
+        .and_then(serde_json::Value::as_str);
+    if requested_name.is_none() && justification.is_none() {
+        return Ok(None);
+    }
+    crate::sandbox::policy::validate_escalation_args(requested_name, justification)
+        .map_err(|error| error.to_string())?;
+    let requested_name = requested_name.unwrap_or_default();
+    let justification = justification.unwrap_or_default();
+    let Some(requested) = crate::sandbox::policy::parse_mode(requested_name) else {
+        return Err(format!(
+            "`sandbox_permissions` = `{requested_name}` is not a sandbox mode"
+        ));
+    };
+    let effective = ctx
+        .session_sandbox
+        .or_else(|| ctx.permissions.as_ref().map(|p| p.knobs().sandbox))
+        .unwrap_or(crate::shell::SandboxMode::WorkspaceWrite);
+    let bridge = ctx.escalation.clone();
+    let approver: Option<&dyn crate::sandbox::policy::EscalationApprover> = bridge
+        .as_ref()
+        .map(|item| item.as_ref() as &dyn crate::sandbox::policy::EscalationApprover);
+    let agent = ctx.execution.agent_id.as_str();
+    let call_id = ctx.execution.call_id.as_str();
+    let approval = crate::sandbox::policy::EscalationApproval {
+        approver,
+        agent: Some(agent),
+        call_id,
+        tool_name,
+        signal: Some(&ctx.cancel),
+    };
+    let request = crate::sandbox::policy::EscalationRequest {
+        requested_mode: requested,
+        justification: justification.to_owned(),
+        effective_mode: effective,
+        subject: "filesystem change".to_owned(),
+    };
+    crate::sandbox::policy::approve_escalation(&request, &approval)
+        .await
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// Builds the `ask_user` tool.

@@ -171,9 +171,9 @@ fn the_title_projection_records_the_title_and_its_source() {
         1,
     );
 
-    let state = registry.read("title").unwrap();
-    assert_eq!(state["title"], "porting a project");
-    assert_eq!(state["source"], "model");
+    // The published value is the title string. The fold still keeps the source, and a list row
+    // cannot render that object.
+    assert_eq!(registry.read("title").unwrap(), "porting a project");
 }
 
 // ---- idempotence -------------------------------------------------------------------------------
@@ -479,10 +479,7 @@ async fn a_multi_projection_wrapper_folds_them_all() {
         wrapper.projections().read("turnBoundary").unwrap()["lastTurn"],
         1
     );
-    assert_eq!(
-        wrapper.projections().read("title").unwrap()["title"],
-        "a title"
-    );
+    assert_eq!(wrapper.projections().read("title").unwrap(), "a title");
 }
 
 #[tokio::test]

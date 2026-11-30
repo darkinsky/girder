@@ -363,9 +363,21 @@ pub fn register_session_lifecycle_methods_with_archive(
     catalog: &Arc<dyn SessionCatalog>,
     archive: &Arc<dyn ArchiveStore>,
 ) {
+    register_session_lifecycle_methods_with_archive_and_events(registry, catalog, archive, None);
+}
+
+/// Registers lifecycle methods and publishes session-list changes on `bus`.
+pub fn register_session_lifecycle_methods_with_archive_and_events(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    archive: &Arc<dyn ArchiveStore>,
+    bus: Option<&Arc<girder_core::core::events::EventBus>>,
+) {
     let duplicate_catalog = Arc::clone(catalog);
     let archive_catalog = Arc::clone(catalog);
     let archive_store = Arc::clone(archive);
+    let duplicate_bus = bus.cloned();
+    let archive_bus = bus.cloned();
 
     // Declared before the handlers, so the policy judges a call the handler would otherwise accept.
     registry.declare(NAMESPACE, DUPLICATE_METHOD, declaration());
@@ -373,13 +385,46 @@ pub fn register_session_lifecycle_methods_with_archive(
 
     registry.register(NAMESPACE, DUPLICATE_METHOD, move |call: RemoteCall| {
         let catalog = Arc::clone(&duplicate_catalog);
-        Box::pin(async move { duplicate(&call.args, &catalog).await })
+        let bus = duplicate_bus.clone();
+        Box::pin(async move {
+            let value = duplicate(&call.args, &catalog).await?;
+            if let Some(bus) = bus {
+                if let Some(session_id) = value.get("sessionId").and_then(Value::as_str) {
+                    if let Some(record) = catalog.read(session_id).await {
+                        bus.emit::<girder_core::core::runtime::SessionAdded>((
+                            girder_core::api::remote::SessionSummary::from_record(&record),
+                        ));
+                    }
+                }
+            }
+            Ok(value)
+        })
     });
 
     registry.register(NAMESPACE, ARCHIVE_METHOD, move |call: RemoteCall| {
         let catalog = Arc::clone(&archive_catalog);
         let archive = Arc::clone(&archive_store);
-        Box::pin(async move { archive_session(&call.args, &catalog, &archive).await })
+        let bus = archive_bus.clone();
+        Box::pin(async move {
+            let session_id = request_body(&call.args)
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let was_archived = session_id
+                .as_deref()
+                .is_some_and(|session_id| archive.is_archived(session_id));
+            let value = archive_session(&call.args, &catalog, &archive).await?;
+            if !was_archived {
+                if let Some(bus) = bus {
+                    if let Some(session_id) = value.get("sessionId").and_then(Value::as_str) {
+                        bus.emit::<girder_core::core::runtime::SessionRemoved>((
+                            session_id.to_owned(),
+                        ));
+                    }
+                }
+            }
+            Ok(value)
+        })
     });
 }
 
@@ -482,12 +527,23 @@ async fn archive_session(
     }))
 }
 
+/// The generated client nests a request object under `request`. A caller that already
+/// sends the fields at the top level is unchanged.
+fn request_body(args: &Value) -> &Value {
+    match args.get("request") {
+        Some(body) if body.is_object() => body,
+        _ => args,
+    }
+}
+
 /// Parses a method's arguments, naming the method when they do not fit.
 fn parse_request(args: &Value, method: &str) -> Result<SessionIdRequest, RemoteError> {
-    serde_json::from_value(args.clone()).map_err(|error| RemoteError::InvalidArguments {
-        namespace: NAMESPACE.to_owned(),
-        method: method.to_owned(),
-        message: error.to_string(),
+    serde_json::from_value(request_body(args).clone()).map_err(|error| {
+        RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: method.to_owned(),
+            message: error.to_string(),
+        }
     })
 }
 

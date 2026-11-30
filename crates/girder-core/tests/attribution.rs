@@ -22,6 +22,7 @@ fn message(index: usize, source: MessageSource, text: &str) -> ChatMessage {
         MessageSource::Tool { .. } => ChatRole::Tool,
         MessageSource::SystemPrompt => ChatRole::System,
         MessageSource::User { .. }
+        | MessageSource::Retry { .. }
         | MessageSource::UserQuestionReply { .. }
         | MessageSource::Relay { .. } => ChatRole::User,
     };
@@ -38,7 +39,11 @@ fn message(index: usize, source: MessageSource, text: &str) -> ChatMessage {
 
 /// A source that belongs to the person.
 fn user_source() -> MessageSource {
-    MessageSource::User { form: None, rpc_id: None }
+    MessageSource::User {
+        form: None,
+        rpc_id: None,
+        client_time_zone: None,
+    }
 }
 
 /// A source that belongs to the model.

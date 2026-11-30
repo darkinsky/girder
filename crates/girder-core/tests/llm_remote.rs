@@ -104,3 +104,57 @@ fn a_missing_settings_namespace_is_treated_as_empty() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn runtime_from_routes_registers_deepseek_official_and_pi_ai_configurable_providers() {
+    let mut routes = girder_core::llm::providers::RouteRegistry::new();
+    let _ = routes.register(girder_core::llm::providers::Route::new(
+        "deepseek", "DeepSeek",
+    ));
+    let _ = routes.register(girder_core::llm::providers::Route::new(
+        "custom-route",
+        "Custom Route",
+    ));
+    let routes = Arc::new(routes);
+    let runtime = girder_core::llm::remote::runtime_from_routes(&routes).expect("runtime");
+    let mut registry = RemoteRegistry::new();
+    girder_core::register_llm_remote(&mut registry, &runtime).expect("registered");
+
+    let answer = registry
+        .dispatch(
+            "llm",
+            "listConfigurableProviders",
+            RemoteCall {
+                args: json!({}),
+                peer: "test".to_owned(),
+            },
+        )
+        .await
+        .expect("listConfigurableProviders");
+    let entries = answer.as_array().expect("array");
+    assert!(
+        entries.iter().any(|entry| {
+            entry["provider"] == "deepseek-official"
+                && entry["displayName"] == "DeepSeek API"
+                && entry["settingsNs"] == "llm-deepseek"
+                && entry["settingsPath"] == json!([])
+        }),
+        "missing deepseek-official: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry["provider"] == "openai"
+                && entry["settingsNs"] == "llm-pi-ai"
+                && entry["settingsPath"] == json!(["providers", "openai"])
+        }),
+        "missing openai pi-ai catalog entry: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry["provider"] == "custom-route"
+                && entry["displayName"] == "Custom Route"
+                && entry["declared"] == json!(true)
+        }),
+        "missing custom-route: {entries:?}"
+    );
+}

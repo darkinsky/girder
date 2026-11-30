@@ -507,7 +507,13 @@ impl SerializeRequest {
             route,
             system: request.system_prompt.clone(),
             max_tokens: request.max_tokens,
-            reasoning_effort: None,
+            reasoning_effort: request
+                .reasoning_effort
+                .as_deref()
+                .and_then(|value| match value {
+                    "medium" => Some(ReasoningEffort::High),
+                    other => ReasoningEffort::parse(other),
+                }),
             temperature: None,
             stop_sequences: None,
             require_file_ids: false,
@@ -1318,6 +1324,7 @@ pub fn serialize_llm_request_with_images(
                     _ => MessageSource::User {
                         form: None,
                         rpc_id: None,
+                        client_time_zone: None,
                     },
                 },
             };

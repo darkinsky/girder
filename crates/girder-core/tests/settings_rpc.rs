@@ -901,6 +901,44 @@ async fn the_implemented_methods_are_all_reachable() {
     }
 }
 
+#[tokio::test]
+async fn settings_describe_includes_model_namespaces_and_pi_ai_schema_choices() {
+    let (registry, _store) = registry();
+    let described = dispatch(&registry, "describe", json!({}))
+        .await
+        .expect("describe");
+    let namespaces = described["namespaces"].as_array().expect("namespaces");
+    assert!(
+        namespaces.iter().any(|row| {
+            row["ns"] == "llm-deepseek" && row["value"]["apiKeyEnv"] == "DEEPSEEK_API_KEY"
+        }),
+        "{namespaces:?}"
+    );
+    let pi_ai = namespaces
+        .iter()
+        .find(|row| row["ns"] == "llm-pi-ai")
+        .expect("llm-pi-ai row");
+    let refs = pi_ai["schema"]["refs"].as_object().expect("schema refs");
+    let mut consts = Vec::new();
+    for val in refs.values() {
+        if val["type"] == "const"
+            && let Some(s) = val["value"].as_str()
+        {
+            consts.push(s.to_owned());
+        }
+    }
+    for protocol in [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+        "google-generative-ai",
+    ] {
+        assert!(
+            consts.iter().any(|c| c == protocol),
+            "missing protocol {protocol} in {consts:?}"
+        );
+    }
+}
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod settings {

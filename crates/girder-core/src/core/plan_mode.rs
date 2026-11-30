@@ -220,6 +220,43 @@ pub fn exit_plan_mode_tool(
     gate: Arc<PlanSessions>,
     approver: Arc<dyn Approver>,
 ) -> crate::core::tools::ToolDefinition {
+    exit_plan_mode_tool_with_bus(gate, approver, None)
+}
+
+/// The `exit_plan_mode` tool with optional [`EventBus`](crate::core::bus::EventBus) forwarding for the browser `plan-review` card.
+pub fn exit_plan_mode_tool_with_bus(
+    gate: Arc<PlanSessions>,
+    approver: Arc<dyn Approver>,
+    bus: Option<Arc<crate::EventBus>>,
+) -> crate::core::tools::ToolDefinition {
+    exit_plan_mode_tool_with_bus_and_questions(gate, approver, bus, None)
+}
+
+struct PlanQuestionGuard {
+    queue: Option<Arc<crate::interaction::questions_rpc::QuestionQueue>>,
+    id: String,
+    settled: bool,
+}
+
+impl Drop for PlanQuestionGuard {
+    fn drop(&mut self) {
+        if !self.settled
+            && let Some(queue) = &self.queue
+        {
+            let _ = queue.cancel(&self.id, None);
+        }
+    }
+}
+
+/// The `exit_plan_mode` tool with optional [`EventBus`](crate::core::bus::EventBus) and
+/// [`QuestionQueue`](crate::interaction::questions_rpc::QuestionQueue) registration so `userQuestions.list`
+/// and `session.wait` observe the pending `plan-review` card.
+pub fn exit_plan_mode_tool_with_bus_and_questions(
+    gate: Arc<PlanSessions>,
+    approver: Arc<dyn Approver>,
+    bus: Option<Arc<crate::EventBus>>,
+    question_queue: Option<Arc<crate::interaction::questions_rpc::QuestionQueue>>,
+) -> crate::core::tools::ToolDefinition {
     crate::core::tools::ToolDefinition::new(
         EXIT_TOOL,
         "Use only in plan mode. Present your plan for the user's review and, on approval, leave plan mode. \
@@ -239,6 +276,8 @@ pub fn exit_plan_mode_tool(
             move |args: Value, ctx: crate::core::tools::ToolRunContext| {
                 let gate = Arc::clone(&gate);
                 let approver = Arc::clone(&approver);
+                let bus = bus.clone();
+                let question_queue = question_queue.clone();
                 Box::pin(async move {
                     let Some(plan) = args.get("plan").and_then(Value::as_str) else {
                         return Ok(crate::core::tools::ToolResult::error(
@@ -260,6 +299,125 @@ pub fn exit_plan_mode_tool(
                             "exit_plan_mode is only available in plan mode",
                         ));
                     }
+                    if let Some(bus) = bus {
+                        let call_id = ctx.execution.call_id.to_string();
+                        let receiver =
+                            crate::interaction::questions_rpc::wait_user_question(&call_id);
+                        if let Some(queue) = &question_queue {
+                            let shape = crate::QuestionShape::Choice {
+                                label: "Approve this plan and leave plan mode?".to_owned(),
+                                options: vec![
+                                    crate::QuestionOption::new("Approve").labelled("Approve"),
+                                    crate::QuestionOption::new("Keep planning")
+                                        .labelled("Keep planning"),
+                                ],
+                            };
+                            queue.register_external_open(
+                                call_id.clone(),
+                                crate::interaction::questions::Question::new(shape),
+                                Some(ctx.execution.agent_id.as_str().to_owned()),
+                                Some(call_id.clone()),
+                            );
+                        }
+                        let mut guard = PlanQuestionGuard {
+                            queue: question_queue.clone(),
+                            id: call_id.clone(),
+                            settled: false,
+                        };
+                        let questions = serde_json::json!([{
+                            "id": "review",
+                            "header": "Plan review",
+                            "question": "Approve this plan and leave plan mode?",
+                            "detail": plan,
+                            "options": [
+                                { "label": "Approve", "description": "Leave plan mode; the plan is carried out from the next step." },
+                                { "label": "Keep planning", "description": "Stay in plan mode; feedback goes back to the model." }
+                            ],
+                            "intent": {
+                                "kind": "plan-review",
+                                "approve": "Approve",
+                                "callId": call_id,
+                            }
+                        }]);
+                        bus.emit::<crate::interaction::questions_rpc::UserQuestionRequest>((
+                            crate::interaction::questions_rpc::UserQuestionRequestBody {
+                                agent: ctx.execution.agent_id.as_str().to_owned(),
+                                questions,
+                                wait: serde_json::json!({ "callId": call_id }),
+                            },
+                        ));
+                        let value = match tokio::time::timeout(
+                            crate::interaction::questions::DEFAULT_TIMEOUT,
+                            receiver,
+                        )
+                        .await
+                        {
+                            Ok(Ok(value)) => {
+                                guard.settled = true;
+                                if let Some(queue) = &question_queue {
+                                    queue.answer_external(&call_id, &value);
+                                }
+                                value
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                guard.settled = true;
+                                if let Some(queue) = &question_queue {
+                                    let _ = queue.cancel(&call_id, None);
+                                }
+                                return Ok(crate::core::tools::ToolResult::error(
+                                    "no user-questions channel is available to review the plan; ask the user to switch the session mode instead",
+                                ));
+                            }
+                        };
+                        if value.is_null() {
+                            return Ok(crate::core::tools::ToolResult::text(
+                                "The user dismissed the plan review to reply in their own words; plan mode remains active.",
+                            ));
+                        }
+                        let review_item =
+                            value
+                                .get("answers")
+                                .and_then(Value::as_array)
+                                .and_then(|answers| {
+                                    answers.iter().find(|entry| {
+                                        entry.get("id").and_then(Value::as_str) == Some("review")
+                                    })
+                                });
+                        let approved = review_item.is_some_and(|item| {
+                            let selected = item.get("selected").and_then(Value::as_array);
+                            let is_approve = selected.is_some_and(|vals| {
+                                vals.len() == 1 && vals[0].as_str() == Some("Approve")
+                            });
+                            let no_custom = item
+                                .get("custom")
+                                .is_none_or(|c| c.is_null() || c.as_str() == Some(""));
+                            is_approve && no_custom
+                        });
+                        if !approved {
+                            let feedback = review_item
+                                .and_then(|item| item.get("custom"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let message = if feedback.is_empty() {
+                                KEEP_PLANNING.to_owned()
+                            } else {
+                                format!(
+                                    "The user chose to keep planning; their feedback: {feedback}"
+                                )
+                            };
+                            return Ok(crate::core::tools::ToolResult::error(message));
+                        }
+                        if let Err(error) = session
+                            .append(SessionEvent::PlanMode { active: false })
+                            .await
+                        {
+                            return Ok(crate::core::tools::ToolResult::error(format!(
+                                "the plan was approved but the session could not record it: {error}"
+                            )));
+                        }
+                        return Ok(crate::core::tools::ToolResult::text(APPROVED));
+                    }
                     let Some(mut request) =
                         Request::new(EXIT_TOOL, "Approve this plan and leave plan mode?")
                     else {
@@ -267,7 +425,10 @@ pub fn exit_plan_mode_tool(
                             "exit_plan_mode could not ask for review",
                         ));
                     };
-                    request = request.with_detail(plan);
+                    request = request
+                        .with_detail(plan)
+                        .with_session(ctx.execution.agent_id.as_str())
+                        .with_call_id(ctx.execution.call_id.as_str());
                     let decision = match approver.ask(request).await {
                         Ok(decision) => decision,
                         Err(_) => {

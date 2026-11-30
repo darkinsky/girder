@@ -98,6 +98,27 @@ pub enum MessageSource {
         /// this id. Absent on messages that were not admitted through `session.prompt`.
         #[serde(default, rename = "rpcId", skip_serializing_if = "Option::is_none")]
         rpc_id: Option<String>,
+        /// Canonical IANA time zone (or `UTC`) reported by the caller on `session.prompt`.
+        #[serde(
+            default,
+            rename = "clientTimeZone",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_time_zone: Option<String>,
+    },
+
+    /// A retry continuation after a continuable model/transport failure.
+    Retry {
+        /// The browser prompt request id that admitted this retry.
+        #[serde(default, rename = "rpcId", skip_serializing_if = "Option::is_none")]
+        rpc_id: Option<String>,
+        /// Canonical IANA time zone (or `UTC`) reported by the caller.
+        #[serde(
+            default,
+            rename = "clientTimeZone",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_time_zone: Option<String>,
     },
 
     /// The model, with the provider identity needed to replay its response.
@@ -215,6 +236,7 @@ impl Message {
             source: MessageSource::User {
                 form: None,
                 rpc_id: None,
+                client_time_zone: None,
             },
             content: vec![ContentBlock::Text { text: text.into() }],
         }

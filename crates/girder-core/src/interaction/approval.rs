@@ -35,6 +35,12 @@ pub struct Request {
     /// Separate from `description` because the two serve different readers: a description is what a person
     /// skims, and the detail is what they check when the description is not enough.
     pub detail: Option<String>,
+    /// The session (`agent`) that raised this approval ask, when known.
+    pub session_id: Option<String>,
+    /// The correlated tool call id, when known.
+    pub call_id: Option<String>,
+    /// Localized display copy (`{ en, zh, ... }`) for browser cards.
+    pub display_reason: Option<serde_json::Value>,
     /// How long the asker will wait.
     pub timeout: Duration,
 }
@@ -62,6 +68,9 @@ impl Request {
             action,
             description,
             detail: None,
+            session_id: None,
+            call_id: None,
+            display_reason: None,
             timeout: DEFAULT_TIMEOUT,
         })
     }
@@ -70,6 +79,27 @@ impl Request {
     #[must_use]
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Attaches the requesting session id.
+    #[must_use]
+    pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Attaches the correlated tool call id.
+    #[must_use]
+    pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
+        self.call_id = Some(call_id.into());
+        self
+    }
+
+    /// Attaches localized browser display copy.
+    #[must_use]
+    pub fn with_display_reason(mut self, display_reason: serde_json::Value) -> Self {
+        self.display_reason = Some(display_reason);
         self
     }
 
@@ -359,5 +389,152 @@ impl Record {
     #[must_use]
     pub fn is_approved(&self) -> bool {
         self.decision.is_approved()
+    }
+}
+
+/// One browser approval waterfall payload.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequestBody {
+    /// Session agent the approval prompt belongs to.
+    pub agent: String,
+    /// Tool requesting approval.
+    pub tool_name: String,
+    /// Correlated tool call id (also keys the settlement waiter).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Audit reason or detail shown when no localized `displayReason` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Localized display copy (`{ en, zh, ... }`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_reason: Option<serde_json::Value>,
+}
+
+/// The forwarded `approval/request` waterfall event.
+pub struct ApprovalRequestEvent;
+
+impl crate::Event for ApprovalRequestEvent {
+    const NAME: &'static str = "approval/request";
+    type Args = (ApprovalRequestBody,);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserApprovalOutcome {
+    AllowedOnce,
+    Rejected,
+    Next,
+}
+
+fn approval_waiters() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::oneshot::Sender<BrowserApprovalOutcome>>,
+> {
+    static WAITERS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::oneshot::Sender<BrowserApprovalOutcome>>,
+        >,
+    > = std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_approval_key() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "approval-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// Parks an approval request until the browser settles its `approval/request` waterfall.
+#[must_use]
+pub fn wait_approval(key: &str) -> tokio::sync::oneshot::Receiver<BrowserApprovalOutcome> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    approval_waiters()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key.to_owned(), sender);
+    receiver
+}
+
+/// Settles a pending browser approval waiter by key (`callId`).
+pub fn complete_approval(key: &str, outcome: &str) -> bool {
+    let mapped = match outcome {
+        "allowed-once" => BrowserApprovalOutcome::AllowedOnce,
+        "next" => BrowserApprovalOutcome::Next,
+        _ => BrowserApprovalOutcome::Rejected,
+    };
+    approval_waiters()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(key)
+        .is_some_and(|sender| sender.send(mapped).is_ok())
+}
+
+/// An approver that forwards `approval/request` over [`EventBus`](crate::EventBus)
+/// to connected browser clients and waits for settlement via `$events/result`.
+pub struct EventBusApprover {
+    bus: std::sync::Arc<crate::EventBus>,
+}
+
+impl std::fmt::Debug for EventBusApprover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventBusApprover").finish_non_exhaustive()
+    }
+}
+
+impl EventBusApprover {
+    /// Creates an approver publishing `approval/request` through `bus`.
+    #[must_use]
+    pub fn new(bus: std::sync::Arc<crate::EventBus>) -> Self {
+        Self { bus }
+    }
+}
+
+impl Approver for EventBusApprover {
+    fn ask(&self, request: Request) -> crate::core::scope::BoxFut<Result<Decision, ApprovalError>> {
+        let bus = std::sync::Arc::clone(&self.bus);
+        Box::pin(async move {
+            let Some(agent) = request.session_id.filter(|id| !id.trim().is_empty()) else {
+                return Err(ApprovalError::NoApprover);
+            };
+            let key = request
+                .call_id
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(next_approval_key);
+            let receiver = wait_approval(&key);
+            let reason = request.detail.or(Some(request.description));
+            bus.emit::<ApprovalRequestEvent>((ApprovalRequestBody {
+                agent,
+                tool_name: request.action,
+                call_id: Some(key.clone()),
+                reason,
+                display_reason: request.display_reason,
+            },));
+            let outcome = match tokio::time::timeout(request.timeout, receiver).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => {
+                    let _ = approval_waiters()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                    return Err(ApprovalError::NoApprover);
+                }
+                Err(_) => {
+                    let _ = approval_waiters()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                    return Ok(Decision::Denied {
+                        by: DecidedBy::TimedOut,
+                        reason: Some("the approval prompt timed out".to_owned()),
+                    });
+                }
+            };
+            match outcome {
+                BrowserApprovalOutcome::AllowedOnce => Ok(Decision::approved()),
+                BrowserApprovalOutcome::Rejected => Ok(Decision::denied()),
+                BrowserApprovalOutcome::Next => Err(ApprovalError::NoApprover),
+            }
+        })
     }
 }

@@ -62,7 +62,11 @@ fn logged(id: &str, role: ChatRole, content: Vec<ContentBlock>) -> ChatMessage {
             replay_state: None,
         },
         ChatRole::System => MessageSource::SystemPrompt,
-        _ => MessageSource::User { form: None, rpc_id: None },
+        _ => MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
     };
     ChatMessage::new(
         MessageId::new(id).expect("test ids are legal"),
@@ -1309,7 +1313,6 @@ fn an_image_occurrence_records_its_reference_verbatim() {
         }]
     );
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {

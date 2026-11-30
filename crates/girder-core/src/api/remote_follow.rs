@@ -53,14 +53,17 @@ pub fn register_remote_access_follow_with(
                 })) {
                     return;
                 }
+                let mut uplink_open = true;
                 loop {
                     let notified = changed.notified();
                     tokio::pin!(notified);
                     tokio::select! {
                         () = open.cancel.cancelled() => return,
-                        incoming = open.uplink.recv() => {
-                            if !matches!(incoming, Ok(Some(_))) {
-                                return;
+                        incoming = open.uplink.recv(), if uplink_open => {
+                            match incoming {
+                                Ok(Some(_)) => {}
+                                Ok(None) => uplink_open = false,
+                                Err(_) => return,
                             }
                         }
                         () = &mut notified => {
@@ -100,12 +103,15 @@ pub fn register_remote_access_follow_with(
                     }
                 }
             }
+            let mut uplink_open = true;
             loop {
                 tokio::select! {
                     () = open.cancel.cancelled() => return,
-                    incoming = open.uplink.recv() => {
-                        if !matches!(incoming, Ok(Some(_))) {
-                            return;
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
                         }
                     }
                     () = changed.notified() => {}

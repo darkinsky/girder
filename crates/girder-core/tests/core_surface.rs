@@ -601,7 +601,11 @@ fn an_empty_user_message_still_derives_a_message() {
     let message = Message::new(
         MessageId::new("m0").expect("legal id"),
         Role::User,
-        MessageSource::User { form: None, rpc_id: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
         vec![],
     );
     let envelope = SurfaceEnvelope::appended(SessionEvent::UserMessage { message }, 0);
@@ -970,7 +974,6 @@ fn decoding_rejects_a_non_increasing_expansion() {
         Err(SeqRangeError::NotIncreasing)
     );
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {

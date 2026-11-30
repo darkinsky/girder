@@ -736,6 +736,49 @@ async fn a_directory_watch_reports_a_child_attribute_change() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[tokio::test]
+async fn downlink_changes_stream_survives_uplink_half_close() {
+    let (base, root) = fixture("half-close");
+    let registry = registry(&root);
+    let request = call(serde_json::json!({
+        "workspaceId": WORKSPACE,
+        "path": "README.md",
+    }));
+    let handler = registry
+        .stream_method("workspaceFiles", "changes", &request)
+        .expect("changes is a stream");
+    let inbox = Arc::new(girder_core::api::extra::UplinkInbox::new(
+        1024,
+        "workspaceFiles/changes",
+    ));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (open, mut frames) =
+        girder_core::StreamOpen::pair(request, Arc::clone(&inbox), cancel.clone());
+    let running = tokio::spawn(async move {
+        handler(open).await;
+    });
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
+        .await
+        .expect("ready arrived")
+        .expect("open")
+        .expect("frame");
+    assert_eq!(ready["kind"], "ready");
+
+    // Simulate client immediately sending stream_end on a downlink-only stream.
+    inbox.close();
+
+    std::fs::write(root.join("README.md"), "# after half close\n").expect("rewrote");
+    let change = tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
+        .await
+        .expect("change arrived after uplink close")
+        .expect("frame")
+        .expect("change ok");
+    assert_eq!(change["kind"], "change");
+    cancel.cancel();
+    let _ = running.await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn version_of(path: &Path) -> String {
     let metadata = std::fs::metadata(path).expect("metadata");
     let modified = metadata

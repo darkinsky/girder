@@ -77,6 +77,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
     if !open.push(opened) {
         return;
     }
+    let mut uplink_open = true;
 
     loop {
         let notified = jobs.notified();
@@ -117,9 +118,11 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
 
         tokio::select! {
             () = open.cancel.cancelled() => return,
-            incoming = open.uplink.recv() => {
-                if !matches!(incoming, Ok(Some(_))) {
-                    return;
+            incoming = open.uplink.recv(), if uplink_open => {
+                match incoming {
+                    Ok(Some(_)) => {}
+                    Ok(None) => uplink_open = false,
+                    Err(_) => return,
                 }
             }
             () = notified => {}

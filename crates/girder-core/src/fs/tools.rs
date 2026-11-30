@@ -508,6 +508,7 @@ async fn discard(path: &Path) {
 /// Deletes a path, or explains why it will not.
 async fn do_delete(args: &Value, workspace: &Path, ctx: &ToolRunContext) -> Result<String, String> {
     refuse_readonly(ctx)?;
+    let workspace = ctx.workspace_root(workspace);
     let path = confine(workspace, required_str(args, "path")?, "path", ctx).await?;
     let recursive = flag(args, "recursive");
 
@@ -615,6 +616,7 @@ async fn confine(
     field: &str,
     ctx: &ToolRunContext,
 ) -> Result<PathBuf, String> {
+    let workspace = ctx.workspace_root(workspace);
     if raw.trim().is_empty() {
         return Err(format!("`{field}` must be a non-empty path"));
     }

@@ -950,7 +950,19 @@ impl EscalationApprover for ApproverBridge {
             ) else {
                 return EscalationOutcome::Unavailable;
             };
-            let request = request.with_detail(ask.reason);
+            let request = request
+                .with_detail(ask.reason)
+                .with_call_id(ask.call_id)
+                .with_display_reason(serde_json::json!({
+                    "en": ask.display_reason.en,
+                    "zh": ask.display_reason.zh,
+                    "ja": ask.display_reason.ja,
+                    "es": ask.display_reason.es,
+                    "fr": ask.display_reason.fr,
+                    "de": ask.display_reason.de,
+                    "ru": ask.display_reason.ru,
+                    "pt": ask.display_reason.pt,
+                }));
             match inner.ask(request).await {
                 Ok(decision) if decision.is_approved() => EscalationOutcome::AllowedOnce,
                 Ok(_) => EscalationOutcome::Rejected,

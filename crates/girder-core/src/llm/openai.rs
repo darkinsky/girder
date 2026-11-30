@@ -966,6 +966,40 @@ fn finish_reason(reason: &str) -> FinishReason {
     }
 }
 
+/// Builds whichever provider a lookup function describes (`GIRDER_PROTOCOL`, keys, base URL, model).
+///
+/// # Errors
+///
+/// Returns [`LlmError::Provider`] when the chosen protocol's key is unset or the client cannot be built.
+pub fn provider_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn girder_core::LlmProvider>, LlmError> {
+    let protocol = lookup("GIRDER_PROTOCOL").unwrap_or_else(|| "anthropic".to_owned());
+    match protocol.as_str() {
+        "openai" => {
+            let api_key = lookup("OPENAI_API_KEY")
+                .or_else(|| lookup("GIRDER_OPENAI_API_KEY"))
+                .ok_or_else(|| {
+                    LlmError::Provider(
+                        "GIRDER_PROTOCOL is `openai` but OPENAI_API_KEY is not set".to_owned(),
+                    )
+                })?;
+            let base_url = lookup("OPENAI_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+            let default_model = lookup("GIRDER_MODEL")
+                .or_else(|| lookup("OPENAI_MODEL"))
+                .unwrap_or_else(|| "gpt-4o-mini".to_owned());
+            let config = OpenAiConfig {
+                base_url,
+                api_key,
+                default_model,
+                max_tokens: 8192,
+            };
+            Ok(Arc::new(OpenAiProvider::new(config)?))
+        }
+        _ => girder_core::provider_from_lookup(lookup),
+    }
+}
+
 /// Builds whichever provider the environment describes.
 ///
 /// Two variables decide: `GIRDER_PROTOCOL` names the wire format (`anthropic` by default, or `openai`), and the key
@@ -976,33 +1010,5 @@ fn finish_reason(reason: &str) -> FinishReason {
 ///
 /// Returns [`LlmError::Provider`] when the chosen protocol's key is unset or the client cannot be built.
 pub fn provider_from_env() -> Result<Arc<dyn girder_core::LlmProvider>, LlmError> {
-    let protocol = std::env::var("GIRDER_PROTOCOL").unwrap_or_else(|_| "anthropic".to_owned());
-    match protocol.as_str() {
-        "openai" => {
-            // `OPENAI_API_KEY` first because that is what the ecosystem sets, then the harness's own prefixed name for a
-            // deployment that talks to a compatible endpoint under a different product.
-            let api_key = std::env::var("OPENAI_API_KEY")
-                .or_else(|_| std::env::var("GIRDER_OPENAI_API_KEY"))
-                .map_err(|_| {
-                    LlmError::Provider(
-                        "GIRDER_PROTOCOL is `openai` but OPENAI_API_KEY is not set".to_owned(),
-                    )
-                })?;
-            let base_url =
-                std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
-            let default_model = std::env::var("GIRDER_MODEL")
-                .or_else(|_| std::env::var("OPENAI_MODEL"))
-                .unwrap_or_else(|_| "gpt-4o-mini".to_owned());
-            let config = OpenAiConfig {
-                base_url,
-                api_key,
-                default_model,
-                max_tokens: 8192,
-            };
-            Ok(Arc::new(OpenAiProvider::new(config)?))
-        }
-        // Anything else is the Anthropic format, including an unknown name: this build's default protocol, and refusing
-        // to start on a typo would be a worse failure than using the format every other variable already describes.
-        _ => girder_core::provider_from_env(),
-    }
+    provider_from_lookup(|name| std::env::var(name).ok())
 }

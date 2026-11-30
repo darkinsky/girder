@@ -99,6 +99,12 @@ pub use boot::install::{
 pub use credentials::account::{
     CredentialSource, MemoryCredentialSource, register_credential_methods,
 };
+pub use credentials::local::{LocalCredentialSource, mask_credential};
+pub use host::open_in_app::{
+    HostFacts as OpenInAppHostFacts, LaunchOutcome as OpenInAppLaunchOutcome, OpenInAppIcon,
+    OpenInAppLaunch, OpenInAppService, ResolvedApp as OpenInAppResolvedApp,
+    launched_through_ssh as open_in_app_launched_through_ssh, scrubbed_launch_env,
+};
 pub use host::webserver::{
     BindAddress, bind_url_host, is_loopback_host, is_wildcard_host, listen_endpoint,
     normalize_bind_address, parse_bind_address,
@@ -128,11 +134,12 @@ pub use api::remote::{
     RemoteStreamMethod, SessionAddress, SessionCatalog, SessionCreateRequest, SessionCreateValue,
     SessionEventsPage, SessionHistoryRecord, SessionListValue, SessionPageRequest,
     SessionPromptRequest, SessionPromptValue, SessionRecord, SessionSummary, StreamOpen,
-    StreamYield, bind_session_places, declared_gaps, default_registry, register_attachment_method,
-    register_command_methods, register_extension_methods, register_job_methods,
-    register_model_catalog, register_projection_methods, register_select_model,
-    register_session_methods, register_workspace_methods, registered_method_names,
-    registry_with_routes, registry_with_runtime,
+    StreamYield, bind_session_places, bind_session_places_with_bus,
+    bind_session_places_with_bus_and_archive, declared_gaps, default_registry,
+    register_attachment_method, register_command_methods, register_extension_methods,
+    register_job_methods, register_model_catalog, register_projection_methods,
+    register_select_model, register_session_methods, register_workspace_methods,
+    registered_method_names, registry_with_routes, registry_with_runtime,
 };
 pub use api::remote_access::{
     CallRequest as AccessCallRequest, MethodAccessResolver, NO_ALLOW, RESOURCE_INVALID,
@@ -166,13 +173,15 @@ pub use api::share_link::{Share, ShareError, Shares};
 pub use attachment::limits::{
     Policy as AttachmentPolicy, RejectReason, Verdict, check as check_attachment, is_image,
 };
-pub use attachment::rpc::register_attachment_upload_method;
+pub use attachment::rpc::{register_attachment_upload_method, register_file_uploads_method};
 pub use attachment::{
     ACCEPTED_IMAGE_TYPES, AttachmentError, AttachmentStore,
-    DEFAULT_CAPACITY as ATTACHMENT_CAPACITY, DecodedImage, EncodedImage,
-    FileStore as AttachmentFileStore, ImageRef, ImageShelf, Limits as AttachmentLimits,
-    MemoryStore, admit_batch, admit_image, decode_base64_canonical, detect_media_type,
-    encode_base64, storage_key as attachment_storage_key, store_batch,
+    DEFAULT_CAPACITY as ATTACHMENT_CAPACITY, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_PIXELS,
+    DecodedImage, EncodedImage, FileStore as AttachmentFileStore, ImageRef, ImageShelf,
+    Limits as AttachmentLimits, MemoryStore, PromptReceiptGuard, StagedAttachment,
+    StagedUploadRegistry, StoredFileRef, StoredImageMeta, admit_batch, admit_image,
+    decode_base64_canonical, detect_media_type, encode_base64, image_dimensions,
+    storage_key as attachment_storage_key, store_batch,
 };
 pub use boot::check::{
     Deployment, Finding, Severity, check as check_deployment, is_fatal as boot_is_fatal,
@@ -274,7 +283,7 @@ pub use core::prompt_template::{TemplateError, Variables, render as render_templ
 pub use core::registry::{Label, Registry, RegistryContext, RegistryError};
 pub use core::runtime::{
     AgentEvent, AgentRuntime, AgentTurn, RuntimeConfig, RuntimeError, SessionActivity,
-    SessionAgentError, SessionStatus,
+    SessionAdded, SessionAgentError, SessionRemoved, SessionStatus,
 };
 pub use core::scope::{BoxDisposer, BoxFut, Scope};
 pub use core::service::ServiceKey;
@@ -445,9 +454,10 @@ pub use interaction::action_cards_rpc::{
     ActionCards, register_action_card_methods, register_action_card_methods_with,
 };
 pub use interaction::approval::{
-    ApprovalError, Approver, DEFAULT_TIMEOUT as DEFAULT_APPROVAL_TIMEOUT, DecidedBy, Decision,
+    ApprovalError, ApprovalRequestBody, ApprovalRequestEvent, Approver,
+    DEFAULT_TIMEOUT as DEFAULT_APPROVAL_TIMEOUT, DecidedBy, Decision, EventBusApprover,
     Record as ApprovalRecord, Request as ApprovalRequest, Scripted as ScriptedApprover,
-    StdinApprover, Unavailable as UnavailableApprover,
+    StdinApprover, Unavailable as UnavailableApprover, complete_approval,
 };
 pub use interaction::approval_rules::{
     Action as ApprovalAction, Decision as ApprovalDecision, Rule as ApprovalRule,
@@ -466,8 +476,9 @@ pub use interaction::questions::{
 };
 pub use interaction::questions_rpc::{
     MemoryQuestionStore, QuestionQueue, QuestionStore,
-    UNSERVED_METHODS as UNSERVED_QUESTION_METHODS, UnavailableQuestionStore,
-    register_question_answers, register_question_methods,
+    UNSERVED_METHODS as UNSERVED_QUESTION_METHODS, UnavailableQuestionStore, UserQuestionRequest,
+    ask_user_question_tool, ask_user_question_tool_with_bus, complete_user_question,
+    register_question_answers, register_question_methods, wait_user_question,
 };
 pub use jobs::job_follow_rpc::register_job_follow;
 pub use jobs::job_tools::{
@@ -484,7 +495,7 @@ pub use llm::cost_estimate::{
 };
 pub use llm::deepseek::{
     DeepSeekConfig, DeepSeekProvider, ImageUploadPlan, SseEvent, SseParser, Translator,
-    UploadDecision, provider_from_env,
+    UploadDecision, provider_from_env, provider_from_lookup,
 };
 pub use llm::image_block::{
     ImageError, ImagePayload, MAX_BYTES as MAX_IMAGE_BYTES, SUPPORTED_TYPES as IMAGE_TYPES,
@@ -507,11 +518,12 @@ pub use llm::openai::{
     DEFAULT_BASE_URL as OPENAI_DEFAULT_BASE_URL, OpenAiConfig, OpenAiProvider,
     SseParser as OpenAiSseParser, Translator as OpenAiTranslator,
     provider_from_env as provider_from_environment,
+    provider_from_lookup as provider_from_environment_lookup,
 };
 pub use llm::provider_health::{Health as ProviderHealth, HealthTracker};
 pub use llm::providers::{
     Modality, ModelInfo, MountedProvider, ProviderRoute, Providers, Route, RouteError,
-    RouteRegistry, deepseek_route, fits as model_fits, window_of,
+    RouteRegistry, deepseek_route, deepseek_route_with_models, fits as model_fits, window_of,
 };
 pub use llm::remote::{LlmRuntimeKey, register_llm_remote};
 pub use llm::response_cache::{
@@ -646,7 +658,7 @@ pub use session::lifecycle_rpc::{
     DECLARED_ACCESS as SESSION_LIFECYCLE_ACCESS, DUPLICATE_METHOD, MAX_COPY_TITLE_CHARS,
     MemoryArchiveStore, NAMESPACE as SESSION_LIFECYCLE_NAMESPACE, UnavailableArchiveStore,
     register_session_lifecycle_methods, register_session_lifecycle_methods_with_archive,
-    retain_visible,
+    register_session_lifecycle_methods_with_archive_and_events, retain_visible,
 };
 pub use session::link::{
     Graph as SessionLinkGraph, Kind as SessionLinkKind, Link as CrossSessionLink,
@@ -701,7 +713,7 @@ pub use session::query_syntax::{
 };
 pub use session::queue_rpc::{
     AgentQueueMap, DECLARED_ACCESS as SESSION_QUEUE_ACCESS, QueueAgentSource, QueueError,
-    register_session_queue_methods,
+    register_session_queue_methods, register_session_queue_methods_with_uploads,
 };
 pub use session::recovery::{
     Diagnosis, Recovery, diagnose as diagnose_session, repair as repair_session,
@@ -731,6 +743,7 @@ pub use session::session_static::{
 pub use session::state_rpc::{
     LiveTurns, NoLiveTurns, NoPendingInputs, PendingInputs, register_session_state_method,
     register_session_state_method_observing, register_session_state_method_with,
+    register_session_state_method_with_attachments,
 };
 pub use session::stats::Stats as SessionStats;
 pub use session::stream::{EndReason as StreamEndReason, Frame as SessionFrame, SessionStream};
@@ -887,18 +900,23 @@ pub use terminal::retain_rpc::{
 };
 pub use terminal::rpc::{
     DEFAULT_READ_WAIT_MS as TERMINAL_DEFAULT_READ_WAIT_MS, MAX_WAIT_MS as TERMINAL_MAX_WAIT_MS,
-    register_terminal_methods as register_terminal_rpc_methods, register_terminal_rename_method,
-    register_terminal_retain_method,
+    register_terminal_methods as register_terminal_rpc_methods,
+    register_terminal_methods_with_sessions as register_terminal_rpc_methods_with_sessions,
+    register_terminal_rename_method, register_terminal_retain_method,
 };
-pub use terminal::rpc_extra::{TerminalShell, discover_shells, register_terminal_extra_methods};
+pub use terminal::rpc_extra::{
+    TerminalShell, discover_shells, register_terminal_extra_methods,
+    register_terminal_extra_methods_with_sessions,
+};
 pub use terminal::tool::{
     TerminalLauncher, UnavailableLauncher, register_terminal_tools, terminal_read_tool,
     terminal_send_tool, terminal_start_tool,
 };
 pub use terminal::{
     DEFAULT_MAX_BYTES as DEFAULT_TRANSCRIPT_BYTES, Launch as TerminalLaunch,
-    Registry as TerminalRegistry, Session as TerminalSession, Shell, Size as TerminalSize,
-    Status as TerminalStatus, TerminalError, Transcript,
+    Registry as TerminalRegistry, Session as TerminalSession, Shell,
+    ShellMetadata as TerminalShellMetadata, Size as TerminalSize, Status as TerminalStatus,
+    TerminalError, Transcript,
 };
 pub use todo::tool::{Status as TodoStatus, Todo, read_todos, todo_tool};
 pub use tokio_util::sync::CancellationToken;
@@ -976,9 +994,10 @@ pub use workspace::controller::{
     DocumentsDirectory, FollowAccess, FollowPage, HARNESS_DIRECTORY, Hidden, LocalDirectoryPicker,
     MAX_DIRECTORY_ENTRIES, MutableAccess, PickerCapability, PickerError, SystemDocuments,
     WorkspaceFeed, default_workspace_path, is_default_workspace_title, register_directory_picker,
-    register_initialize_default, register_workspace_follow, register_workspace_follow_allow_all,
-    validate_directory_name, validate_documents_directory, validate_documents_directory_for,
-    workspace_display_title, workspace_id_for_path,
+    register_initialize_default, register_initialize_default_with_sessions,
+    register_workspace_follow, register_workspace_follow_allow_all, validate_directory_name,
+    validate_documents_directory, validate_documents_directory_for, workspace_display_title,
+    workspace_id_for_path,
 };
 pub use workspace::desktop_rpc::{
     DesktopEnvironment, FileApplication, FileApplicationProber, FileManager, HostPlatform,
@@ -1001,9 +1020,10 @@ pub use workspace::path::{
     is_unc, normalize as normalize_path, relative_to, resolve as resolve_in_workspace,
 };
 pub use workspace::rpc_extra::{
-    FilePreferences, InMemoryPreferences, UnavailablePreferences, WorkspacePreferences,
-    register_workspace_extra_methods, register_workspace_extra_methods_without_preferences,
-    register_workspace_initialize_default,
+    FilePreferences, InMemoryPreferences, SessionActivityControl, UnavailablePreferences,
+    WorkspacePreferences, register_workspace_extra_methods,
+    register_workspace_extra_methods_with_activity,
+    register_workspace_extra_methods_without_preferences, register_workspace_initialize_default,
 };
 
 pub use shell::persistent_shell::{

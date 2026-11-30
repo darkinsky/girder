@@ -165,6 +165,26 @@ pub struct SessionSummary {
     /// Creation origin, when the session was not opened directly by a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Durable creation time, when the catalog stores a session header.
+    #[serde(rename = "createdAt", default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    /// Preset selected when the session was created.
+    #[serde(
+        rename = "agentPreset",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_preset: Option<String>,
+    /// Whether the session was seeded from an existing transcript.
+    #[serde(rename = "isSeeded", default, skip_serializing_if = "Option::is_none")]
+    pub is_seeded: Option<bool>,
+    /// Subagent nesting depth recorded in the session header.
+    #[serde(
+        rename = "delegationDepth",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegation_depth: Option<u64>,
     /// Summary projections the list can render before the session is opened.
     ///
     /// Upstream's `SessionProjectionHints`. A cold listing is `cached`: its watermark belongs to
@@ -214,6 +234,10 @@ impl SessionSummary {
             cwd: None,
             parent_session_id: None,
             origin: None,
+            created_at: None,
+            agent_preset: None,
+            is_seeded: None,
+            delegation_depth: None,
             projections: None,
         }
     }
@@ -234,6 +258,10 @@ impl SessionSummary {
             cwd: None,
             parent_session_id: None,
             origin: None,
+            created_at: None,
+            agent_preset: None,
+            is_seeded: None,
+            delegation_depth: None,
             projections: None,
         }
     }
@@ -319,6 +347,10 @@ pub struct BinaryRemoteResult {
 pub type BinaryRemoteMethod =
     Arc<dyn Fn(RemoteCall) -> BoxFut<Result<BinaryRemoteResult, RemoteError>> + Send + Sync>;
 
+/// A Remote method whose return value may be TypeScript `undefined` (omitted from wire JSON).
+pub type OptionalRemoteMethod =
+    Arc<dyn Fn(RemoteCall) -> BoxFut<Result<Option<Value>, RemoteError>> + Send + Sync>;
+
 /// The sink a streaming Remote method pushes values through.
 ///
 /// Dropping it ends the stream. A push that returns `false` means the mux stopped reading, which
@@ -392,6 +424,7 @@ pub type RemoteStreamMethod = Arc<dyn Fn(StreamOpen) -> BoxFut<()> + Send + Sync
 pub struct RemoteRegistry {
     methods: BTreeMap<(String, String), RemoteMethod>,
     binary_methods: BTreeMap<(String, String), BinaryRemoteMethod>,
+    optional_methods: BTreeMap<(String, String), OptionalRemoteMethod>,
     streams: BTreeMap<(String, String), RemoteStreamMethod>,
     /// Methods the upstream API defines that this build does not implement.
     ///
@@ -501,6 +534,15 @@ impl RemoteRegistry {
             .insert((namespace.to_owned(), method.to_owned()), Arc::new(handler));
     }
 
+    /// Registers a unary method whose `None` result means TypeScript `undefined` on the wire.
+    pub fn register_optional<F>(&mut self, namespace: &str, method: &str, handler: F)
+    where
+        F: Fn(RemoteCall) -> BoxFut<Result<Option<Value>, RemoteError>> + Send + Sync + 'static,
+    {
+        self.optional_methods
+            .insert((namespace.to_owned(), method.to_owned()), Arc::new(handler));
+    }
+
     /// Registers a method whose result is a series of items on the stream mux.
     pub fn register_stream<F>(&mut self, namespace: &str, method: &str, handler: F)
     where
@@ -576,6 +618,49 @@ impl RemoteRegistry {
             .contains_key(&(namespace.to_owned(), method.to_owned()))
     }
 
+    /// Dispatches a unary call and preserves both `undefined` and binary attachments.
+    ///
+    /// Returns `Ok(None)` when an optional method resolves to TypeScript `undefined`.
+    pub async fn dispatch_rpc(
+        &self,
+        namespace: &str,
+        method: &str,
+        call: RemoteCall,
+    ) -> Result<Option<BinaryRemoteResult>, RemoteError> {
+        let key = (namespace.to_owned(), method.to_owned());
+        self.authorise(namespace, method, &call)?;
+        if self.streams.contains_key(&key) {
+            return Err(RemoteError::Failed(format!(
+                "{namespace}.{method} is a stream and must be opened on the mux"
+            )));
+        }
+        if let Some(handler) = self.binary_methods.get(&key) {
+            return handler(call).await.map(Some);
+        }
+        if let Some(handler) = self.optional_methods.get(&key) {
+            return Ok(handler(call).await?.map(|value| BinaryRemoteResult {
+                value,
+                attachments: Vec::new(),
+            }));
+        }
+        if let Some(handler) = self.methods.get(&key) {
+            return Ok(Some(BinaryRemoteResult {
+                value: handler(call).await?,
+                attachments: Vec::new(),
+            }));
+        }
+        if self.known_unimplemented.contains(&key) {
+            return Err(RemoteError::NotImplemented {
+                namespace: namespace.to_owned(),
+                method: method.to_owned(),
+            });
+        }
+        Err(RemoteError::UnknownMethod {
+            namespace: namespace.to_owned(),
+            method: method.to_owned(),
+        })
+    }
+
     /// Dispatches a unary call and preserves any byte attachments.
     pub async fn dispatch_binary(
         &self,
@@ -592,6 +677,12 @@ impl RemoteRegistry {
         }
         if let Some(handler) = self.binary_methods.get(&key) {
             return handler(call).await;
+        }
+        if let Some(handler) = self.optional_methods.get(&key) {
+            return Ok(BinaryRemoteResult {
+                value: handler(call).await?.unwrap_or(Value::Null),
+                attachments: Vec::new(),
+            });
         }
         if let Some(handler) = self.methods.get(&key) {
             return Ok(BinaryRemoteResult {
@@ -617,6 +708,7 @@ impl RemoteRegistry {
             .keys()
             .cloned()
             .chain(self.binary_methods.keys().cloned())
+            .chain(self.optional_methods.keys().cloned())
             .chain(self.streams.keys().cloned())
             .collect();
         names.sort();
@@ -633,7 +725,10 @@ impl RemoteRegistry {
     /// Whether nothing is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.methods.is_empty() && self.binary_methods.is_empty() && self.streams.is_empty()
+        self.methods.is_empty()
+            && self.binary_methods.is_empty()
+            && self.optional_methods.is_empty()
+            && self.streams.is_empty()
     }
 
     /// Dispatches one call.
@@ -664,6 +759,9 @@ impl RemoteRegistry {
             return Err(RemoteError::Failed(format!(
                 "{namespace}.{method} returns binary attachments and must use binary dispatch"
             )));
+        }
+        if let Some(handler) = self.optional_methods.get(&key) {
+            return Ok(handler(call).await?.unwrap_or(Value::Null));
         }
         if let Some(handler) = self.methods.get(&key) {
             return handler(call).await;
@@ -735,11 +833,35 @@ fn parse_args<T: for<'de> Deserialize<'de>>(
     method: &str,
     args: Value,
 ) -> Result<T, RemoteError> {
-    serde_json::from_value(args).map_err(|error| RemoteError::InvalidArguments {
-        namespace: namespace.to_owned(),
-        method: method.to_owned(),
-        message: error.to_string(),
+    serde_json::from_value(call_fields(&args).clone()).map_err(|error| {
+        RemoteError::InvalidArguments {
+            namespace: namespace.to_owned(),
+            method: method.to_owned(),
+            message: error.to_string(),
+        }
     })
+}
+
+/// The business object a generated client sent.
+///
+/// Typert names a JSON parameter `request` and nests its fields there. Callers and tests that
+/// already put those fields at the top level stay unchanged.
+pub fn call_fields(args: &Value) -> &Value {
+    args.get("request")
+        .filter(|value| value.is_object())
+        .unwrap_or(args)
+}
+
+/// The string a session-list row can show.
+///
+/// A folded title projection is `{title, source}`. The browser only renders a string.
+fn title_text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .or_else(|| value.get("title").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// Durable fields a session list and follow snapshot share.
@@ -868,6 +990,11 @@ pub trait SessionCatalog: Send + Sync {
     /// Returns the durable creation time for a session, when the catalog records one.
     fn created_at(&self, id: &str) -> Option<u64> {
         self.session_header(id).map(|header| header.created_at)
+    }
+
+    /// Reads the durable millisecond timestamps recorded per event, when available.
+    fn read_times(&self, _id: &str) -> BoxFut<Vec<Option<u64>>> {
+        Box::pin(async { Vec::new() })
     }
 
     /// Wakes a session stream after the catalog may have changed.
@@ -1240,6 +1367,20 @@ impl SessionCatalog for DirectoryCatalog {
         Box::pin(async move { read_record(&path, id) })
     }
 
+    fn read_times(&self, id: &str) -> BoxFut<Vec<Option<u64>>> {
+        let Ok(path) = log_path(&self.root, id) else {
+            return Box::pin(async { Vec::new() });
+        };
+        Box::pin(async move {
+            crate::session::SessionStore::new(path)
+                .read_timed()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, time)| time)
+                .collect()
+        })
+    }
+
     fn session_header(&self, id: &str) -> Option<SessionHeaderMeta> {
         let log = log_path(&self.root, id).ok()?;
         if let Ok(Some(value)) = crate::session::read_session_header(&log) {
@@ -1379,6 +1520,7 @@ impl SessionCatalog for DirectoryCatalog {
         let id = id.to_owned();
         let root = self.root.clone();
         let source_header = self.session_header(&id);
+        let source_cwd = self.working_directory(&id);
         Box::pin(async move {
             let Ok(events) = crate::session::read_session_file(&source) else {
                 return Err(RemoteError::InvalidArguments {
@@ -1388,27 +1530,32 @@ impl SessionCatalog for DirectoryCatalog {
                 });
             };
 
-            let cut = match at_seq {
-                Some(seq) => usize::try_from(seq).unwrap_or(usize::MAX),
-                // Omission selects the whole log: the latest completed turn is the last one, and a
-                // session with no turns forks empty rather than failing.
-                None => events.len(),
+            let cut = if events.is_empty() {
+                0
+            } else {
+                // `at_seq` uses either upstream's inclusive 0-based SessionSeq (`turn/end` index)
+                // or a 1-based prefix count: scanning down from `min(seq, events.len() - 1)` keeps
+                // both aligned on the exact turn boundary.
+                let end_inclusive = match at_seq {
+                    Some(seq) => usize::try_from(seq)
+                        .unwrap_or(usize::MAX)
+                        .min(events.len() - 1),
+                    None => events.len() - 1,
+                };
+                (0..=end_inclusive)
+                    .rev()
+                    .find(|index| matches!(events.get(*index), Some(SessionEvent::TurnEnd { .. })))
+                    .map_or(0, |index| index + 1)
             };
-            let cut = cut.min(events.len());
-
-            // The cut must land on a turn boundary. A cut inside a turn would separate a tool call from
-            // its result, and a log whose `tool_use` has no answer is rejected by every provider. The
-            // last `turn/end` at or before the request is the last point a replay can resume from.
-            let cut = (0..cut)
-                .rev()
-                .find(|index| matches!(events.get(*index), Some(SessionEvent::TurnEnd { .. })))
-                .map_or(0, |index| index + 1);
 
             let forked_id = format!("{id}-fork-{}", crate::schedule::now_millis());
             let target = root.join(format!("{forked_id}.jsonl.zst"));
             let mut header = source_header.unwrap_or_default();
             header.created_at = crate::now_millis();
-            header.parent_session = Some(id.clone());
+            header.cwd = header.cwd.or(source_cwd);
+            header.is_seeded = true;
+            header.parent_session = None;
+            header.origin = None;
             let mut header_value = serde_json::to_value(&header)
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
             if let Some(object) = header_value.as_object_mut() {
@@ -1630,7 +1777,7 @@ const UNIMPLEMENTED_SESSION_METHODS: &[&str] = &[];
     reason = "the Arc is cloned into a method closure, so ownership is the point"
 )]
 pub fn register_session_methods(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatalog>) {
-    register_session_core(registry, catalog, None);
+    register_session_core(registry, catalog, None, None);
     // No runtime, so a prompt cannot actually run a turn: the handler acknowledges and does nothing.
     register_prompt(registry);
 }
@@ -1645,18 +1792,22 @@ fn register_session_core(
     registry: &mut RemoteRegistry,
     catalog: &Arc<dyn SessionCatalog>,
     runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
 ) {
     let places = Arc::new(std::sync::Mutex::new(
         crate::session::workspace::Index::new(),
     ));
+    let attachments = runtime.and_then(|r| r.attachments().cloned());
+    let staged = runtime.and_then(|r| r.staged_uploads().cloned());
     register_list(registry, catalog, runtime, &places);
-    register_create(registry, catalog, &places, None);
-    register_history(registry, catalog);
-    register_follow(
+    register_create(registry, catalog, &places, None, bus, None);
+    register_history_with_attachments(registry, catalog, attachments.as_ref());
+    register_follow_with_attachments(
         registry,
         catalog,
         &places,
         runtime.map(|runtime| runtime.assistant()),
+        attachments.as_ref(),
     );
     // The version handshake. A client that speaks an older shape asks once and learns it is old, instead of discovering it
     // from an argument error it cannot interpret -- and a client newer than this build is told to upgrade rather than
@@ -1671,9 +1822,16 @@ fn register_session_core(
     register_stream(registry, catalog);
     crate::session::export_rpc::register_session_export_method(registry, catalog);
     register_rename(registry, catalog);
-    register_delete(registry, catalog);
-    register_fork(registry, catalog);
-    register_attachment_method(registry, &Arc::new(crate::attachment::MemoryStore::new()));
+    register_delete(registry, catalog, bus);
+    register_fork(registry, catalog, bus);
+    if let Some(store) = &attachments {
+        register_attachment_method(registry, store);
+    } else {
+        register_attachment_method(registry, &Arc::new(crate::attachment::MemoryStore::new()));
+    }
+    if let (Some(store), Some(staged)) = (&attachments, &staged) {
+        crate::attachment::rpc::register_file_uploads_method(registry, catalog, store, staged);
+    }
 
     match runtime {
         Some(runtime) => {
@@ -1706,15 +1864,27 @@ fn register_list(
     runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
     places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
 ) {
+    register_list_with_archive(registry, catalog, runtime, places, None);
+}
+
+fn register_list_with_archive(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
+    places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
+    archive: Option<&Arc<dyn crate::session::lifecycle_rpc::ArchiveStore>>,
+) {
     let shared: Arc<dyn SessionCatalog> = Arc::clone(catalog);
     let runtime = runtime.cloned();
     let places = Arc::clone(places);
+    let archive = archive.cloned();
     let projections = crate::session::projection_setup::assemble().ok();
     registry.register("session", "list", move |call| {
         let catalog: Arc<dyn SessionCatalog> = Arc::clone(&shared);
         let runtime = runtime.clone();
         let places = Arc::clone(&places);
         let projections = projections.clone();
+        let archive = archive.clone();
         Box::pin(async move {
             // `session.list` takes an empty request upstream; a null or missing body is the common
             // case, so it is accepted rather than rejected as invalid arguments.
@@ -1724,7 +1894,10 @@ fn register_list(
                 Some(call.args)
             };
 
-            let records = catalog.list().await;
+            let mut records = catalog.list().await;
+            if let Some(archive) = &archive {
+                crate::session::lifecycle_rpc::retain_visible(&mut records, archive.as_ref());
+            }
             let mut items = Vec::with_capacity(records.len());
             for record in records {
                 // `from_record`, not `from_events`: `list` deliberately leaves `events` empty, so reading them here
@@ -1744,17 +1917,34 @@ fn register_list(
                     summary.cwd = header.cwd.clone();
                     summary.parent_session_id = header.parent_session.clone();
                     summary.origin = header.origin.clone();
+                    summary.created_at = Some(header.created_at);
+                    summary.agent_preset = header.agent_preset.clone();
+                    summary.is_seeded = Some(header.is_seeded);
+                    summary.delegation_depth = Some(header.delegation_depth);
                 }
                 summary.cwd = summary.cwd.or_else(|| recorded_cwd(&places, &record.id));
                 if let Some(registry) = &projections {
                     if let Some(full) = catalog.read(&record.id).await {
+                        let times = catalog.read_times(&record.id).await;
                         let directory = catalog.working_directory(&record.id);
-                        let projected = registry
-                            .project_summary(&full.events)
+                        let mut projected =
+                            crate::session::projection_setup::project_summary_with_times(
+                                registry,
+                                &full.events,
+                                &times,
+                            )
                             .with_header_directory(directory.as_deref())
                             .with_header_preset(catalog.agent_preset(&record.id).as_deref())
                             .with_selected_preset(&record.id)
                             .with_live_goal(&record.id);
+                        if let Some(ending) =
+                            crate::session::top::continuable_failure_seq(&full.events)
+                        {
+                            projected.values.insert(
+                                "conversationContinuation".to_owned(),
+                                serde_json::json!(ending),
+                            );
+                        }
                         if !projected.values.is_empty() {
                             summary.projections = Some(SessionProjectionHints {
                                 kind: "cached".to_owned(),
@@ -1763,6 +1953,31 @@ fn register_list(
                             });
                         }
                     }
+                }
+                // The list row reads `projections.values.title` as a string. The folded title unit
+                // keeps `{title, source}` for the next event, which the browser ignores.
+                if let Some(hints) = summary.projections.as_mut() {
+                    if let Some(text) = hints.values.get("title").and_then(title_text) {
+                        hints
+                            .values
+                            .insert("title".to_owned(), serde_json::Value::String(text));
+                    }
+                }
+                if let Some(title) = catalog
+                    .title(&record.id)
+                    .await
+                    .filter(|title| !title.is_empty())
+                {
+                    let hints = summary
+                        .projections
+                        .get_or_insert_with(|| SessionProjectionHints {
+                            kind: "cached".to_owned(),
+                            as_of_seq: 0,
+                            values: std::collections::BTreeMap::new(),
+                        });
+                    hints
+                        .values
+                        .insert("title".to_owned(), serde_json::Value::String(title));
                 }
                 items.push(summary);
             }
@@ -1778,23 +1993,81 @@ fn register_create(
     catalog: &Arc<dyn SessionCatalog>,
     places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
     workspaces: Option<&Arc<crate::api::config::WorkspaceRegistry>>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+    archive: Option<&Arc<dyn crate::session::lifecycle_rpc::ArchiveStore>>,
 ) {
     let shared: Arc<dyn SessionCatalog> = Arc::clone(catalog);
     let places = Arc::clone(places);
     let workspaces = workspaces.cloned();
+    let bus = bus.cloned();
+    let archive = archive.cloned();
     registry.register("session", "create", move |call| {
         let catalog: Arc<dyn SessionCatalog> = Arc::clone(&shared);
         let places = Arc::clone(&places);
         let workspaces = workspaces.clone();
+        let bus = bus.clone();
+        let archive = archive.clone();
         Box::pin(async move {
             let request: SessionCreateRequest = parse_args("session", "create", call.args)?;
             let place = create_place(&request, workspaces.as_ref())?;
-            // An id is either supplied or minted. A minted id carries the millisecond so two
-            // creates in the same second do not collide.
-            let id = request
-                .session_id
-                .filter(|id| !id.trim().is_empty())
-                .unwrap_or_else(mint_session_id);
+            let id = match request.session_id.filter(|id| !id.trim().is_empty()) {
+                Some(requested) => {
+                    if let Some(existing) = catalog.read(&requested).await {
+                        let header = catalog.session_header(&existing.id);
+                        if header.as_ref().and_then(|h| h.origin.as_deref()) == Some("subagent") {
+                            return Err(RemoteError::Failed(format!(
+                                "session/agent-busy: session `{}` is a subagent session; use subagent delivery",
+                                existing.id
+                            )));
+                        }
+                        if let Some(req_cwd) = place.as_deref() {
+                            if let Some(existing_cwd) =
+                                header.as_ref().and_then(|h| h.cwd.as_deref())
+                            {
+                                let req_canon = std::fs::canonicalize(req_cwd)
+                                    .unwrap_or_else(|_| std::path::PathBuf::from(req_cwd));
+                                let ex_canon = std::fs::canonicalize(existing_cwd)
+                                    .unwrap_or_else(|_| std::path::PathBuf::from(existing_cwd));
+                                if req_canon != ex_canon {
+                                    return Err(create_invalid(format!(
+                                        "session `{}` belongs to `{existing_cwd}`, not `{req_cwd}`",
+                                        existing.id
+                                    )));
+                                }
+                            }
+                        }
+                        let is_blank = !existing.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                SessionEvent::TurnStart { .. } | SessionEvent::UserMessage { .. }
+                            )
+                        });
+                        let not_archived = archive
+                            .as_ref()
+                            .is_none_or(|store| !store.is_archived(&existing.id));
+                        let in_workspace = match (
+                            request
+                                .workspace_id
+                                .as_deref()
+                                .filter(|id| !id.trim().is_empty()),
+                            workspaces.as_ref(),
+                        ) {
+                            (Some(ws_id), Some(wss)) => wss.get(ws_id).is_some_and(|w| {
+                                w.session_ids.iter().any(|sid| sid == &existing.id)
+                            }),
+                            _ => true,
+                        };
+                        if is_blank && not_archived && in_workspace {
+                            existing.id
+                        } else {
+                            mint_session_id()
+                        }
+                    } else {
+                        requested
+                    }
+                }
+                None => mint_session_id(),
+            };
 
             let header = SessionHeaderMeta {
                 created_at: crate::now_millis(),
@@ -1802,7 +2075,23 @@ fn register_create(
                 agent_preset: request.agent_preset.clone(),
                 ..SessionHeaderMeta::default()
             };
-            catalog.create_with_header(&id, header).await?;
+            let existed = catalog.read(&id).await.is_some();
+            let record = catalog.create_with_header(&id, header).await?;
+            if !existed {
+                if let Some(bus) = bus {
+                    let mut summary = SessionSummary::from_record(&record);
+                    if let Some(header) = catalog.session_header(&id) {
+                        summary.cwd = header.cwd.clone();
+                        summary.parent_session_id = header.parent_session.clone();
+                        summary.origin = header.origin.clone();
+                        summary.created_at = Some(header.created_at);
+                        summary.agent_preset = header.agent_preset.clone();
+                        summary.is_seeded = Some(header.is_seeded);
+                        summary.delegation_depth = Some(header.delegation_depth);
+                    }
+                    bus.emit::<crate::core::runtime::SessionAdded>((summary,));
+                }
+            }
             if let Some(cwd) = place {
                 remember_place(&places, &id, &cwd);
                 if let Some(workspace_id) =
@@ -1833,13 +2122,44 @@ pub fn bind_session_places(
     workspaces: Option<&Arc<crate::api::config::WorkspaceRegistry>>,
     runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
 ) {
-    register_list(registry, catalog, runtime, places);
-    register_create(registry, catalog, places, workspaces);
-    register_follow(
+    bind_session_places_with_bus(registry, catalog, places, workspaces, runtime, None);
+}
+
+/// Rebinds session methods and publishes list lifecycle events on `bus`.
+pub fn bind_session_places_with_bus(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
+    workspaces: Option<&Arc<crate::api::config::WorkspaceRegistry>>,
+    runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+) {
+    bind_session_places_with_bus_and_archive(
+        registry, catalog, places, workspaces, runtime, bus, None,
+    );
+}
+
+/// Rebinds session methods, lifecycle events, and archived-row filtering.
+pub fn bind_session_places_with_bus_and_archive(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
+    workspaces: Option<&Arc<crate::api::config::WorkspaceRegistry>>,
+    runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+    archive: Option<&Arc<dyn crate::session::lifecycle_rpc::ArchiveStore>>,
+) {
+    let attachments = runtime.and_then(|r| r.attachments().cloned());
+    register_list_with_archive(registry, catalog, runtime, places, archive);
+    register_create(registry, catalog, places, workspaces, bus, archive);
+    register_delete(registry, catalog, bus);
+    register_fork_with_workspaces(registry, catalog, places, workspaces, bus);
+    register_follow_with_attachments(
         registry,
         catalog,
         places,
         runtime.map(|runtime| runtime.assistant()),
+        attachments.as_ref(),
     );
 }
 
@@ -1933,11 +2253,17 @@ fn mint_session_id() -> String {
 ///
 /// Two names, one read: upstream keeps both because `page` is deprecated but still called by
 /// existing clients, and dropping it would break them for no gain.
-fn register_history(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatalog>) {
+fn register_history_with_attachments(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    attachments: Option<&Arc<crate::attachment::FileStore>>,
+) {
     for method in ["page", "events"] {
         let shared: Arc<dyn SessionCatalog> = Arc::clone(catalog);
+        let attachments = attachments.cloned();
         registry.register("session", method, move |call| {
             let catalog: Arc<dyn SessionCatalog> = Arc::clone(&shared);
+            let attachments = attachments.clone();
             Box::pin(async move {
                 let request: SessionPageRequest = parse_args("session", method, call.args)?;
                 if request.address.kind != "session" {
@@ -1965,7 +2291,15 @@ fn register_history(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCata
                 };
 
                 let page = history_slice(&record.events, &request).map_err(history_remote_error)?;
-                Ok(history_value(&record.events, &page))
+                let times = catalog.read_times(&request.address.session_id).await;
+                let fallback_time = (record.updated_at > 0).then_some(record.updated_at);
+                Ok(history_value_with_attachments(
+                    &record.events,
+                    &times,
+                    fallback_time,
+                    &page,
+                    attachments.as_deref(),
+                ))
             })
         });
     }
@@ -2038,15 +2372,17 @@ fn register_stream(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
     });
 }
 
-fn register_follow(
+fn register_follow_with_attachments(
     registry: &mut RemoteRegistry,
     catalog: &Arc<dyn SessionCatalog>,
     places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
     assistant: Option<&std::sync::Arc<crate::core::assistant_live::AssistantHub>>,
+    attachments: Option<&Arc<crate::attachment::FileStore>>,
 ) {
     let catalog: Arc<dyn SessionCatalog> = Arc::clone(catalog);
     let places = Arc::clone(places);
     let assistant = assistant.cloned();
+    let attachments = attachments.cloned();
     let projections = crate::session::projection_setup::assemble()
         .expect("built-in session projections have unique keys");
     registry.register_stream("session", "follow", move |open| {
@@ -2054,8 +2390,10 @@ fn register_follow(
         let places = Arc::clone(&places);
         let projections = Arc::clone(&projections);
         let assistant = assistant.clone();
+        let attachments = attachments.clone();
         Box::pin(async move {
-            let Some(session_id) = follow_session_id(&open.call.args) else {
+            let args = call_fields(&open.call.args).clone();
+            let Some(session_id) = follow_session_id(&args) else {
                 let _ = open.fail(RemoteError::InvalidArguments {
                     namespace: "session".to_owned(),
                     method: "follow".to_owned(),
@@ -2063,23 +2401,22 @@ fn register_follow(
                 });
                 return;
             };
-            let history_request: SessionPageRequest =
-                match serde_json::from_value(open.call.args.clone()) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        let _ = open.fail(RemoteError::InvalidArguments {
-                            namespace: "session".to_owned(),
-                            method: "follow".to_owned(),
-                            message: error.to_string(),
-                        });
-                        return;
-                    }
-                };
+            let history_request: SessionPageRequest = match serde_json::from_value(args.clone()) {
+                Ok(request) => request,
+                Err(error) => {
+                    let _ = open.fail(RemoteError::InvalidArguments {
+                        namespace: "session".to_owned(),
+                        method: "follow".to_owned(),
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+            };
             if let Err(error) = validate_history_window(&history_request) {
                 let _ = open.fail(history_remote_error(error));
                 return;
             }
-            let assistant = if open.call.args.get("assistantStream") == Some(&Value::Bool(true)) {
+            let assistant = if args.get("assistantStream") == Some(&Value::Bool(true)) {
                 assistant
             } else {
                 None
@@ -2087,6 +2424,7 @@ fn register_follow(
             let mut cursor = 0_u64;
             let mut opened = false;
             let mut sent_revision = 0_u64;
+            let mut uplink_open = true;
             let assistant_notify = assistant.as_ref().map(|hub| hub.notifier());
             loop {
                 if open.cancel.is_cancelled() {
@@ -2104,6 +2442,7 @@ fn register_follow(
                     waiting.enable();
                 }
                 if let Some(record) = catalog.read(&session_id).await {
+                    let times = catalog.read_times(&session_id).await;
                     if !opened {
                         let page = match history_slice(&record.events, &history_request) {
                             Ok(page) => page,
@@ -2127,17 +2466,38 @@ fn register_follow(
                             .enumerate()
                             .filter_map(|(index, _event)| {
                                 let seq = page.start.saturating_add(index as u64);
-                                session_wire_record_at(&record.events, seq)
+                                let mut wire =
+                                    session_wire_record_at_time(&record.events, &times, seq)?;
+                                hydrate_wire_record(&mut wire, attachments.as_deref());
+                                Some(wire)
                             })
                             .collect::<Vec<_>>();
-                        let projected = projections
-                            .project(&record.events)
-                            .with_header_directory(
-                                catalog.working_directory(&session_id).as_deref(),
-                            )
-                            .with_header_preset(catalog.agent_preset(&session_id).as_deref())
-                            .with_selected_preset(&session_id)
-                            .with_live_goal(&session_id);
+                        let mut projected = crate::session::projection_setup::project_with_times(
+                            &projections,
+                            &record.events,
+                            &times,
+                        )
+                        .with_header_directory(catalog.working_directory(&session_id).as_deref())
+                        .with_header_preset(catalog.agent_preset(&session_id).as_deref())
+                        .with_selected_preset(&session_id)
+                        .with_live_goal(&session_id);
+                        if let Some(ending) =
+                            crate::session::top::continuable_failure_seq(&record.events)
+                        {
+                            projected.values.insert(
+                                "conversationContinuation".to_owned(),
+                                serde_json::json!(ending),
+                            );
+                        }
+                        if let Some(title) = catalog
+                            .title(&session_id)
+                            .await
+                            .filter(|title| !title.is_empty())
+                        {
+                            projected
+                                .values
+                                .insert("title".to_owned(), serde_json::Value::String(title));
+                        }
                         let stored = catalog.session_header(&session_id);
                         let mut header = serde_json::json!({
                             "version": 4,
@@ -2189,7 +2549,7 @@ fn register_follow(
                         });
                         sent_revision = attach_assistant_baseline(
                             &mut snapshot,
-                            &open.call.args,
+                            &args,
                             assistant.as_ref(),
                             &session_id,
                         );
@@ -2204,7 +2564,9 @@ fn register_follow(
                             &session_id,
                             &mut sent_revision,
                             &record.events,
+                            &times,
                             &mut cursor,
+                            attachments.as_deref(),
                         ) {
                             return;
                         }
@@ -2226,7 +2588,7 @@ fn register_follow(
                     });
                     sent_revision = attach_assistant_baseline(
                         &mut snapshot,
-                        &open.call.args,
+                        &args,
                         assistant.as_ref(),
                         &session_id,
                     );
@@ -2240,15 +2602,19 @@ fn register_follow(
                     &session_id,
                     &mut sent_revision,
                     &[],
+                    &[],
                     &mut cursor,
+                    attachments.as_deref(),
                 ) {
                     return;
                 }
                 tokio::select! {
                     () = open.cancel.cancelled() => return,
-                    incoming = open.uplink.recv() => {
-                        if !matches!(incoming, Ok(Some(_))) {
-                            return;
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
                         }
                     }
                     () = async {
@@ -2308,10 +2674,12 @@ fn forward_follow_progress(
     session_id: &str,
     sent: &mut u64,
     durable: &[SessionEvent],
+    times: &[Option<u64>],
     cursor: &mut u64,
+    attachments: Option<&crate::attachment::FileStore>,
 ) -> bool {
     let Some(hub) = assistant else {
-        return push_follow_events(open, durable, cursor, None);
+        return push_follow_events(open, durable, times, cursor, None, attachments);
     };
 
     let frames = hub.frames_after(session_id, *sent);
@@ -2332,7 +2700,7 @@ fn forward_follow_progress(
             index += 1;
         }
         if index == frames.len() {
-            return push_follow_events(open, durable, cursor, None);
+            return push_follow_events(open, durable, times, cursor, None, attachments);
         }
 
         let end = &frames[index];
@@ -2342,7 +2710,7 @@ fn forward_follow_progress(
             .and_then(|frame| frame.get("outcome"))
             .filter(|outcome| outcome.get("kind").and_then(Value::as_str) == Some("committed"))
             .and_then(|outcome| outcome.get("seq").and_then(Value::as_u64));
-        if !push_follow_events(open, durable, cursor, until) {
+        if !push_follow_events(open, durable, times, cursor, until, attachments) {
             return false;
         }
         if !ready {
@@ -2358,8 +2726,10 @@ fn forward_follow_progress(
 fn push_follow_events(
     open: &StreamOpen,
     events: &[SessionEvent],
+    times: &[Option<u64>],
     cursor: &mut u64,
     until: Option<u64>,
+    attachments: Option<&crate::attachment::FileStore>,
 ) -> bool {
     let len = u64::try_from(events.len()).unwrap_or(u64::MAX);
     let requested_end = until.and_then(|seq| seq.checked_add(1)).unwrap_or(len);
@@ -2368,9 +2738,10 @@ fn push_follow_events(
     let end_index = usize::try_from(end).unwrap_or(events.len());
     for (offset, _event) in events.iter().enumerate().take(end_index).skip(start) {
         let seq = u64::try_from(offset).unwrap_or(u64::MAX);
-        let Some(frame) = session_wire_record_at(events, seq) else {
+        let Some(mut frame) = session_wire_record_at_time(events, times, seq) else {
             continue;
         };
+        hydrate_wire_record(&mut frame, attachments);
         if !open.push(frame) {
             return false;
         }
@@ -2419,11 +2790,76 @@ fn follow_session_id(args: &Value) -> Option<String> {
 /// Surface events carry `surfaceOp: "append"`. `user/message` puts the message itself in `data`.
 /// `tool/call` publishes `callId`, and `tool/result` publishes `message.source.callId` plus
 /// `message.isError`, which is how the chat panel joins a call to its result. Every other type
-/// keeps its typed fields in `data`. The sequence is the upstream zero-based `SessionSeq`; event
-/// time is currently unavailable in Girder's compact event enum and remains the stable placeholder
-/// `0`. Returns `None` when the event cannot be serialized.
+/// keeps its typed fields in `data`. The sequence is the upstream zero-based `SessionSeq`. The
+/// compact event enum does not store a timestamp, so the wire time is the wall clock at
+/// serialization: a client that subtracts `time` from now otherwise shows a 1970 start and a
+/// multi-century tool timer. Returns `None` when the event cannot be serialized.
+pub fn hydrate_wire_blocks(content: &mut Value, store: &crate::attachment::FileStore) {
+    let Some(blocks) = content.as_array_mut() else {
+        return;
+    };
+    for block in blocks {
+        let Some(obj) = block.as_object_mut() else {
+            continue;
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "image"
+            && let Some(id) = obj
+                .get("attachment")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            && let Some(meta) = store.image_meta(&id)
+        {
+            let mut att = serde_json::Map::new();
+            att.insert("attachmentId".to_owned(), Value::String(meta.id));
+            att.insert("mediaType".to_owned(), Value::String(meta.media_type));
+            att.insert("bytes".to_owned(), Value::from(meta.bytes));
+            att.insert("width".to_owned(), Value::from(meta.width.unwrap_or(1)));
+            att.insert("height".to_owned(), Value::from(meta.height.unwrap_or(1)));
+            if let Some(name) = meta.name {
+                att.insert("name".to_owned(), Value::String(name));
+            }
+            obj.insert("attachment".to_owned(), Value::Object(att));
+        } else if kind == "file"
+            && let Some(id) = obj
+                .get("attachment")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            && let Some(file) = store.fetch_file(&id)
+        {
+            let mut att = serde_json::Map::new();
+            att.insert("attachmentId".to_owned(), Value::String(file.id));
+            if !file.name.is_empty() {
+                att.insert("name".to_owned(), Value::String(file.name));
+            }
+            att.insert("bytes".to_owned(), Value::from(file.bytes));
+            obj.insert("attachment".to_owned(), Value::Object(att));
+        }
+    }
+}
+
+pub fn hydrate_wire_record(record: &mut Value, store: Option<&crate::attachment::FileStore>) {
+    let Some(store) = store else {
+        return;
+    };
+    let data = if let Some(ev) = record.get_mut("event") {
+        ev.get_mut("data")
+    } else {
+        record.get_mut("data")
+    };
+    let Some(data) = data.and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(content) = data.get_mut("content") {
+        hydrate_wire_blocks(content, store);
+    }
+    if let Some(content) = data.get_mut("message").and_then(|m| m.get_mut("content")) {
+        hydrate_wire_blocks(content, store);
+    }
+}
+
 pub fn session_wire_record(event: &SessionEvent, seq: u64) -> Option<Value> {
-    session_wire_record_with_location(event, seq, None)
+    session_wire_record_with_location(event, seq, None, None)
 }
 
 /// Serializes one event with the turn/step coordinates recovered from its surrounding log.
@@ -2436,6 +2872,17 @@ pub fn session_wire_record_at(events: &[SessionEvent], seq: u64) -> Option<Value
     session_wire_record_at_index(events, index, seq)
 }
 
+/// Serializes one event using its historical durable millisecond timestamp when available.
+pub fn session_wire_record_at_time(
+    events: &[SessionEvent],
+    times: &[Option<u64>],
+    seq: u64,
+) -> Option<Value> {
+    let index = usize::try_from(seq).ok()?;
+    let time_ms = times.get(index).copied().flatten();
+    session_wire_record_at_index_time(events, index, seq, time_ms)
+}
+
 /// Serializes an event by its log index while allowing the caller to retain another wire sequence
 /// space, as `session.observeEvent` does.
 pub fn session_wire_record_at_index(
@@ -2443,14 +2890,32 @@ pub fn session_wire_record_at_index(
     index: usize,
     seq: u64,
 ) -> Option<Value> {
+    session_wire_record_at_index_time(events, index, seq, None)
+}
+
+/// Serializes an event by log index with an explicit optional durable timestamp.
+pub fn session_wire_record_at_index_time(
+    events: &[SessionEvent],
+    index: usize,
+    seq: u64,
+    time_ms: Option<u64>,
+) -> Option<Value> {
     let event = events.get(index)?;
-    session_wire_record_with_location(event, seq, event_location(events, index))
+    session_wire_record_with_location(event, seq, event_location(events, index), time_ms)
+}
+
+fn wire_time_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn session_wire_record_with_location(
     event: &SessionEvent,
     seq: u64,
     location: Option<(u64, u64)>,
+    time_ms: Option<u64>,
 ) -> Option<Value> {
     let mut value = serde_json::to_value(event).ok()?;
     let object = value.as_object_mut()?;
@@ -2471,7 +2936,10 @@ fn session_wire_record_with_location(
     let mut wire = serde_json::Map::new();
     wire.insert("type".to_owned(), Value::String(event_type.clone()));
     wire.insert("seq".to_owned(), Value::from(seq));
-    wire.insert("time".to_owned(), Value::from(0));
+    wire.insert(
+        "time".to_owned(),
+        Value::from(time_ms.unwrap_or_else(wire_time_millis)),
+    );
     wire.insert("data".to_owned(), data);
     if matches!(
         event_type.as_str(),
@@ -2524,6 +2992,14 @@ fn browser_event_data(event_type: &str, mut object: serde_json::Map<String, Valu
         return object
             .remove("message")
             .unwrap_or_else(|| Value::Object(object));
+    }
+    if event_type == "assistant/message" {
+        // The browser settles a step only when the message carries the attempt's stream.
+        // This build stores the assembled message, so the stream is the empty record list.
+        object
+            .entry("stream")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        return Value::Object(object);
     }
     if event_type == "tool/call" {
         if let Some(id) = object.remove("id") {
@@ -2614,7 +3090,7 @@ fn register_prompt(registry: &mut RemoteRegistry) {
     registry.register("session", "prompt", move |call| {
         let seen = std::sync::Arc::clone(&seen);
         Box::pin(async move {
-            let request = admit_prompt(&call.args)?;
+            let request = admit_prompt(call_fields(&call.args))?;
             let Some((key, receipt, owner)) = begin_prompt(&seen, &request) else {
                 return prompt_value(1);
             };
@@ -2633,8 +3109,10 @@ fn register_prompt(registry: &mut RemoteRegistry) {
 /// One prompt after the browser `content` parts, or the local `text` field, have been read.
 struct AdmittedPrompt {
     session_id: String,
+    #[allow(dead_code)]
     text: String,
     request_id: Option<String>,
+    #[allow(dead_code)]
     delivery: PromptDelivery,
 }
 
@@ -2861,7 +3339,7 @@ pub fn registry_with_runtime(
     // routes cannot answer a model question, and a picker that listed nothing would be worse than an
     // honest gap. A caller that has routes uses `registry_with_routes`.
     let mut registry = RemoteRegistry::new();
-    register_session_core(&mut registry, &catalog, Some(&runtime));
+    register_session_core(&mut registry, &catalog, Some(&runtime), None);
     registry.declare_unimplemented("session", &["modelCatalog", "selectModel"]);
     registry
 }
@@ -2877,9 +3355,9 @@ pub fn registry_with_routes(
     routes: &Arc<crate::llm::providers::RouteRegistry>,
 ) -> RemoteRegistry {
     let mut registry = RemoteRegistry::new();
-    register_session_core(&mut registry, catalog, Some(runtime));
+    register_session_core(&mut registry, catalog, Some(runtime), None);
     register_model_catalog(&mut registry, routes);
-    register_select_model(&mut registry, routes);
+    register_select_model_with_sessions(&mut registry, routes, Some(catalog), Some(runtime));
     registry
 }
 
@@ -2932,50 +3410,690 @@ fn register_prompt_with_runtime(
         let runtime = Arc::clone(&runtime);
         let seen = std::sync::Arc::clone(&seen);
         Box::pin(async move {
-            let request = admit_prompt(&call.args)?;
-            let (key, receipt, owner) = begin_prompt(&seen, &request)
-                .unwrap_or_else(|| (String::new(), new_prompt_receipt(), true));
+            let args = call_fields(&call.args);
+            let parsed = admit_prompt_request(args, runtime.attachments().is_some())?;
+            let (key, receipt, owner) =
+                begin_prompt_key(&seen, &parsed.session_id, parsed.request_id.as_deref())
+                    .unwrap_or_else(|| (String::new(), new_prompt_receipt(), true));
             if !owner {
                 return prompt_result_value(wait_prompt(receipt).await);
             }
 
-            // The session must exist: prompting an unknown id should fail rather than mint a log.
-            let Some(session) = catalog.open(&request.session_id) else {
-                let error = format!("no session named `{}`", request.session_id);
-                finish_prompt(&seen, &key, &receipt, Err(error.clone()), false);
-                return Err(RemoteError::Failed(error));
+            let outcome = dispatch_live_prompt(&catalog, &runtime, parsed).await;
+            match outcome {
+                Ok(turn) => {
+                    finish_prompt(&seen, &key, &receipt, Ok(turn), false);
+                    prompt_value(turn)
+                }
+                Err(error) => {
+                    finish_prompt(&seen, &key, &receipt, Err(error.to_string()), false);
+                    Err(error)
+                }
+            }
+        })
+    });
+}
+
+enum PromptPartInput {
+    Text(String),
+    InlineImage {
+        media_type: String,
+        data: String,
+        name: Option<String>,
+    },
+    ImageReceipt(String),
+    FileReceipt(String),
+}
+
+struct ParsedPromptRequest {
+    session_id: String,
+    request_id: Option<String>,
+    delivery: PromptDelivery,
+    parts: Option<Vec<PromptPartInput>>,
+    legacy_text: Option<String>,
+    client_time_zone: Option<String>,
+}
+
+fn canonical_client_time_zone(raw: &str) -> Option<String> {
+    if raw == "UTC" {
+        return Some("UTC".to_owned());
+    }
+    if raw.is_empty() || raw.trim() != raw || raw == "Etc/Unknown" {
+        return None;
+    }
+    let mut segments = raw.split('/');
+    let first = segments.next()?;
+    if !first.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-'))
+    {
+        return None;
+    }
+    let rest: Vec<&str> = segments.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    for seg in &rest {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-'))
+        {
+            return None;
+        }
+    }
+    let zoneinfo = std::path::Path::new("/usr/share/zoneinfo");
+    if zoneinfo.is_dir() {
+        let candidate = zoneinfo.join(raw);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            return None;
+        };
+        if meta.file_type().is_symlink()
+            && let Ok(canon) = std::fs::canonicalize(&candidate)
+            && let Ok(canon_root) = std::fs::canonicalize(zoneinfo)
+            && let Ok(rel) = canon.strip_prefix(&canon_root)
+            && let Some(rel_str) = rel.to_str()
+            && rel_str != "Etc/Unknown"
+            && rel_str.contains('/')
+        {
+            return Some(rel_str.to_owned());
+        }
+        if !candidate.exists() {
+            return None;
+        }
+    }
+    Some(raw.to_owned())
+}
+
+fn admit_prompt_request(
+    args: &Value,
+    supports_attachments: bool,
+) -> Result<ParsedPromptRequest, RemoteError> {
+    let delivery = match args.get("mode") {
+        None => PromptDelivery::Legacy,
+        Some(Value::String(mode)) if mode == "queue" => PromptDelivery::Queue,
+        Some(Value::String(mode)) if mode == "steer" => PromptDelivery::Steer,
+        Some(Value::String(mode)) => {
+            return Err(prompt_invalid(format!(
+                "`mode` must be `queue` or `steer`, got `{mode}`"
+            )));
+        }
+        Some(_) => return Err(prompt_invalid("`mode` must be `queue` or `steer`")),
+    };
+    let session_id = args
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| prompt_invalid("`sessionId` is required"))?
+        .to_owned();
+    let client_time_zone = match args.get("clientTimeZone") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let Some(canonical) = canonical_client_time_zone(raw) else {
+                return Err(RemoteError::Failed(
+                    "session/invalid-time-zone: clientTimeZone must be UTC or a valid IANA Area/Location name".to_owned(),
+                ));
+            };
+            Some(canonical)
+        }
+        Some(_) => {
+            return Err(RemoteError::Failed(
+                "session/invalid-time-zone: clientTimeZone must be a string".to_owned(),
+            ));
+        }
+    };
+
+    if let Some(content) = args.get("content") {
+        let arr = content
+            .as_array()
+            .ok_or_else(|| prompt_invalid("`content` must be an array of parts"))?;
+        let request_id = args
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| prompt_invalid("`requestId` is required"))?;
+        let mut parts = Vec::with_capacity(arr.len());
+        let mut has_content = false;
+        for part in arr {
+            match part.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| prompt_invalid("a text part needs `text`"))?;
+                    if !text.trim().is_empty() {
+                        has_content = true;
+                    }
+                    parts.push(PromptPartInput::Text(text.to_owned()));
+                }
+                Some("image") => {
+                    if !supports_attachments {
+                        return Err(prompt_invalid(
+                            "part type `image` needs an attachment store this build does not have",
+                        ));
+                    }
+                    has_content = true;
+                    if let Some(receipt_id) = part.get("receiptId").and_then(Value::as_str) {
+                        if receipt_id.trim().is_empty() {
+                            return Err(prompt_invalid("image `receiptId` must not be empty"));
+                        }
+                        parts.push(PromptPartInput::ImageReceipt(receipt_id.to_owned()));
+                    } else {
+                        let media_type =
+                            part.get("mediaType")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    prompt_invalid("image part needs `mediaType` or `receiptId`")
+                                })?;
+                        let data = part
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| prompt_invalid("image part needs `data`"))?;
+                        let name = match part.get("name") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) if s.trim().is_empty() => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => return Err(prompt_invalid("image `name` must be a string")),
+                        };
+                        parts.push(PromptPartInput::InlineImage {
+                            media_type: media_type.to_owned(),
+                            data: data.to_owned(),
+                            name,
+                        });
+                    }
+                }
+                Some("file") => {
+                    if !supports_attachments {
+                        return Err(prompt_invalid(
+                            "part type `file` needs an attachment store this build does not have",
+                        ));
+                    }
+                    let receipt_id = part
+                        .get("receiptId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or_else(|| prompt_invalid("file part needs `receiptId`"))?;
+                    has_content = true;
+                    parts.push(PromptPartInput::FileReceipt(receipt_id.to_owned()));
+                }
+                Some(other) => {
+                    return Err(prompt_invalid(format!("unsupported part type `{other}`")));
+                }
+                None => return Err(prompt_invalid("a content part needs `type`")),
+            }
+        }
+        if !arr.is_empty() && !has_content {
+            return Err(RemoteError::Failed(
+                "gateway/bad-request: prompt content must include non-whitespace text or an attachment".to_owned(),
+            ));
+        }
+        return Ok(ParsedPromptRequest {
+            session_id,
+            request_id: Some(request_id),
+            delivery,
+            parts: Some(parts),
+            legacy_text: None,
+            client_time_zone,
+        });
+    }
+
+    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.trim().is_empty() {
+        return Err(prompt_invalid("`text` must not be empty"));
+    }
+    let request_id = args
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    Ok(ParsedPromptRequest {
+        session_id,
+        request_id,
+        delivery,
+        parts: None,
+        legacy_text: Some(text.to_owned()),
+        client_time_zone,
+    })
+}
+
+fn begin_prompt_key(
+    seen: &std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<PromptReceipt>>>,
+    session_id: &str,
+    request_id: Option<&str>,
+) -> Option<(String, std::sync::Arc<PromptReceipt>, bool)> {
+    let request_id = request_id?;
+    let key = format!("{session_id}\u{0}{request_id}");
+    let mut seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(receipt) = seen.get(&key) {
+        return Some((key, std::sync::Arc::clone(receipt), false));
+    }
+    let receipt = new_prompt_receipt();
+    seen.insert(key.clone(), std::sync::Arc::clone(&receipt));
+    Some((key, receipt, true))
+}
+
+fn find_persisted_prompt_turn(
+    events: &[SessionEvent],
+    live_agent: Option<&crate::core::agent::Agent>,
+    request_id: &str,
+) -> Option<u64> {
+    let mut count = 0_u64;
+    for event in events {
+        if let SessionEvent::UserMessage { message } = event {
+            count = count.saturating_add(1);
+            let matched = match &message.source {
+                crate::session::message::MessageSource::User { rpc_id, .. }
+                | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
+                    rpc_id.as_deref() == Some(request_id)
+                }
+                _ => false,
+            };
+            if matched {
+                return Some(count);
+            }
+        }
+    }
+    if let Some(agent) = live_agent {
+        let inbox = agent.inbox_state();
+        for (offset, msg) in inbox
+            .next_turn()
+            .iter()
+            .chain(inbox.next_step().iter())
+            .enumerate()
+        {
+            let matched = match &msg.source {
+                crate::session::message::MessageSource::User { rpc_id, .. }
+                | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
+                    rpc_id.as_deref() == Some(request_id)
+                }
+                _ => false,
+            };
+            if matched {
+                return Some(count.saturating_add(u64::try_from(offset + 1).unwrap_or(1)));
+            }
+        }
+    }
+    None
+}
+
+fn session_accepts_images(
+    runtime: &crate::core::runtime::AgentRuntime,
+    events: &[SessionEvent],
+) -> (bool, Option<String>) {
+    let selection = events.iter().rev().find_map(|event| match event {
+        SessionEvent::ModelSelection { selection } => Some(selection.clone()),
+        _ => None,
+    });
+    let Some(routes) = runtime.routes() else {
+        return (true, selection.map(|s| s.model));
+    };
+    let (provider, model) = match selection {
+        Some(sel) => (sel.provider, Some(sel.model)),
+        None => {
+            let default_provider = routes
+                .names()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "deepseek".to_owned());
+            (default_provider, None)
+        }
+    };
+    if let Ok((_route, info)) = routes.resolve(&provider, model.as_deref()) {
+        let accepts = info
+            .input_modalities
+            .iter()
+            .any(|m| matches!(m, crate::llm::providers::Modality::Image));
+        return (accepts, Some(info.id.clone()));
+    }
+    (true, model)
+}
+
+async fn dispatch_live_prompt(
+    catalog: &Arc<dyn SessionCatalog>,
+    runtime: &Arc<crate::core::runtime::AgentRuntime>,
+    parsed: ParsedPromptRequest,
+) -> Result<u64, RemoteError> {
+    let Some(session) = catalog.open(&parsed.session_id) else {
+        return Err(RemoteError::Failed(format!(
+            "session/not-found: no session named `{}`",
+            parsed.session_id
+        )));
+    };
+    let events = session.replay().await.unwrap_or_default();
+    if let Some(req_id) = parsed.request_id.as_deref()
+        && let Some(existing) = find_persisted_prompt_turn(
+            &events,
+            runtime.live_agent(&parsed.session_id).as_deref(),
+            req_id,
+        )
+    {
+        return Ok(existing);
+    }
+
+    if let Some(parts) = parsed.parts {
+        if parts.is_empty() {
+            if parsed.delivery != PromptDelivery::Queue {
+                return Err(RemoteError::Failed(
+                    "session/agent-busy: generation continuation is unavailable (NO_CONTINUABLE_FAILURE_OR_PENDING_INPUT)".to_owned(),
+                ));
+            }
+            if runtime.live_agent(&parsed.session_id).is_some() {
+                return Err(RemoteError::Failed(
+                    "session/agent-busy: generation continuation is unavailable (NO_CONTINUABLE_FAILURE_OR_PENDING_INPUT)".to_owned(),
+                ));
+            }
+            if crate::session::top::continuable_failure_seq(&events).is_none() {
+                return Err(RemoteError::Failed(
+                    "session/agent-busy: generation continuation is unavailable (NO_CONTINUABLE_FAILURE_OR_PENDING_INPUT)".to_owned(),
+                ));
+            }
+            return crate::core::runtime::AgentRuntime::prompt_blocks_with_receipt(
+                runtime,
+                &parsed.session_id,
+                Vec::new(),
+                session,
+                parsed.request_id.as_deref(),
+                true,
+                parsed.client_time_zone,
+            )
+            .await
+            .map_err(|err| RemoteError::Failed(err.to_string()));
+        }
+
+        let has_attachment = parts.iter().any(|p| !matches!(p, PromptPartInput::Text(_)));
+        let has_image = parts.iter().any(|p| {
+            matches!(
+                p,
+                PromptPartInput::InlineImage { .. } | PromptPartInput::ImageReceipt(_)
+            )
+        });
+        if has_attachment
+            && catalog
+                .session_header(&parsed.session_id)
+                .and_then(|h| h.origin)
+                .as_deref()
+                == Some("subagent")
+        {
+            return Err(RemoteError::Failed(
+                "subagent/attachment-invalid: subagent conversations do not accept file uploads"
+                    .to_owned(),
+            ));
+        }
+
+        let mut blocks = Vec::with_capacity(parts.len());
+        let mut receipt_ids: Vec<String> = Vec::new();
+        let mut image_count = 0_usize;
+        let mut total_image_bytes = 0_u64;
+        let limits = crate::AttachmentLimits::default();
+
+        if has_attachment {
+            let store = runtime.attachments().ok_or_else(|| {
+                RemoteError::Failed("gateway/internal: attachment store is unavailable".to_owned())
+            })?;
+            let staged = runtime.staged_uploads();
+
+            if has_image {
+                let (accepts_images, model_name) = session_accepts_images(runtime, &events);
+                if !accepts_images {
+                    let label = model_name.unwrap_or_else(|| "selected".to_owned());
+                    return Err(RemoteError::Failed(format!(
+                        "session/attachment-invalid: Model \"{label}\" does not support image input."
+                    )));
+                }
+            }
+
+            for part in parts {
+                match part {
+                    PromptPartInput::Text(text) => {
+                        blocks.push(crate::ContentBlock::Text { text });
+                    }
+                    PromptPartInput::FileReceipt(receipt_id) => {
+                        let staged = staged.ok_or_else(|| {
+                            RemoteError::Failed(
+                                "session/attachment-invalid: File was not uploaded for this session.".to_owned(),
+                            )
+                        })?;
+                        let Some(crate::StagedAttachment::File(file)) =
+                            staged.resolve(&parsed.session_id, &receipt_id)
+                        else {
+                            return Err(RemoteError::Failed(
+                                "session/attachment-invalid: File was not uploaded for this session.".to_owned(),
+                            ));
+                        };
+                        if !receipt_ids.contains(&receipt_id) {
+                            receipt_ids.push(receipt_id);
+                        }
+                        blocks.push(crate::ContentBlock::File {
+                            attachment: file.id,
+                        });
+                    }
+                    PromptPartInput::ImageReceipt(receipt_id) => {
+                        let staged = staged.ok_or_else(|| {
+                            RemoteError::Failed(
+                                "session/attachment-invalid: File was not uploaded for this session.".to_owned(),
+                            )
+                        })?;
+                        let Some(crate::StagedAttachment::Image {
+                            attachment,
+                            encoded_bytes,
+                        }) = staged.resolve(&parsed.session_id, &receipt_id)
+                        else {
+                            return Err(RemoteError::Failed(
+                                "session/attachment-invalid: File was not uploaded for this session.".to_owned(),
+                            ));
+                        };
+                        image_count += 1;
+                        total_image_bytes = total_image_bytes.saturating_add(encoded_bytes);
+                        if image_count > limits.max_images
+                            || total_image_bytes > limits.max_batch_bytes
+                        {
+                            return Err(RemoteError::Failed(
+                                "session/attachment-invalid: Prompt images exceed the per-message limit.".to_owned(),
+                            ));
+                        }
+                        if !receipt_ids.contains(&receipt_id) {
+                            receipt_ids.push(receipt_id);
+                        }
+                        blocks.push(crate::ContentBlock::Image {
+                            attachment: attachment.id,
+                        });
+                    }
+                    PromptPartInput::InlineImage {
+                        media_type,
+                        data,
+                        name,
+                    } => {
+                        let encoded = crate::EncodedImage {
+                            data,
+                            media_type,
+                            name,
+                        };
+                        let decoded = crate::admit_image(&encoded, &limits).map_err(|error| {
+                            RemoteError::Failed(format!("session/attachment-invalid: {error}"))
+                        })?;
+                        if let Some((width, height)) =
+                            crate::image_dimensions(&decoded.media_type, &decoded.data)
+                        {
+                            let pixels = width.saturating_mul(height);
+                            if width > crate::DEFAULT_MAX_IMAGE_DIMENSION
+                                || height > crate::DEFAULT_MAX_IMAGE_DIMENSION
+                                || pixels > crate::DEFAULT_MAX_IMAGE_PIXELS
+                            {
+                                return Err(RemoteError::Failed(
+                                    "session/attachment-invalid: Image dimensions exceed the configured limit.".to_owned(),
+                                ));
+                            }
+                        }
+                        image_count += 1;
+                        total_image_bytes = total_image_bytes
+                            .saturating_add(u64::try_from(decoded.data.len()).unwrap_or(u64::MAX));
+                        if image_count > limits.max_images
+                            || total_image_bytes > limits.max_batch_bytes
+                        {
+                            return Err(RemoteError::Failed(
+                                "session/attachment-invalid: Prompt images exceed the per-message limit.".to_owned(),
+                            ));
+                        }
+                        let reference = crate::ImageShelf::insert(store.as_ref(), "", decoded)
+                            .map_err(|error| {
+                                RemoteError::Failed(format!("gateway/internal: {error}"))
+                            })?;
+                        blocks.push(crate::ContentBlock::Image {
+                            attachment: reference.id,
+                        });
+                    }
+                }
+            }
+
+            let guard = if !receipt_ids.is_empty() {
+                let staged = staged.ok_or_else(|| {
+                    RemoteError::Failed(
+                        "session/attachment-invalid: File was not uploaded for this session."
+                            .to_owned(),
+                    )
+                })?;
+                let req_id = parsed.request_id.as_deref().unwrap_or("");
+                let guard = staged
+                    .bind_prompt(&parsed.session_id, &receipt_ids, req_id)
+                    .map_err(|()| {
+                        RemoteError::Failed(
+                            "session/attachment-invalid: File was not uploaded for this session."
+                                .to_owned(),
+                        )
+                    })?;
+                Some((staged, guard))
+            } else {
+                None
             };
 
-            let result = match crate::core::runtime::AgentRuntime::prompt_with_receipt(
-                &runtime,
-                &request.session_id,
-                &request.text,
-                std::sync::Arc::clone(&session),
-                request.request_id.as_deref(),
+            let req_id = parsed.request_id.as_deref();
+            let result = match crate::core::runtime::AgentRuntime::prompt_blocks_with_receipt(
+                runtime,
+                &parsed.session_id,
+                blocks.clone(),
+                session,
+                req_id,
+                false,
+                parsed.client_time_zone.clone(),
             )
             .await
             {
-                Ok(turn) => Ok(turn),
+                Ok(turn) => {
+                    if let Some((staged, guard)) = guard {
+                        guard.commit();
+                        staged.retire_prompt(&parsed.session_id, req_id.unwrap_or(""));
+                    }
+                    Ok(turn)
+                }
                 Err(crate::core::runtime::RuntimeError::Busy { .. })
-                    if request.delivery != PromptDelivery::Legacy =>
+                    if parsed.delivery != PromptDelivery::Legacy =>
                 {
-                    runtime
-                        .enqueue_with_receipt(
-                            &request.session_id,
-                            &request.text,
-                            request.delivery == PromptDelivery::Steer,
-                            request.request_id.as_deref(),
+                    let turn = runtime
+                        .enqueue_blocks_with_receipt(
+                            &parsed.session_id,
+                            blocks,
+                            parsed.delivery == PromptDelivery::Steer,
+                            req_id,
+                            false,
+                            parsed.client_time_zone,
                         )
                         .ok_or_else(|| {
-                            format!("session `{}` is already running a turn", request.session_id)
-                        })
+                            RemoteError::Failed(format!(
+                                "session `{}` is already running a turn",
+                                parsed.session_id
+                            ))
+                        })?;
+                    if let Some((_, guard)) = guard {
+                        guard.commit();
+                    }
+                    Ok(turn)
                 }
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(RemoteError::Failed(error.to_string())),
             };
-            finish_prompt(&seen, &key, &receipt, result.clone(), false);
-            prompt_result_value(result)
-        })
-    });
+            return result;
+        }
+
+        for part in parts {
+            if let PromptPartInput::Text(text) = part {
+                blocks.push(crate::ContentBlock::Text { text });
+            }
+        }
+        return match crate::core::runtime::AgentRuntime::prompt_blocks_with_receipt(
+            runtime,
+            &parsed.session_id,
+            blocks.clone(),
+            session,
+            parsed.request_id.as_deref(),
+            false,
+            parsed.client_time_zone.clone(),
+        )
+        .await
+        {
+            Ok(turn) => Ok(turn),
+            Err(crate::core::runtime::RuntimeError::Busy { .. })
+                if parsed.delivery != PromptDelivery::Legacy =>
+            {
+                runtime
+                    .enqueue_blocks_with_receipt(
+                        &parsed.session_id,
+                        blocks,
+                        parsed.delivery == PromptDelivery::Steer,
+                        parsed.request_id.as_deref(),
+                        false,
+                        parsed.client_time_zone,
+                    )
+                    .ok_or_else(|| {
+                        RemoteError::Failed(format!(
+                            "session `{}` is already running a turn",
+                            parsed.session_id
+                        ))
+                    })
+            }
+            Err(error) => Err(RemoteError::Failed(error.to_string())),
+        };
+    }
+
+    let text = parsed.legacy_text.unwrap_or_default();
+    let blocks = vec![crate::ContentBlock::Text { text }];
+    match crate::core::runtime::AgentRuntime::prompt_blocks_with_receipt(
+        runtime,
+        &parsed.session_id,
+        blocks.clone(),
+        session,
+        parsed.request_id.as_deref(),
+        false,
+        parsed.client_time_zone.clone(),
+    )
+    .await
+    {
+        Ok(turn) => Ok(turn),
+        Err(crate::core::runtime::RuntimeError::Busy { .. })
+            if parsed.delivery != PromptDelivery::Legacy =>
+        {
+            runtime
+                .enqueue_blocks_with_receipt(
+                    &parsed.session_id,
+                    blocks,
+                    parsed.delivery == PromptDelivery::Steer,
+                    parsed.request_id.as_deref(),
+                    false,
+                    parsed.client_time_zone,
+                )
+                .ok_or_else(|| {
+                    RemoteError::Failed(format!(
+                        "session `{}` is already running a turn",
+                        parsed.session_id
+                    ))
+                })
+        }
+        Err(error) => Err(RemoteError::Failed(error.to_string())),
+    }
 }
 
 /// One history page in the same sequence space `session.follow` already uses.
@@ -3070,13 +4188,24 @@ fn history_slice(
     })
 }
 
-fn history_value(all_events: &[SessionEvent], page: &HistorySlice) -> Value {
+fn history_value_with_attachments(
+    all_events: &[SessionEvent],
+    times: &[Option<u64>],
+    fallback_time: Option<u64>,
+    page: &HistorySlice,
+    attachments: Option<&crate::attachment::FileStore>,
+) -> Value {
     let records = page
         .events
         .iter()
         .enumerate()
         .filter_map(|(index, _event)| {
-            session_wire_record_at(all_events, page.start.saturating_add(index as u64))
+            let seq = page.start.saturating_add(index as u64);
+            let idx = usize::try_from(seq).ok()?;
+            let time_ms = times.get(idx).copied().flatten().or(fallback_time);
+            let mut wire = session_wire_record_at_index_time(all_events, idx, seq, time_ms)?;
+            hydrate_wire_record(&mut wire, attachments);
+            Some(wire)
         })
         .collect::<Vec<_>>();
     serde_json::json!({
@@ -3142,6 +4271,7 @@ pub fn register_job_methods(
         let session_id = session_of(&open.call.args).map(str::to_owned);
         Box::pin(async move {
             let mut previous = serde_json::Value::Null;
+            let mut uplink_open = true;
             loop {
                 let notified = jobs.notified();
                 tokio::pin!(notified);
@@ -3158,9 +4288,11 @@ pub fn register_job_methods(
                 }
                 tokio::select! {
                     () = open.cancel.cancelled() => return,
-                    incoming = open.uplink.recv() => {
-                        if !matches!(incoming, Ok(Some(_))) {
-                            return;
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
                         }
                     }
                     () = notified => {}
@@ -3313,12 +4445,12 @@ pub fn register_workspace_methods(
                     .map(|workspace| {
                         let view = workspace.view(now);
                         serde_json::json!({
-                            "workspace_id": view.workspace_id,
+                            "workspaceId": view.workspace_id,
                             "path": view.path,
                             "title": view.title,
-                            "session_ids": view.session_ids,
-                            "created_at": view.created_at,
-                            "updated_at": view.updated_at,
+                            "sessionIds": view.session_ids,
+                            "createdAt": crate::workspace::controller::iso_millis(view.created_at),
+                            "updatedAt": crate::workspace::controller::iso_millis(view.updated_at),
                         })
                     })
                     .collect();
@@ -3332,8 +4464,8 @@ pub fn register_workspace_methods(
         move |call: RemoteCall| {
             let workspaces = std::sync::Arc::clone(&workspaces);
             Box::pin(async move {
-                let path = call
-                    .args
+                let args = call_fields(&call.args);
+                let path = args
                     .get("path")
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3341,33 +4473,47 @@ pub fn register_workspace_methods(
                         method: "create".to_owned(),
                         message: "`path` is required".to_owned(),
                     })?;
-                let title = call
-                    .args
+                let title = args
                     .get("title")
                     .and_then(|value| value.as_str())
                     .map(str::to_owned);
-
-                // The id is derived from the path so a re-registration of the same directory is
-                // refused by the registry rather than producing a second entry.
-                let id = format!("ws-{}", simple_hash(path));
+                let canonical = std::fs::canonicalize(path).map_err(|_| {
+                    RemoteError::Failed(format!(
+                        "workspace/invalid-path: cannot create a Workspace at \"{path}\""
+                    ))
+                })?;
+                if !canonical.is_dir() {
+                    return Err(RemoteError::Failed(format!(
+                        "workspace/invalid-path: cannot create a Workspace at \"{path}\""
+                    )));
+                }
+                let path_text = canonical.display().to_string();
+                // The id is derived from the path so a re-registration of the same directory
+                // resolves to the existing row instead of producing a second entry.
+                let id = format!("ws-{}", simple_hash(&path_text));
                 let now = crate::schedule::now_millis();
-                let workspace = workspaces
-                    .register(id, path, title, now)
-                    .map_err(|existing| RemoteError::InvalidArguments {
-                        namespace: "workspace".to_owned(),
-                        method: "create".to_owned(),
-                        message: format!("`{path}` is already registered as `{existing}`"),
-                    })?;
+                let (workspace, created) = match workspaces.register(&id, &canonical, title, now) {
+                    Ok(workspace) => (workspace, true),
+                    Err(existing) => {
+                        let Some(workspace) = workspaces.get(&existing) else {
+                            return Err(RemoteError::Failed(format!(
+                                "`{path_text}` is already registered as `{existing}`"
+                            )));
+                        };
+                        (workspace, false)
+                    }
+                };
                 let view = workspace.view(now);
                 Ok(serde_json::json!({
                     "workspace": {
-                        "workspace_id": view.workspace_id,
+                        "workspaceId": view.workspace_id,
                         "path": view.path,
                         "title": view.title,
-                        "session_ids": view.session_ids,
-                        "created_at": view.created_at,
-                        "updated_at": view.updated_at,
-                    }
+                        "sessionIds": view.session_ids,
+                        "createdAt": crate::workspace::controller::iso_millis(view.created_at),
+                        "updatedAt": crate::workspace::controller::iso_millis(view.updated_at),
+                    },
+                    "created": created,
                 }))
             })
         }
@@ -3378,8 +4524,8 @@ pub fn register_workspace_methods(
         move |call: RemoteCall| {
             let workspaces = std::sync::Arc::clone(&workspaces);
             Box::pin(async move {
-                let id = call
-                    .args
+                let args = call_fields(&call.args);
+                let id = args
                     .get("workspaceId")
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3387,8 +4533,12 @@ pub fn register_workspace_methods(
                         method: "delete".to_owned(),
                         message: "`workspaceId` is required".to_owned(),
                     })?;
-                let deleted = workspaces.delete(id);
-                Ok(serde_json::json!({ "deleted": deleted }))
+                if !workspaces.delete(id) {
+                    return Err(RemoteError::Failed(format!(
+                        "workspace/not-found: Workspace \"{id}\" not found"
+                    )));
+                }
+                Ok(serde_json::json!({ "deleted": true }))
             })
         }
     });
@@ -3413,8 +4563,8 @@ fn register_rename(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
     registry.register("session", "rename", move |call| {
         let catalog: Arc<dyn SessionCatalog> = Arc::clone(&catalog);
         Box::pin(async move {
-            let session_id = call
-                .args
+            let args = call_fields(&call.args);
+            let session_id = args
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3426,7 +4576,7 @@ fn register_rename(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
             // An omitted title means "name it after what it says", which is what a client showing a list of untitled
             // sessions wants and what a person would do by hand. An explicit title always wins: the derived one is a
             // convenience, not an opinion about what the conversation is about.
-            let title = if let Some(title) = call.args.get("title").and_then(Value::as_str) {
+            let title = if let Some(title) = args.get("title").and_then(Value::as_str) {
                 title.to_owned()
             } else {
                 {
@@ -3487,20 +4637,49 @@ fn register_rename(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
                 }
             };
 
+            // The open session's row is rebuilt from the log. A sidecar alone is what `list`
+            // reads, and the follow baseline replaces it with the last `session/title` event.
+            if let Some(session) = catalog.open(&session_id) {
+                session
+                    .append(girder_core::SessionEvent::SessionTitle {
+                        title: title.clone(),
+                        message_seqs: Vec::new(),
+                        source: "user".to_owned(),
+                    })
+                    .await
+                    .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            }
             let stored = catalog.rename(&session_id, &title).await?;
-            Ok(serde_json::json!({ "title": stored }))
+            // The new event's position. The client keeps the higher seq, so this beats the
+            // baseline it already folded from the previous log.
+            let seq = catalog
+                .read(&session_id)
+                .await
+                .map(|record| {
+                    u64::try_from(record.events.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1)
+                })
+                .unwrap_or(1);
+            Ok(serde_json::json!({ "title": stored, "seq": seq }))
         })
     });
 }
 
 /// Registers `session.delete`.
-fn register_delete(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatalog>) {
+fn register_delete(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+) {
     let catalog: Arc<dyn SessionCatalog> = Arc::clone(catalog);
+    let bus = bus.cloned();
     registry.register("session", "delete", move |call| {
         let catalog: Arc<dyn SessionCatalog> = Arc::clone(&catalog);
+        let bus = bus.clone();
         Box::pin(async move {
-            let session_id = call
-                .args
+            let args = call_fields(&call.args);
+            let session_id = args
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3511,6 +4690,11 @@ fn register_delete(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
                 .to_owned();
 
             let deleted = catalog.delete(&session_id).await?;
+            if deleted {
+                if let Some(bus) = bus {
+                    bus.emit::<crate::core::runtime::SessionRemoved>((session_id.clone(),));
+                }
+            }
             Ok(serde_json::json!({ "deleted": deleted }))
         })
     });
@@ -3537,17 +4721,14 @@ pub fn register_model_catalog(
                     .models
                     .iter()
                     .map(|model| {
-                        serde_json::json!({
+                        let mut entry = serde_json::json!({
+                            "id": model.id,
+                            "name": model.display_name,
                             "provider": route.name,
                             "model": model.id,
                             "displayName": model.display_name,
-                            // Omitted rather than zeroed when the catalogue is silent: a client that
-                            // showed "0 tokens" would be claiming a fact nobody stated.
                             "contextWindow": model.context_window,
                             "maxOutput": model.max_tokens,
-                            // What this model can do, so a client can disable an option instead of offering one
-                            // that will fail. A selector that lists a tool-capable and a non-tool-capable model
-                            // identically makes the user discover which is which by losing a turn.
                             "capabilities": {
                                 "tools": model.supports_tools,
                                 "vision": model.input_modalities.iter().any(|modality| {
@@ -3555,10 +4736,26 @@ pub fn register_model_catalog(
                                 }),
                                 "reasoning": model.supports_reasoning,
                             },
-                        })
+                        });
+                        if model.supports_reasoning
+                            && let Some(efforts) = &model.reasoning_efforts
+                        {
+                            let mapped: Vec<serde_json::Value> = efforts
+                                .iter()
+                                .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                                .collect();
+                            let mut reasoning = serde_json::json!({ "efforts": mapped });
+                            if let Some(default_effort) = &model.default_reasoning_effort {
+                                reasoning["defaultEffort"] = serde_json::json!(default_effort);
+                            }
+                            entry["reasoning"] = reasoning;
+                        }
+                        entry
                     })
                     .collect();
                 groups.push(serde_json::json!({
+                    "id": route.name,
+                    "name": route.display_name,
                     "provider": route.name,
                     "displayName": route.display_name,
                     "models": models,
@@ -3602,6 +4799,16 @@ pub fn register_select_model(
     registry: &mut RemoteRegistry,
     routes: &Arc<crate::llm::providers::RouteRegistry>,
 ) {
+    register_select_model_with_sessions(registry, routes, None, None);
+}
+
+/// Registers `session.selectModel` backed by `catalog` and `runtime` so selections persist to the session log and update live agents.
+pub fn register_select_model_with_sessions(
+    registry: &mut RemoteRegistry,
+    routes: &Arc<crate::llm::providers::RouteRegistry>,
+    catalog: Option<&Arc<dyn SessionCatalog>>,
+    runtime: Option<&Arc<crate::core::runtime::AgentRuntime>>,
+) {
     let routes = Arc::clone(routes);
     // `session.initializeDefaultModel`: choose a default when the deployment has none. Idempotent
     // against a configured deployment, and an error rather than a no-op when nothing can serve a
@@ -3630,11 +4837,15 @@ pub fn register_select_model(
         },
     );
 
+    let catalog = catalog.cloned();
+    let runtime = runtime.cloned();
     registry.register("session", "selectModel", move |call: RemoteCall| {
         let routes = Arc::clone(&routes);
+        let catalog = catalog.clone();
+        let runtime = runtime.clone();
         Box::pin(async move {
-            let provider = call
-                .args
+            let fields = call_fields(&call.args);
+            let provider = fields
                 .get("provider")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3643,8 +4854,7 @@ pub fn register_select_model(
                     message: "`provider` is required".to_owned(),
                 })?
                 .to_owned();
-            let model = call
-                .args
+            let model = fields
                 .get("model")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3653,8 +4863,23 @@ pub fn register_select_model(
                     message: "`model` is required".to_owned(),
                 })?
                 .to_owned();
+            let reasoning_effort = fields
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let session_id = fields
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
 
-            let selection = crate::core::agent::ModelSelection::new(provider, model);
+            let mut selection = crate::core::agent::ModelSelection::new(provider, model);
+            if let Some(effort) = reasoning_effort {
+                selection = selection.with_reasoning(effort);
+            }
             // Validated before it is recorded: a selection naming a route this deployment does not
             // mount would otherwise be accepted here and fail at the next request, far from the client
             // that sent it.
@@ -3666,21 +4891,80 @@ pub fn register_select_model(
                 }
             })?;
 
+            if let Some(session_id) = session_id {
+                if let Some(catalog) = &catalog {
+                    let Some(session) = catalog.open(&session_id) else {
+                        return Err(RemoteError::InvalidArguments {
+                            namespace: "session".to_owned(),
+                            method: "selectModel".to_owned(),
+                            message: format!("no session `{session_id}`"),
+                        });
+                    };
+                    // Confirm session exists before appending.
+                    if catalog.read(&session_id).await.is_none() {
+                        return Err(RemoteError::InvalidArguments {
+                            namespace: "session".to_owned(),
+                            method: "selectModel".to_owned(),
+                            message: format!("no session `{session_id}`"),
+                        });
+                    }
+                    session
+                        .append(SessionEvent::ModelSelection {
+                            selection: selection.clone(),
+                        })
+                        .await
+                        .map_err(|error| RemoteError::Failed(error.to_string()))?;
+                }
+                if let Some(runtime) = &runtime {
+                    runtime.select_model(&session_id, selection.clone());
+                }
+            }
+
             Ok(serde_json::json!({
-                "selected": { "provider": selection.provider, "model": selection.model },
+                "selected": serde_json::json!(selection),
             }))
         })
     });
 }
 
 /// Registers `session.fork`.
-fn register_fork(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatalog>) {
+fn register_fork(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+) {
+    register_fork_with_workspaces_inner(registry, catalog, None, None, bus);
+}
+
+fn register_fork_with_workspaces(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    places: &Arc<std::sync::Mutex<crate::session::workspace::Index>>,
+    workspaces: Option<&Arc<crate::api::config::WorkspaceRegistry>>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+) {
+    register_fork_with_workspaces_inner(registry, catalog, Some(places), workspaces, bus);
+}
+
+fn register_fork_with_workspaces_inner(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    places: Option<&Arc<std::sync::Mutex<crate::session::workspace::Index>>>,
+    workspaces: Option<&Arc<crate::api::config::WorkspaceRegistry>>,
+    bus: Option<&Arc<crate::core::events::EventBus>>,
+) {
     let catalog: Arc<dyn SessionCatalog> = Arc::clone(catalog);
+    let places = places.cloned();
+    let workspaces = workspaces.cloned();
+    let bus = bus.cloned();
     registry.register("session", "fork", move |call| {
         let catalog: Arc<dyn SessionCatalog> = Arc::clone(&catalog);
+        let places = places.clone();
+        let workspaces = workspaces.clone();
+        let bus = bus.clone();
         Box::pin(async move {
-            let session_id = call
-                .args
+            let args = call_fields(&call.args);
+            let session_id = args
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RemoteError::InvalidArguments {
@@ -3690,9 +4974,54 @@ fn register_fork(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatalog
                 })?
                 .to_owned();
             // Omitted means "the whole log", which is a different request from "the first event".
-            let at_seq = call.args.get("atSeq").and_then(Value::as_u64);
+            let at_seq = args.get("atSeq").and_then(Value::as_u64);
 
             let forked = catalog.fork(&session_id, at_seq).await?;
+            let mut cwd = catalog
+                .working_directory(&forked)
+                .or_else(|| catalog.working_directory(&session_id))
+                .or_else(|| places.as_deref().and_then(|p| recorded_cwd(p, &session_id)));
+            if let Some(workspaces) = &workspaces {
+                let target_workspace = workspaces
+                    .list()
+                    .into_iter()
+                    .find(|ws| ws.session_ids.iter().any(|s| s == &session_id))
+                    .or_else(|| {
+                        cwd.as_deref().and_then(|dir| {
+                            workspaces
+                                .list()
+                                .into_iter()
+                                .find(|ws| ws.path.to_string_lossy() == dir)
+                        })
+                    });
+                if let Some(ws) = target_workspace {
+                    if cwd.is_none() {
+                        cwd = Some(ws.path.to_string_lossy().into_owned());
+                    }
+                    let _ = workspaces.attach_session(&ws.id, &forked, crate::now_millis());
+                }
+            }
+            if let (Some(places), Some(cwd)) = (&places, cwd.as_deref()) {
+                remember_place(places, &forked, cwd);
+            }
+            if let Some(bus) = bus {
+                if let Some(record) = catalog.read(&forked).await {
+                    let mut summary = SessionSummary::from_record(&record);
+                    if let Some(header) = catalog.session_header(&forked) {
+                        summary.cwd = header.cwd.clone().or(cwd);
+                        summary.parent_session_id = header.parent_session.clone();
+                        summary.origin = header.origin.clone();
+                        summary.created_at = Some(header.created_at);
+                        summary.agent_preset = header.agent_preset.clone();
+                        summary.is_seeded = Some(header.is_seeded);
+                        summary.delegation_depth = Some(header.delegation_depth);
+                    } else {
+                        summary.cwd = cwd;
+                        summary.is_seeded = Some(true);
+                    }
+                    bus.emit::<crate::core::runtime::SessionAdded>((summary,));
+                }
+            }
             Ok(serde_json::json!({ "sessionId": forked }))
         })
     });
@@ -3738,15 +5067,22 @@ pub fn register_attachment_method<S: crate::attachment::ImageShelf + 'static>(
                 });
             };
 
+            let dims = crate::attachment::image_dimensions(&image.media_type, &image.data);
+            let mut att = serde_json::Map::new();
+            att.insert("attachmentId".to_owned(), serde_json::json!(id));
+            // The verified type, not the caller's claim: the store already refused anything
+            // whose bytes disagreed with its declared type.
+            att.insert("mediaType".to_owned(), serde_json::json!(image.media_type));
+            att.insert("bytes".to_owned(), serde_json::json!(image.data.len()));
+            if let Some((width, height)) = dims {
+                att.insert("width".to_owned(), serde_json::json!(width));
+                att.insert("height".to_owned(), serde_json::json!(height));
+            }
+            if let Some(name) = image.name {
+                att.insert("name".to_owned(), serde_json::json!(name));
+            }
             Ok(serde_json::json!({
-                "attachment": {
-                    "attachmentId": id,
-                    // The verified type, not the caller's claim: the store already refused anything
-                    // whose bytes disagreed with its declared type.
-                    "mediaType": image.media_type,
-                    "bytes": image.data.len(),
-                    "name": image.name,
-                },
+                "attachment": serde_json::Value::Object(att),
                 "data": crate::attachment::encode_base64(&image.data),
             }))
         })

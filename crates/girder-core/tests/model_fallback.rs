@@ -344,6 +344,8 @@ fn a_route_table_becomes_candidates() {
             input_modalities: vec![Modality::Text],
             supports_tools: true,
             supports_reasoning: false,
+            reasoning_efforts: None,
+            default_reasoning_effort: None,
         }],
     });
 
@@ -376,6 +378,8 @@ fn a_model_without_tools_is_not_chosen_for_a_request_that_needs_them() {
                 input_modalities: vec![Modality::Text],
                 supports_tools: tools,
                 supports_reasoning: false,
+                reasoning_efforts: None,
+                default_reasoning_effort: None,
             }],
         }
     }

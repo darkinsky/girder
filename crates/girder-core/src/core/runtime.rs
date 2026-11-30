@@ -132,6 +132,22 @@ impl Event for SessionAgentError {
     type Args = (String, String);
 }
 
+/// A session became visible in the session list.
+pub struct SessionAdded;
+
+impl Event for SessionAdded {
+    const NAME: &'static str = "api-session/added";
+    type Args = (crate::api::remote::SessionSummary,);
+}
+
+/// A session disappeared from the session list.
+pub struct SessionRemoved;
+
+impl Event for SessionRemoved {
+    const NAME: &'static str = "api-session/removed";
+    type Args = (String,);
+}
+
 /// A failure raised while prompting.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -167,28 +183,65 @@ pub struct RuntimeConfig {
     pub token_budget: crate::util::limits::Ceiling,
 }
 
-fn user_prompt(turn: u64, text: &str, request_id: Option<&str>) -> Message {
-    prompt_message(&format!("msg-{turn}"), text, request_id)
+fn user_prompt_blocks(
+    turn: u64,
+    blocks: Vec<ContentBlock>,
+    request_id: Option<&str>,
+    is_retry: bool,
+    client_time_zone: Option<String>,
+) -> Message {
+    prompt_message_blocks(
+        &format!("msg-{turn}"),
+        blocks,
+        request_id,
+        is_retry,
+        client_time_zone,
+    )
 }
 
-fn queued_prompt(text: &str, request_id: Option<&str>) -> Message {
+fn queued_prompt_blocks(
+    blocks: Vec<ContentBlock>,
+    request_id: Option<&str>,
+    is_retry: bool,
+    client_time_zone: Option<String>,
+) -> Message {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    prompt_message(&format!("msg-q-{n}"), text, request_id)
+    prompt_message_blocks(
+        &format!("msg-q-{n}"),
+        blocks,
+        request_id,
+        is_retry,
+        client_time_zone,
+    )
 }
 
-fn prompt_message(id: &str, text: &str, request_id: Option<&str>) -> Message {
+fn prompt_message_blocks(
+    id: &str,
+    blocks: Vec<ContentBlock>,
+    request_id: Option<&str>,
+    is_retry: bool,
+    client_time_zone: Option<String>,
+) -> Message {
+    let rpc_id = request_id.filter(|id| !id.is_empty()).map(str::to_owned);
+    let source = if is_retry {
+        MessageSource::Retry {
+            rpc_id,
+            client_time_zone,
+        }
+    } else {
+        MessageSource::User {
+            form: None,
+            rpc_id,
+            client_time_zone,
+        }
+    };
     Message::new(
         MessageId::new(id)
             .unwrap_or_else(|_| MessageId::new("msg-0").expect("a constant id is valid")),
         Role::User,
-        MessageSource::User {
-            form: None,
-            rpc_id: request_id.filter(|id| !id.is_empty()).map(str::to_owned),
-        },
-        vec![ContentBlock::Text {
-            text: text.to_owned(),
-        }],
+        source,
+        blocks,
     )
 }
 
@@ -249,6 +302,14 @@ pub struct AgentRuntime {
     activity: std::sync::Arc<tokio::sync::Notify>,
     /// Live assistant frames `session.follow` forwards while a model step is open.
     assistant: std::sync::Arc<crate::core::assistant_live::AssistantHub>,
+    /// Optional attachment store resolved by model requests for verbatim file handles.
+    attachments: Option<Arc<crate::attachment::FileStore>>,
+    /// Optional staged upload registry used to bind and retire prompt upload receipts.
+    staged_uploads: Option<Arc<crate::attachment::StagedUploadRegistry>>,
+    /// Route catalog used to look up limits and modalities for per-session model selections.
+    routes: Option<Arc<crate::llm::providers::RouteRegistry>>,
+    /// Per-route `LlmProvider` map for routing mid-session provider switches.
+    route_providers: BTreeMap<String, Arc<dyn LlmProvider>>,
 }
 
 /// How many read results one conversation remembers.
@@ -358,6 +419,10 @@ impl AgentRuntime {
             max_output_tokens: None,
             accepts_images: false,
             assistant: std::sync::Arc::new(crate::core::assistant_live::AssistantHub::new()),
+            attachments: None,
+            staged_uploads: None,
+            routes: None,
+            route_providers: BTreeMap::new(),
         })
     }
 
@@ -387,6 +452,41 @@ impl AgentRuntime {
         if let Some(inner) = Arc::get_mut(this) {
             inner.accepts_images = accepts;
         }
+    }
+
+    /// Installs the durable attachment store used to resolve uploaded file handles on model requests.
+    pub fn set_attachments(this: &mut Arc<Self>, attachments: Arc<crate::attachment::FileStore>) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.attachments = Some(attachments);
+        }
+    }
+
+    /// Returns the configured attachment store, when present.
+    #[must_use]
+    pub fn attachments(&self) -> Option<&Arc<crate::attachment::FileStore>> {
+        self.attachments.as_ref()
+    }
+
+    /// Installs the staged-upload registry used by `fileUploads` and `session.prompt`.
+    pub fn set_staged_uploads(
+        this: &mut Arc<Self>,
+        staged: Arc<crate::attachment::StagedUploadRegistry>,
+    ) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.staged_uploads = Some(staged);
+        }
+    }
+
+    /// Returns the staged-upload registry, when present.
+    #[must_use]
+    pub fn staged_uploads(&self) -> Option<&Arc<crate::attachment::StagedUploadRegistry>> {
+        self.staged_uploads.as_ref()
+    }
+
+    /// Returns the mounted provider route registry, when present.
+    #[must_use]
+    pub fn routes(&self) -> Option<&Arc<crate::llm::providers::RouteRegistry>> {
+        self.routes.as_ref()
     }
 
     /// Installs the sandbox knobs every tool call of this runtime will see.
@@ -505,6 +605,40 @@ impl AgentRuntime {
         }
     }
 
+    /// Attaches the route catalog for per-session model/provider limit resolution.
+    pub fn set_routes(this: &mut Arc<Self>, routes: Arc<crate::llm::providers::RouteRegistry>) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.routes = Some(routes);
+        }
+    }
+
+    /// Registers an `LlmProvider` under a route name so `session.selectModel` routes real turns.
+    pub fn register_provider(
+        this: &mut Arc<Self>,
+        route: impl Into<String>,
+        provider: Arc<dyn LlmProvider>,
+    ) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.route_providers.insert(route.into(), provider);
+        }
+    }
+
+    /// Updates a live turn's next-step model selection (if a turn is currently running).
+    pub fn select_model(
+        &self,
+        session_id: &str,
+        selection: crate::core::agent::ModelSelection,
+    ) -> bool {
+        let updated = if let Some(agent) = self.live_agent(session_id) {
+            let _ = agent.select_model(selection);
+            true
+        } else {
+            false
+        };
+        self.poke();
+        updated
+    }
+
     /// Number of sessions with a turn in flight, for tests and diagnosis.
     #[must_use]
     pub fn running_count(&self) -> usize {
@@ -571,6 +705,35 @@ impl AgentRuntime {
         session: Arc<dyn Session>,
         request_id: Option<&str>,
     ) -> Result<u64, RuntimeError> {
+        Self::prompt_blocks_with_receipt(
+            this,
+            session_id,
+            vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            session,
+            request_id,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// Accepts structured prompt blocks (text, images, files) or an empty retry, and spawns a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Busy`] when the session already has a turn in flight, and
+    /// [`RuntimeError::Session`] when the prompt cannot be recorded.
+    pub async fn prompt_blocks_with_receipt(
+        this: &Arc<Self>,
+        session_id: &str,
+        blocks: Vec<ContentBlock>,
+        session: Arc<dyn Session>,
+        request_id: Option<&str>,
+        is_retry: bool,
+        client_time_zone: Option<String>,
+    ) -> Result<u64, RuntimeError> {
         let agent = std::sync::Arc::new(Agent::new(AgentSpec::root(
             SessionId::new(session_id).unwrap_or_else(|_| {
                 SessionId::new("invalid-session-id").expect("a constant id is valid")
@@ -599,10 +762,6 @@ impl AgentRuntime {
         this.poke();
 
         // The turn number counts *user messages*, not `TurnStart` records.
-        //
-        // Counting `TurnStart` looks equivalent and is not: the loop writes one per model round, so
-        // a two-round turn leaves two, and the next prompt would skip ahead. What a client means by
-        // "turn" is "which exchange is this", which is the number of prompts sent.
         let events = session.replay().await.unwrap_or_default();
         let turn = events
             .iter()
@@ -613,25 +772,17 @@ impl AgentRuntime {
         if let Some(running) = this.lock().get_mut(session_id) {
             running.turn = turn;
         }
-        let prompt = user_prompt(turn, text, request_id);
-        // Written before the loop is spawned, which means `user/message` precedes `turn/start` --
-        // upstream opens the turn first. The order is chosen deliberately: a prompt that reached the
-        // server must survive a crash before the model answered, and a `turn/start` with no message
-        // would then be a turn that began for nothing.
+        let prompt =
+            user_prompt_blocks(turn, blocks.clone(), request_id, is_retry, client_time_zone);
         if let Err(error) = session
             .append(SessionEvent::UserMessage { message: prompt })
             .await
         {
-            // Admission reserved the session before writing. Release that reservation when the
-            // durable prompt cannot be recorded, otherwise every later prompt would see a ghost
-            // turn forever.
             this.lock().remove(session_id);
             this.poke();
             return Err(error.into());
         }
         this.publish_activity(session_id);
-        // The list name, from the opening the user just sent. A later prompt finds the record and
-        // leaves it; a rename stored beside the log still wins when the catalog is read.
         crate::session::title::record_opening_title(session.as_ref()).await?;
         this.publish_status(session_id, true);
         if this.refine_titles {
@@ -650,10 +801,9 @@ impl AgentRuntime {
 
         let runtime = Arc::clone(this);
         let session_id = session_id.to_owned();
-        let text = text.to_owned();
         tokio::spawn(async move {
             runtime
-                .drive(&session_id, text, session, cancel, turn, agent)
+                .drive(&session_id, blocks, session, cancel, turn, agent)
                 .await;
             // Cleared however the turn ended, so a failed turn does not wedge the session forever.
             runtime.lock().remove(&session_id);
@@ -696,9 +846,31 @@ impl AgentRuntime {
         steer: bool,
         request_id: Option<&str>,
     ) -> Option<u64> {
+        self.enqueue_blocks_with_receipt(
+            session_id,
+            vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            steer,
+            request_id,
+            false,
+            None,
+        )
+    }
+
+    /// Queues structured prompt blocks and stamps `request_id` on the inbox message.
+    pub fn enqueue_blocks_with_receipt(
+        &self,
+        session_id: &str,
+        blocks: Vec<ContentBlock>,
+        steer: bool,
+        request_id: Option<&str>,
+        is_retry: bool,
+        client_time_zone: Option<String>,
+    ) -> Option<u64> {
         let running = self.lock();
         let running = running.get(session_id)?;
-        let message = queued_prompt(text, request_id);
+        let message = queued_prompt_blocks(blocks, request_id, is_retry, client_time_zone);
         let depth = if steer {
             running.agent.steer(message)
         } else {
@@ -727,46 +899,67 @@ impl AgentRuntime {
     async fn drive(
         self: &Arc<Self>,
         session_id: &str,
-        text: String,
+        prompt_blocks: Vec<ContentBlock>,
         session: Arc<dyn Session>,
         cancel: CancellationToken,
         first_turn: u64,
         agent: std::sync::Arc<Agent>,
     ) {
         let events = session.replay().await.unwrap_or_default();
-        let working_directory = match &self.working_directory {
-            Some(template) => {
-                let default_directory = template.lock().await.default_directory().to_owned();
-                let state = crate::shell::working_dir::WorkingDirectory::new(default_directory)
-                    .ok()
-                    .and_then(|state| state.with_original(session.working_directory()).ok())
-                    .map(|mut state| {
-                        for event in &events {
-                            if let SessionEvent::WorkspaceRootChange { cwd } = event {
-                                if crate::shell::working_dir::is_absolute(cwd) {
-                                    state.commit(cwd.clone(), false);
-                                }
+        let default_directory = self
+            .working_directory
+            .as_ref()
+            .map(|template| async { template.lock().await.default_directory().to_owned() });
+        let fallback_directory = match default_directory {
+            Some(fut) => Some(fut.await),
+            None => session.working_directory(),
+        };
+        let working_directory = fallback_directory.and_then(|default_dir| {
+            crate::shell::working_dir::WorkingDirectory::new(default_dir)
+                .ok()
+                .and_then(|state| state.with_original(session.working_directory()).ok())
+                .map(|mut state| {
+                    for event in &events {
+                        if let SessionEvent::WorkspaceRootChange { cwd } = event {
+                            if crate::shell::working_dir::is_absolute(cwd) {
+                                state.commit(cwd.clone(), false);
                             }
                         }
-                        Arc::new(tokio::sync::Mutex::new(state))
-                    });
-                state
-            }
-            None => None,
-        };
+                    }
+                    Arc::new(tokio::sync::Mutex::new(state))
+                })
+        });
         let session_for_live = Arc::clone(&session);
+        let session_selection = events.iter().rev().find_map(|event| match event {
+            SessionEvent::ModelSelection { selection } => Some(selection.clone()),
+            _ => None,
+        });
+        let default_provider = self
+            .routes
+            .as_ref()
+            .and_then(|routes| routes.names().into_iter().next())
+            .unwrap_or_else(|| "deepseek".to_owned());
+        let effective_selection = session_selection.clone().unwrap_or_else(|| {
+            crate::core::agent::ModelSelection::new(default_provider, self.config.model.clone())
+        });
+        let _ = agent.select_model(effective_selection.clone());
         let mut context = LoopContext::new(
             Arc::clone(&self.config.provider),
             Arc::clone(&self.config.tools),
             session,
             Arc::clone(&self.config.bus),
-            self.config.model.clone(),
+            effective_selection.model.clone(),
             // The session id was already validated when the session was created; an agent id is
             // built from it, so this cannot fail for a real session.
             AgentId::new(session_id).unwrap_or_else(|_| {
                 AgentId::new("invalid-session-id").expect("a constant id is valid")
             }),
         );
+        context.provider_name = Some(effective_selection.provider.clone());
+        context.attachments = self.attachments.clone();
+        context.staged_uploads = self.staged_uploads.clone();
+        context.routes = self.routes.clone();
+        context.route_providers = self.route_providers.clone();
         context.max_turns = self.config.max_turns;
         context.accepts_images = self.accepts_images;
         context.budget = self.config.token_budget;
@@ -775,7 +968,11 @@ impl AgentRuntime {
         // A deadline around every tool call. Without one, `tool.execute().await` is a future that never returns if the
         // tool never does, and the cancellation token is only read between steps -- which is exactly what a hung tool
         // prevents. The budget is per tool so a build can take minutes and a read cannot.
-        context = context.with_tool_timeout(crate::core::tool_watchdog::Policy::default());
+        context =
+            context.with_tool_timeout(crate::core::tool_watchdog::Policy::default().with_override(
+                "ask_user_question",
+                u64::try_from(crate::DEFAULT_QUESTION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ));
         // The read cache, on by default. Its whitelist is one tool -- `read` -- and it invalidates on a write through
         // `cache_invalidate`, so the failure it can cause is a re-read rather than a stale answer. Before this line the
         // cache was implemented, exported and entirely dead: a deployment could not get a hit.
@@ -809,7 +1006,26 @@ impl AgentRuntime {
         // The model's limits, when the catalogue states them. Without this the loop sends whatever the conversation has
         // accumulated and learns the answer from the provider's error -- which names a limit without saying how far past
         // it the request was.
-        let (window, output) = self.model_limits();
+        let (mut window, mut output) = self.model_limits();
+        let mut accepts_images = self.accepts_images;
+        if let Some(routes) = &self.routes
+            && let Ok((_route, info)) = routes.resolve(
+                &effective_selection.provider,
+                Some(&effective_selection.model),
+            )
+        {
+            if info.context_window.is_some() {
+                window = info.context_window;
+            }
+            if let Some(max_out) = info.max_tokens.and_then(|v| u32::try_from(v).ok()) {
+                output = Some(max_out);
+            }
+            accepts_images = info
+                .input_modalities
+                .iter()
+                .any(|m| matches!(m, crate::llm::providers::Modality::Image));
+        }
+        context.accepts_images = accepts_images;
         context = context.with_window(window, output);
         // The prompt was already written by `prompt()`, before the spawn.
         context.record_prompt = false;
@@ -822,7 +1038,11 @@ impl AgentRuntime {
             .as_ref()
             .map(|parents| parents.publish(session_id, Arc::clone(&context)));
 
-        let mut stream = Box::pin(crate::core::agent_loop::run(context, text, cancel));
+        let mut stream = Box::pin(crate::core::agent_loop::run_blocks(
+            context,
+            prompt_blocks,
+            cancel,
+        ));
         let mut assistant_turn = first_turn;
         let mut assistant_step = 0_u64;
         let mut assistant_open = false;

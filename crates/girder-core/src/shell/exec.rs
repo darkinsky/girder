@@ -223,6 +223,8 @@ fn resolve_lenient(path: &Path) -> PathBuf {
 pub struct ExecOptions {
     /// Directory to run in.
     pub cwd: Option<PathBuf>,
+    /// Session workspace root (stays fixed across `working_directory` changes).
+    pub workspace: Option<PathBuf>,
     /// Hard limit. On expiry the process group is killed.
     pub timeout: Duration,
     /// Path policy. `None` disables checking, which the tests use and a real profile must not.
@@ -248,6 +250,7 @@ impl Default for ExecOptions {
     fn default() -> Self {
         Self {
             cwd: None,
+            workspace: None,
             timeout: Duration::from_secs(120),
             policy: None,
             declared_writes: Vec::new(),
@@ -296,6 +299,13 @@ impl ExecOptions {
     #[must_use]
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Sets the workspace root.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
         self
     }
 
@@ -440,8 +450,9 @@ fn confined_argv(
         return Ok(direct);
     }
     let root = options
-        .cwd
+        .workspace
         .clone()
+        .or_else(|| options.cwd.clone())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let policy = crate::sandbox::policy::ExecutionPolicy {
@@ -616,6 +627,7 @@ pub fn bash_tool(policy: PathPolicy) -> crate::core::tools::ToolDefinition {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The command to run" },
+                "workdir": { "type": "string", "description": "Working directory for this command" },
                 "sandbox_permissions": {
                     "type": "string",
                     "description": "A strictly wider sandbox mode to ask for. Requires justification."
@@ -665,19 +677,42 @@ pub fn bash_tool(policy: PathPolicy) -> crate::core::tools::ToolDefinition {
                         }
                     }
 
+                    let effective_policy = match ctx.workspace.as_deref() {
+                        Some(session_workspace) => {
+                            let mut scoped = PathPolicy::new(session_workspace);
+                            scoped.confine = policy.confine;
+                            scoped
+                        }
+                        None => policy.clone(),
+                    };
+
                     let mut options = ExecOptions::default()
-                        .with_policy(policy.clone())
+                        .with_policy(effective_policy)
                         // A command a model asked to run must not inherit the harness's own credentials, but it does
                         // need the baseline that lets any command run at all.
                         .with_baseline_environment();
                     if let Some(mode) = escalated.or(effective) {
                         options = options.with_confine(mode);
                     }
+                    if let Some(workspace) = ctx.workspace.clone() {
+                        options = options.with_workspace(workspace);
+                    }
                     // The command runs in the session's workspace, which is what "this project" means to a model. A
                     // tool that inherited the process's directory instead ran in whatever the harness was started
                     // from -- for a test binary, the repository root, where a command writing `a.txt` overwrote a
                     // tracked file.
-                    if let Some(cwd) = ctx.cwd.clone().or_else(|| ctx.workspace.clone()) {
+                    let base_dir = ctx.cwd.clone().or_else(|| ctx.workspace.clone());
+                    let requested_workdir = args
+                        .get("workdir")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    if let Some(workdir) = requested_workdir {
+                        let resolved = crate::workspace::path::normalize(
+                            &crate::workspace::path::resolve(base_dir.as_deref(), workdir),
+                        );
+                        options = options.with_cwd(resolved);
+                    } else if let Some(cwd) = base_dir {
                         options = options.with_cwd(cwd);
                     }
                     match run_bash(&command, &options, &ctx.cancel).await {
@@ -920,6 +955,7 @@ impl Sandbox for AdvisorySandbox {
     ) -> BoxFut<Result<ExecOutput, ExecError>> {
         let options = ExecOptions {
             cwd: self.cwd.clone(),
+            workspace: None,
             timeout: self.timeout,
             policy: Some(policy.clone()),
             declared_writes: Vec::new(),

@@ -343,6 +343,7 @@ impl WorkspacePreferences for InMemoryPreferences {
 pub struct FilePreferences {
     path: PathBuf,
     state: Mutex<PreferenceState>,
+    notifier: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -371,7 +372,15 @@ impl FilePreferences {
         Self {
             path,
             state: Mutex::new(state),
+            notifier: None,
         }
+    }
+
+    /// Attaches a change notifier woken whenever pins or archives mutate.
+    #[must_use]
+    pub fn with_notifier(mut self, notifier: Arc<tokio::sync::Notify>) -> Self {
+        self.notifier = Some(notifier);
+        self
     }
 
     /// The file this store writes.
@@ -422,7 +431,26 @@ impl FilePreferences {
             *state = before;
             return Err(error);
         }
+        drop(state);
+        if let Some(notifier) = &self.notifier {
+            notifier.notify_waiters();
+        }
         Ok(true)
+    }
+}
+
+impl girder_core::ArchiveStore for FilePreferences {
+    fn is_archived(&self, session_id: &str) -> bool {
+        self.lock().archived.iter().any(|id| id == session_id)
+    }
+
+    fn mark_archived(&self, session_id: &str) -> Result<bool, girder_core::ArchiveError> {
+        WorkspacePreferences::archive_session(self, session_id)
+            .map_err(|error| girder_core::ArchiveError::failed(error.to_string()))
+    }
+
+    fn archived_ids(&self) -> Vec<String> {
+        self.lock().archived.clone()
     }
 }
 
@@ -623,11 +651,37 @@ pub fn register_workspace_initialize_default(
     );
 }
 
+/// Host capability for inspecting and stopping running work on a session being archived.
+pub trait SessionActivityControl: Send + Sync {
+    /// Running activity kinds (turns, jobs, subagents) on `session_id`.
+    fn active_kinds(&self, session_id: &str) -> Vec<String>;
+
+    /// Requests stopping all running work on `session_id` without waiting for settlement.
+    fn stop_activity(&self, session_id: &str) -> girder_core::BoxFut<()>;
+}
+
 pub fn register_workspace_extra_methods(
     registry: &mut RemoteRegistry,
     workspaces: &Arc<WorkspaceRegistry>,
     preferences: &Arc<dyn WorkspacePreferences>,
     sessions: &Arc<dyn SessionCatalog>,
+) {
+    register_workspace_extra_methods_with_activity(
+        registry,
+        workspaces,
+        preferences,
+        sessions,
+        None,
+    );
+}
+
+/// Registers the extra `workspace.*` methods with optional session activity checks and stops.
+pub fn register_workspace_extra_methods_with_activity(
+    registry: &mut RemoteRegistry,
+    workspaces: &Arc<WorkspaceRegistry>,
+    preferences: &Arc<dyn WorkspacePreferences>,
+    sessions: &Arc<dyn SessionCatalog>,
+    activity: Option<&Arc<dyn SessionActivityControl>>,
 ) {
     // `workspace.list` is re-registered so the listing applies the archive filter. Registering it here rather than
     // threading a preference store through the original registration keeps that registration usable by a deployment
@@ -647,12 +701,12 @@ pub fn register_workspace_extra_methods(
                     let mut view = workspace.view(now);
                     retain_visible(&mut view.session_ids, preferences.as_ref());
                     serde_json::json!({
-                        "workspace_id": view.workspace_id,
+                        "workspaceId": view.workspace_id,
                         "path": view.path,
                         "title": view.title,
-                        "session_ids": view.session_ids,
-                        "created_at": view.created_at,
-                        "updated_at": view.updated_at,
+                        "sessionIds": view.session_ids,
+                        "createdAt": girder_core::workspace::controller::iso_millis(view.created_at),
+                        "updatedAt": girder_core::workspace::controller::iso_millis(view.updated_at),
                     })
                 })
                 .collect();
@@ -663,7 +717,7 @@ pub fn register_workspace_extra_methods(
     register_rename(registry, workspaces);
     register_insert_before(registry, workspaces);
     register_insert_session_before(registry, workspaces);
-    register_archive_session(registry, preferences, sessions);
+    register_archive_session(registry, preferences, sessions, activity);
     register_unarchive_session(registry, preferences);
     register_pin_session(registry, preferences, sessions);
     register_unpin_session(registry, preferences);
@@ -727,9 +781,11 @@ fn register_archive_session(
     registry: &mut RemoteRegistry,
     preferences: &Arc<dyn WorkspacePreferences>,
     sessions: &Arc<dyn SessionCatalog>,
+    activity: Option<&Arc<dyn SessionActivityControl>>,
 ) {
     let preferences = Arc::clone(preferences);
     let sessions = Arc::clone(sessions);
+    let activity = activity.cloned();
     registry.declare(NAMESPACE, ARCHIVE_SESSION_METHOD, declaration());
     registry.register(
         NAMESPACE,
@@ -737,7 +793,10 @@ fn register_archive_session(
         move |call: RemoteCall| {
             let preferences = Arc::clone(&preferences);
             let sessions = Arc::clone(&sessions);
-            Box::pin(async move { archive_session(&call.args, &preferences, &sessions).await })
+            let activity = activity.clone();
+            Box::pin(async move {
+                archive_session(&call.args, &preferences, &sessions, activity.as_ref()).await
+            })
         },
     );
 }
@@ -1001,20 +1060,23 @@ async fn archive_session(
     args: &Value,
     preferences: &Arc<dyn WorkspacePreferences>,
     sessions: &Arc<dyn SessionCatalog>,
+    activity: Option<&Arc<dyn SessionActivityControl>>,
 ) -> Result<Value, RemoteError> {
+    let args = request_fields(args);
     let session_id = required_str(args, "sessionId", ARCHIVE_SESSION_METHOD)?.to_owned();
 
-    // See the module docs: this build cannot stop a session's work, so it must not answer a request
-    // that asked it to.
-    match args.get("stopActivity") {
-        None | Some(Value::Null | Value::Bool(false)) => {}
+    let stop_activity = match args.get("stopActivity") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
         Some(Value::Bool(true)) => {
-            return Err(RemoteError::Failed(format!(
-                "`{NAMESPACE}.{ARCHIVE_SESSION_METHOD}` cannot stop a session's running work: this \
-                 build has no workspace/session-activity provider and no workspace/session-stop \
-                 channel, so archiving with `stopActivity` would report a stop that never happened; \
-                 retry without `stopActivity`"
-            )));
+            if activity.is_none() {
+                return Err(RemoteError::Failed(format!(
+                    "`{NAMESPACE}.{ARCHIVE_SESSION_METHOD}` cannot stop a session's running work: this \
+                     build has no workspace/session-activity provider and no workspace/session-stop \
+                     channel, so archiving with `stopActivity` would report a stop that never happened; \
+                     retry without `stopActivity`"
+                )));
+            }
+            true
         }
         Some(other) => {
             return Err(invalid(
@@ -1022,7 +1084,7 @@ async fn archive_session(
                 format!("`stopActivity` must be a boolean, got `{other}`"),
             ));
         }
-    }
+    };
 
     if preferences
         .archived_session_ids()
@@ -1039,9 +1101,28 @@ async fn archive_session(
         ));
     }
 
+    if !stop_activity {
+        if let Some(ctrl) = activity {
+            let active = ctrl.active_kinds(&session_id);
+            if !active.is_empty() {
+                return Err(RemoteError::Failed(format!(
+                    "workspace/session-active: cannot archive session '{session_id}': the session is active ({})",
+                    active.join(", ")
+                )));
+            }
+        }
+    }
+
     preferences
         .archive_session(&session_id)
         .map_err(|error| error.into_remote(ARCHIVE_SESSION_METHOD))?;
+
+    if stop_activity {
+        if let Some(ctrl) = activity {
+            ctrl.stop_activity(&session_id).await;
+        }
+    }
+
     Ok(archive_value(preferences))
 }
 
@@ -1057,6 +1138,7 @@ fn unarchive_session(
     args: &Value,
     preferences: &Arc<dyn WorkspacePreferences>,
 ) -> Result<Value, RemoteError> {
+    let args = request_fields(args);
     let session_id = required_str(args, "sessionId", UNARCHIVE_SESSION_METHOD)?;
     preferences
         .unarchive_session(session_id)
@@ -1075,6 +1157,7 @@ async fn pin_session(
     preferences: &Arc<dyn WorkspacePreferences>,
     sessions: &Arc<dyn SessionCatalog>,
 ) -> Result<Value, RemoteError> {
+    let args = request_fields(args);
     let session_id = required_str(args, "sessionId", PIN_SESSION_METHOD)?.to_owned();
 
     if preferences
@@ -1117,6 +1200,7 @@ fn unpin_session(
     args: &Value,
     preferences: &Arc<dyn WorkspacePreferences>,
 ) -> Result<Value, RemoteError> {
+    let args = request_fields(args);
     let session_id = required_str(args, "sessionId", UNPIN_SESSION_METHOD)?;
     preferences
         .unpin_session(session_id)
@@ -1134,29 +1218,29 @@ fn workspace_value(workspace: &Workspace) -> Value {
     let view = workspace.view(now_millis());
     json!({
         "workspace": {
-            "workspace_id": view.workspace_id,
+            "workspaceId": view.workspace_id,
             "path": view.path,
             "title": view.title,
-            "session_ids": view.session_ids,
-            "created_at": view.created_at,
-            "updated_at": view.updated_at,
+            "sessionIds": view.session_ids,
+            "createdAt": girder_core::workspace::controller::iso_millis(view.created_at),
+            "updatedAt": girder_core::workspace::controller::iso_millis(view.updated_at),
         }
     })
 }
 
 /// The complete registry order, which is what a reorder answers with.
 fn order_value(workspaces: &WorkspaceRegistry) -> Value {
-    json!({ "workspace_ids": ordered_ids(workspaces) })
+    json!({ "workspaceIds": ordered_ids(workspaces) })
 }
 
 /// The complete archive set.
 fn archive_value(preferences: &Arc<dyn WorkspacePreferences>) -> Value {
-    json!({ "archived_session_ids": preferences.archived_session_ids() })
+    json!({ "archivedSessionIds": preferences.archived_session_ids() })
 }
 
 /// The complete pin set, most recently pinned first.
 fn pin_value(preferences: &Arc<dyn WorkspacePreferences>) -> Value {
-    json!({ "pinned_session_ids": preferences.pinned_session_ids() })
+    json!({ "pinnedSessionIds": preferences.pinned_session_ids() })
 }
 
 /// Every registered id, in manual order.
@@ -1185,6 +1269,14 @@ fn moved(current: &[String], session_id: &str, anchor: Option<&str>) -> Vec<Stri
         .unwrap_or(without.len());
     without.insert(at, session_id.to_owned());
     without
+}
+
+/// The generated client nests a request object under `request`. Top-level fields stay valid.
+fn request_fields(args: &Value) -> &Value {
+    match args.get("request") {
+        Some(body) if body.is_object() => body,
+        _ => args,
+    }
 }
 
 /// The `workspaceId` / `sessionId` argument.

@@ -97,29 +97,47 @@ const ID_ATTEMPTS: u64 = 1024;
 /// registry, and a counter that reset per call would mint the same id twice within it.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The arguments of `terminal.create`.
-///
-/// Every field is optional and `serde`-parsed: a client that serialises all of them sends `null` for
-/// the ones it is not using, and hand-reading a `Value` would turn a wrong type into a default
-/// instead of a message naming the field.
+/// A nested `terminal.create` request matching upstream `TerminalCreateRequest`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct CreateRequest {
+struct CreateInnerRequest {
     /// Caller-chosen identity, or a generated one when absent.
     id: Option<String>,
-    /// Shell to run, or the host default.
+    /// Legacy flat shell name or path.
     shell: Option<String>,
-    /// Session that owns this terminal.
-    #[serde(rename = "sessionId")]
-    session_id: Option<String>,
+    /// Upstream `shellPath` field.
+    #[serde(rename = "shellPath")]
+    shell_path: Option<String>,
     /// Directory to start in.
     cwd: Option<String>,
-    /// Width in columns.
+    /// Legacy width in columns.
     columns: Option<u64>,
+    /// Upstream `cols` field.
+    cols: Option<u64>,
     /// Height in rows.
     rows: Option<u64>,
     /// Transcript bytes to retain.
     max_bytes: Option<u64>,
+}
+
+/// The arguments of `terminal.create`.
+///
+/// Accepts both upstream `{ agentId, request: { id, cols, rows, shellPath } }` and flat
+/// `{ id, sessionId, shell, cwd, columns, rows }`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CreateRequest {
+    /// Upstream session owner (`agentId`).
+    #[serde(rename = "agentId")]
+    agent_id: Option<String>,
+    /// Session that owns this terminal (`sessionId`).
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    /// Upstream nested request payload.
+    request: Option<CreateInnerRequest>,
+    /// Legacy flat fields when `request` is absent.
+    #[serde(flatten)]
+    flat: CreateInnerRequest,
 }
 
 /// The arguments of `terminal.send`.
@@ -154,6 +172,14 @@ struct CloseRequest {
     id: String,
 }
 
+/// Extracts the owning session id from `agentId` (upstream) or `sessionId`.
+fn session_owner(args: &Value) -> Option<&str> {
+    args.get("agentId")
+        .or_else(|| args.get("sessionId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 /// Registers the `terminal.*` methods over one registry and one launcher.
 ///
 /// A free function taking the registry, like the other `register_*` functions: the host decides which
@@ -165,6 +191,17 @@ pub fn register_terminal_methods(
     terminals: &Arc<TerminalRegistry>,
     launcher: &Arc<dyn TerminalLauncher>,
 ) {
+    register_terminal_methods_with_sessions(registry, terminals, launcher, None, None);
+}
+
+/// Registers the `terminal.*` methods with Session workspace lookup for `cwd`.
+pub fn register_terminal_methods_with_sessions(
+    registry: &mut RemoteRegistry,
+    terminals: &Arc<TerminalRegistry>,
+    launcher: &Arc<dyn TerminalLauncher>,
+    sessions: Option<Arc<dyn crate::api::remote::SessionCatalog>>,
+    fallback_cwd: Option<PathBuf>,
+) {
     let listed = Arc::clone(terminals);
     registry.register(NAMESPACE, METHOD_LIST, move |call: RemoteCall| {
         let terminals = Arc::clone(&listed);
@@ -173,10 +210,23 @@ pub fn register_terminal_methods(
 
     let created_terminals = Arc::clone(terminals);
     let created_launcher = Arc::clone(launcher);
+    let created_sessions = sessions.clone();
+    let created_fallback = fallback_cwd.clone();
     registry.register(NAMESPACE, METHOD_CREATE, move |call: RemoteCall| {
         let terminals = Arc::clone(&created_terminals);
         let launcher = Arc::clone(&created_launcher);
-        Box::pin(async move { create(&terminals, launcher.as_ref(), &call.args).await })
+        let sessions = created_sessions.clone();
+        let fallback = created_fallback.clone();
+        Box::pin(async move {
+            create(
+                &terminals,
+                launcher.as_ref(),
+                sessions.as_deref(),
+                fallback.as_deref(),
+                &call.args,
+            )
+            .await
+        })
     });
 
     let send_terminals = Arc::clone(terminals);
@@ -198,11 +248,21 @@ pub fn register_terminal_methods(
     });
 
     registry.register(NAMESPACE, METHOD_SHELLS, move |_call: RemoteCall| {
-        Box::pin(async move { Ok(json!({ "shells": shells() })) })
+        Box::pin(async move { Ok(crate::terminal::rpc_extra::shells_array()) })
     });
 
-    registry.register(NAMESPACE, METHOD_ENVIRONMENT, move |_call: RemoteCall| {
-        Box::pin(async move { Ok(environment()) })
+    let env_sessions = sessions;
+    let env_fallback = fallback_cwd;
+    registry.register(NAMESPACE, METHOD_ENVIRONMENT, move |call: RemoteCall| {
+        let sessions = env_sessions.clone();
+        let fallback = env_fallback.clone();
+        Box::pin(async move {
+            crate::terminal::rpc_extra::environment_for(
+                sessions.as_deref(),
+                fallback.as_deref(),
+                &call.args,
+            )
+        })
     });
 
     let attached = Arc::clone(terminals);
@@ -215,21 +275,16 @@ pub fn register_terminal_methods(
     registry.register_stream(NAMESPACE, "watch", move |open| {
         let terminals = Arc::clone(&watched);
         Box::pin(async move {
-            let session_id = open
-                .call
-                .args
-                .get("sessionId")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if session_id.is_empty() {
+            let Some(session_id) = session_owner(&open.call.args).map(str::to_owned) else {
                 let _ = open.fail(invalid("watch", "`sessionId` is required"));
                 return;
-            }
+            };
             // The registry is process-wide, while each terminal records its owning Session. The
             // stream exposes only that Session's roster.
             let mut last = serde_json::Value::Null;
+            let mut uplink_open = true;
             loop {
-                let snapshot = watch_snapshot(&terminals, session_id);
+                let snapshot = watch_snapshot(&terminals, &session_id);
                 if snapshot != last {
                     if !open.push(snapshot.clone()) {
                         return;
@@ -237,14 +292,16 @@ pub fn register_terminal_methods(
                     last = snapshot;
                 }
                 let notified = terminals.notified();
-                if watch_snapshot(&terminals, session_id) != last {
+                if watch_snapshot(&terminals, &session_id) != last {
                     continue;
                 }
                 tokio::select! {
                     () = open.cancel.cancelled() => return,
-                    incoming = open.uplink.recv() => {
-                        if !matches!(incoming, Ok(Some(_))) {
-                            return;
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
                         }
                     }
                     () = notified => {}
@@ -265,41 +322,9 @@ fn watch_snapshot(terminals: &TerminalRegistry, session_id: &str) -> serde_json:
         .into_iter()
         .filter_map(|id| terminals.get(&id))
         .filter(|session| session.owner_session_id().as_deref() == Some(session_id))
-        .map(|session| {
-            let mut item = info(&session);
-            if let Some(title) = session.title() {
-                item["title"] = json!(title);
-            }
-            item
-        })
+        .map(|session| info(&session))
         .collect();
     serde_json::Value::Array(items)
-}
-
-/// The shells this host offers.
-///
-/// Delegated rather than reimplemented: `terminal_env` is the owner of the question, and two answers from one host is the
-/// failure mode a shared module exists to prevent. Only the wire shape lives here.
-fn shells() -> Vec<Value> {
-    girder_core::detect_shells()
-        .into_iter()
-        .map(|shell| json!({"path": shell.path, "name": shell.name}))
-        .collect()
-}
-
-/// What a client needs to render a terminal.
-fn environment() -> Value {
-    let detected = girder_core::detect_terminal_env();
-    json!({
-        "platform": detected.platform,
-        "supportsColor": detected.supports_color,
-        "defaultShell": detected.default_shell,
-        "shells": detected
-            .shells
-            .into_iter()
-            .map(|shell| json!({"path": shell.path, "name": shell.name}))
-            .collect::<Vec<_>>(),
-    })
 }
 
 /// Streams a terminal snapshot, output, and input acknowledgements.
@@ -314,15 +339,15 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
     };
     let Some(session) = terminals.get(terminal_id) else {
         let _ = open.fail(RemoteError::Failed(format!(
-            "no terminal `{terminal_id}` is known to this deployment"
+            "terminal/unavailable: no terminal `{terminal_id}` is known to this deployment"
         )));
         return;
     };
-    if let Some(owner) = open.call.args.get("sessionId").and_then(Value::as_str)
+    if let Some(owner) = session_owner(&open.call.args)
         && session.owner_session_id().as_deref() != Some(owner)
     {
         let _ = open.fail(RemoteError::Failed(format!(
-            "terminal `{terminal_id}` is not owned by session `{owner}`"
+            "terminal/unavailable: terminal `{terminal_id}` is not owned by session `{owner}`"
         )));
         return;
     }
@@ -334,20 +359,39 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
         "screen": session.transcript(),
         "info": info_value,
         "writable": session.status().is_running(),
+        "inputWindow": {
+            "maxBytes": crate::terminal::rpc_extra::MAX_INPUT_BYTES,
+            "frameOverheadBytes": 42,
+        },
     })) {
         return;
     }
 
     let mut sequence = 0_u64;
     let mut saw_exit = false;
+    let mut uplink_open = true;
     loop {
+        if terminals.get(terminal_id).is_none() {
+            return;
+        }
+        let notified = terminals.notified();
         let started = std::time::Instant::now();
         let exited = saw_exit;
         tokio::select! {
             () = open.cancel.cancelled() => return,
-            incoming = open.uplink.recv() => {
-                let Ok(Some(value)) = incoming else {
+            () = notified => {
+                if terminals.get(terminal_id).is_none() {
                     return;
+                }
+            }
+            incoming = open.uplink.recv(), if uplink_open => {
+                let value = match incoming {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        uplink_open = false;
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 let kind = value.get("type").and_then(Value::as_str);
                 let command_seq = value.get("sequence").and_then(Value::as_u64);
@@ -361,6 +405,28 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                             });
                             return;
                         };
+                        if data.len() > crate::terminal::rpc_extra::MAX_INPUT_BYTES {
+                            let _ = open.fail(RemoteError::InvalidArguments {
+                                namespace: NAMESPACE.to_owned(),
+                                method: METHOD_ATTACH.to_owned(),
+                                message: "Terminal input exceeds the configured limit".to_owned(),
+                            });
+                            return;
+                        }
+                        if value.get("typed").and_then(Value::as_bool) == Some(true)
+                            && session.origin() == "agent"
+                            && session.control() == "agent"
+                        {
+                            session.set_control("user");
+                            if !open.push(json!({
+                                "type": "state",
+                                "info": info(&session),
+                                "writable": session.status().is_running(),
+                            })) {
+                                return;
+                            }
+                            terminals.poke();
+                        }
                         let refusal = session.send(data).await.err().map(|_| "not-running");
                         if !open.push(match refusal {
                             Some(reason) => json!({
@@ -395,15 +461,18 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                             })) {
                                 return;
                             }
-                        } else if !open.push(json!({
-                            "type": "state",
-                            "info": info(&session),
-                            "writable": session.status().is_running(),
-                        })) || !open.push(json!({
-                            "type": "ack",
-                            "sequence": command_seq,
-                        })) {
-                            return;
+                        } else {
+                            terminals.poke();
+                            if !open.push(json!({
+                                "type": "state",
+                                "info": info(&session),
+                                "writable": session.status().is_running(),
+                            })) || !open.push(json!({
+                                "type": "ack",
+                                "sequence": command_seq,
+                            })) {
+                                return;
+                            }
                         }
                     }
                     _ => {
@@ -438,6 +507,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                     }
                     Ok(None) if !session.status().is_running() => {
                         saw_exit = true;
+                        terminals.poke();
                         if !open.push(json!({
                             "type": "state",
                             "info": info(&session),
@@ -456,6 +526,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                     }
                     Err(_) => {
                         saw_exit = true;
+                        terminals.poke();
                         if !open.push(json!({
                             "type": "state",
                             "info": info(&session),
@@ -470,29 +541,19 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
     }
 }
 
-/// Answers with every session the registry holds, in id order.
-///
-/// Unknown ids are skipped rather than failing: `ids` and `get` are two separate locks, so a session
-/// closed between them is expected under concurrency, and a listing that failed because something
-/// else closed a terminal would be unusable in exactly the situation it is most useful.
+/// Answers with every session the registry holds, in id order, matching `WebTerminalInfo[]`.
 fn list(terminals: &TerminalRegistry, args: &Value) -> Value {
-    let session_id = args.get("sessionId").and_then(Value::as_str);
+    let owner_id = session_owner(args);
     let items: Vec<Value> = terminals
         .ids()
         .into_iter()
         .filter_map(|id| terminals.get(&id))
         .filter(|session| {
-            session_id.is_none_or(|owner| session.owner_session_id().as_deref() == Some(owner))
+            owner_id.is_none_or(|owner| session.owner_session_id().as_deref() == Some(owner))
         })
-        .map(|session| {
-            let mut item = info(&session);
-            if let Some(title) = session.title() {
-                item["title"] = json!(title);
-            }
-            item
-        })
+        .map(|session| info(&session))
         .collect();
-    json!({ "terminals": items })
+    Value::Array(items)
 }
 
 /// Starts a terminal, or returns the one already holding the requested id.
@@ -503,11 +564,18 @@ fn list(terminals: &TerminalRegistry, args: &Value) -> Value {
 async fn create(
     terminals: &TerminalRegistry,
     launcher: &dyn TerminalLauncher,
+    sessions: Option<&dyn crate::api::remote::SessionCatalog>,
+    fallback_cwd: Option<&std::path::Path>,
     args: &Value,
 ) -> Result<Value, RemoteError> {
-    let request: CreateRequest = parse(args, METHOD_CREATE)?;
+    let outer: CreateRequest = parse(args, METHOD_CREATE)?;
+    let owner_id = outer
+        .agent_id
+        .filter(|value| !value.is_empty())
+        .or_else(|| outer.session_id.filter(|value| !value.is_empty()));
+    let inner = outer.request.unwrap_or(outer.flat);
 
-    let id = match request.id {
+    let id = match inner.id {
         Some(id) => validate_id(&id)?,
         // Generated only when the client did not name one. Upstream requires the id because it is
         // what makes retries safe; accepting an omitted id keeps a client that does not need that
@@ -521,23 +589,67 @@ async fn create(
         return Ok(info(&existing));
     }
 
-    let size = size(request.columns, request.rows)?;
-    let max_bytes = max_bytes(request.max_bytes);
+    let size = size(inner.cols.or(inner.columns), inner.rows)?;
+    let max_bytes = max_bytes(inner.max_bytes);
     let mut spec = TerminalLaunch::new(id.clone()).ok_or_else(|| {
         // `validate_id` already refused a blank id, so this is unreachable; it is still an error path
         // rather than an unwrap, because a later change to either check must not become a panic.
         RemoteError::Failed(format!("`{id}` is not a usable terminal id"))
     })?;
     spec = spec.with_size(size).with_max_bytes(max_bytes);
-    if let Some(shell) = request.shell {
-        spec = spec.with_shell(shell);
-    }
-    if let Some(cwd) = request.cwd {
-        // Passed through as given. This layer has no workspace to resolve a relative path against,
-        // and guessing the host's current directory would start the shell somewhere the client did
-        // not name — a shell that reports a directory nobody asked for is worse than one that fails.
-        spec = spec.in_directory(PathBuf::from(cwd));
-    }
+
+    let requested_shell = inner.shell_path.or(inner.shell);
+    let shell_meta = if let Some(ref shell_path) = requested_shell {
+        spec = spec.with_shell(shell_path.clone());
+        let name = std::path::Path::new(shell_path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("sh")
+            .to_owned();
+        crate::terminal::ShellMetadata {
+            path: shell_path.clone(),
+            args: Vec::new(),
+            name,
+        }
+    } else if let Some(first) = crate::terminal::rpc_extra::discover_shells(
+        &std::env::var("SHELL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "sh".to_owned()),
+        &["zsh", "bash", "fish", "pwsh", "powershell", "cmd"],
+    )
+    .into_iter()
+    .next()
+    {
+        crate::terminal::ShellMetadata {
+            path: first.path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            name: first.name,
+        }
+    } else {
+        crate::terminal::ShellMetadata::default()
+    };
+
+    let resolved_cwd = if let Some(cwd) = inner.cwd {
+        spec = spec.in_directory(PathBuf::from(&cwd));
+        cwd
+    } else {
+        let mut owner_args = serde_json::Map::new();
+        if let Some(ref owner) = owner_id {
+            owner_args.insert("agentId".to_owned(), Value::String(owner.clone()));
+        }
+        let dir = crate::terminal::rpc_extra::resolve_session_cwd(
+            sessions,
+            fallback_cwd,
+            &Value::Object(owner_args),
+        )?;
+        if sessions.is_some() || fallback_cwd.is_some() {
+            spec = spec.in_directory(PathBuf::from(&dir));
+        }
+        dir
+    };
 
     let shell = match launcher.launch(spec).await {
         Ok(shell) => shell,
@@ -551,7 +663,8 @@ async fn create(
     };
 
     let session = Arc::new(TerminalSession::new(id.clone(), shell, size, max_bytes));
-    session.set_owner_session_id(request.session_id.as_deref());
+    session.set_owner_session_id(owner_id.as_deref());
+    session.set_launch_metadata(shell_meta, resolved_cwd, "user", "user", None);
     if terminals.add(Arc::clone(&session)).is_err() {
         // The shell is already running and the registry refused the session, so nothing else holds a
         // handle that could stop it. Closing here is the last chance before a leak.
@@ -616,20 +729,19 @@ async fn read(terminals: &TerminalRegistry, args: &Value) -> Result<Value, Remot
 }
 
 /// Ends a terminal and releases its id.
-///
-/// Closing an id that is already gone succeeds and says it did nothing. Upstream's `close` is
-/// idempotent for the same reason: a client closing a tab sends `close` for a shell that may have
-/// exited on its own, and a failure report there would show an error for the state the client asked
-/// for. The difference is spelled out in the answer rather than assumed, because this build's
-/// `close` also frees the id for reuse — upstream keeps it closed forever.
 async fn close(terminals: &TerminalRegistry, args: &Value) -> Result<Value, RemoteError> {
     let request: CloseRequest = parse(args, METHOD_CLOSE)?;
-    // Held across the removal so a shutdown that fails can put the session back. `remove` takes the
-    // session out of the map before it closes it, so without this handle a failed close would drop
-    // the process on the floor: the shell is still running and no id reaches it any more.
     let Some(session) = terminals.get(&request.id) else {
         return Ok(json!({ "id": request.id, "closed": false }));
     };
+    if let Some(owner) = session_owner(args)
+        && session.owner_session_id().as_deref() != Some(owner)
+    {
+        return Err(RemoteError::Failed(format!(
+            "terminal `{}` is not owned by session `{owner}`",
+            request.id
+        )));
+    }
     match terminals.remove(&request.id).await {
         Ok(()) => Ok(json!({ "id": request.id, "closed": true })),
         // Another caller's close won the race, so the state the caller asked for is already true.
@@ -644,23 +756,40 @@ async fn close(terminals: &TerminalRegistry, args: &Value) -> Result<Value, Remo
     }
 }
 
-/// The wire projection of one session.
+/// The wire projection of one session, matching upstream `WebTerminalInfo`.
 fn info(session: &TerminalSession) -> Value {
     let status = session.status();
     let size = session.size();
+    let shell = session.shell_metadata();
+    let title = session.title().unwrap_or_else(|| shell.name.clone());
+    let (state, exit_code, error_reason) = match status {
+        TerminalStatus::Running => ("running", Value::Null, None),
+        TerminalStatus::Exited { code } => ("exited", json!(code), None),
+        TerminalStatus::Stopped => ("exited", Value::Null, None),
+        TerminalStatus::Failed { reason } => ("failed", Value::Null, Some(reason)),
+    };
     let mut info = json!({
         "id": session.id(),
-        "state": status.as_str(),
+        "title": title,
+        "shell": {
+            "path": shell.path,
+            "args": shell.args,
+            "name": shell.name,
+        },
+        "cwd": session.cwd(),
         "cols": size.columns,
         "rows": size.rows,
+        "state": state,
+        "exitCode": exit_code,
+        "origin": session.origin(),
+        "control": session.control(),
         "omittedBytes": session.omitted().count().unwrap_or(0),
     });
-    // `exitCode` is present only when a process actually reported one, and `error` only when a start
-    // failed. Sending `null` under a key a client formats as a number is how a UI renders "null".
-    match status {
-        TerminalStatus::Exited { code } => info["exitCode"] = json!(code),
-        TerminalStatus::Failed { reason } => info["error"] = json!(reason),
-        TerminalStatus::Running | TerminalStatus::Stopped => {}
+    if let Some(reason) = error_reason {
+        info["error"] = json!(reason);
+    }
+    if let Some(mode) = session.sandbox_mode() {
+        info["sandboxMode"] = json!(mode);
     }
     info
 }
@@ -722,21 +851,11 @@ fn validate_id(id: &str) -> Result<String, RemoteError> {
     Ok(id.to_owned())
 }
 
-/// Builds the size a create request asks for.
-///
-/// Unset dimensions fall back to the headless default rather than to whatever the host reports, so a
-/// client that did not choose a size gets the same one a test would. Out-of-range values are refused
-/// instead of clamped: a client that asked for 5000 columns meant something, and silently giving it
-/// 65535 would draw a screen it did not request.
-/// The widest window `terminal.attach` will apply.
-///
-/// Upstream's default `maxCols`. A larger request is rejected rather than clamped.
-const MAX_COLUMNS: u64 = 500;
+/// The widest window `terminal.create` / `terminal.attach` will apply.
+const MAX_COLUMNS: u64 = crate::terminal::rpc_extra::MAX_COLS as u64;
 
-/// The tallest window `terminal.attach` will apply.
-///
-/// Upstream's default `maxRows`.
-const MAX_ROWS: u64 = 200;
+/// The tallest window `terminal.create` / `terminal.attach` will apply.
+const MAX_ROWS: u64 = crate::terminal::rpc_extra::MAX_ROWS as u64;
 
 /// A resize the attachment may apply.
 ///
@@ -752,8 +871,8 @@ fn resize_size(columns: Option<u64>, rows: Option<u64>) -> Option<TerminalSize> 
 
 fn size(columns: Option<u64>, rows: Option<u64>) -> Result<TerminalSize, RemoteError> {
     let headless = TerminalSize::headless();
-    let columns = dimension(columns, headless.columns, "columns")?;
-    let rows = dimension(rows, headless.rows, "rows")?;
+    let columns = dimension(columns, headless.columns, 2, MAX_COLUMNS, "columns")?;
+    let rows = dimension(rows, headless.rows, 1, MAX_ROWS, "rows")?;
     TerminalSize::new(columns, rows).ok_or_else(|| {
         invalid(
             METHOD_CREATE,
@@ -762,17 +881,26 @@ fn size(columns: Option<u64>, rows: Option<u64>) -> Result<TerminalSize, RemoteE
     })
 }
 
-/// Validates one dimension against the `u16` a terminal stores.
-fn dimension(value: Option<u64>, default: u16, field: &str) -> Result<u16, RemoteError> {
+/// Validates one dimension against upstream bounds (`2..=500` cols, `1..=200` rows).
+fn dimension(
+    value: Option<u64>,
+    default: u16,
+    min: u64,
+    max: u64,
+    field: &str,
+) -> Result<u16, RemoteError> {
     match value {
         None => Ok(default),
-        Some(raw) => match u16::try_from(raw) {
-            Ok(value) if value > 0 => Ok(value),
-            _ => Err(invalid(
+        Some(raw) if (min..=max).contains(&raw) => u16::try_from(raw).map_err(|_| {
+            invalid(
                 METHOD_CREATE,
-                &format!("`{field}` must be an integer between 1 and 65535"),
-            )),
-        },
+                &format!("`{field}` must be an integer between {min} and {max}"),
+            )
+        }),
+        Some(_) => Err(invalid(
+            METHOD_CREATE,
+            &format!("`{field}` must be an integer between {min} and {max}"),
+        )),
     }
 }
 
@@ -807,11 +935,6 @@ fn invalid(method: &str, message: &str) -> RemoteError {
     }
 }
 
-/// Registers `terminal.retain`, which keeps output where a restarted process can find it.
-///
-/// Separate from [`register_terminal_methods`] because it needs a `TerminalPersistStore` and the rest do not: a caller
-/// that has no directory to write into still gets the live-terminal surface, and a caller that passes a store gets one
-/// more method rather than a different registration path for all of them.
 /// Registers `terminal.rename`.
 ///
 /// Upstream validates the title in the controller -- trimmed, one to 120 characters -- and refuses
@@ -855,12 +978,17 @@ pub fn register_terminal_rename_method(
                 });
             }
             let Some(session) = terminals.get(id) else {
-                return Err(RemoteError::InvalidArguments {
-                    namespace: NAMESPACE.to_owned(),
-                    method: "rename".to_owned(),
-                    message: format!("no terminal `{id}` is known to this deployment"),
-                });
+                return Err(RemoteError::Failed(format!(
+                    "terminal/unavailable: no terminal `{id}` is known to this deployment"
+                )));
             };
+            if let Some(owner) = session_owner(&call.args)
+                && session.owner_session_id().as_deref() != Some(owner)
+            {
+                return Err(RemoteError::Failed(format!(
+                    "terminal/unavailable: terminal `{id}` is not owned by session `{owner}`"
+                )));
+            }
             session.rename(Some(trimmed));
             terminals.poke();
             Ok(serde_json::json!({ "id": id, "title": trimmed }))
@@ -868,6 +996,7 @@ pub fn register_terminal_rename_method(
     });
 }
 
+/// Registers `terminal.retain`, which keeps output where a restarted process can find it.
 pub fn register_terminal_retain_method(
     registry: &mut RemoteRegistry,
     store: std::sync::Arc<crate::terminal::persist::Store>,
@@ -879,9 +1008,14 @@ pub fn register_terminal_retain_method(
         let terminals = std::sync::Arc::clone(&terminals);
         Box::pin(async move { retain_stream(open, store, terminals).await })
     });
+    registry.declare(
+        NAMESPACE,
+        "retain",
+        crate::guard::access::Declaration::read("terminal"),
+    );
 }
 
-/// Persists one terminal's current transcript and keeps the physical hold open.
+/// Persists any available transcript and keeps the physical window hold open.
 async fn retain_stream(
     open: girder_core::StreamOpen,
     store: std::sync::Arc<crate::terminal::persist::Store>,
@@ -900,22 +1034,23 @@ async fn retain_stream(
     };
     let Some(session) = terminals.get(&parsed.id) else {
         let _ = open.fail(RemoteError::Failed(format!(
-            "no terminal `{}` is known to this deployment",
+            "terminal/unavailable: no terminal `{}` is known to this deployment",
             parsed.id
         )));
         return;
     };
-    if let Some(owner) = open.call.args.get("sessionId").and_then(Value::as_str)
+    if let Some(owner) = session_owner(&open.call.args)
         && session.owner_session_id().as_deref() != Some(owner)
     {
         let _ = open.fail(RemoteError::Failed(format!(
-            "terminal `{}` is not owned by session `{owner}`",
+            "terminal/unavailable: terminal `{}` is not owned by session `{owner}`",
             parsed.id
         )));
         return;
     }
-    if let Err(detail) =
-        crate::terminal::retain_rpc::execute(&store, &parsed, &session.transcript())
+    let transcript = session.transcript();
+    if !transcript.is_empty()
+        && let Err(detail) = crate::terminal::retain_rpc::execute(&store, &parsed, &transcript)
     {
         let _ = open.fail(RemoteError::InvalidArguments {
             namespace: NAMESPACE.to_owned(),
@@ -927,12 +1062,20 @@ async fn retain_stream(
     if !open.push(serde_json::json!({ "type": "retained" })) {
         return;
     }
+    let mut uplink_open = true;
     loop {
+        let notified = terminals.notified();
+        if terminals.get(&parsed.id).is_none() {
+            return;
+        }
         tokio::select! {
             () = open.cancel.cancelled() => return,
-            incoming = open.uplink.recv() => {
-                if !matches!(incoming, Ok(Some(_))) {
-                    return;
+            () = notified => {}
+            incoming = open.uplink.recv(), if uplink_open => {
+                match incoming {
+                    Ok(Some(_)) => {}
+                    Ok(None) => uplink_open = false,
+                    Err(_) => return,
                 }
             }
         }

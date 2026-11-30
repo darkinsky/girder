@@ -43,6 +43,7 @@ fn five_roles_exist_because_developer_is_its_own_role() {
         MessageSource::User {
             form: None,
             rpc_id: None,
+            client_time_zone: None,
         },
         vec![ContentBlock::Text {
             text: "tool added".to_owned(),
@@ -138,6 +139,7 @@ fn a_user_source_can_declare_a_context_form() {
         MessageSource::User {
             form: Some(ContextForm::Instructions),
             rpc_id: None,
+            client_time_zone: None,
         },
         vec![ContentBlock::Text {
             text: "read AGENTS.md".to_owned(),
@@ -182,6 +184,7 @@ fn a_user_source_publishes_the_prompt_request_id() {
         MessageSource::User {
             form: None,
             rpc_id: Some("req-1".to_owned()),
+            client_time_zone: None,
         },
         vec![ContentBlock::Text {
             text: "hello".to_owned(),
@@ -228,6 +231,7 @@ fn an_assistant_message_from_a_non_model_is_inconsistent() {
         MessageSource::User {
             form: None,
             rpc_id: None,
+            client_time_zone: None,
         },
         vec![],
     );
@@ -243,6 +247,7 @@ fn a_tool_message_without_a_call_id_is_inconsistent() {
         MessageSource::User {
             form: None,
             rpc_id: None,
+            client_time_zone: None,
         },
         vec![],
     );
@@ -288,6 +293,7 @@ fn check_history_names_the_offending_message() {
             MessageSource::User {
                 form: None,
                 rpc_id: None,
+                client_time_zone: None,
             },
             vec![],
         ),

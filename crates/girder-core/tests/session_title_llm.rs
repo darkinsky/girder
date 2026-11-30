@@ -285,7 +285,11 @@ fn several_text_blocks_are_joined_with_a_newline() {
         message: girder_core::ChatMessage::new(
             girder_core::MessageId::new("m1").expect("valid id"),
             girder_core::ChatRole::User,
-            girder_core::MessageSource::User { form: None, rpc_id: None },
+            girder_core::MessageSource::User {
+                form: None,
+                rpc_id: None,
+                client_time_zone: None,
+            },
             vec![
                 ContentBlock::Text {
                     text: "first".to_owned(),
@@ -1399,7 +1403,6 @@ fn error_messages_are_prefixed_with_the_module_name() {
         );
     }
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {

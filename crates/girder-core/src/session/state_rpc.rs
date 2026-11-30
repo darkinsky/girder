@@ -334,6 +334,27 @@ pub fn register_session_state_method_observing(
     pending: &Arc<dyn PendingInputs>,
     queues: &Arc<dyn girder_core::QueueAgentSource>,
 ) {
+    register_session_state_method_with_attachments(
+        registry,
+        catalog,
+        projections,
+        turns,
+        pending,
+        queues,
+        None,
+    );
+}
+
+/// Registers the session state methods with optional attachment metadata hydration.
+pub fn register_session_state_method_with_attachments(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<dyn SessionCatalog>,
+    projections: &Arc<ProjectionRegistry>,
+    turns: &Arc<dyn LiveTurns>,
+    pending: &Arc<dyn PendingInputs>,
+    queues: &Arc<dyn girder_core::QueueAgentSource>,
+    attachments: Option<&Arc<girder_core::AttachmentFileStore>>,
+) {
     // One owned clone per registration, because each closure takes ownership of what it captures.
     // Named by endpoint rather than by index: five handlers read these and a `_2` suffix would not
     // say which one it belonged to.
@@ -344,7 +365,9 @@ pub fn register_session_state_method_observing(
     let wait_turns: Arc<dyn LiveTurns> = Arc::clone(turns);
     let wait_pending = Arc::clone(pending);
     let wait_queues = Arc::clone(queues);
+    let wait_attachments = attachments.cloned();
     let event_catalog = Arc::clone(catalog);
+    let event_attachments = attachments.cloned();
     let projection_registry = Arc::clone(projections);
     let projection_catalog = Arc::clone(catalog);
     let observe_state_catalog = Arc::clone(catalog);
@@ -371,21 +394,44 @@ pub fn register_session_state_method_observing(
         let turns = Arc::clone(&wait_turns);
         let pending = Arc::clone(&wait_pending);
         let queues = Arc::clone(&wait_queues);
-        Box::pin(async move { session_wait(&call.args, &catalog, &turns, &pending, &queues).await })
+        let attachments = wait_attachments.clone();
+        Box::pin(async move {
+            session_wait(
+                &call.args,
+                &catalog,
+                &turns,
+                &pending,
+                &queues,
+                attachments.as_deref(),
+            )
+            .await
+        })
     });
 
     // The three `observe*` endpoints keep unary compatibility handlers and also register live
     // stream openers below, so both transport generations can reach the same state source.
     registry.register(NAMESPACE, "observeEvent", move |call: RemoteCall| {
         let catalog = Arc::clone(&event_catalog);
-        Box::pin(
-            async move { girder_core::session::observe::observe_event(&call.args, &catalog).await },
-        )
+        let attachments = event_attachments.clone();
+        Box::pin(async move {
+            let mut value =
+                girder_core::session::observe::observe_event(&call.args, &catalog).await?;
+            if let Some(store) = attachments.as_deref()
+                && let Some(frames) = value.get_mut("frames").and_then(Value::as_array_mut)
+            {
+                for frame in frames {
+                    girder_core::api::remote::hydrate_wire_record(frame, Some(store));
+                }
+            }
+            Ok(value)
+        })
     });
     let event_stream_catalog = Arc::clone(catalog);
+    let event_stream_attachments = attachments.cloned();
     registry.register_stream(NAMESPACE, "observeEvent", move |open| {
         let catalog = Arc::clone(&event_stream_catalog);
-        Box::pin(async move { observe_event_stream(open, catalog).await })
+        let attachments = event_stream_attachments.clone();
+        Box::pin(async move { observe_event_stream(open, catalog, attachments).await })
     });
 
     registry.register(NAMESPACE, "observeProjections", move |call: RemoteCall| {
@@ -417,12 +463,16 @@ pub fn register_session_state_method_observing(
     let state_stream_turns: Arc<dyn LiveTurns> = Arc::clone(turns);
     let state_stream_pending = Arc::clone(pending);
     let state_stream_queues = Arc::clone(queues);
+    let state_stream_attachments = attachments.cloned();
     registry.register_stream(NAMESPACE, "observeState", move |open| {
         let catalog = Arc::clone(&state_stream_catalog);
         let turns = Arc::clone(&state_stream_turns);
         let pending = Arc::clone(&state_stream_pending);
         let queues = Arc::clone(&state_stream_queues);
-        Box::pin(async move { observe_state_stream(open, catalog, turns, pending, queues).await })
+        let attachments = state_stream_attachments.clone();
+        Box::pin(async move {
+            observe_state_stream(open, catalog, turns, pending, queues, attachments).await
+        })
     });
 
     // `session.control`: one baseline, then one projection frame per session whose keys changed.
@@ -486,6 +536,7 @@ pub fn register_session_state_method_observing(
             let preset_changes = girder_core::preset::agent_presets::changes();
             let inbox_changes = girder_core::inbox_changes();
             let mut opened = false;
+            let mut uplink_open = true;
             loop {
                 let wake = catalog.changes();
                 let notified = wake.as_ref().map(|wake| wake.notified());
@@ -584,7 +635,7 @@ pub fn register_session_state_method_observing(
                     () = &mut goal_wait => {}
                     () = &mut preset_wait => {}
                     () = &mut inbox_wait => {}
-                    keep = wait_armed(&open, notified.as_mut().as_pin_mut()) => {
+                    keep = wait_armed(&open, notified.as_mut().as_pin_mut(), &mut uplink_open) => {
                         if !keep {
                             return;
                         }
@@ -646,7 +697,11 @@ async fn push_control_diffs(
     true
 }
 
-async fn observe_event_stream(open: girder_core::StreamOpen, catalog: Arc<dyn SessionCatalog>) {
+async fn observe_event_stream(
+    open: girder_core::StreamOpen,
+    catalog: Arc<dyn SessionCatalog>,
+    attachments: Option<Arc<girder_core::AttachmentFileStore>>,
+) {
     let method = "observeEvent";
     let session_id = match girder_core::api::api_final::session_id_of(&open.call.args, method) {
         Ok(id) => id,
@@ -664,6 +719,7 @@ async fn observe_event_stream(open: girder_core::StreamOpen, catalog: Arc<dyn Se
     if !open.push(serde_json::json!({ "type": "ready" })) {
         return;
     }
+    let mut uplink_open = true;
     loop {
         let wake = catalog.changes();
         let notified = wake.as_ref().map(|wake| wake.notified());
@@ -672,25 +728,29 @@ async fn observe_event_stream(open: girder_core::StreamOpen, catalog: Arc<dyn Se
             waiting.enable();
         }
         let Some(record) = catalog.read(&session_id).await else {
-            if !wait_armed(&open, notified.as_mut().as_pin_mut()).await {
+            if !wait_armed(&open, notified.as_mut().as_pin_mut(), &mut uplink_open).await {
                 return;
             }
             continue;
         };
         let start = usize::try_from(cursor).unwrap_or(usize::MAX);
         if start < record.events.len() {
+            let times = catalog.read_times(&session_id).await;
             for (offset, _event) in record.events[start..].iter().enumerate() {
                 let seq = cursor
                     .saturating_add(u64::try_from(offset).unwrap_or(u64::MAX))
                     .saturating_add(1);
                 let index = start.saturating_add(offset);
-                let Some(frame) = girder_core::api::remote::session_wire_record_at_index(
+                let time_ms = times.get(index).copied().flatten();
+                let Some(mut frame) = girder_core::api::remote::session_wire_record_at_index_time(
                     &record.events,
                     index,
                     seq,
+                    time_ms,
                 ) else {
                     continue;
                 };
+                girder_core::api::remote::hydrate_wire_record(&mut frame, attachments.as_deref());
                 if !open.push(frame) {
                     return;
                 }
@@ -698,7 +758,7 @@ async fn observe_event_stream(open: girder_core::StreamOpen, catalog: Arc<dyn Se
             cursor = u64::try_from(record.events.len()).unwrap_or(u64::MAX);
             continue;
         }
-        if !wait_armed(&open, notified.as_mut().as_pin_mut()).await {
+        if !wait_armed(&open, notified.as_mut().as_pin_mut(), &mut uplink_open).await {
             return;
         }
     }
@@ -726,6 +786,7 @@ async fn observe_projections_stream(
     if !open.push(serde_json::json!({ "type": "ready" })) {
         return;
     }
+    let mut uplink_open = true;
     loop {
         let wake = catalog.changes();
         let notified = wake.as_ref().map(|wake| wake.notified());
@@ -734,29 +795,38 @@ async fn observe_projections_stream(
             waiting.enable();
         }
         let Some(record) = catalog.read(&session_id).await else {
-            if !wait_armed(&open, notified.as_mut().as_pin_mut()).await {
+            if !wait_armed(&open, notified.as_mut().as_pin_mut(), &mut uplink_open).await {
                 return;
             }
             continue;
         };
         let start = usize::try_from(cursor).unwrap_or(usize::MAX);
         if start < record.events.len() {
+            let times = catalog.read_times(&session_id).await;
             for index in start..record.events.len() {
                 let seq = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
                 let directory = catalog.working_directory(&session_id);
                 let preset = catalog.agent_preset(&session_id);
-                let before = projections
-                    .project(&record.events[..index])
-                    .with_header_directory(directory.as_deref())
-                    .with_header_preset(preset.as_deref())
-                    .with_selected_preset(&session_id)
-                    .with_live_goal(&session_id);
-                let after = projections
-                    .project(&record.events[..=index])
-                    .with_header_directory(directory.as_deref())
-                    .with_header_preset(preset.as_deref())
-                    .with_selected_preset(&session_id)
-                    .with_live_goal(&session_id);
+                let before_times = times.get(..index).unwrap_or(&[]);
+                let after_times = times.get(..=index).unwrap_or(&[]);
+                let before = girder_core::session::projection_setup::project_with_times(
+                    &projections,
+                    &record.events[..index],
+                    before_times,
+                )
+                .with_header_directory(directory.as_deref())
+                .with_header_preset(preset.as_deref())
+                .with_selected_preset(&session_id)
+                .with_live_goal(&session_id);
+                let after = girder_core::session::projection_setup::project_with_times(
+                    &projections,
+                    &record.events[..=index],
+                    after_times,
+                )
+                .with_header_directory(directory.as_deref())
+                .with_header_preset(preset.as_deref())
+                .with_selected_preset(&session_id)
+                .with_live_goal(&session_id);
                 let changes = changed_projection_keys(&before.values, &after.values);
                 if changes.is_empty() {
                     continue;
@@ -772,7 +842,7 @@ async fn observe_projections_stream(
             cursor = u64::try_from(record.events.len()).unwrap_or(u64::MAX);
             continue;
         }
-        if !wait_armed(&open, notified.as_mut().as_pin_mut()).await {
+        if !wait_armed(&open, notified.as_mut().as_pin_mut(), &mut uplink_open).await {
             return;
         }
     }
@@ -889,10 +959,20 @@ fn push_live_inbox_updates(
 async fn wait_armed(
     open: &girder_core::StreamOpen,
     waiting: Option<std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>>,
+    uplink_open: &mut bool,
 ) -> bool {
     tokio::select! {
         () = open.cancel.cancelled() => false,
-        incoming = open.uplink.recv() => matches!(incoming, Ok(Some(_))),
+        incoming = open.uplink.recv(), if *uplink_open => {
+            match incoming {
+                Ok(Some(_)) => true,
+                Ok(None) => {
+                    *uplink_open = false;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
         () = async {
             if let Some(waiting) = waiting {
                 waiting.await;
@@ -909,6 +989,7 @@ async fn observe_state_stream(
     turns: Arc<dyn LiveTurns>,
     pending: Arc<dyn PendingInputs>,
     queues: Arc<dyn girder_core::QueueAgentSource>,
+    attachments: Option<Arc<girder_core::AttachmentFileStore>>,
 ) {
     let method = "observeState";
     let session_id = match girder_core::api::api_final::session_id_of(&open.call.args, method) {
@@ -918,7 +999,16 @@ async fn observe_state_stream(
             return;
         }
     };
-    let mut last = match passive_state(&session_id, &catalog, &turns, &pending, &queues).await {
+    let mut last = match passive_state(
+        &session_id,
+        &catalog,
+        &turns,
+        &pending,
+        &queues,
+        attachments.as_deref(),
+    )
+    .await
+    {
         Ok(value) => value,
         Err(error) => {
             let _ = open.fail(error);
@@ -928,6 +1018,7 @@ async fn observe_state_stream(
     if !open.push(last.clone()) {
         return;
     }
+    let mut uplink_open = true;
     loop {
         let (sources, poll) = activity_sources(
             catalog.as_ref(),
@@ -952,7 +1043,16 @@ async fn observe_state_stream(
         if let Some(waiting) = fourth.as_mut().as_pin_mut() {
             waiting.enable();
         }
-        let current = match passive_state(&session_id, &catalog, &turns, &pending, &queues).await {
+        let current = match passive_state(
+            &session_id,
+            &catalog,
+            &turns,
+            &pending,
+            &queues,
+            attachments.as_deref(),
+        )
+        .await
+        {
             Ok(value) => value,
             Err(_) => return,
         };
@@ -964,9 +1064,11 @@ async fn observe_state_stream(
         }
         tokio::select! {
             () = open.cancel.cancelled() => return,
-            incoming = open.uplink.recv() => {
-                if !matches!(incoming, Ok(Some(_))) {
-                    return;
+            incoming = open.uplink.recv(), if uplink_open => {
+                match incoming {
+                    Ok(Some(_)) => {}
+                    Ok(None) => uplink_open = false,
+                    Err(_) => return,
                 }
             }
             () = await_sources(
@@ -1036,6 +1138,7 @@ async fn session_wait(
     turns: &Arc<dyn LiveTurns>,
     pending: &Arc<dyn PendingInputs>,
     queues: &Arc<dyn girder_core::QueueAgentSource>,
+    attachments: Option<&girder_core::AttachmentFileStore>,
 ) -> Result<Value, RemoteError> {
     let bounds = wait_bounds(args)?;
     let started = std::time::Instant::now();
@@ -1063,9 +1166,17 @@ async fn session_wait(
         if let Some(waiting) = fourth.as_mut().as_pin_mut() {
             waiting.enable();
         }
-        let state = passive_state(&bounds.session_id, catalog, turns, pending, queues).await?;
+        let state = passive_state(
+            &bounds.session_id,
+            catalog,
+            turns,
+            pending,
+            queues,
+            attachments,
+        )
+        .await?;
         if started.elapsed() >= bounds.timeout {
-            return finish_wait("timeout", &state, catalog, &bounds).await;
+            return finish_wait("timeout", &state, catalog, &bounds, attachments).await;
         }
         let needs_input = state
             .get("pendingInput")
@@ -1087,11 +1198,11 @@ async fn session_wait(
             });
         match action {
             girder_core::session::wait::WaitAction::InputRequired => {
-                return finish_wait("input-required", &state, catalog, &bounds).await;
+                return finish_wait("input-required", &state, catalog, &bounds, attachments).await;
             }
             girder_core::session::wait::WaitAction::Idle
             | girder_core::session::wait::WaitAction::CheckIdle => {
-                return finish_wait("idle", &state, catalog, &bounds).await;
+                return finish_wait("idle", &state, catalog, &bounds, attachments).await;
             }
             girder_core::session::wait::WaitAction::Continue => {
                 let remaining = bounds.timeout.saturating_sub(started.elapsed());
@@ -1206,6 +1317,7 @@ async fn finish_wait(
     state: &Value,
     catalog: &Arc<dyn SessionCatalog>,
     bounds: &WaitBounds,
+    attachments: Option<&girder_core::AttachmentFileStore>,
 ) -> Result<Value, RemoteError> {
     let through = state.get("cursor").and_then(Value::as_i64).unwrap_or(-1);
     let Some(record) = catalog.read(&bounds.session_id).await else {
@@ -1214,11 +1326,14 @@ async fn finish_wait(
             bounds.session_id
         )));
     };
+    let times = catalog.read_times(&bounds.session_id).await;
     let output = assistant_output(
         &record.events,
+        &times,
         bounds.after_seq,
         through,
         bounds.max_messages,
+        attachments,
     )?;
     Ok(serde_json::json!({
         "reason": reason,
@@ -1233,9 +1348,11 @@ async fn finish_wait(
 /// so `-1` includes the whole log.
 fn assistant_output(
     events: &[SessionEvent],
+    times: &[Option<u64>],
     after_seq: i64,
     through_seq: i64,
     max_messages: usize,
+    attachments: Option<&girder_core::AttachmentFileStore>,
 ) -> Result<Value, RemoteError> {
     let covered = i64::try_from(events.len())
         .ok()
@@ -1258,11 +1375,15 @@ fn assistant_output(
                 truncated = true;
                 break;
             }
-            if let Some(record) = girder_core::api::remote::session_wire_record_at_index(
+            let index = usize::try_from(seq).unwrap_or(usize::MAX);
+            let time_ms = times.get(index).copied().flatten();
+            if let Some(mut record) = girder_core::api::remote::session_wire_record_at_index_time(
                 events,
-                usize::try_from(seq).unwrap_or(usize::MAX),
+                index,
                 u64::try_from(seq).unwrap_or(0),
+                time_ms,
             ) {
+                girder_core::api::remote::hydrate_wire_record(&mut record, attachments);
                 records.push(record);
             }
         }
@@ -1287,6 +1408,7 @@ async fn passive_state(
     turns: &Arc<dyn LiveTurns>,
     pending: &Arc<dyn PendingInputs>,
     queues: &Arc<dyn girder_core::QueueAgentSource>,
+    attachments: Option<&girder_core::AttachmentFileStore>,
 ) -> Result<Value, RemoteError> {
     let Some(record) = catalog.read(session_id).await else {
         return Err(RemoteError::Failed(format!(
@@ -1303,7 +1425,7 @@ async fn passive_state(
         "cursor": cursor,
         "active": running || agent.is_some(),
         "running": running,
-        "queue": queue_snapshot(agent.as_deref(), running),
+        "queue": queue_snapshot(agent.as_deref(), running, attachments),
         "pendingInput": pending.kinds(session_id),
     }))
 }
@@ -1314,7 +1436,11 @@ fn no_queues() -> Arc<dyn girder_core::QueueAgentSource> {
 }
 
 /// The inbox a client renders, in the order upstream reports it: next turn, then next step.
-fn queue_snapshot(agent: Option<&girder_core::Agent>, running: bool) -> Value {
+fn queue_snapshot(
+    agent: Option<&girder_core::Agent>,
+    running: bool,
+    attachments: Option<&girder_core::AttachmentFileStore>,
+) -> Value {
     let Some(agent) = agent else {
         return if running {
             Value::Array(Vec::new())
@@ -1332,23 +1458,31 @@ fn queue_snapshot(agent: Option<&girder_core::Agent>, running: bool) -> Value {
     }
     let mut items = Vec::new();
     for message in inbox.next_turn() {
-        items.push(queue_item(message, "queued"));
+        items.push(queue_item(message, "queued", attachments));
     }
     for message in inbox.next_step() {
         let placement = match &message.source {
             girder_core::MessageSource::User { .. } => "steering",
             _ => "context",
         };
-        items.push(queue_item(message, placement));
+        items.push(queue_item(message, placement, attachments));
     }
     Value::Array(items)
 }
 
-fn queue_item(message: &girder_core::ChatMessage, placement: &str) -> Value {
+fn queue_item(
+    message: &girder_core::ChatMessage,
+    placement: &str,
+    attachments: Option<&girder_core::AttachmentFileStore>,
+) -> Value {
+    let mut content = serde_json::to_value(&message.content).unwrap_or(Value::Array(Vec::new()));
+    if let Some(store) = attachments {
+        girder_core::api::remote::hydrate_wire_blocks(&mut content, store);
+    }
     serde_json::json!({
         "id": message.id.as_str(),
         "placement": placement,
-        "content": message.content,
+        "content": content,
     })
 }
 
@@ -1425,12 +1559,16 @@ async fn state(
     // Folded from this session's log, not from the registry's stored map. The registry holds the
     // definitions; its stored map is whatever the last caller wrote, which is another session when
     // two are open. The sequence matches `last_seq`: one-based, empty is 0.
-    let projected = projections
-        .project(&record.events)
-        .with_header_directory(catalog.working_directory(session_id).as_deref())
-        .with_header_preset(catalog.agent_preset(session_id).as_deref())
-        .with_selected_preset(session_id)
-        .with_live_goal(session_id);
+    let times = catalog.read_times(session_id).await;
+    let projected = girder_core::session::projection_setup::project_with_times(
+        projections,
+        &record.events,
+        &times,
+    )
+    .with_header_directory(catalog.working_directory(session_id).as_deref())
+    .with_header_preset(catalog.agent_preset(session_id).as_deref())
+    .with_selected_preset(session_id)
+    .with_live_goal(session_id);
     let mut folded = serde_json::Map::new();
     for (key, value) in projected.values {
         folded.insert(key, value);

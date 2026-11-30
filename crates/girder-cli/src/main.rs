@@ -367,12 +367,26 @@ fn path_policy(mode: &str, workspace: &std::path::Path) -> Result<girder_core::P
 ///
 /// One function because all six share one registry, and a caller that registered five of them would
 /// have terminals it could start and not rename.
-fn register_terminal_surface(remote: &mut girder_core::RemoteRegistry) {
+fn register_terminal_surface(
+    remote: &mut girder_core::RemoteRegistry,
+    sessions: Arc<dyn girder_core::SessionCatalog>,
+    workspace: std::path::PathBuf,
+) {
     let launcher: Arc<dyn girder_core::TerminalLauncher> =
         Arc::new(girder_core::LocalLauncher::new());
-    girder_core::register_terminal_extra_methods(remote);
+    girder_core::register_terminal_extra_methods_with_sessions(
+        remote,
+        Some(Arc::clone(&sessions)),
+        Some(workspace.clone()),
+    );
     let terminals = Arc::new(girder_core::TerminalRegistry::new());
-    girder_core::register_terminal_rpc_methods(remote, &terminals, &launcher);
+    girder_core::register_terminal_rpc_methods_with_sessions(
+        remote,
+        &terminals,
+        &launcher,
+        Some(sessions),
+        Some(workspace),
+    );
     // `terminal.rename`: names a terminal a person can tell apart in a list. The bounds are the
     // controller's, not the store's, so a second caller cannot store an unusable title.
     girder_core::register_terminal_rename_method(remote, &terminals);
@@ -392,9 +406,60 @@ fn register_terminal_surface(remote: &mut girder_core::RemoteRegistry) {
 /// `providers` blocks are validated by `pi_ai_apply_gap` before any route registers, so a deployment
 /// whose provider block cannot be honoured learns that at start rather than when a model is first
 /// named. A refused block registers nothing -- half of a provider list is a list nobody wrote.
-fn build_routes(model: &str) -> Arc<girder_core::RouteRegistry> {
+fn build_routes_with_listing(
+    model: &str,
+    listing: Option<&girder_core::llm::deepseek_files::ModelListing>,
+) -> Arc<girder_core::RouteRegistry> {
     let mut routes = girder_core::RouteRegistry::new();
-    let _ = routes.register(girder_core::deepseek_route("deepseek", model.to_owned()));
+    let mut discovered_models: Vec<girder_core::ModelInfo> = listing
+        .map(|listing| {
+            listing
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let facts = match &entry.capabilities {
+                        girder_core::llm::deepseek_files::ListedCapabilities::Usable(facts) => {
+                            facts
+                        }
+                        girder_core::llm::deepseek_files::ListedCapabilities::Unusable {
+                            ..
+                        } => {
+                            return None;
+                        }
+                    };
+                    let mut info = girder_core::ModelInfo::text(
+                        entry.id.clone(),
+                        facts.context_window.unwrap_or(64_000),
+                        facts.max_output_tokens.unwrap_or(8_192),
+                    );
+                    if let Some(name) = &entry.name {
+                        info = info.with_display_name(name.clone());
+                    }
+                    if facts
+                        .input_modalities
+                        .iter()
+                        .any(|m| matches!(m, girder_core::llm::deepseek_files::Modality::Image))
+                    {
+                        info = info.with_images();
+                    }
+                    if entry.id.contains("deepseek") {
+                        info = info.with_reasoning();
+                    }
+                    Some(info)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !discovered_models.iter().any(|entry| entry.id == model) {
+        let mut info = girder_core::ModelInfo::text(model.to_owned(), 64_000, 8_192);
+        if model.contains("deepseek") {
+            info = info.with_reasoning();
+        }
+        discovered_models.push(info);
+    }
+    let ds_route =
+        girder_core::deepseek_route_with_models("deepseek", model.to_owned(), discovered_models);
+    let _ = routes.register(ds_route);
     let extra = configured_routes(model);
     for (name, provider) in &extra {
         let entry = girder_core::Route::new(name.clone(), provider.clone());
@@ -410,6 +475,10 @@ fn build_routes(model: &str) -> Arc<girder_core::RouteRegistry> {
         );
     }
     Arc::new(routes)
+}
+
+fn build_routes(model: &str) -> Arc<girder_core::RouteRegistry> {
+    build_routes_with_listing(model, None)
 }
 
 /// The provider routes a settings file declares, validated.
@@ -522,7 +591,11 @@ async fn serve(
             <girder_core::AgentTurn as girder_core::Event>::NAME,
             <girder_core::SessionActivity as girder_core::Event>::NAME,
             <girder_core::SessionAgentError as girder_core::Event>::NAME,
+            <girder_core::SessionAdded as girder_core::Event>::NAME,
+            <girder_core::SessionRemoved as girder_core::Event>::NAME,
             <girder_core::SessionStatus as girder_core::Event>::NAME,
+            <girder_core::ApprovalRequestEvent as girder_core::Event>::NAME,
+            <girder_core::UserQuestionRequest as girder_core::Event>::NAME,
         ]
     } else {
         resolve_watched(&watch)
@@ -534,21 +607,52 @@ async fn serve(
         let url = auth.authenticated_url(&format!("{scheme}://{address}/"))?;
         println!("girder web url: {url}");
     }
-    tokio::spawn(async {
-        if let Err(error) = girder_core::llm::listing_fetch::refresh_from_env().await {
-            eprintln!("[models] {error}");
+    let local_credentials = match local_credentials() {
+        Ok(creds) => Some(creds),
+        Err(error) => {
+            eprintln!("[credentials] {error}");
+            None
         }
-    });
+    };
+    let discovered_listing =
+        match girder_core::llm::listing_fetch::discover_listing_from_lookup(|name| {
+            lookup_credential(local_credentials.as_deref(), name)
+        })
+        .await
+        {
+            Ok(Some(listing)) => {
+                let shown: Vec<&str> = listing
+                    .entries
+                    .iter()
+                    .take(8)
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                eprintln!(
+                    "[models] {} discovered ({})",
+                    listing.entries.len(),
+                    shown.join(", ")
+                );
+                Some(listing)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("[models] {error}");
+                None
+            }
+        };
 
     let catalog = session_catalog();
-    let provider = build_provider(&cli);
+    let provider = build_provider_with_lookup(&cli, |name| {
+        lookup_credential(local_credentials.as_deref(), name)
+    });
     let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
     let tools = girder_core::ToolRegistry::new();
     tools.register(list_tool());
     // The same file, search, todo, and web tools a one-shot prompt registers. The server used to
     // stop at `list` and `bash`, so a client turn could not read or edit a file.
-    let (directory, plans, teams) = register_tools(&tools, &workspace, &cli.sandbox)?;
+    let (directory, plans, teams) =
+        register_tools_with_bus(&tools, &workspace, &cli.sandbox, Some(Arc::clone(&bus)))?;
     // One registry for the process. `drive` publishes the turn that is calling, and the RPC methods
     // below share `children` so a prompt can reach a child that has not finished.
     let parents = std::sync::Arc::new(girder_core::LiveParents::new());
@@ -576,13 +680,12 @@ async fn serve(
     let tools = Arc::new(tools);
     // The goal is attached at construction rather than by cloning the runtime afterwards: `new` returns an `Arc`,
     // and a `set_goal` on a clone would wire only that clone while the server kept driving the original.
-    // The route table the model picker reads. One route for the configured provider; a deployment with more would
-    // register them here rather than in a client.
-    let routes = build_routes(&cli.model);
+    // The route table the model picker reads. Populated from `/models` when available, else `cli.model`.
+    let routes = build_routes_with_listing(&cli.model, discovered_listing.as_ref());
 
     let mut runtime = girder_core::AgentRuntime::assemble_with(
         girder_core::RuntimeConfig {
-            provider,
+            provider: Arc::clone(&provider),
             tools: Arc::clone(&tools) as Arc<dyn girder_core::ToolRegistryView>,
             bus: Arc::clone(&bus),
             model: cli.model.clone(),
@@ -593,19 +696,19 @@ async fn serve(
         Some(compaction_policy()),
     );
 
+    girder_core::AgentRuntime::set_routes(&mut runtime, Arc::clone(&routes));
+    girder_core::AgentRuntime::register_provider(&mut runtime, "deepseek", provider);
     // What the model accepts, taken from the catalogue the picker already reads. Without this the loop sends whatever
     // the conversation has accumulated and learns the answer from the provider's error, which names a limit without
     // saying how far past it the request was.
     apply_model_limits(&mut runtime, &routes, &cli.model);
     // The same ask as a one-shot prompt. A server turn goes through this runtime, so the approver
     // has to be installed here or `bash` and file changes run without a person.
-    if cli.sandbox == "workspace-write" {
-        girder_core::AgentRuntime::set_approval(
-            &mut runtime,
-            std::sync::Arc::new(girder_core::StdinApprover::new()),
-            std::sync::Arc::new(workspace_write_rules()),
-        );
-    }
+    girder_core::AgentRuntime::set_approval(
+        &mut runtime,
+        std::sync::Arc::new(girder_core::EventBusApprover::new(Arc::clone(&bus))),
+        std::sync::Arc::new(workspace_write_rules()),
+    );
     girder_core::AgentRuntime::set_permissions(&mut runtime, session_permissions(&cli.sandbox));
     if let Some(directory) = directory {
         girder_core::AgentRuntime::set_working_directory(&mut runtime, directory);
@@ -617,15 +720,19 @@ async fn serve(
         )),
     );
     girder_core::AgentRuntime::set_refine_titles(&mut runtime, true);
-    girder_core::AgentRuntime::set_plan_sessions(&mut runtime, plans);
+    girder_core::AgentRuntime::set_plan_sessions(&mut runtime, Arc::clone(&plans));
     girder_core::AgentRuntime::set_team_sessions(&mut runtime, teams);
     girder_core::AgentRuntime::set_live_parents(&mut runtime, parents);
     girder_core::AgentRuntime::set_max_depth(&mut runtime, cli.max_depth);
 
+    let attachments = Arc::new(girder_core::AttachmentFileStore::open(attachments_root())?);
+    let staged_uploads = Arc::new(girder_core::StagedUploadRegistry::new());
+    girder_core::AgentRuntime::set_attachments(&mut runtime, Arc::clone(&attachments));
+    girder_core::AgentRuntime::set_staged_uploads(&mut runtime, Arc::clone(&staged_uploads));
+
     let mut remote = girder_core::registry_with_routes(&catalog, &runtime, &routes);
     // Upload and read share one directory. The registry is built with an in-memory shelf that
     // disappears when the process stops; replacing both methods points them at the same files.
-    let attachments = Arc::new(girder_core::AttachmentFileStore::open(attachments_root())?);
     girder_core::register_attachment_upload_method(&mut remote, &attachments);
     girder_core::register_attachment_method(&mut remote, &attachments);
 
@@ -652,7 +759,7 @@ async fn serve(
     // The real launcher: a local shell over pipes. Not a pty, so an interactive program will not work, but a script
     // and a non-interactive command will -- and a terminal that can run those is better than one that refuses every
     // launch, which is what this deployment had until now.
-    register_terminal_surface(&mut remote);
+    register_terminal_surface(&mut remote, Arc::clone(&catalog), workspace.clone());
 
     // The job tools share the server's registry, so a job a model started is the same job a client sees. Registering
     // them against a second registry would produce two lists that disagree about what is running.
@@ -667,19 +774,54 @@ async fn serve(
     // actually answering. An empty list is a deployment with no MCP, not a failure.
     let (mcp_servers, mcp_live) = mount_mcp(&tools).await;
 
-    // Workspace registrations: the directories a session may run in.
-    let workspaces = Arc::new(girder_core::api::config::WorkspaceRegistry::new());
+    // Workspace registrations: the directories a session may run in, persisted beside sessions.
+    let workspaces = Arc::new(girder_core::api::config::WorkspaceRegistry::open(
+        sessions_root().join("workspaces.json"),
+    ));
+    workspaces
+        .bootstrap_from_sessions(session_catalog().as_ref())
+        .await;
+    let file_preferences = Arc::new(
+        girder_core::FilePreferences::open(sessions_root().join("workspace-preferences.json"))
+            .with_notifier(workspaces.notifier()),
+    );
+    let preferences: Arc<dyn girder_core::WorkspacePreferences> =
+        Arc::clone(&file_preferences) as _;
+    let archive: Arc<dyn girder_core::ArchiveStore> = Arc::clone(&file_preferences) as _;
+    let archive_activity: Arc<dyn girder_core::SessionActivityControl> =
+        Arc::new(RuntimeArchiveActivity {
+            runtime: Arc::clone(&runtime),
+            jobs: Arc::clone(&jobs),
+        });
+    girder_core::register_workspace_methods(&mut remote, &workspaces);
     // Browsing a workspace: the same filesystem the tools use, so a client sees what a model sees.
     let fs: Arc<dyn girder_core::FileSystem> = Arc::new(girder_core::LocalFileSystem);
     let questions = register_workspace_file_surface(
         &mut remote,
         &fs,
         &workspaces,
+        &preferences,
+        &archive_activity,
         &routes,
         &mcp_servers,
         &mcp_live,
         &children,
         &bus,
+        local_credentials.clone(),
+    );
+    tools.register(girder_core::ask_user_question_tool_with_bus(
+        Arc::clone(&questions),
+        Some(Arc::clone(&bus)),
+    ));
+    let plan_approver: Arc<dyn girder_core::Approver> =
+        Arc::new(girder_core::EventBusApprover::new(Arc::clone(&bus)));
+    tools.register(
+        girder_core::core::plan_mode::exit_plan_mode_tool_with_bus_and_questions(
+            Arc::clone(&plans),
+            plan_approver,
+            Some(Arc::clone(&bus)),
+            Some(Arc::clone(&questions)),
+        ),
     );
 
     // Searching across session logs. The root is the same one the catalog reads, so a search cannot report a session
@@ -695,8 +837,22 @@ async fn serve(
     // still edit or steer what it typed.
     let queues: Arc<dyn girder_core::QueueAgentSource> =
         Arc::new(RuntimeQueues(Arc::clone(&runtime)));
-    register_lifecycle_surface(&mut remote, &runtime, &projections, &questions, &queues);
-    girder_core::register_session_queue_methods(&mut remote, &session_catalog(), &queues);
+    register_lifecycle_surface(
+        &mut remote,
+        &runtime,
+        &projections,
+        &questions,
+        &queues,
+        &bus,
+        &archive,
+        &attachments,
+    );
+    girder_core::register_session_queue_methods_with_uploads(
+        &mut remote,
+        &session_catalog(),
+        &queues,
+        Some(&staged_uploads),
+    );
     // A continued question is answered by steering into the turn that is already running.
     girder_core::register_question_answers(
         &mut remote,
@@ -704,14 +860,15 @@ async fn serve(
         Some(session_catalog()),
         Some(Arc::clone(&queues)),
     );
-    girder_core::register_workspace_methods(&mut remote, &workspaces);
     let places = Arc::new(std::sync::Mutex::new(girder_core::WorkspaceIndex::new()));
-    girder_core::bind_session_places(
+    girder_core::bind_session_places_with_bus_and_archive(
         &mut remote,
         &session_catalog(),
         &places,
         Some(&workspaces),
         Some(&runtime),
+        Some(&bus),
+        Some(&archive),
     );
 
     // Peer identity is enforced only when this deployment says who its callers are. A credential
@@ -760,9 +917,14 @@ async fn serve(
         girder_core::host::webserver::DEFAULT_COMPRESSION_LEVEL,
         girder_core::host::webserver::DEFAULT_COMPRESSION_THRESHOLD_BYTES,
     ));
+    let file_uploads = Some(girder_rpc::FileUploadsContext {
+        catalog: session_catalog(),
+        attachments: Arc::clone(&attachments),
+        staged: Arc::clone(&staged_uploads),
+    });
     match directory {
         Some(directory) => {
-            girder_rpc::serve_with_options(
+            girder_rpc::serve_with_options_and_uploads(
                 listener,
                 bus,
                 selected,
@@ -772,12 +934,13 @@ async fn serve(
                 browser_auth,
                 gzip,
                 tls.clone(),
+                file_uploads,
                 cancel,
             )
             .await?;
         }
         None => {
-            girder_rpc::serve_with_options(
+            girder_rpc::serve_with_options_and_uploads(
                 listener,
                 bus,
                 selected,
@@ -787,6 +950,7 @@ async fn serve(
                 browser_auth,
                 gzip,
                 tls,
+                file_uploads,
                 cancel,
             )
             .await?;
@@ -881,6 +1045,19 @@ fn register_tools(
     Arc<girder_core::core::plan_mode::PlanSessions>,
     Arc<girder_core::team::tools::TeamSessions>,
 )> {
+    register_tools_with_bus(tools, workspace, sandbox, None)
+}
+
+fn register_tools_with_bus(
+    tools: &girder_core::ToolRegistry,
+    workspace: &std::path::Path,
+    sandbox: &str,
+    bus: Option<Arc<girder_core::EventBus>>,
+) -> Result<(
+    Option<Arc<tokio::sync::Mutex<girder_core::shell::working_dir::WorkingDirectory>>>,
+    Arc<girder_core::core::plan_mode::PlanSessions>,
+    Arc<girder_core::team::tools::TeamSessions>,
+)> {
     tools.register(girder_core::bash_tool(path_policy(sandbox, workspace)?));
     tools.register(girder_core::read_tool(workspace.to_path_buf()));
     tools.register(girder_core::write_tool(workspace.to_path_buf()));
@@ -924,9 +1101,14 @@ fn register_tools(
         ));
     }
     let plans = Arc::new(girder_core::core::plan_mode::PlanSessions::new());
-    tools.register(girder_core::core::plan_mode::exit_plan_mode_tool(
+    let plan_approver: Arc<dyn girder_core::Approver> = match &bus {
+        Some(bus) => Arc::new(girder_core::EventBusApprover::new(Arc::clone(bus))),
+        None => Arc::new(girder_core::StdinApprover::new()),
+    };
+    tools.register(girder_core::core::plan_mode::exit_plan_mode_tool_with_bus(
         Arc::clone(&plans),
-        Arc::new(girder_core::StdinApprover::new()),
+        plan_approver,
+        bus,
     ));
     let teams = Arc::new(girder_core::team::tools::TeamSessions::new());
     girder_core::team::tools::register_team_tools(tools, &teams);
@@ -1020,6 +1202,9 @@ fn register_lifecycle_surface(
     projections: &std::sync::Arc<girder_core::ProjectionRegistry>,
     questions: &Arc<girder_core::QuestionQueue>,
     queues: &Arc<dyn girder_core::QueueAgentSource>,
+    bus: &Arc<girder_core::EventBus>,
+    archive: &Arc<dyn girder_core::ArchiveStore>,
+    attachments: &Arc<girder_core::AttachmentFileStore>,
 ) {
     // Resuming confirms a session can be reopened and reports where its log ends, so a client knows from which sequence
     // to continue rather than re-reading the whole conversation to find out.
@@ -1035,13 +1220,14 @@ fn register_lifecycle_surface(
             runtime: std::sync::Arc::clone(runtime),
             questions: Arc::clone(questions),
         });
-    girder_core::register_session_state_method_observing(
+    girder_core::register_session_state_method_with_attachments(
         remote,
         &session_catalog(),
         projections,
         &turns,
         &pending,
         queues,
+        Some(attachments),
     );
     // Scheduled tasks are stored in memory: a restart forgets them, and the module says so rather than implying a
     // durability it does not have. Nothing triggers them yet -- the trigger needs a runtime loop, which is a separate
@@ -1050,12 +1236,11 @@ fn register_lifecycle_surface(
         Arc::new(girder_core::MemoryScheduleStore::new());
     girder_core::register_schedule_methods(remote, &schedules);
 
-    let archive: Arc<dyn girder_core::ArchiveStore> =
-        Arc::new(girder_core::MemoryArchiveStore::new());
-    girder_core::register_session_lifecycle_methods_with_archive(
+    girder_core::register_session_lifecycle_methods_with_archive_and_events(
         remote,
         &session_catalog(),
-        &archive,
+        archive,
+        Some(&bus),
     );
 }
 
@@ -1063,15 +1248,77 @@ fn register_lifecycle_surface(
 ///
 /// One function because they share the same filesystem and workspace registry, and because `serve` is at the length
 /// limit -- a named registration of "the things a client can ask about files" reads better than six inline lines.
+struct RuntimeArchiveActivity {
+    runtime: std::sync::Arc<girder_core::AgentRuntime>,
+    jobs: Arc<girder_core::JobRegistry>,
+}
+
+impl girder_core::SessionActivityControl for RuntimeArchiveActivity {
+    fn active_kinds(&self, session_id: &str) -> Vec<String> {
+        let mut kinds = Vec::new();
+        if self.runtime.is_running(session_id) {
+            kinds.push("turn".to_owned());
+        }
+        let has_job = self.jobs.live().into_iter().any(|job_id| {
+            self.jobs
+                .get(&job_id)
+                .is_ok_and(|job| job.owner.as_deref() == Some(session_id))
+        });
+        if has_job {
+            kinds.push("job".to_owned());
+        }
+        kinds
+    }
+
+    fn stop_activity(&self, session_id: &str) -> girder_core::BoxFut<()> {
+        let runtime = Arc::clone(&self.runtime);
+        let jobs = Arc::clone(&self.jobs);
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            let _ = runtime.cancel(&session_id);
+            for job_id in jobs.live() {
+                if jobs
+                    .get(&job_id)
+                    .is_ok_and(|job| job.owner.as_deref() == Some(session_id.as_str()))
+                {
+                    let _ = jobs.request_stop(&job_id);
+                }
+            }
+        })
+    }
+}
+
+struct ServerDocuments;
+
+impl girder_core::DocumentsDirectory for ServerDocuments {
+    fn resolve(&self) -> Result<std::path::PathBuf, String> {
+        if let Ok(path) = girder_core::DocumentsDirectory::resolve(&girder_core::SystemDocuments) {
+            return Ok(path);
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let candidate = std::path::PathBuf::from(home).join("Documents");
+            if let Ok(valid) =
+                girder_core::validate_documents_directory(&candidate.display().to_string())
+            {
+                return Ok(valid);
+            }
+        }
+        girder_core::validate_documents_directory(&sessions_root().display().to_string())
+    }
+}
+
 fn register_workspace_file_surface(
     remote: &mut girder_core::RemoteRegistry,
     fs: &Arc<dyn girder_core::FileSystem>,
     workspaces: &Arc<girder_core::api::config::WorkspaceRegistry>,
+    preferences: &Arc<dyn girder_core::WorkspacePreferences>,
+    archive_activity: &Arc<dyn girder_core::SessionActivityControl>,
     routes: &Arc<girder_core::RouteRegistry>,
     mcp_servers: &Arc<Vec<girder_core::mcp::config::ServerConfig>>,
     mcp_live: &Arc<girder_core::McpRegistry>,
     children: &Arc<girder_core::subagent::rpc::RunningChildren>,
     bus: &Arc<EventBus>,
+    local_credentials: Option<Arc<girder_core::LocalCredentialSource>>,
 ) -> Arc<girder_core::QuestionQueue> {
     // Settings share this function rather than `serve` because they are the other half of what a client configures --
     // and because `serve` has been at the length limit three times now, which is the lint saying the same thing.
@@ -1105,15 +1352,80 @@ fn register_workspace_file_surface(
     // `skills.list`: the ranked catalog over the six roots upstream scans, with the project's own
     // skill shadowing a bundled one of the same name. `skill_catalog` renders a prompt and does not
     // rank; serving a client that will *invoke* a name needs the ranking.
+    let skill_catalog = session_catalog();
+    struct CatalogSkillSessions(Arc<dyn girder_core::SessionCatalog>);
+    impl girder_core::skill::skill_final::Sessions for CatalogSkillSessions {
+        fn scope(
+            &self,
+            session_id: &str,
+        ) -> girder_core::BoxFut<girder_core::skill::skill_final::SessionScope> {
+            let catalog = Arc::clone(&self.0);
+            let session_id = session_id.to_owned();
+            Box::pin(async move {
+                let header_cwd = catalog.working_directory(&session_id);
+                if let Some(record) = catalog.read(&session_id).await {
+                    let cwd = record
+                        .events
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            girder_core::SessionEvent::WorkspaceRootChange { cwd } => {
+                                Some(cwd.clone())
+                            }
+                            _ => None,
+                        })
+                        .or(header_cwd);
+                    return girder_core::skill::skill_final::SessionScope::Known { cwd };
+                }
+                if header_cwd.is_some() || catalog.session_header(&session_id).is_some() {
+                    return girder_core::skill::skill_final::SessionScope::Known {
+                        cwd: header_cwd,
+                    };
+                }
+                girder_core::skill::skill_final::SessionScope::Missing
+            })
+        }
+    }
+    let skill_homes = girder_core::SkillHomes::resolve(
+        std::env::var("GIRDER_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("GIRDER_AGENTS_HOME").ok().as_deref(),
+        std::env::var("GIRDER_BUNDLED_SKILL_DIR").ok().as_deref(),
+        std::env::var("GIRDER_SKILL_DIRS").ok().as_deref(),
+    );
+    let skill_root_config = girder_core::skill::skill_final::RootConfig {
+        cwd: None,
+        dsh_home: skill_homes
+            .user_skills
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".dsh"))
+            }),
+        agents_home: skill_homes
+            .agents_skills
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf),
+        custom: skill_homes.custom,
+        include_defaults: true,
+        bundled: skill_homes.bundled,
+    };
     girder_core::skill::skill_final::register_skill_methods(
         remote,
-        Arc::new(girder_core::skill::skill_final::FilesystemHost::new(
-            Arc::new(girder_core::skill::skill_final::FixedSessions::new()),
-            std::env::current_dir().map_or_else(
-                |_| ".".to_owned(),
-                |path| path.to_string_lossy().into_owned(),
-            ),
-        )),
+        Arc::new(
+            girder_core::skill::skill_final::FilesystemHost::new(
+                Arc::new(CatalogSkillSessions(skill_catalog)),
+                std::env::current_dir().map_or_else(
+                    |_| ".".to_owned(),
+                    |path| path.to_string_lossy().into_owned(),
+                ),
+            )
+            .with_roots(skill_root_config),
+        ),
     );
     // `directoryPicker.{list,pick,createDirectory}`: the three endpoints upstream serves from
     // `workspace-controller/src/directory-picker.ts`. The backend reports its own capability and each
@@ -1125,11 +1437,13 @@ fn register_workspace_file_surface(
             as Arc<dyn girder_core::DirectoryPickerBackend>),
     );
     // `fileReferences.list`: file and directory candidates for one agent's working directory, which
-    // is what an `@` completion queries. The implementation was complete and unregistered -- and the
-    // endpoint survey that reported 126/126 had only scanned `src/index.ts`, so this one lives in
-    // `file-references.ts` and was not counted.
-    girder_core::api::tools::register_file_reference_methods(remote, move |_agent: &str| {
-        Some(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+    // is what an `@` completion queries.
+    let file_ref_catalog = session_catalog();
+    girder_core::api::tools::register_file_reference_methods(remote, move |agent: &str| {
+        file_ref_catalog
+            .working_directory(agent)
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
     });
     // `mcpManager.{probe, restart}`: the MCP subsystem was already here -- wire layer, stdio framing,
     // child lifecycle, handshake -- and had no endpoint. Configured servers come from settings.
@@ -1168,15 +1482,17 @@ fn register_workspace_file_surface(
     // `account.*`: the credential store answers `getState`; everything that needs a Platform
     // endpoint refuses with `no_platform` rather than answering `null`, which a client would read as
     // "signed out" for a deployment where signing in cannot succeed.
-    let credentials: Arc<dyn girder_core::CredentialSource> =
-        Arc::new(girder_core::MemoryCredentialSource::new());
-    // `credentials.{describe,set,unset}`: the store `account.getState` reads. It was written and
-    // never registered, so a client could ask about an account but not configure one.
+    let platform_configured =
+        lookup_credential(local_credentials.as_deref(), "DEEPSEEK_API_KEY").is_some();
+    let credentials: Arc<dyn girder_core::CredentialSource> = match local_credentials {
+        Some(creds) => creds,
+        None => Arc::new(girder_core::MemoryCredentialSource::new()),
+    };
     girder_core::register_credential_methods(remote, &credentials);
     girder_core::credentials::account_rpc::register_account_methods(
         remote,
         &credentials,
-        std::env::var("DEEPSEEK_API_KEY").is_ok(),
+        platform_configured,
     );
     // `agentTeams.setEnabled`: whether a session's tree runs as a team. The root is the caller's
     // assertion, checked rather than trusted, because this build holds no subagent tree to derive it.
@@ -1232,25 +1548,24 @@ fn register_workspace_file_surface(
     // `workspace.initializeDefault`: creates the first workspace, and only when there is none. The
     // directory is the deployment's, taken from the same sessions root the catalog reads -- a server
     // that picked one itself would be writing into a path nobody chose.
-    girder_core::register_workspace_initialize_default(
+    girder_core::register_initialize_default_with_sessions(
         remote,
         workspaces,
-        Some(sessions_root()),
-        girder_core::now_millis(),
-    );
-    let preferences: Arc<dyn girder_core::WorkspacePreferences> = Arc::new(
-        girder_core::FilePreferences::open(sessions_root().join("workspace-preferences.json")),
+        Arc::new(ServerDocuments),
+        Some(session_catalog()),
+        Some(Arc::clone(preferences)),
     );
     let feed = Arc::new(girder_core::WorkspaceFeed::new(
         workspaces.as_ref(),
         preferences.as_ref(),
     ));
-    girder_core::register_workspace_follow_allow_all(remote, workspaces, &preferences, &feed);
-    girder_core::register_workspace_extra_methods(
+    girder_core::register_workspace_follow_allow_all(remote, workspaces, preferences, &feed);
+    girder_core::register_workspace_extra_methods_with_activity(
         remote,
         workspaces,
-        &preferences,
+        preferences,
         &session_catalog(),
+        Some(archive_activity),
     );
     let file_sessions = session_catalog();
     // Upstream's sandbox policy uses the process directory when a session never recorded one.
@@ -1749,11 +2064,74 @@ fn print_metrics() {
 /// Extracted from `run_prompt`, which had reached the length the linter enforces. The chain's order is the interesting
 /// part and it reads better named than inline: the cache sits outside the retry so a hit never reaches the transport,
 /// and a retry that failed is retried again.
+fn credentials_file_path() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("GIRDER_CREDENTIALS_FILE")
+        && !path.trim().is_empty()
+    {
+        return std::path::PathBuf::from(path);
+    }
+    for home_var in ["DSH_HOME", "GIRDER_HOME"] {
+        if let Ok(home) = std::env::var(home_var)
+            && !home.trim().is_empty()
+        {
+            return std::path::PathBuf::from(home)
+                .join(girder_core::credentials::local::CREDENTIALS_FILENAME);
+        }
+    }
+    if std::env::var("GIRDER_SESSIONS").is_ok() {
+        let root = sessions_root();
+        return root
+            .parent()
+            .unwrap_or(&root)
+            .join(girder_core::credentials::local::CREDENTIALS_FILENAME);
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let dsh_creds = std::path::PathBuf::from(&home)
+            .join(".dsh")
+            .join(girder_core::credentials::local::CREDENTIALS_FILENAME);
+        if dsh_creds.exists() {
+            return dsh_creds;
+        }
+    }
+    std::path::PathBuf::from(harness_home())
+        .join(girder_core::credentials::local::CREDENTIALS_FILENAME)
+}
+
+fn local_credentials() -> Result<Arc<girder_core::LocalCredentialSource>, String> {
+    let (project_env, user_env) = match boot_env_layers() {
+        Ok(layers) => (
+            layers.project.map_or_else(Default::default, |l| l.values),
+            layers.home.map_or_else(Default::default, |l| l.values),
+        ),
+        Err(_) => (Default::default(), Default::default()),
+    };
+    let source =
+        girder_core::LocalCredentialSource::open(credentials_file_path(), project_env, user_env)?;
+    Ok(Arc::new(source))
+}
+
+fn lookup_credential(
+    source: Option<&girder_core::LocalCredentialSource>,
+    name: &str,
+) -> Option<String> {
+    source
+        .and_then(|creds| creds.resolve_value(name))
+        .or_else(|| std::env::var(name).ok().filter(|val| !val.is_empty()))
+}
+
 fn build_provider(cli: &Cli) -> Arc<dyn girder_core::LlmProvider> {
-    let Ok(provider) = girder_core::provider_from_environment() else {
-        // Named per protocol, because a deployment that set GIRDER_PROTOCOL=openai and no key would be told to set a
-        // variable for a protocol it explicitly did not choose.
-        if std::env::var("GIRDER_PROTOCOL").as_deref() == Ok("openai") {
+    let creds = local_credentials().ok();
+    build_provider_with_lookup(cli, |name| lookup_credential(creds.as_deref(), name))
+}
+
+fn build_provider_with_lookup(
+    cli: &Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Arc<dyn girder_core::LlmProvider> {
+    let Ok(provider) = girder_core::provider_from_environment_lookup(&lookup) else {
+        if lookup("GIRDER_PROTOCOL").as_deref() == Some("openai") {
             eprintln!(
                 "[provider] offline (set OPENAI_API_KEY to use a real model over the openai protocol)"
             );
@@ -2184,8 +2562,14 @@ fn boot_check(cli: &Cli) -> Result<Option<String>> {
         ),
     };
     let workspace = std::env::current_dir().ok();
+    let has_provider = match local_credentials() {
+        Ok(creds) => {
+            girder_core::provider_from_environment_lookup(|name| creds.resolve_value(name)).is_ok()
+        }
+        Err(_) => girder_core::provider_from_environment().is_ok(),
+    };
     let deployment = girder_core::Deployment {
-        provider: girder_core::provider_from_environment().is_ok(),
+        provider: has_provider,
         sessions_root: Some(sessions_root()),
         workspace,
         terminal: true,
@@ -2400,22 +2784,17 @@ fn validate_subagent_models(
 ///
 /// The allow-all rule is added first and the ask rules after it, because the newest matching rule
 /// wins. A later allow would swallow the ask.
+/// Rules for `workspace-write`: in-workspace reads, commands, and file changes run without
+/// blocking on a terminal prompt; out-of-workspace escalations ask through `ctx.escalation`.
 fn workspace_write_rules() -> girder_core::ApprovalRules {
     let mut rules = girder_core::ApprovalRules::new();
     rules.add(girder_core::ApprovalRule {
         tool: "*".to_owned(),
         contains: Vec::new(),
         action: girder_core::ApprovalAction::Allow,
-        reason: "a call that does not change files runs without a prompt".to_owned(),
+        reason: "in-workspace tools run under the workspace sandbox; escalations ask explicitly"
+            .to_owned(),
     });
-    for tool in ["bash", "write", "edit", "patch"] {
-        rules.add(girder_core::ApprovalRule {
-            tool: tool.to_owned(),
-            contains: Vec::new(),
-            action: girder_core::ApprovalAction::Ask,
-            reason: "workspace-write asks before a command or a file change".to_owned(),
-        });
-    }
     rules
 }
 
@@ -2449,13 +2828,20 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     register_capability_tools(&tools, &workspace, &goals);
     let _mcp = mount_mcp(&tools).await;
 
-    tokio::spawn(async {
-        if let Err(error) = girder_core::llm::listing_fetch::refresh_from_env().await {
+    let local_creds = local_credentials().ok();
+    let refresh_creds = local_creds.clone();
+    tokio::spawn(async move {
+        if let Err(error) = girder_core::llm::listing_fetch::discover_listing_from_lookup(|name| {
+            lookup_credential(refresh_creds.as_deref(), name)
+        })
+        .await
+        {
             eprintln!("[models] {error}");
         }
     });
 
-    let provider = build_provider(&cli);
+    let provider =
+        build_provider_with_lookup(&cli, |name| lookup_credential(local_creds.as_deref(), name));
 
     let mut context = LoopContext::new(
         provider,
@@ -2487,7 +2873,13 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     }
     let mut context = context
         .with_tool_cache(32)
-        .with_tool_timeout(girder_core::core::tool_watchdog::Policy::default())
+        .with_tool_timeout(
+            girder_core::core::tool_watchdog::Policy::default().with_override(
+                "ask_user_question",
+                u64::try_from(girder_core::DEFAULT_QUESTION_TIMEOUT.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
+        )
         .with_tool_budget(std::sync::Arc::new(girder_core::FileSettingsStore::open(
             sessions_root().join("settings.json"),
         )));
@@ -2724,7 +3116,21 @@ impl girder_core::LlmProvider for OfflineProvider {
             .iter()
             .any(|message| message.role == girder_core::Role::Tool);
 
-        let wants_tool = (wants_delegation || wants_files) && !already_ran;
+        let wants_question = request
+            .messages
+            .iter()
+            .filter(|message| message.role == girder_core::Role::User)
+            .any(|message| {
+                message.content.iter().any(|block| match block {
+                    girder_core::ContentBlock::Text { text } => {
+                        let lowered = text.to_lowercase();
+                        lowered.contains("question") || lowered.contains("提问")
+                    }
+                    _ => false,
+                })
+            });
+
+        let wants_tool = (wants_delegation || wants_files || wants_question) && !already_ran;
         let chunks: Vec<girder_core::StreamChunk> = if wants_tool {
             vec![
                 girder_core::StreamChunk::BlockStart {
@@ -2736,11 +3142,15 @@ impl girder_core::LlmProvider for OfflineProvider {
                     id: girder_core::ToolCallId::new("call-1").expect("valid test id"),
                     name: Some(if wants_delegation {
                         "subagent".to_owned()
+                    } else if wants_question {
+                        "ask_user_question".to_owned()
                     } else {
                         self.tool.clone()
                     }),
                     arguments_delta: if wants_delegation {
                         r#"{"prompt":"count the files in the current directory"}"#.to_owned()
+                    } else if wants_question {
+                        r#"{"questions":[{"question":"Continue?","options":[{"label":"Yes"},{"label":"No"}]}]}"#.to_owned()
                     } else {
                         offline_arguments(&self.tool)
                     },

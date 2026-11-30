@@ -171,7 +171,7 @@ fn baseline_ids(value: &Value) -> Vec<String> {
         .expect("`items` is an array")
         .iter()
         .map(|item| {
-            item["workspace_id"]
+            item["workspaceId"]
                 .as_str()
                 .expect("a row has an id")
                 .to_owned()
@@ -229,8 +229,8 @@ fn an_added_workspace_arrives_as_one_upsert() {
     let page = harness.page(cursor, DEFAULT_FOLLOW_FRAMES, &AllowAll);
 
     assert_eq!(types(&page), vec!["upsert", "order"]);
-    assert_eq!(page["frames"][0]["workspace"]["workspace_id"], json!("b"));
-    assert_eq!(page["frames"][1]["workspace_ids"], json!(["a", "b"]));
+    assert_eq!(page["frames"][0]["workspace"]["workspaceId"], json!("b"));
+    assert_eq!(page["frames"][1]["workspaceIds"], json!(["a", "b"]));
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn a_deleted_workspace_arrives_as_one_remove() {
         .iter()
         .find(|frame| frame["type"] == json!("remove"))
         .expect("a remove frame");
-    assert_eq!(removed["workspace_id"], json!("b"));
+    assert_eq!(removed["workspaceId"], json!("b"));
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn a_hidden_session_is_dropped_from_its_workspace_row() {
     let page = harness.page(0, DEFAULT_FOLLOW_FRAMES, &access);
 
     assert_eq!(
-        page["frames"][0]["value"]["items"][0]["session_ids"],
+        page["frames"][0]["value"]["items"][0]["sessionIds"],
         json!(["s1"])
     );
 }
@@ -323,11 +323,11 @@ fn an_archived_session_is_dropped_from_its_workspace_row() {
     let page = harness.page(0, DEFAULT_FOLLOW_FRAMES, &AllowAll);
 
     assert_eq!(
-        page["frames"][0]["value"]["items"][0]["session_ids"],
+        page["frames"][0]["value"]["items"][0]["sessionIds"],
         json!(["s1"])
     );
     assert_eq!(
-        page["frames"][0]["value"]["archived_session_ids"],
+        page["frames"][0]["value"]["archivedSessionIds"],
         json!(["s2"])
     );
 }
@@ -348,11 +348,8 @@ fn a_session_hidden_from_a_caller_is_dropped_from_the_archive_and_pin_sets() {
     let page = harness.page(0, DEFAULT_FOLLOW_FRAMES, &access);
     let baseline = &page["frames"][0]["value"];
 
-    assert_eq!(
-        baseline["archived_session_ids"],
-        json!(["archived-visible"])
-    );
-    assert_eq!(baseline["pinned_session_ids"], json!(["pin-visible"]));
+    assert_eq!(baseline["archivedSessionIds"], json!(["archived-visible"]));
+    assert_eq!(baseline["pinnedSessionIds"], json!(["pin-visible"]));
 }
 
 #[test]
@@ -412,7 +409,7 @@ fn a_remove_for_a_workspace_the_caller_never_received_stays_silent() {
         "no remove for an unreceived row: {page}"
     );
     assert_eq!(types(&page), vec!["order"], "{page}");
-    assert_eq!(page["frames"][0]["workspace_ids"], json!(["a"]));
+    assert_eq!(page["frames"][0]["workspaceIds"], json!(["a"]));
 }
 
 #[test]
@@ -435,7 +432,7 @@ fn an_order_frame_names_only_the_ids_the_caller_may_see() {
         .iter()
         .find(|frame| frame["type"] == json!("order"))
         .expect("an order frame");
-    assert_eq!(order["workspace_ids"], json!(["c", "a"]));
+    assert_eq!(order["workspaceIds"], json!(["c", "a"]));
 }
 
 #[test]
@@ -469,10 +466,7 @@ fn an_archive_change_reaches_every_caller_filtered() {
     let page = harness.page(cursor, DEFAULT_FOLLOW_FRAMES, &access);
 
     assert_eq!(types(&page), vec!["archived"]);
-    assert_eq!(
-        page["frames"][0]["archived_session_ids"],
-        json!(["visible"])
-    );
+    assert_eq!(page["frames"][0]["archivedSessionIds"], json!(["visible"]));
 }
 
 #[test]
@@ -487,7 +481,7 @@ fn a_pin_change_arrives_most_recently_pinned_first() {
 
     assert_eq!(types(&page), vec!["pinned"]);
     assert_eq!(
-        page["frames"][0]["pinned_session_ids"],
+        page["frames"][0]["pinnedSessionIds"],
         json!(["newest", "older"])
     );
 }
@@ -524,7 +518,7 @@ fn a_page_is_bounded_and_its_cursor_continues_exactly() {
         }
         for frame in frames {
             if frame["type"] == json!("upsert") {
-                seen.push(frame["workspace"]["workspace_id"].clone());
+                seen.push(frame["workspace"]["workspaceId"].clone());
             }
         }
         cursor = page["next_seq"].as_u64().expect("a cursor");
@@ -620,7 +614,7 @@ fn a_mutable_session_grant_filters_a_pin_set() {
     let page = harness.page(0, DEFAULT_FOLLOW_FRAMES, &access);
 
     assert_eq!(
-        page["frames"][0]["value"]["pinned_session_ids"],
+        page["frames"][0]["value"]["pinnedSessionIds"],
         json!(["s1"])
     );
 }
@@ -943,13 +937,13 @@ async fn initialize_default_reuses_the_row_on_a_second_call() {
     );
 
     let first = call_named(&registry, INITIALIZE_DEFAULT_METHOD, json!({})).await;
-    let id = first["workspace"]["workspace_id"].clone();
+    let id = first["workspace"]["workspaceId"].clone();
     // Clearing the registry while the directory stays on disk is exactly the restart case.
     workspaces.delete(id.as_str().expect("an id"));
 
     let second = call_named(&registry, INITIALIZE_DEFAULT_METHOD, json!({})).await;
 
-    assert_eq!(second["workspace"]["workspace_id"], id);
+    assert_eq!(second["workspace"]["workspaceId"], id);
     assert_eq!(workspaces.list().len(), 1);
 
     std::fs::remove_dir_all(&root).ok();

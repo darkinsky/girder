@@ -83,13 +83,25 @@ fn image(attachment: &str) -> ContentBlock {
 fn user(value: &str) -> ChatMessage {
     message(
         ChatRole::User,
-        MessageSource::User { form: None, rpc_id: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
         vec![text(value)],
     )
 }
 
 fn user_blocks(content: Vec<ContentBlock>) -> ChatMessage {
-    message(ChatRole::User, MessageSource::User { form: None, rpc_id: None }, content)
+    message(
+        ChatRole::User,
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
+        content,
+    )
 }
 
 fn system(value: &str) -> ChatMessage {
@@ -107,7 +119,11 @@ fn system_blocks(content: Vec<ContentBlock>) -> ChatMessage {
 fn developer(content: Vec<ContentBlock>) -> ChatMessage {
     message(
         ChatRole::Developer,
-        MessageSource::User { form: None, rpc_id: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
         content,
     )
 }
@@ -1257,7 +1273,11 @@ fn reports_a_degraded_envelope_and_keeps_the_content() {
 fn ignores_replay_for_a_message_whose_source_is_not_a_model() {
     let foreign = message(
         ChatRole::Assistant,
-        MessageSource::User { form: None, rpc_id: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
         vec![reasoning("t")],
     );
     let mut notice = Recording::default();
@@ -1337,7 +1357,6 @@ fn serializes_a_history_produced_by_another_model() {
         ])
     );
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {

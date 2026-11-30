@@ -113,14 +113,20 @@ pub fn register_agent_team_methods(
                 // append would fill the log with no-op events every reader has to replay.
                 return Ok(json!({ "ok": true, "changed": false, "enabled": current }));
             }
-            // Appending needs a store the catalogue does not hold; answered rather than claimed.
-            Ok(json!({
-                "ok": false,
-                "code": "store_unavailable",
-                "message": "this deployment's session catalog cannot append; supply a store to change Team mode",
-                "wouldSet": enabled,
-                "was": current,
-            }))
+            let Some(session) = catalog.open(&session_id) else {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "store_unavailable",
+                    "message": "this deployment's session catalog cannot append; supply a store to change Team mode",
+                    "wouldSet": enabled,
+                    "was": current,
+                }));
+            };
+            session
+                .append(crate::session::SessionEvent::TeamMode { enabled })
+                .await
+                .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            Ok(json!({ "ok": true, "changed": true, "enabled": enabled }))
         })
     });
     registry.declare(

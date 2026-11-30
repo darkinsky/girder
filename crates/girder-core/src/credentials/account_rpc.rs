@@ -165,6 +165,7 @@ pub fn register_account_methods(
                 }
                 let mut revision = store.revision();
                 let wake = store.revision_wake();
+                let mut uplink_open = true;
                 loop {
                     let changed = if let Some(wake) = wake.as_ref() {
                         let notified = wake.notified();
@@ -175,9 +176,11 @@ pub fn register_account_methods(
                         } else {
                             tokio::select! {
                                 () = open.cancel.cancelled() => return,
-                                incoming = open.uplink.recv() => {
-                                    if !matches!(incoming, Ok(Some(_))) {
-                                        return;
+                                incoming = open.uplink.recv(), if uplink_open => {
+                                    match incoming {
+                                        Ok(Some(_)) => {}
+                                        Ok(None) => uplink_open = false,
+                                        Err(_) => return,
                                     }
                                     false
                                 }
@@ -187,9 +190,11 @@ pub fn register_account_methods(
                     } else {
                         tokio::select! {
                             () = open.cancel.cancelled() => return,
-                            incoming = open.uplink.recv() => {
-                                if !matches!(incoming, Ok(Some(_))) {
-                                    return;
+                            incoming = open.uplink.recv(), if uplink_open => {
+                                match incoming {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => uplink_open = false,
+                                    Err(_) => return,
                                 }
                                 false
                             }
@@ -242,6 +247,7 @@ pub fn register_account_methods(
 
 async fn watch_expiry(open: crate::api::remote::StreamOpen, store: Arc<dyn CredentialSource>) {
     let mut seen = store.expiry_seq();
+    let mut uplink_open = true;
     loop {
         let wake = store.expiry_wake();
         if let Some(wake) = wake {
@@ -256,9 +262,11 @@ async fn watch_expiry(open: crate::api::remote::StreamOpen, store: Arc<dyn Crede
             }
             tokio::select! {
                 () = open.cancel.cancelled() => return,
-                incoming = open.uplink.recv() => {
-                    if !matches!(incoming, Ok(Some(_))) {
-                        return;
+                incoming = open.uplink.recv(), if uplink_open => {
+                    match incoming {
+                        Ok(Some(_)) => {}
+                        Ok(None) => uplink_open = false,
+                        Err(_) => return,
                     }
                 }
                 () = &mut notified => {}
@@ -266,9 +274,11 @@ async fn watch_expiry(open: crate::api::remote::StreamOpen, store: Arc<dyn Crede
         } else {
             tokio::select! {
                 () = open.cancel.cancelled() => return,
-                incoming = open.uplink.recv() => {
-                    if !matches!(incoming, Ok(Some(_))) {
-                        return;
+                incoming = open.uplink.recv(), if uplink_open => {
+                    match incoming {
+                        Ok(Some(_)) => {}
+                        Ok(None) => uplink_open = false,
+                        Err(_) => return,
                     }
                 }
             }

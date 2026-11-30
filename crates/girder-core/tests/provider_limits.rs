@@ -18,6 +18,7 @@ fn request(model: &str) -> girder_core::LlmRequest {
         tools: Vec::new(),
         system_prompt: None,
         max_tokens: None,
+        reasoning_effort: None,
     }
 }
 

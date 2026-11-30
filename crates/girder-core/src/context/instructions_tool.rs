@@ -84,7 +84,7 @@ pub fn instructions_tool(workspace: PathBuf, home: Option<PathBuf>) -> ToolDefin
             }
         }),
         Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
-            let workspace = workspace.clone();
+            let workspace = ctx.workspace_root(&workspace).to_path_buf();
             let home = home.clone();
             let cancel = ctx.cancel.clone();
             Box::pin(async move { Ok(run(&workspace, home.as_deref(), &args, &cancel).await) })

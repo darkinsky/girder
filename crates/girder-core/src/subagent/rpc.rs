@@ -155,6 +155,7 @@ fn message_from(content: &Value) -> Result<Message, RemoteError> {
         crate::session::message::MessageSource::User {
             form: None,
             rpc_id: None,
+            client_time_zone: None,
         },
         blocks,
     ))

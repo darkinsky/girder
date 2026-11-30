@@ -88,6 +88,7 @@ fn request() -> LlmRequest {
         tools: Vec::new(),
         system_prompt: None,
         max_tokens: None,
+        reasoning_effort: None,
     }
 }
 

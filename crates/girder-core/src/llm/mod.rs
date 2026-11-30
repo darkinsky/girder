@@ -494,6 +494,8 @@ pub struct LlmRequest {
     pub system_prompt: Option<String>,
     /// Output token limit.
     pub max_tokens: Option<u32>,
+    /// Reasoning effort (`"off"`, `"low"`, `"high"`, `"max"`), when requested.
+    pub reasoning_effort: Option<String>,
 }
 
 impl LlmRequest {
@@ -506,7 +508,15 @@ impl LlmRequest {
             tools: Vec::new(),
             system_prompt: None,
             max_tokens: None,
+            reasoning_effort: None,
         }
+    }
+
+    /// Sets the reasoning effort.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
     }
 
     /// Sets the tools offered to the model.
