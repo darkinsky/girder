@@ -1061,7 +1061,7 @@ fn a_message_with_no_replay_state_is_not_rewritten() {
 fn non_model_messages_are_never_rewritten() {
     let user = message(
         ChatRole::User,
-        MessageSource::User { form: None },
+        MessageSource::User { form: None, rpc_id: None },
         vec![text("summarize")],
     );
     let original = user.clone();

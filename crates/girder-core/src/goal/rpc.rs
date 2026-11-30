@@ -464,16 +464,20 @@ pub fn register_goal_methods(registry: &mut RemoteRegistry, goals: &Arc<dyn Goal
 /// [`GoalError::InvalidTransition`], because upstream's rule is that an existing non-complete goal
 /// must be cleared or resumed instead.
 fn create(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError> {
-    let objective = required_str(args, "objective", CREATE_METHOD)?;
+    let objective = objective_text(args, CREATE_METHOD)?;
     // Absent means "the default cap". An explicit zero is passed through and `GoalState::create`
     // treats it as the default rather than as a goal that can take no round at all.
-    let max_rounds = optional_u32(args, "maxRounds", CREATE_METHOD)?;
+    let max_rounds = optional_rounds(args, CREATE_METHOD)?;
 
     // Seeded with the store's current goal so `GoalState::create` can apply its own rule — a second
-    // open goal is refused, a completed one is replaced. Checking here instead would be a second copy
-    // of that rule, and the copy would be the one that drifts.
+    // open goal is refused, a completed one is replaced. A `sessionId` keeps that rule inside one
+    // session: two open chats must be able to hold two objectives.
     let mut state = GoalState::new();
-    if let Some(existing) = current_goal(store) {
+    if let Some(session_id) = session_of(args) {
+        if let Some((existing, _)) = girder_core::goal::projection::load(&session_id) {
+            state.restore(existing);
+        }
+    } else if let Some(existing) = current_goal(store) {
         state.restore(existing);
     }
     let id = GoalId::new(mint_id()).ok_or_else(|| {
@@ -482,14 +486,19 @@ fn create(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError
             "minted an empty goal id, which names nothing",
         )
     })?;
+    let now = now_millis();
     let goal = state
-        .create(id, objective, max_rounds, now_millis())
+        .create(id, objective, max_rounds, now)
         .map_err(|error| goal_error(CREATE_METHOD, &error))?;
+    if let Some(session_id) = session_of(args) {
+        girder_core::goal::projection::remember(&session_id, goal.clone(), state.activation(), now);
+        return Ok(view_at(&goal, state.activation(), now));
+    }
     store
         .put(goal.clone())
         .map_err(|error| store_failure(&error))?;
     store.set_activation(state.activation());
-    Ok(view(&goal, state.activation()))
+    Ok(view_at(&goal, state.activation(), now))
 }
 
 /// `goal.list`: every goal this store holds.
@@ -523,6 +532,16 @@ fn list(_args: &Value, store: &Arc<dyn GoalStore>) -> Value {
 /// `GoalView | undefined`. Reading a goal that has not been created yet is the normal state at the
 /// start of a session, not a caller mistake, and an error would make every client special-case it.
 fn get(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError> {
+    if let Some(session_id) = session_of(args) {
+        return Ok(
+            match girder_core::goal::projection::load_with_updated_at(&session_id) {
+                Some((goal, activation, updated_at)) => {
+                    view_at(&goal, activation_for(&goal, activation), updated_at)
+                }
+                None => json!({ "goal": Value::Null }),
+            },
+        );
+    }
     let activation = store.activation();
     let id = optional_str(args, "id", GET_METHOD)?;
     let goal = match id {
@@ -547,8 +566,8 @@ fn get(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError> {
 /// stale or foreign revision by [`GoalState::check`] before either.
 fn update(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError> {
     let (reference, mut state) = current(args, store, EDIT_METHOD)?;
-    let objective = optional_string(args, "objective", EDIT_METHOD)?;
-    let max_rounds = optional_u32(args, "maxRounds", EDIT_METHOD)?;
+    let objective = optional_objective(args, EDIT_METHOD)?;
+    let max_rounds = optional_rounds(args, EDIT_METHOD)?;
     if objective.is_none() && max_rounds.is_none() {
         return Err(invalid(
             EDIT_METHOD,
@@ -559,7 +578,7 @@ fn update(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError
     let goal = state
         .edit(&reference, objective, max_rounds)
         .map_err(|error| goal_error(EDIT_METHOD, &error))?;
-    commit(store, state.activation(), &goal)
+    commit(args, store, state.activation(), &goal)
 }
 
 /// `goal.pause`: stops an active goal and disarms it.
@@ -571,7 +590,7 @@ fn pause(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError>
     let goal = state
         .pause(&reference)
         .map_err(|error| goal_error(PAUSE_METHOD, &error))?;
-    commit(store, state.activation(), &goal)
+    commit(args, store, state.activation(), &goal)
 }
 
 /// `goal.resume`: re-arms a stopped goal, or arms an active one that is disarmed.
@@ -594,7 +613,10 @@ fn resume(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError
         check_goal_reference(goal, &reference)
             .map_err(|error| goal_error(RESUME_METHOD, &error))?;
     }
-    let armed = store.activation() == Activation::Armed;
+    let armed = session_of(args).is_some_and(|session_id| {
+        girder_core::goal::projection::load(&session_id)
+            .is_some_and(|(_, activation)| activation == Activation::Armed)
+    }) || session_of(args).is_none() && store.activation() == Activation::Armed;
     if armed
         && state
             .current()
@@ -610,7 +632,7 @@ fn resume(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError
     let goal = state
         .resume(&reference)
         .map_err(|error| goal_error(RESUME_METHOD, &error))?;
-    commit(store, state.activation(), &goal)
+    commit(args, store, state.activation(), &goal)
 }
 
 /// `goal.complete`: marks an open goal done.
@@ -623,7 +645,7 @@ fn complete(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteErr
     let goal = state
         .complete(&reference)
         .map_err(|error| goal_error(COMPLETE_METHOD, &error))?;
-    commit(store, state.activation(), &goal)
+    commit(args, store, state.activation(), &goal)
 }
 
 /// `goal.clear`: discards the goal.
@@ -652,6 +674,16 @@ fn clear(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError>
             },
         )
     })?;
+    if let Some(session_id) = session_of(args) {
+        girder_core::goal::projection::forget(&session_id);
+        return Ok(json!({
+            "id": goal.id.as_str(),
+            "revision": goal.revision,
+            "cleared": true,
+            "clearedAt": now_millis(),
+            "activation": activation_name(state.activation()),
+        }));
+    }
     store
         .remove(goal.id.as_str())
         .map_err(|error| store_failure(&error))?;
@@ -690,11 +722,18 @@ fn current(
     store: &Arc<dyn GoalStore>,
     method: &str,
 ) -> Result<(GoalRef, GoalState), RemoteError> {
-    let id = required_str(args, "id", method)?;
-    let revision = required_u64(args, "revision", method)?;
-    let goal = store
-        .get(id)
-        .ok_or_else(|| goal_error(method, &GoalError::NotCurrent { id: id.to_owned() }))?;
+    let id = goal_id(args, method)?;
+    let revision = goal_revision(args, method)?;
+    let goal = if let Some(session_id) = session_of(args) {
+        girder_core::goal::projection::load(&session_id)
+            .map(|(goal, _)| goal)
+            .filter(|goal| goal.id.as_str() == id)
+            .ok_or_else(|| goal_error(method, &GoalError::NotCurrent { id: id.to_owned() }))?
+    } else {
+        store
+            .get(id)
+            .ok_or_else(|| goal_error(method, &GoalError::NotCurrent { id: id.to_owned() }))?
+    };
     // The reference is assembled before the state machine checks it so a stale revision is refused
     // by `GoalState::check`, with the same error the domain uses, rather than by a comparison here.
     let reference = GoalRef {
@@ -711,15 +750,21 @@ fn current(
 /// The order is deliberate: the goal is written first, so an activation that says "armed" never
 /// describes a phase that was not durably recorded.
 fn commit(
+    args: &Value,
     store: &Arc<dyn GoalStore>,
     activation: Activation,
     goal: &Goal,
 ) -> Result<Value, RemoteError> {
+    if let Some(session_id) = session_of(args) {
+        let now = now_millis();
+        girder_core::goal::projection::remember(session_id, goal.clone(), activation, now);
+        return Ok(view_at(goal, activation, now));
+    }
     store
         .put(goal.clone())
         .map_err(|error| store_failure(&error))?;
     store.set_activation(activation);
-    Ok(view(goal, activation))
+    Ok(view_at(goal, activation, now_millis()))
 }
 
 /// The activation that governs `goal`.
@@ -759,6 +804,10 @@ fn activation_name(activation: Activation) -> &'static str {
 /// second copy in a client would eventually disagree, with the disagreement showing as a button that
 /// offers a resume the server refuses.
 fn view(goal: &Goal, activation: Activation) -> Value {
+    view_at(goal, activation, goal.created_at)
+}
+
+fn view_at(goal: &Goal, activation: Activation, updated_at: u64) -> Value {
     let mut object = Map::new();
     object.insert("id".to_owned(), json!(goal.id.as_str()));
     object.insert("revision".to_owned(), json!(goal.revision));
@@ -773,15 +822,13 @@ fn view(goal: &Goal, activation: Activation) -> Value {
     object.insert("maxRounds".to_owned(), json!(goal.max_rounds));
     object.insert("roundsStarted".to_owned(), json!(goal.rounds_started));
     object.insert("createdAt".to_owned(), json!(goal.created_at));
+    object.insert("updatedAt".to_owned(), json!(updated_at));
     object.insert("activation".to_owned(), json!(activation_name(activation)));
     object.insert("resumable".to_owned(), json!(goal.phase.is_resumable()));
     object.insert(
         "mayContinue".to_owned(),
         json!(goal.phase == Phase::Active && activation == Activation::Armed),
     );
-    // Upstream's `GoalView` carries `updatedAt`; this store keeps only `createdAt` because a goal's
-    // revision is the mutation counter a client actually uses. Reporting `createdAt` twice under a
-    // second name would be a lie about what the store knows.
     Value::Object(object)
 }
 
@@ -801,14 +848,91 @@ fn mint_id() -> String {
     )
 }
 
-/// Reads a required string argument.
-fn required_str<'a>(args: &'a Value, field: &str, method: &str) -> Result<&'a str, RemoteError> {
-    args.get(field).and_then(Value::as_str).ok_or_else(|| {
-        invalid(
-            method,
-            format!("`{field}` is required and must be a string"),
-        )
+/// The session a browser call names, when it names one.
+///
+/// `goals.get(sessionId)` and `goals.edit(sessionId, ref, request)` arrive either as `sessionId`
+/// or as the agent lookup wire value `agent`.
+fn session_of(args: &Value) -> Option<&str> {
+    ["sessionId", "agent"].into_iter().find_map(|field| {
+        args.get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
     })
+}
+
+fn objective_text<'a>(args: &'a Value, method: &str) -> Result<&'a str, RemoteError> {
+    if let Some(text) = args.get("objective").and_then(Value::as_str) {
+        return Ok(text);
+    }
+    if let Some(text) = args
+        .get("request")
+        .and_then(|request| request.get("objective"))
+        .and_then(Value::as_str)
+    {
+        return Ok(text);
+    }
+    Err(invalid(
+        method,
+        "`objective` is required and must be a string",
+    ))
+}
+
+fn optional_objective(args: &Value, method: &str) -> Result<Option<String>, RemoteError> {
+    let present = args.get("objective").is_some()
+        || args
+            .get("request")
+            .and_then(|request| request.get("objective"))
+            .is_some();
+    if !present {
+        return Ok(None);
+    }
+    Ok(Some(objective_text(args, method)?.to_owned()))
+}
+
+fn optional_rounds(args: &Value, method: &str) -> Result<Option<u32>, RemoteError> {
+    for source in [Some(args), args.get("request")] {
+        let Some(source) = source else {
+            continue;
+        };
+        if source.get("maxRounds").is_some() {
+            return optional_u32(source, "maxRounds", method);
+        }
+        if source.get("maxGoalRounds").is_some() {
+            return optional_u32(source, "maxGoalRounds", method);
+        }
+    }
+    Ok(None)
+}
+
+fn goal_id<'a>(args: &'a Value, method: &str) -> Result<&'a str, RemoteError> {
+    if let Some(id) = args.get("id").and_then(Value::as_str) {
+        return Ok(id);
+    }
+    if let Some(id) = args
+        .get("ref")
+        .and_then(|reference| reference.get("id"))
+        .and_then(Value::as_str)
+    {
+        return Ok(id);
+    }
+    Err(invalid(method, "`id` is required and must be a string"))
+}
+
+fn goal_revision(args: &Value, method: &str) -> Result<u64, RemoteError> {
+    if let Some(revision) = args.get("revision").and_then(Value::as_u64) {
+        return Ok(revision);
+    }
+    if let Some(revision) = args
+        .get("ref")
+        .and_then(|reference| reference.get("revision"))
+        .and_then(Value::as_u64)
+    {
+        return Ok(revision);
+    }
+    Err(invalid(
+        method,
+        "`revision` is required and must be a non-negative integer",
+    ))
 }
 
 /// Reads an optional string argument, distinguishing absent from present-but-not-a-string.
@@ -825,24 +949,6 @@ fn optional_str<'a>(
             format!("`{field}` must be a string when present"),
         )),
     }
-}
-
-/// Reads an optional string argument as an owned value.
-fn optional_string(args: &Value, field: &str, method: &str) -> Result<Option<String>, RemoteError> {
-    Ok(optional_str(args, field, method)?.map(ToOwned::to_owned))
-}
-
-/// Reads a required non-negative integer argument.
-fn required_u64(args: &Value, field: &str, method: &str) -> Result<u64, RemoteError> {
-    args.get(field).and_then(Value::as_u64).ok_or_else(|| {
-        // The revision is what makes the mutation a compare-and-set. A default here would let a
-        // caller that never read the goal overwrite it, which is the lost update the revision
-        // exists to prevent — so a missing one is refused rather than assumed.
-        invalid(
-            method,
-            format!("`{field}` is required and must be a non-negative integer"),
-        )
-    })
 }
 
 /// Reads an optional integer argument, narrowing it to `u32`.

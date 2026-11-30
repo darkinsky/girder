@@ -86,7 +86,7 @@ fn message(role: ChatRole, source: MessageSource, id: &str, text: &str) -> ChatM
 
 /// A user-authored message.
 fn user_message(id: &str, text: &str) -> ChatMessage {
-    message(ChatRole::User, MessageSource::User { form: None }, id, text)
+    message(ChatRole::User, MessageSource::User { form: None, rpc_id: None }, id, text)
 }
 
 /// A model-authored message.
@@ -213,7 +213,7 @@ fn all_event_types() -> Vec<SessionEvent> {
             step: 1,
             message: message(
                 ChatRole::Developer,
-                MessageSource::User { form: None },
+                MessageSource::User { form: None, rpc_id: None },
                 "msg-dev-1",
                 "a new tool was added",
             ),

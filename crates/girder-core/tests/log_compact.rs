@@ -267,7 +267,7 @@ fn a_user_role_message_inside_an_assistant_record_is_kept() {
         message: ChatMessage::new(
             id("msg-mixed"),
             ChatRole::User,
-            MessageSource::User { form: None },
+            MessageSource::User { form: None, rpc_id: None },
             vec![ContentBlock::Text {
                 text: "do not lose me".to_owned(),
             }],

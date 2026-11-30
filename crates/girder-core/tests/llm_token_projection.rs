@@ -62,7 +62,7 @@ fn logged(id: &str, role: ChatRole, content: Vec<ContentBlock>) -> ChatMessage {
             replay_state: None,
         },
         ChatRole::System => MessageSource::SystemPrompt,
-        _ => MessageSource::User { form: None },
+        _ => MessageSource::User { form: None, rpc_id: None },
     };
     ChatMessage::new(
         MessageId::new(id).expect("test ids are legal"),

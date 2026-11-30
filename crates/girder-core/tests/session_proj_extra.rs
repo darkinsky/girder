@@ -64,7 +64,7 @@ fn human(text_blocks: &[&str]) -> SessionEvent {
         message: girder_core::ChatMessage::new(
             girder_core::MessageId::new("m").expect("valid id"),
             girder_core::ChatRole::User,
-            MessageSource::User { form: None },
+            MessageSource::User { form: None, rpc_id: None },
             text_blocks.iter().map(|value| text(value)).collect(),
         ),
     }
@@ -90,6 +90,7 @@ fn injected(value: &str) -> SessionEvent {
             girder_core::ChatRole::User,
             MessageSource::User {
                 form: Some(girder_core::ContextForm::Notice),
+                rpc_id: None,
             },
             vec![text(value)],
         ),
@@ -423,7 +424,7 @@ fn a_blank_or_non_text_prompt_leaves_the_row_empty() {
             message: girder_core::ChatMessage::new(
                 girder_core::MessageId::new("m").expect("valid id"),
                 girder_core::ChatRole::User,
-                MessageSource::User { form: None },
+                MessageSource::User { form: None, rpc_id: None },
                 vec![ContentBlock::Reasoning {
                     text: "hidden".to_owned(),
                 }],

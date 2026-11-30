@@ -616,6 +616,7 @@ impl Notice {
             ChatRole::User,
             MessageSource::User {
                 form: Some(ContextForm::Notice),
+                rpc_id: None,
             },
             vec![ContentBlock::Text {
                 text: format!("[{}] {}", NOTICE_MARKER, self.text()),
@@ -837,7 +838,8 @@ pub fn change_of(event: &SessionEvent) -> Option<String> {
     if !matches!(
         message.source,
         MessageSource::User {
-            form: Some(ContextForm::Notice)
+            form: Some(ContextForm::Notice),
+            ..
         }
     ) {
         return None;

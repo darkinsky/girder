@@ -240,6 +240,7 @@ fn register_runtime_surfaces(registry: &mut girder_core::RemoteRegistry) {
     girder_core::preset::agent_presets::register_agent_preset_methods(
         registry,
         &girder_core::preset::agent_presets::default_registry(),
+        &feedback_catalog,
     );
     girder_core::web::rpc::register_web_methods(
         registry,
@@ -527,7 +528,9 @@ fn every_declared_method_is_reachable_in_the_serve_shaped_registry() {
             .split_once('.')
             .expect("every declared name has exactly one dot");
         assert!(
-            registry.get(namespace, method).is_some() || registry.is_streaming(namespace, method),
+            registry.get(namespace, method).is_some()
+                || registry.is_binary(namespace, method)
+                || registry.is_streaming(namespace, method),
             "`{qualified}` is declared and registered but not routable"
         );
     }

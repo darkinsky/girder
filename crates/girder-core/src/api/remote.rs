@@ -569,6 +569,13 @@ impl RemoteRegistry {
             .cloned()
     }
 
+    /// Whether a binary unary method is registered.
+    #[must_use]
+    pub fn is_binary(&self, namespace: &str, method: &str) -> bool {
+        self.binary_methods
+            .contains_key(&(namespace.to_owned(), method.to_owned()))
+    }
+
     /// Dispatches a unary call and preserves any byte attachments.
     pub async fn dispatch_binary(
         &self,
@@ -1745,7 +1752,9 @@ fn register_list(
                         let projected = registry
                             .project_summary(&full.events)
                             .with_header_directory(directory.as_deref())
-                            .with_header_preset(catalog.agent_preset(&record.id).as_deref());
+                            .with_header_preset(catalog.agent_preset(&record.id).as_deref())
+                            .with_selected_preset(&record.id)
+                            .with_live_goal(&record.id);
                         if !projected.values.is_empty() {
                             summary.projections = Some(SessionProjectionHints {
                                 kind: "cached".to_owned(),
@@ -2126,7 +2135,9 @@ fn register_follow(
                             .with_header_directory(
                                 catalog.working_directory(&session_id).as_deref(),
                             )
-                            .with_header_preset(catalog.agent_preset(&session_id).as_deref());
+                            .with_header_preset(catalog.agent_preset(&session_id).as_deref())
+                            .with_selected_preset(&session_id)
+                            .with_live_goal(&session_id);
                         let stored = catalog.session_header(&session_id);
                         let mut header = serde_json::json!({
                             "version": 4,
@@ -2935,11 +2946,12 @@ fn register_prompt_with_runtime(
                 return Err(RemoteError::Failed(error));
             };
 
-            let result = match crate::core::runtime::AgentRuntime::prompt(
+            let result = match crate::core::runtime::AgentRuntime::prompt_with_receipt(
                 &runtime,
                 &request.session_id,
                 &request.text,
                 std::sync::Arc::clone(&session),
+                request.request_id.as_deref(),
             )
             .await
             {
@@ -2948,10 +2960,11 @@ fn register_prompt_with_runtime(
                     if request.delivery != PromptDelivery::Legacy =>
                 {
                     runtime
-                        .enqueue(
+                        .enqueue_with_receipt(
                             &request.session_id,
                             &request.text,
                             request.delivery == PromptDelivery::Steer,
+                            request.request_id.as_deref(),
                         )
                         .ok_or_else(|| {
                             format!("session `{}` is already running a turn", request.session_id)

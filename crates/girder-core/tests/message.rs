@@ -40,7 +40,10 @@ fn five_roles_exist_because_developer_is_its_own_role() {
     let developer = ChatMessage::new(
         id("m1"),
         ChatRole::Developer,
-        MessageSource::User { form: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+        },
         vec![ContentBlock::Text {
             text: "tool added".to_owned(),
         }],
@@ -134,13 +137,14 @@ fn a_user_source_can_declare_a_context_form() {
         ChatRole::User,
         MessageSource::User {
             form: Some(ContextForm::Instructions),
+            rpc_id: None,
         },
         vec![ContentBlock::Text {
             text: "read AGENTS.md".to_owned(),
         }],
     );
 
-    let MessageSource::User { form } = &message.source else {
+    let MessageSource::User { form, .. } = &message.source else {
         panic!("expected a user source");
     };
     assert_eq!(*form, Some(ContextForm::Instructions));
@@ -167,6 +171,27 @@ fn the_source_round_trips_with_its_kind_tag() {
     assert!(text.contains(r#""kind":"model""#), "{text}");
 
     let restored: ChatMessage = serde_json::from_str(&text).unwrap();
+    assert_eq!(restored, message);
+}
+
+#[test]
+fn a_user_source_publishes_the_prompt_request_id() {
+    let message = ChatMessage::new(
+        id("m1"),
+        ChatRole::User,
+        MessageSource::User {
+            form: None,
+            rpc_id: Some("req-1".to_owned()),
+        },
+        vec![ContentBlock::Text {
+            text: "hello".to_owned(),
+        }],
+    );
+
+    let value = serde_json::to_value(&message).expect("encodes");
+    assert_eq!(value["source"]["kind"], "user");
+    assert_eq!(value["source"]["rpcId"], "req-1");
+    let restored: ChatMessage = serde_json::from_value(value).expect("decodes");
     assert_eq!(restored, message);
 }
 
@@ -200,7 +225,10 @@ fn an_assistant_message_from_a_non_model_is_inconsistent() {
     let message = ChatMessage::new(
         id("m1"),
         ChatRole::Assistant,
-        MessageSource::User { form: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+        },
         vec![],
     );
 
@@ -212,7 +240,10 @@ fn a_tool_message_without_a_call_id_is_inconsistent() {
     let message = ChatMessage::new(
         id("m1"),
         ChatRole::Tool,
-        MessageSource::User { form: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: None,
+        },
         vec![],
     );
 
@@ -254,7 +285,10 @@ fn check_history_names_the_offending_message() {
         ChatMessage::new(
             id("bad-one"),
             ChatRole::Assistant,
-            MessageSource::User { form: None },
+            MessageSource::User {
+                form: None,
+                rpc_id: None,
+            },
             vec![],
         ),
     ];

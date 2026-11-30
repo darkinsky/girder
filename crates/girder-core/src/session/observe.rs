@@ -117,7 +117,9 @@ pub async fn observe_projections(
     let projected = projections
         .project_summary(&record.events)
         .with_header_directory(catalog.working_directory(&session_id).as_deref())
-        .with_header_preset(catalog.agent_preset(&session_id).as_deref());
+        .with_header_preset(catalog.agent_preset(&session_id).as_deref())
+        .with_selected_preset(&session_id)
+        .with_live_goal(&session_id);
     Ok(json!({
         "frames": [{
             "sessionId": session_id,

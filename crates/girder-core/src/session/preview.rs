@@ -277,7 +277,7 @@ fn count_turns(events: &[SessionEvent]) -> u64 {
         }
         if let SessionEvent::UserMessage { message } = event
             && message.role == girder_core::ChatRole::User
-            && matches!(message.source, MessageSource::User { form: None })
+            && matches!(message.source, MessageSource::User { form: None, .. })
         {
             prompts = prompts.saturating_add(1);
         }

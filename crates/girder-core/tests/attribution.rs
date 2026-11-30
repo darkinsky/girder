@@ -21,7 +21,9 @@ fn message(index: usize, source: MessageSource, text: &str) -> ChatMessage {
         MessageSource::Model { .. } => ChatRole::Assistant,
         MessageSource::Tool { .. } => ChatRole::Tool,
         MessageSource::SystemPrompt => ChatRole::System,
-        MessageSource::User { .. } | MessageSource::Relay { .. } => ChatRole::User,
+        MessageSource::User { .. }
+        | MessageSource::UserQuestionReply { .. }
+        | MessageSource::Relay { .. } => ChatRole::User,
     };
     let id = MessageId::new(format!("m-{index}")).expect("valid id");
     ChatMessage::new(
@@ -36,7 +38,7 @@ fn message(index: usize, source: MessageSource, text: &str) -> ChatMessage {
 
 /// A source that belongs to the person.
 fn user_source() -> MessageSource {
-    MessageSource::User { form: None }
+    MessageSource::User { form: None, rpc_id: None }
 }
 
 /// A source that belongs to the model.

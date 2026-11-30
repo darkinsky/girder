@@ -91,6 +91,19 @@ fn call(args: Value) -> RemoteCall {
 /// A provider that answers with a fixed text, so a prompt runs a real turn without a network.
 struct EchoProvider;
 
+/// A provider that never starts a stream.
+struct FailingProvider;
+
+impl LlmProvider for FailingProvider {
+    fn stream(
+        &self,
+        _request: LlmRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> BoxFut<Result<ChunkStream, LlmError>> {
+        Box::pin(async { Err(LlmError::Provider("upstream down".to_owned())) })
+    }
+}
+
 impl LlmProvider for EchoProvider {
     fn stream(
         &self,
@@ -384,6 +397,145 @@ async fn a_resumed_session_accepts_a_prompt_and_continues_the_turn_numbering() {
         .expect("resumes again");
     assert_eq!(after.events, 4);
     assert_eq!(after.last_seq, 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_prompt_records_the_browser_request_id() {
+    let dir = scratch("receipt");
+    seed(&dir, "s1", 0);
+    let runtime = runtime();
+    let catalog = catalog(&dir);
+    let session: Arc<dyn girder_core::Session> = catalog.open("s1").expect("opens");
+    AgentRuntime::prompt_with_receipt(&runtime, "s1", "hello", session, Some("req-1"))
+        .await
+        .expect("accepted");
+
+    let record = catalog.read("s1").await.expect("stored");
+    let SessionEvent::UserMessage { message } = &record.events[0] else {
+        panic!("the prompt is the first event");
+    };
+    assert!(matches!(
+        &message.source,
+        girder_core::MessageSource::User { form: None, rpc_id: Some(id) } if id == "req-1"
+    ));
+    let wire = girder_core::api::remote::session_wire_record_at(&record.events, 0).expect("wire");
+    assert_eq!(wire["event"]["data"]["source"]["kind"], "user");
+    assert_eq!(wire["event"]["data"]["source"]["rpcId"], "req-1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_prompt_publishes_running_then_idle() {
+    let dir = scratch("status");
+    seed(&dir, "s1", 0);
+    let bus = Arc::new(EventBus::new());
+    let mut status = bus.observe(Some(vec![
+        <girder_core::SessionStatus as girder_core::Event>::NAME,
+    ]));
+    let tools: Arc<dyn ToolRegistryView> = Arc::new(ToolRegistry::new());
+    let runtime = Arc::new(AgentRuntime::new(RuntimeConfig {
+        provider: Arc::new(EchoProvider),
+        tools,
+        bus,
+        model: "test".to_owned(),
+        max_turns: 1,
+        token_budget: girder_core::Ceiling::Unlimited,
+    }));
+    let catalog = catalog(&dir);
+    let session = catalog.open("s1").expect("opens");
+    AgentRuntime::prompt_with_receipt(&runtime, "s1", "hello", session, None)
+        .await
+        .expect("accepted");
+
+    let started = tokio::time::timeout(std::time::Duration::from_secs(1), status.recv())
+        .await
+        .expect("running")
+        .expect("event");
+    assert_eq!(started.name, "api-session/status");
+    assert_eq!(started.args, json!(["s1", true]));
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), status.recv())
+        .await
+        .expect("idle")
+        .expect("event");
+    assert_eq!(stopped.args, json!(["s1", false]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_prompt_publishes_list_activity() {
+    let dir = scratch("activity");
+    seed(&dir, "s1", 0);
+    let bus = Arc::new(EventBus::new());
+    let mut activity = bus.observe(Some(vec![
+        <girder_core::SessionActivity as girder_core::Event>::NAME,
+    ]));
+    let tools: Arc<dyn ToolRegistryView> = Arc::new(ToolRegistry::new());
+    let runtime = Arc::new(AgentRuntime::new(RuntimeConfig {
+        provider: Arc::new(EchoProvider),
+        tools,
+        bus,
+        model: "test".to_owned(),
+        max_turns: 1,
+        token_budget: girder_core::Ceiling::Unlimited,
+    }));
+    let catalog = catalog(&dir);
+    let session = catalog.open("s1").expect("opens");
+    AgentRuntime::prompt_with_receipt(&runtime, "s1", "hello", session, None)
+        .await
+        .expect("accepted");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), activity.recv())
+        .await
+        .expect("activity")
+        .expect("event");
+    assert_eq!(event.name, "api-session/activity");
+    assert_eq!(event.args[0], "s1");
+    assert!(event.args[1].as_u64().unwrap_or(0) > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failed_turn_publishes_the_provider_message() {
+    let dir = scratch("error");
+    seed(&dir, "s1", 0);
+    let bus = Arc::new(EventBus::new());
+    let mut errors = bus.observe(Some(vec![
+        <girder_core::SessionAgentError as girder_core::Event>::NAME,
+    ]));
+    let tools: Arc<dyn ToolRegistryView> = Arc::new(ToolRegistry::new());
+    let runtime = Arc::new(AgentRuntime::new(RuntimeConfig {
+        provider: Arc::new(FailingProvider),
+        tools,
+        bus,
+        model: "test".to_owned(),
+        max_turns: 1,
+        token_budget: girder_core::Ceiling::Unlimited,
+    }));
+    let catalog = catalog(&dir);
+    let session = catalog.open("s1").expect("opens");
+    AgentRuntime::prompt_with_receipt(&runtime, "s1", "hello", session, None)
+        .await
+        .expect("the prompt is admitted before the provider fails");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), errors.recv())
+        .await
+        .expect("error")
+        .expect("event");
+    assert_eq!(event.name, "api-session/error");
+    assert_eq!(event.args[0], "s1");
+    assert!(
+        event.args[1]
+            .as_str()
+            .unwrap_or("")
+            .contains("upstream down"),
+        "{}",
+        event.args
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

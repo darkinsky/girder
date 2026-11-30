@@ -224,7 +224,8 @@ pub use context::instructions_tool::{
 };
 pub use core::agent::{
     Agent, AgentHandle, AgentOptions, AgentSpec, ModelSelection, ModelSelectionState,
-    ModelSelectionView, SelectionError, SelectionSource, validate as validate_model_selection,
+    ModelSelectionView, SelectionError, SelectionSource, inbox_changes,
+    validate as validate_model_selection,
 };
 pub use core::agent_loop::{LiveParents, LoopContext, LoopError, LoopStep, dispatch, run};
 pub use core::agent_scope::{
@@ -271,7 +272,10 @@ pub use core::output_predict::{Prediction as OutputPrediction, predict as predic
 pub use core::present_tool::present_tool;
 pub use core::prompt_template::{TemplateError, Variables, render as render_template};
 pub use core::registry::{Label, Registry, RegistryContext, RegistryError};
-pub use core::runtime::{AgentEvent, AgentRuntime, AgentTurn, RuntimeConfig, RuntimeError};
+pub use core::runtime::{
+    AgentEvent, AgentRuntime, AgentTurn, RuntimeConfig, RuntimeError, SessionActivity,
+    SessionAgentError, SessionStatus,
+};
 pub use core::scope::{BoxDisposer, BoxFut, Scope};
 pub use core::service::ServiceKey;
 pub use core::state_consistency::{
@@ -463,7 +467,7 @@ pub use interaction::questions::{
 pub use interaction::questions_rpc::{
     MemoryQuestionStore, QuestionQueue, QuestionStore,
     UNSERVED_METHODS as UNSERVED_QUESTION_METHODS, UnavailableQuestionStore,
-    register_question_methods,
+    register_question_answers, register_question_methods,
 };
 pub use jobs::job_follow_rpc::register_job_follow;
 pub use jobs::job_tools::{

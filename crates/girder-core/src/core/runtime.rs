@@ -100,6 +100,38 @@ impl Event for AgentTurn {
     type Args = AgentEvent;
 }
 
+/// The browser status bar's running flag.
+///
+/// Arguments are the session id and whether its agent is running, in that order. The `$events`
+/// stream forwards the pair as `api-session/status`.
+pub struct SessionStatus;
+
+impl Event for SessionStatus {
+    const NAME: &'static str = "api-session/status";
+    type Args = (String, bool);
+}
+
+/// A person-authored message landed, so the session list can move `updatedAt`.
+///
+/// Arguments are the session id and the admission time in milliseconds. Notices and recalls are
+/// not activity: the list clock follows what the person sent.
+pub struct SessionActivity;
+
+impl Event for SessionActivity {
+    const NAME: &'static str = "api-session/activity";
+    type Args = (String, u64);
+}
+
+/// A turn failed, so the open session can show the message.
+///
+/// Arguments are the session id and the caller-visible description. Cancellation is not a failure.
+pub struct SessionAgentError;
+
+impl Event for SessionAgentError {
+    const NAME: &'static str = "api-session/error";
+    type Args = (String, String);
+}
+
 /// A failure raised while prompting.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -135,22 +167,25 @@ pub struct RuntimeConfig {
     pub token_budget: crate::util::limits::Ceiling,
 }
 
-fn user_prompt(turn: u64, text: &str) -> Message {
-    prompt_message(&format!("msg-{turn}"), text)
+fn user_prompt(turn: u64, text: &str, request_id: Option<&str>) -> Message {
+    prompt_message(&format!("msg-{turn}"), text, request_id)
 }
 
-fn queued_prompt(text: &str) -> Message {
+fn queued_prompt(text: &str, request_id: Option<&str>) -> Message {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    prompt_message(&format!("msg-q-{n}"), text)
+    prompt_message(&format!("msg-q-{n}"), text, request_id)
 }
 
-fn prompt_message(id: &str, text: &str) -> Message {
+fn prompt_message(id: &str, text: &str, request_id: Option<&str>) -> Message {
     Message::new(
         MessageId::new(id)
             .unwrap_or_else(|_| MessageId::new("msg-0").expect("a constant id is valid")),
         Role::User,
-        MessageSource::User { form: None },
+        MessageSource::User {
+            form: None,
+            rpc_id: request_id.filter(|id| !id.is_empty()).map(str::to_owned),
+        },
         vec![ContentBlock::Text {
             text: text.to_owned(),
         }],
@@ -517,6 +552,25 @@ impl AgentRuntime {
         text: &str,
         session: Arc<dyn Session>,
     ) -> Result<u64, RuntimeError> {
+        Self::prompt_with_receipt(this, session_id, text, session, None).await
+    }
+
+    /// Starts a turn and stamps `request_id` on the user message.
+    ///
+    /// The browser retires the composer echo by matching `source.rpcId` to the id it sent with
+    /// `session.prompt`. A prompt without one still records the text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Busy`] when the session already has a turn in flight, and
+    /// [`RuntimeError::Session`] when the prompt cannot be recorded.
+    pub async fn prompt_with_receipt(
+        this: &Arc<Self>,
+        session_id: &str,
+        text: &str,
+        session: Arc<dyn Session>,
+        request_id: Option<&str>,
+    ) -> Result<u64, RuntimeError> {
         let agent = std::sync::Arc::new(Agent::new(AgentSpec::root(
             SessionId::new(session_id).unwrap_or_else(|_| {
                 SessionId::new("invalid-session-id").expect("a constant id is valid")
@@ -559,7 +613,7 @@ impl AgentRuntime {
         if let Some(running) = this.lock().get_mut(session_id) {
             running.turn = turn;
         }
-        let prompt = user_prompt(turn, text);
+        let prompt = user_prompt(turn, text, request_id);
         // Written before the loop is spawned, which means `user/message` precedes `turn/start` --
         // upstream opens the turn first. The order is chosen deliberately: a prompt that reached the
         // server must survive a crash before the model answered, and a `turn/start` with no message
@@ -575,9 +629,11 @@ impl AgentRuntime {
             this.poke();
             return Err(error.into());
         }
+        this.publish_activity(session_id);
         // The list name, from the opening the user just sent. A later prompt finds the record and
         // leaves it; a rename stored beside the log still wins when the catalog is read.
         crate::session::title::record_opening_title(session.as_ref()).await?;
+        this.publish_status(session_id, true);
         if this.refine_titles {
             crate::session::title_dispatch::spawn_provider_title(
                 Arc::clone(&this.config.provider),
@@ -601,6 +657,7 @@ impl AgentRuntime {
                 .await;
             // Cleared however the turn ended, so a failed turn does not wedge the session forever.
             runtime.lock().remove(&session_id);
+            runtime.publish_status(&session_id, false);
             runtime.poke();
         });
 
@@ -624,9 +681,24 @@ impl AgentRuntime {
     /// turn number the queued prompt will run as, or `None` when the session is idle and the caller
     /// should start a turn instead.
     pub fn enqueue(&self, session_id: &str, text: &str, steer: bool) -> Option<u64> {
+        self.enqueue_with_receipt(session_id, text, steer, None)
+    }
+
+    /// Queues a prompt and stamps `request_id` on the inbox message.
+    ///
+    /// `steer` joins the next model step. Otherwise the prompt waits for the next turn. Returns the
+    /// turn number the queued prompt will run as, or `None` when the session is idle and the caller
+    /// should start a turn instead.
+    pub fn enqueue_with_receipt(
+        &self,
+        session_id: &str,
+        text: &str,
+        steer: bool,
+        request_id: Option<&str>,
+    ) -> Option<u64> {
         let running = self.lock();
         let running = running.get(session_id)?;
-        let message = queued_prompt(text);
+        let message = queued_prompt(text, request_id);
         let depth = if steer {
             running.agent.steer(message)
         } else {
@@ -827,6 +899,9 @@ impl AgentRuntime {
                     });
                 }
                 Ok(LoopStep::TurnEnded { turn, reason }) => {
+                    if let FinishReason::Error { message } = &reason {
+                        self.publish_error(session_id, message);
+                    }
                     self.publish(AgentEvent::TurnEnded {
                         session_id: session_id.to_owned(),
                         turn,
@@ -852,6 +927,9 @@ impl AgentRuntime {
                     };
                     if assistant_open {
                         self.assistant.abandon(session_id);
+                    }
+                    if let FinishReason::Error { message } = &reason {
+                        self.publish_error(session_id, message);
                     }
                     self.publish(AgentEvent::TurnEnded {
                         session_id: session_id.to_owned(),
@@ -881,6 +959,29 @@ impl AgentRuntime {
     /// Publishes one event on the bus.
     fn publish(&self, event: AgentEvent) {
         self.config.bus.emit::<AgentTurn>(event);
+    }
+
+    /// Tells session lists whether this session's agent is running.
+    fn publish_status(&self, session_id: &str, running: bool) {
+        self.config
+            .bus
+            .emit::<SessionStatus>((session_id.to_owned(), running));
+    }
+
+    fn publish_activity(&self, session_id: &str) {
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.config
+            .bus
+            .emit::<SessionActivity>((session_id.to_owned(), updated_at));
+    }
+
+    fn publish_error(&self, session_id: &str, message: &str) {
+        self.config
+            .bus
+            .emit::<SessionAgentError>((session_id.to_owned(), message.to_owned()));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Running>> {

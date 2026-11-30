@@ -485,7 +485,7 @@ fn developer_messages_are_not_exported() {
             message: ChatMessage::new(
                 MessageId::new("dev-1").expect("valid message id"),
                 ChatRole::Developer,
-                MessageSource::User { form: None },
+                MessageSource::User { form: None, rpc_id: None },
                 vec![ContentBlock::Text {
                     text: "tool `read_file` was added".to_owned(),
                 }],

@@ -507,6 +507,7 @@ fn synthetic_user_messages_do_not_inflate_the_fallback_count() {
                 ChatRole::User,
                 MessageSource::User {
                     form: Some(girder_core::ContextForm::Recall),
+                    rpc_id: None,
                 },
                 vec![ContentBlock::Text {
                     text: "recalled context".to_owned(),

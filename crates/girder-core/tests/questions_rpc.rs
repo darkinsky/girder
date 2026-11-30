@@ -1214,6 +1214,137 @@ fn a_second_settle_on_a_store_reports_the_state_that_won() {
     );
 }
 
+#[tokio::test]
+async fn a_continued_question_steers_one_late_reply() {
+    let session_id = "late-question-session";
+    let arguments = r#"{"questions":[{"id":"q","question":"Ship it?"}]}"#;
+    let events = vec![
+        girder_core::SessionEvent::RequestHeader {
+            header: json!({
+                "tools": [{
+                    "name": "ask_user_question",
+                    "parameters": { "type": "object", "properties": { "timeout": { "type": "number" } } },
+                }],
+            }),
+        },
+        girder_core::SessionEvent::ToolCall {
+            id: girder_core::ToolCallId::new("late-call").expect("call"),
+            name: "ask_user_question".to_owned(),
+            arguments: arguments.to_owned(),
+        },
+        girder_core::SessionEvent::ToolResult {
+            id: girder_core::ToolCallId::new("late-call").expect("call"),
+            content: vec![girder_core::ContentBlock::Text {
+                text: r#"{"pending":true}"#.to_owned(),
+            }],
+            is_error: false,
+        },
+    ];
+    let catalog: Arc<dyn girder_core::SessionCatalog> = Arc::new(FixedLog {
+        id: session_id.to_owned(),
+        events,
+    });
+    let agent = Arc::new(girder_core::Agent::new(girder_core::AgentSpec::root(
+        girder_core::SessionId::new(session_id).expect("session"),
+        girder_core::AgentOptions::new("test", "test"),
+    )));
+    let held = Arc::clone(&agent);
+    let agents: Arc<dyn girder_core::QueueAgentSource> =
+        Arc::new(move |id: &str| (id == "late-question-session").then(|| Arc::clone(&held)));
+    let queue = Arc::new(QuestionQueue::in_memory());
+    let mut registry = RemoteRegistry::new();
+    questions_rpc::register_question_answers(&mut registry, queue, Some(catalog), Some(agents));
+
+    let accepted = dispatch(
+        &registry,
+        ANSWER_METHOD,
+        json!({
+            "agent": session_id,
+            "callId": "late-call",
+            "answer": { "answers": [{ "id": "q", "selected": ["Yes"] }] },
+        }),
+    )
+    .await
+    .expect("accepted");
+    assert_eq!(accepted, json!(true));
+    assert_eq!(agent.inbox_state().next_step().len(), 1);
+    assert!(matches!(
+        &agent.inbox_state().next_step()[0].source,
+        girder_core::MessageSource::UserQuestionReply { call_id, outcome }
+            if call_id == "late-call" && outcome == "answered"
+    ));
+
+    let queued = dispatch(
+        &registry,
+        ANSWER_METHOD,
+        json!({
+            "agent": session_id,
+            "callId": "late-call",
+            "answer": { "answers": [{ "id": "q", "selected": ["Yes"] }] },
+        }),
+    )
+    .await
+    .expect_err("queued");
+    assert!(queued.to_string().contains("already queued"), "{queued}");
+
+    let missing = dispatch(
+        &registry,
+        ANSWER_METHOD,
+        json!({
+            "agent": session_id,
+            "callId": "never-asked",
+            "answer": { "answers": [{ "id": "q", "selected": ["Yes"] }] },
+        }),
+    )
+    .await
+    .expect("missing");
+    assert_eq!(missing, json!(false));
+}
+
+struct FixedLog {
+    id: String,
+    events: Vec<girder_core::SessionEvent>,
+}
+
+impl girder_core::SessionCatalog for FixedLog {
+    fn list(&self) -> girder_core::BoxFut<Vec<girder_core::SessionRecord>> {
+        let record = self.record();
+        Box::pin(async move { vec![record] })
+    }
+
+    fn read(&self, id: &str) -> girder_core::BoxFut<Option<girder_core::SessionRecord>> {
+        let found = (id == self.id).then(|| self.record());
+        Box::pin(async move { found })
+    }
+
+    fn create(
+        &self,
+        id: &str,
+    ) -> girder_core::BoxFut<Result<girder_core::SessionRecord, RemoteError>> {
+        let record = self.record();
+        let id = id.to_owned();
+        Box::pin(async move {
+            if record.id == id {
+                Ok(record)
+            } else {
+                Err(RemoteError::Failed(format!("no session named `{id}`")))
+            }
+        })
+    }
+}
+
+impl FixedLog {
+    fn record(&self) -> girder_core::SessionRecord {
+        girder_core::SessionRecord {
+            id: self.id.clone(),
+            updated_at: 0,
+            blank: self.events.is_empty(),
+            integrity: girder_core::LogIntegrity::default(),
+            events: self.events.clone(),
+        }
+    }
+}
+
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod interaction {
     pub use super::questions_rpc;

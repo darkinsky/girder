@@ -633,6 +633,55 @@ async fn every_advertised_method_is_registered() {
     );
 }
 
+#[tokio::test]
+async fn sessions_keep_separate_goals_and_publish_them() {
+    let (registry, _store) = registry();
+    let first = dispatch(
+        &registry,
+        CREATE_METHOD,
+        json!({"sessionId": "goal-session-a", "objective": "first objective"}),
+    )
+    .await
+    .expect("first");
+    let second = dispatch(
+        &registry,
+        CREATE_METHOD,
+        json!({"sessionId": "goal-session-b", "request": {"objective": "second objective"}}),
+    )
+    .await
+    .expect("second");
+
+    let loaded = dispatch(&registry, GET_METHOD, json!({"agent": "goal-session-a"}))
+        .await
+        .expect("loaded");
+    assert_eq!(loaded["objective"], "first objective");
+    assert_eq!(loaded["id"], first["id"]);
+
+    let edited = dispatch(
+        &registry,
+        EDIT_METHOD,
+        json!({
+            "sessionId": "goal-session-a",
+            "ref": { "id": first["id"], "revision": first["revision"] },
+            "request": { "objective": "renamed objective" },
+        }),
+    )
+    .await
+    .expect("edited");
+    assert_eq!(edited["objective"], "renamed objective");
+
+    let shown = girder_core::goal::projection::projection_value("goal-session-a").expect("shown");
+    assert_eq!(shown["goal"]["phase"], "active");
+    assert_eq!(shown["goal"]["objective"], "renamed objective");
+    assert_eq!(shown["goal"]["maxGoalRounds"], edited["maxRounds"]);
+    assert_eq!(
+        girder_core::goal::projection::projection_value("goal-session-b").expect("other")["goal"]["id"],
+        second["id"]
+    );
+
+    girder_core::goal::projection::forget("goal-session-a");
+    girder_core::goal::projection::forget("goal-session-b");
+}
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod goal {

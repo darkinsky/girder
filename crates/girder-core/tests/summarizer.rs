@@ -161,7 +161,7 @@ fn a_checkpoint_is_attributed_as_recall() {
     // The provenance says the content came from another session's log, which is what a checkpoint is.
     let message = checkpoint_message("summary", MessageId::new("c1").unwrap());
 
-    let girder_core::MessageSource::User { form } = &message.source else {
+    let girder_core::MessageSource::User { form, .. } = &message.source else {
         panic!("expected a user source");
     };
     assert_eq!(form, &Some(girder_core::ContextForm::Recall));

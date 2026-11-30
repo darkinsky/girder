@@ -501,6 +501,9 @@ pub fn known_events() -> Vec<&'static str> {
         <girder_core::ToolExecute as girder_core::Waterfall>::NAME,
         <girder_core::ToolPostExecute as girder_core::Waterfall>::NAME,
         <girder_core::AgentTurn as girder_core::Event>::NAME,
+        <girder_core::SessionActivity as girder_core::Event>::NAME,
+        <girder_core::SessionAgentError as girder_core::Event>::NAME,
+        <girder_core::SessionStatus as girder_core::Event>::NAME,
     ]
 }
 

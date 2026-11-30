@@ -306,7 +306,8 @@ fn a_notice_is_a_user_message_marked_as_a_notice() {
     assert_eq!(
         message.source,
         MessageSource::User {
-            form: Some(ContextForm::Notice)
+            form: Some(ContextForm::Notice),
+            rpc_id: None,
         }
     );
     let text = message.text();

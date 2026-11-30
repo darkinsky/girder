@@ -57,6 +57,15 @@ impl Projection for InboxProjection {
     }
 }
 
+/// The inbox a browser projection reads: both queues, in upstream's key spelling.
+#[must_use]
+pub fn wire(inbox: &Inbox) -> Value {
+    json!({
+        "next-turn": inbox.next_turn(),
+        "next-step": inbox.next_step(),
+    })
+}
+
 /// Which queue a splice targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {

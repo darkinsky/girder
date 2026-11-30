@@ -601,7 +601,7 @@ fn an_empty_user_message_still_derives_a_message() {
     let message = Message::new(
         MessageId::new("m0").expect("legal id"),
         Role::User,
-        MessageSource::User { form: None },
+        MessageSource::User { form: None, rpc_id: None },
         vec![],
     );
     let envelope = SurfaceEnvelope::appended(SessionEvent::UserMessage { message }, 0);

@@ -92,6 +92,8 @@ pub fn base_projections() -> Vec<Arc<dyn crate::session::projection::Projection>
         Arc::new(crate::interaction::questions_projection::UserQuestionsProjection),
         // Pending prompts. The log has no splices yet, so both queues start empty.
         Arc::new(crate::api::inbox::InboxProjection),
+        // The current objective. The log fold is null; a live `goals.*` write fills it per session.
+        Arc::new(crate::goal::projection::GoalProjection),
     ]
 }
 
@@ -114,6 +116,11 @@ mod tests {
         assert!(keys.contains(&"agentPreset"), "{keys:?}");
         assert!(keys.contains(&"userQuestions"), "{keys:?}");
         assert!(keys.contains(&"inbox"), "{keys:?}");
+        assert!(keys.contains(&"goal"), "{keys:?}");
+        let projected = registry
+            .project(&[])
+            .with_live_goal("goal-projection-absent");
+        assert!(projected.values["goal"].is_null());
     }
 
     #[test]

@@ -737,7 +737,10 @@ fn compact_history(context: &LoopContext, messages: &mut Vec<Message>) {
                     crate::util::brand::MessageId::new("m0").expect("a literal id is valid")
                 }),
                 recorded_role(message.role),
-                crate::session::message::MessageSource::User { form: None },
+                crate::session::message::MessageSource::User {
+                    form: None,
+                    rpc_id: None,
+                },
                 message.content.clone(),
             )
         })
@@ -834,6 +837,7 @@ async fn goal_continuation(
         crate::session::message::Role::User,
         crate::session::message::MessageSource::User {
             form: Some(crate::session::message::ContextForm::Notice),
+            rpc_id: None,
         },
         vec![ContentBlock::Text { text: prompt }],
     );
@@ -1032,7 +1036,7 @@ pub fn run(
                 let prompt = crate::session::message::Message::new(
                     context.next_message_id(),
                     crate::session::message::Role::User,
-                    crate::session::message::MessageSource::User { form: None },
+                    crate::session::message::MessageSource::User { form: None, rpc_id: None },
                     messages
                         .last()
                         .map(|message| message.content.clone())

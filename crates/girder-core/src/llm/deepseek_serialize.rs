@@ -1315,7 +1315,10 @@ pub fn serialize_llm_request_with_images(
                         model: String::new(),
                         replay_state: None,
                     },
-                    _ => MessageSource::User { form: None },
+                    _ => MessageSource::User {
+                        form: None,
+                        rpc_id: None,
+                    },
                 },
             };
             ChatMessage::new(

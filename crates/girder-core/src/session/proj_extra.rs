@@ -395,7 +395,7 @@ pub fn apply(state: &TurnOutlineState, event: &SessionEvent, seq: Seq) -> TurnOu
             // the user role, and none of them is what the person asked for. `form: Some(_)` is the
             // marker that distinguishes a context injection from the real prompt, because upstream's
             // `ContextFormed` producers always set one and [`girder_core::Message::user`] never does.
-            if !matches!(message.source, MessageSource::User { form: None }) {
+            if !matches!(message.source, MessageSource::User { form: None, .. }) {
                 return state.clone();
             }
             let prompt = preview(&message.content, PROMPT_PREVIEW_LIMIT);

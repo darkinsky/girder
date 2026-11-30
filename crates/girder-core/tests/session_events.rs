@@ -144,7 +144,7 @@ fn a_developer_event_names_the_turn_and_step_it_rode() {
     let developer = girder_core::ChatMessage::new(
         MessageId::new("msg-9").expect("valid"),
         girder_core::ChatRole::Developer,
-        girder_core::MessageSource::User { form: None },
+        girder_core::MessageSource::User { form: None, rpc_id: None },
         vec![ContentBlock::Text {
             text: "a tool was added".to_owned(),
         }],

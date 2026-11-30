@@ -33,6 +33,7 @@
 //!
 //! A completed goal is terminal: reopening it would make "complete" mean "probably complete".
 
+pub mod projection;
 pub mod rpc;
 pub mod tool;
 

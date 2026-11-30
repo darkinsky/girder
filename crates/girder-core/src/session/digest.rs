@@ -427,7 +427,7 @@ fn human_prompt_text(message: &girder_core::ChatMessage) -> Option<String> {
     if message.role != ChatRole::User {
         return None;
     }
-    if !matches!(message.source, MessageSource::User { form: None }) {
+    if !matches!(message.source, MessageSource::User { form: None, .. }) {
         return None;
     }
     let cleaned = clean(&visible_text(message));

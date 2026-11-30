@@ -914,6 +914,20 @@ fn mint_id() -> String {
               clone each anyway"
 )]
 pub fn register_question_methods(registry: &mut RemoteRegistry, questions: Arc<QuestionQueue>) {
+    register_question_answers(registry, questions, None, None);
+}
+
+/// Registers `userQuestions.*`, including late replies for a continued question.
+///
+/// `catalog` and `agents` let `answer(session, callId, batch)` steer a reply into the live turn.
+/// Without them the id-based answer path still works, and a continued-reply call reports that it
+/// cannot be admitted.
+pub fn register_question_answers(
+    registry: &mut RemoteRegistry,
+    questions: Arc<QuestionQueue>,
+    catalog: Option<Arc<dyn girder_core::SessionCatalog>>,
+    agents: Option<Arc<dyn girder_core::QueueAgentSource>>,
+) {
     registry.declare(NAMESPACE, LIST_METHOD, Declaration::read(RESOURCE_KIND));
     registry.declare(NAMESPACE, ANSWER_METHOD, Declaration::write(RESOURCE_KIND));
     // A cancelled question cannot be restored: the record keeps the fact, and the caller that was
@@ -932,9 +946,18 @@ pub fn register_question_methods(registry: &mut RemoteRegistry, questions: Arc<Q
     });
 
     let answer_queue = Arc::clone(&questions);
+    let answer_catalog = catalog.clone();
+    let answer_agents = agents.clone();
     registry.register(NAMESPACE, ANSWER_METHOD, move |call: RemoteCall| {
         let queue = Arc::clone(&answer_queue);
-        Box::pin(async move { answer(&call.args, &queue) })
+        let catalog = answer_catalog.clone();
+        let agents = answer_agents.clone();
+        Box::pin(async move {
+            if continued_reply(&call.args) {
+                return answer_continued(&call.args, catalog.as_ref(), agents.as_ref()).await;
+            }
+            answer(&call.args, &queue)
+        })
     });
 
     let cancel_queue = Arc::clone(&questions);
@@ -1127,6 +1150,167 @@ fn list(args: &Value, queue: &Arc<QuestionQueue>) -> Result<Value, RemoteError> 
         "limit": limit,
         "offset": offset,
     }))
+}
+
+/// Whether this call is a late reply to a continued `ask_user_question`.
+fn continued_reply(args: &Value) -> bool {
+    argument(args, "callId").is_some()
+        && args
+            .get("answer")
+            .and_then(|answer| answer.get("answers"))
+            .and_then(Value::as_array)
+            .is_some()
+}
+
+fn session_of_reply(args: &Value) -> Option<&str> {
+    argument(args, "sessionId").or_else(|| match args.get("agent") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(value) => value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .or_else(|| argument(value, "sessionId")),
+        None => None,
+    })
+}
+
+/// Steers one answer batch into the live turn of a continued question.
+///
+/// Returns `false` when this session has no such continued call. A batch that does not name each
+/// question once, a second reply for the same call, or a session with no live agent is an error:
+/// the card is still answerable and the caller can show why this attempt did not land.
+async fn answer_continued(
+    args: &Value,
+    catalog: Option<&Arc<dyn girder_core::SessionCatalog>>,
+    agents: Option<&Arc<dyn girder_core::QueueAgentSource>>,
+) -> Result<Value, RemoteError> {
+    let Some(call_id) = argument(args, "callId") else {
+        return Err(invalid(ANSWER_METHOD, "`callId` is required"));
+    };
+    let Some(session_id) = session_of_reply(args) else {
+        return Err(invalid(
+            ANSWER_METHOD,
+            "`agent` is required and must name a session",
+        ));
+    };
+    let Some(catalog) = catalog else {
+        return Err(RemoteError::Failed(
+            "continued replies need a session catalog".to_owned(),
+        ));
+    };
+    let Some(record) = catalog.read(session_id).await else {
+        return Ok(json!(false));
+    };
+    let Some(question) = continued_question(&record.events, call_id) else {
+        return Ok(json!(false));
+    };
+    let answers = args
+        .get("answer")
+        .and_then(|answer| answer.get("answers"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let questions = question
+        .get("questions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !names_each_question_once(&questions, &answers) {
+        return Err(RemoteError::Failed(format!(
+            "the answer batch for {call_id} must name each of its {} questions exactly once",
+            questions.len()
+        )));
+    }
+    let Some(agents) = agents else {
+        return Err(RemoteError::Failed(
+            "no live agent can admit this reply".to_owned(),
+        ));
+    };
+    let Some(agent) = agents.agent(session_id) else {
+        return Err(RemoteError::Failed(
+            "no live agent can admit this reply".to_owned(),
+        ));
+    };
+    if reply_already_queued(&agent, call_id) {
+        return Err(RemoteError::Failed(
+            "a reply is already queued for this question".to_owned(),
+        ));
+    }
+    let text = json!({
+        "kind": "answer_to_pending_question",
+        "tool": "ask_user_question",
+        "callId": call_id,
+        "questions": questions,
+        "answers": answers,
+    })
+    .to_string();
+    let id = girder_core::MessageId::new(format!("reply-{call_id}-{}", now_millis()))
+        .map_err(|error| RemoteError::Failed(error.to_string()))?;
+    agent.steer(girder_core::ChatMessage::new(
+        id,
+        girder_core::ChatRole::User,
+        girder_core::MessageSource::UserQuestionReply {
+            call_id: call_id.to_owned(),
+            outcome: "answered".to_owned(),
+        },
+        vec![girder_core::ContentBlock::Text { text }],
+    ));
+    Ok(json!(true))
+}
+
+fn continued_question(events: &[girder_core::SessionEvent], call_id: &str) -> Option<Value> {
+    let projection = girder_core::interaction::questions_projection::UserQuestionsProjection;
+    let mut state = girder_core::Projection::init(&projection);
+    for (index, event) in events.iter().enumerate() {
+        let seq = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
+        state = girder_core::Projection::apply(&projection, state, event, seq);
+    }
+    let view = girder_core::Projection::wire(&projection, &state);
+    view.get("active")
+        .and_then(Value::as_array)
+        .and_then(|active| {
+            active.iter().find(|item| {
+                item.get("callId").and_then(Value::as_str) == Some(call_id)
+                    && item.get("state").and_then(Value::as_str) == Some("continued")
+            })
+        })
+        .cloned()
+}
+
+fn names_each_question_once(questions: &[Value], answers: &[Value]) -> bool {
+    let mut named = BTreeMap::<&str, ()>::new();
+    for answer in answers {
+        let Some(id) = answer.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        if named.insert(id, ()).is_some() {
+            return false;
+        }
+    }
+    questions.len() == answers.len()
+        && questions.iter().all(|question| {
+            question
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| named.contains_key(id))
+        })
+}
+
+fn reply_already_queued(agent: &girder_core::Agent, call_id: &str) -> bool {
+    let inbox = agent.inbox_state();
+    inbox
+        .next_turn()
+        .iter()
+        .chain(inbox.next_step())
+        .any(|message| reply_names(message, call_id))
+}
+
+fn reply_names(message: &girder_core::ChatMessage, call_id: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(&message.text()) else {
+        return false;
+    };
+    value.get("kind").and_then(Value::as_str) == Some("answer_to_pending_question")
+        && value.get("callId").and_then(Value::as_str) == Some(call_id)
 }
 
 /// Runs one `userQuestions.answer`.

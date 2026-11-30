@@ -431,9 +431,11 @@ pub fn register_session_state_method_observing(
     // A burst between polls collapses to the net diff at the later seq.
     let control_catalog = Arc::clone(catalog);
     let control_projections = Arc::clone(projections);
+    let control_queues = Arc::clone(queues);
     registry.register(NAMESPACE, "control", move |_call: RemoteCall| {
         let catalog = Arc::clone(&control_catalog);
         let projections = Arc::clone(&control_projections);
+        let queues = Arc::clone(&control_queues);
         Box::pin(async move {
             let listed = catalog.list().await;
             let mut blocks = serde_json::Map::new();
@@ -444,7 +446,10 @@ pub fn register_session_state_method_observing(
                 let projected = projections
                     .project(&full.events)
                     .with_header_directory(catalog.working_directory(&full.id).as_deref())
-                    .with_header_preset(catalog.agent_preset(&full.id).as_deref());
+                    .with_header_preset(catalog.agent_preset(&full.id).as_deref())
+                    .with_selected_preset(&full.id)
+                    .with_live_goal(&full.id)
+                    .with_live_inbox(&full.id, queues.as_ref());
                 blocks.insert(
                     full.id,
                     serde_json::json!({
@@ -462,13 +467,24 @@ pub fn register_session_state_method_observing(
     });
     let control_stream_catalog = Arc::clone(catalog);
     let control_stream_projections = Arc::clone(projections);
+    let control_stream_queues = Arc::clone(queues);
     registry.register_stream(NAMESPACE, "control", move |open| {
         let catalog = Arc::clone(&control_stream_catalog);
         let projections = Arc::clone(&control_stream_projections);
+        let queues = Arc::clone(&control_stream_queues);
         Box::pin(async move {
             // One cursor per session: the number of events already folded into this generation.
             // The opening baseline covers that prefix. Each later event is its own frame.
             let mut cursors: BTreeMap<String, usize> = BTreeMap::new();
+            let mut sent_goals: BTreeMap<String, Value> = BTreeMap::new();
+            let mut goal_seqs: BTreeMap<String, u64> = BTreeMap::new();
+            let mut sent_presets: BTreeMap<String, Value> = BTreeMap::new();
+            let mut preset_seqs: BTreeMap<String, u64> = BTreeMap::new();
+            let mut sent_inboxes: BTreeMap<String, Value> = BTreeMap::new();
+            let mut inbox_seqs: BTreeMap<String, u64> = BTreeMap::new();
+            let goal_changes = girder_core::goal::projection::changes();
+            let preset_changes = girder_core::preset::agent_presets::changes();
+            let inbox_changes = girder_core::inbox_changes();
             let mut opened = false;
             loop {
                 let wake = catalog.changes();
@@ -477,17 +493,55 @@ pub fn register_session_state_method_observing(
                 if let Some(waiting) = notified.as_mut().as_pin_mut() {
                     waiting.enable();
                 }
+                let goal_wait = goal_changes.notified();
+                tokio::pin!(goal_wait);
+                // Register before reading the board. `notify_waiters` does not store a permit, so a
+                // goal written between the read and the wait would otherwise leave this stream parked
+                // until the catalog changed for some other reason.
+                goal_wait.as_mut().enable();
+                let preset_wait = preset_changes.notified();
+                tokio::pin!(preset_wait);
+                preset_wait.as_mut().enable();
+                let inbox_wait = inbox_changes.notified();
+                tokio::pin!(inbox_wait);
+                inbox_wait.as_mut().enable();
                 let listed = catalog.list().await;
                 if !opened {
                     let mut blocks = serde_json::Map::new();
-                    for record in listed.into_iter().take(CONTROL_SESSION_LIMIT) {
+                    for record in listed.iter().take(CONTROL_SESSION_LIMIT) {
                         let Some(full) = catalog.read(&record.id).await else {
                             continue;
                         };
                         let projected = projections
                             .project(&full.events)
                             .with_header_directory(catalog.working_directory(&full.id).as_deref())
-                            .with_header_preset(catalog.agent_preset(&full.id).as_deref());
+                            .with_header_preset(catalog.agent_preset(&full.id).as_deref())
+                            .with_selected_preset(&full.id)
+                            .with_live_goal(&full.id)
+                            .with_live_inbox(&full.id, queues.as_ref());
+                        sent_goals.insert(
+                            full.id.clone(),
+                            projected.values.get("goal").cloned().unwrap_or(Value::Null),
+                        );
+                        goal_seqs.insert(full.id.clone(), projected.as_of);
+                        sent_presets.insert(
+                            full.id.clone(),
+                            projected
+                                .values
+                                .get("agentPreset")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        preset_seqs.insert(full.id.clone(), projected.as_of);
+                        sent_inboxes.insert(
+                            full.id.clone(),
+                            projected
+                                .values
+                                .get("inbox")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        inbox_seqs.insert(full.id.clone(), projected.as_of);
                         blocks.insert(
                             full.id.clone(),
                             serde_json::json!({
@@ -509,8 +563,32 @@ pub fn register_session_state_method_observing(
                 {
                     return;
                 }
-                if !wait_armed(&open, notified.as_mut().as_pin_mut()).await {
+                if !push_live_goal_updates(&open, &listed, &mut sent_goals, &mut goal_seqs) {
                     return;
+                }
+                if !push_live_preset_updates(&open, &listed, &mut sent_presets, &mut preset_seqs) {
+                    return;
+                }
+                if !push_live_inbox_updates(
+                    &open,
+                    &listed,
+                    queues.as_ref(),
+                    &mut sent_inboxes,
+                    &mut inbox_seqs,
+                ) {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    () = open.cancel.cancelled() => return,
+                    () = &mut goal_wait => {}
+                    () = &mut preset_wait => {}
+                    () = &mut inbox_wait => {}
+                    keep = wait_armed(&open, notified.as_mut().as_pin_mut()) => {
+                        if !keep {
+                            return;
+                        }
+                    }
                 }
             }
         })
@@ -540,11 +618,15 @@ async fn push_control_diffs(
                 let before = projections
                     .project(&full.events[..index])
                     .with_header_directory(directory.as_deref())
-                    .with_header_preset(preset.as_deref());
+                    .with_header_preset(preset.as_deref())
+                    .with_selected_preset(&full.id)
+                    .with_live_goal(&full.id);
                 let after = projections
                     .project(&full.events[..=index])
                     .with_header_directory(directory.as_deref())
-                    .with_header_preset(preset.as_deref());
+                    .with_header_preset(preset.as_deref())
+                    .with_selected_preset(&full.id)
+                    .with_live_goal(&full.id);
                 let changes = changed_projection_keys(&before.values, &after.values);
                 if changes.is_empty() {
                     continue;
@@ -666,11 +748,15 @@ async fn observe_projections_stream(
                 let before = projections
                     .project(&record.events[..index])
                     .with_header_directory(directory.as_deref())
-                    .with_header_preset(preset.as_deref());
+                    .with_header_preset(preset.as_deref())
+                    .with_selected_preset(&session_id)
+                    .with_live_goal(&session_id);
                 let after = projections
                     .project(&record.events[..=index])
                     .with_header_directory(directory.as_deref())
-                    .with_header_preset(preset.as_deref());
+                    .with_header_preset(preset.as_deref())
+                    .with_selected_preset(&session_id)
+                    .with_live_goal(&session_id);
                 let changes = changed_projection_keys(&before.values, &after.values);
                 if changes.is_empty() {
                     continue;
@@ -690,6 +776,109 @@ async fn observe_projections_stream(
             return;
         }
     }
+}
+
+/// Push a `goal` frame for every listed session whose live goal differs from the last one sent.
+///
+/// The sequence is one past the last sequence this stream used for that session, and only the
+/// `goal` key moves. Raising every key together would make the browser drop a later log fold whose
+/// sequence is still behind the goal update.
+fn push_live_goal_updates(
+    open: &girder_core::StreamOpen,
+    listed: &[girder_core::SessionRecord],
+    sent: &mut BTreeMap<String, Value>,
+    seqs: &mut BTreeMap<String, u64>,
+) -> bool {
+    for record in listed.iter().take(CONTROL_SESSION_LIMIT) {
+        let next =
+            girder_core::goal::projection::projection_value(&record.id).unwrap_or(Value::Null);
+        let previous = sent.get(&record.id).cloned().unwrap_or(Value::Null);
+        if next == previous {
+            continue;
+        }
+        let seq = seqs.get(&record.id).copied().unwrap_or(0).saturating_add(1);
+        if !open.push(serde_json::json!({
+            "type": "projection",
+            "sessionId": record.id,
+            "seq": seq,
+            "changes": [{ "key": "goal", "val": next }],
+        })) {
+            return false;
+        }
+        sent.insert(record.id.clone(), next);
+        seqs.insert(record.id.clone(), seq);
+    }
+    true
+}
+
+/// Push an `agentPreset` frame for every listed session whose live selection differs.
+///
+/// The sequence is one past the last sequence this stream used for that session, and only the
+/// `agentPreset` key moves.
+fn push_live_preset_updates(
+    open: &girder_core::StreamOpen,
+    listed: &[girder_core::SessionRecord],
+    sent: &mut BTreeMap<String, Value>,
+    seqs: &mut BTreeMap<String, u64>,
+) -> bool {
+    for record in listed.iter().take(CONTROL_SESSION_LIMIT) {
+        let Some(next) = girder_core::preset::agent_presets::selected(&record.id) else {
+            continue;
+        };
+        let next_value = Value::String(next);
+        let previous = sent.get(&record.id).cloned().unwrap_or(Value::Null);
+        if next_value == previous {
+            continue;
+        }
+        let seq = seqs.get(&record.id).copied().unwrap_or(0).saturating_add(1);
+        if !open.push(serde_json::json!({
+            "type": "projection",
+            "sessionId": record.id,
+            "seq": seq,
+            "changes": [{ "key": "agentPreset", "val": next_value }],
+        })) {
+            return false;
+        }
+        sent.insert(record.id.clone(), next_value);
+        seqs.insert(record.id.clone(), seq);
+    }
+    true
+}
+
+/// Push an `inbox` frame for every listed session whose live queues differ.
+///
+/// Only the `inbox` key moves, at a sequence past the last one this stream used for that session.
+/// The browser drops a same-key update at an equal or lower sequence, so a log fold must keep its
+/// own sequence and this key must not borrow it.
+fn push_live_inbox_updates(
+    open: &girder_core::StreamOpen,
+    listed: &[girder_core::SessionRecord],
+    queues: &dyn girder_core::QueueAgentSource,
+    sent: &mut BTreeMap<String, Value>,
+    seqs: &mut BTreeMap<String, u64>,
+) -> bool {
+    for record in listed.iter().take(CONTROL_SESSION_LIMIT) {
+        let Some(agent) = queues.agent(&record.id) else {
+            continue;
+        };
+        let next = girder_core::api::inbox::wire(&agent.inbox_state());
+        let previous = sent.get(&record.id).cloned().unwrap_or(Value::Null);
+        if next == previous {
+            continue;
+        }
+        let seq = seqs.get(&record.id).copied().unwrap_or(0).saturating_add(1);
+        if !open.push(serde_json::json!({
+            "type": "projection",
+            "sessionId": record.id,
+            "seq": seq,
+            "changes": [{ "key": "inbox", "val": next }],
+        })) {
+            return false;
+        }
+        sent.insert(record.id.clone(), next.clone());
+        seqs.insert(record.id.clone(), seq);
+    }
+    true
 }
 
 /// Park until the catalog may have changed, or until the caller closes the stream.
@@ -1239,7 +1428,9 @@ async fn state(
     let projected = projections
         .project(&record.events)
         .with_header_directory(catalog.working_directory(session_id).as_deref())
-        .with_header_preset(catalog.agent_preset(session_id).as_deref());
+        .with_header_preset(catalog.agent_preset(session_id).as_deref())
+        .with_selected_preset(session_id)
+        .with_live_goal(session_id);
     let mut folded = serde_json::Map::new();
     for (key, value) in projected.values {
         folded.insert(key, value);

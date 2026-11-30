@@ -394,6 +394,56 @@ impl Projected {
         }
         self
     }
+
+    /// Replaces a null or header-filled `agentPreset` with the preset selected this process.
+    ///
+    /// The fold cannot see `agent-preset/selected`. A selection made through `agentPresets.select`
+    /// is the later choice, so it replaces the creation header until the process restarts and the
+    /// stored header is read again.
+    #[must_use]
+    pub fn with_selected_preset(mut self, session_id: &str) -> Self {
+        let Some(preset) = crate::preset::agent_presets::selected(session_id) else {
+            return self;
+        };
+        let current = self.values.get("agentPreset");
+        if current.is_none() || current.is_some_and(|value| value.is_null() || value.is_string()) {
+            self.values
+                .insert("agentPreset".to_owned(), serde_json::Value::String(preset));
+        }
+        self
+    }
+
+    /// Replaces a null `goal` fold with the process-local goal for this session.
+    ///
+    /// The fold stays null because the log does not carry `goal/change`. The browser dock reads
+    /// this key, so a goal created over `goals.*` has to appear on the session that owns it.
+    #[must_use]
+    pub fn with_live_goal(mut self, session_id: &str) -> Self {
+        if let Some(goal) = crate::goal::projection::projection_value(session_id) {
+            self.values.insert("goal".to_owned(), goal);
+        }
+        self
+    }
+
+    /// Replaces the empty inbox fold with the live agent's queues.
+    ///
+    /// The log has no splice event, so the fold stays empty. A steered reply is still in the
+    /// agent's inbox, and the question card hides only when that message is published here.
+    #[must_use]
+    pub fn with_live_inbox(
+        mut self,
+        session_id: &str,
+        queues: &dyn crate::QueueAgentSource,
+    ) -> Self {
+        let Some(agent) = queues.agent(session_id) else {
+            return self;
+        };
+        self.values.insert(
+            "inbox".to_owned(),
+            crate::api::inbox::wire(&agent.inbox_state()),
+        );
+        self
+    }
 }
 
 /// A projection over the turn boundaries in a log.
@@ -705,5 +755,24 @@ mod tests {
             selected.with_header_preset(Some("reviewer")).values["agentPreset"],
             "writer"
         );
+    }
+
+    #[test]
+    fn a_selected_preset_replaces_the_header_value() {
+        let session_id = "projection-selected-preset";
+        crate::preset::agent_presets::forget(session_id);
+        let header = Projected {
+            as_of: 0,
+            values: BTreeMap::from([(
+                "agentPreset".to_owned(),
+                serde_json::Value::String("writer".to_owned()),
+            )]),
+        };
+        crate::preset::agent_presets::remember(session_id, "reviewer");
+        assert_eq!(
+            header.with_selected_preset(session_id).values["agentPreset"],
+            "reviewer"
+        );
+        crate::preset::agent_presets::forget(session_id);
     }
 }

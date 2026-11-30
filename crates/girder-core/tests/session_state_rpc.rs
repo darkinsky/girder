@@ -1138,6 +1138,234 @@ async fn control_follows_the_baseline_with_a_projection_diff() {
 }
 
 #[tokio::test]
+async fn control_publishes_a_live_goal_above_the_log_sequence() {
+    let dir = scratch("control-goal");
+    let session_id = "goal-control-session";
+    seed(&dir, session_id, 1);
+    girder_core::goal::projection::forget(session_id);
+    let registry = registry(&catalog(&dir), &projections());
+    let request = call(json!({}));
+    let handler = registry
+        .stream_method(NAMESPACE, "control", &request)
+        .expect("control is a stream");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (open, mut frames) = girder_core::StreamOpen::pair(
+        request,
+        Arc::new(girder_core::api::extra::UplinkInbox::new(
+            1024,
+            "session/control",
+        )),
+        cancel.clone(),
+    );
+    let running = tokio::spawn(async move {
+        handler(open).await;
+    });
+    let baseline = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("baseline")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(baseline["type"], "baseline");
+    let as_of = baseline["value"]["projections"][session_id]["asOfSeq"]
+        .as_u64()
+        .expect("asOfSeq");
+    assert!(
+        baseline["value"]["projections"][session_id]["values"]
+            .get("goal")
+            .is_none()
+    );
+
+    girder_core::goal::projection::remember(
+        session_id,
+        girder_core::Goal {
+            id: girder_core::GoalId::new("goal-1").expect("id"),
+            revision: 1,
+            objective: "ship the dock".to_owned(),
+            phase: girder_core::Phase::Active,
+            blocked_reason: None,
+            max_rounds: 25,
+            rounds_started: 0,
+            created_at: 10,
+        },
+        girder_core::Activation::Armed,
+        11,
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("goal")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(frame["type"], "projection");
+    assert_eq!(frame["sessionId"], session_id);
+    assert_eq!(frame["seq"], as_of + 1);
+    assert_eq!(frame["changes"][0]["key"], "goal");
+    assert_eq!(
+        frame["changes"][0]["val"]["goal"]["objective"],
+        "ship the dock"
+    );
+    assert_eq!(frame["changes"][0]["val"]["goal"]["phase"], "active");
+    assert_eq!(frame["changes"][0]["val"]["goal"]["maxGoalRounds"], 25);
+    assert_eq!(frame["changes"][0]["val"]["updatedAt"], 11);
+
+    girder_core::goal::projection::forget(session_id);
+    let cleared = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("cleared")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(cleared["seq"], as_of + 2);
+    assert!(cleared["changes"][0]["val"].is_null());
+
+    cancel.cancel();
+    let _ = running.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn control_publishes_a_steered_reply_on_the_inbox_key() {
+    let dir = scratch("control-inbox");
+    let session_id = "inbox-control-session";
+    seed(&dir, session_id, 1);
+    let agent = Arc::new(girder_core::Agent::new(girder_core::AgentSpec::root(
+        girder_core::SessionId::new(session_id).expect("session"),
+        girder_core::AgentOptions::new("test", "test"),
+    )));
+    let held = Arc::clone(&agent);
+    let queues: Arc<dyn girder_core::QueueAgentSource> =
+        Arc::new(move |id: &str| (id == "inbox-control-session").then(|| Arc::clone(&held)));
+    let turns: Arc<dyn LiveTurns> = Arc::new(|_: &str| false);
+    let pending: Arc<dyn PendingInputs> = Arc::new(|_: &str| Vec::new());
+    let mut registry = RemoteRegistry::new();
+    let sessions = catalog(&dir);
+    let folded = projections();
+    register_session_state_method_observing(
+        &mut registry,
+        &sessions,
+        &folded,
+        &turns,
+        &pending,
+        &queues,
+    );
+    let request = call(json!({}));
+    let handler = registry
+        .stream_method(NAMESPACE, "control", &request)
+        .expect("control is a stream");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (open, mut frames) = girder_core::StreamOpen::pair(
+        request,
+        Arc::new(girder_core::api::extra::UplinkInbox::new(
+            1024,
+            "session/control",
+        )),
+        cancel.clone(),
+    );
+    let running = tokio::spawn(async move {
+        handler(open).await;
+    });
+    let baseline = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("baseline")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(baseline["type"], "baseline");
+    let as_of = baseline["value"]["projections"][session_id]["asOfSeq"]
+        .as_u64()
+        .expect("asOfSeq");
+    assert_eq!(
+        baseline["value"]["projections"][session_id]["values"]["inbox"]["next-step"]
+            .as_array()
+            .expect("next-step")
+            .len(),
+        0
+    );
+
+    let id = girder_core::MessageId::new("reply-late").expect("id");
+    agent.steer(girder_core::ChatMessage::new(
+        id,
+        girder_core::ChatRole::User,
+        girder_core::MessageSource::UserQuestionReply {
+            call_id: "late-call".to_owned(),
+            outcome: "answered".to_owned(),
+        },
+        vec![girder_core::ContentBlock::Text {
+            text: "answered".to_owned(),
+        }],
+    ));
+    let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("inbox")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(frame["type"], "projection");
+    assert_eq!(frame["sessionId"], session_id);
+    assert_eq!(frame["seq"], as_of + 1);
+    assert_eq!(frame["changes"][0]["key"], "inbox");
+    assert_eq!(
+        frame["changes"][0]["val"]["next-step"][0]["source"]["kind"],
+        "user-question-reply"
+    );
+    assert_eq!(
+        frame["changes"][0]["val"]["next-step"][0]["source"]["callId"],
+        "late-call"
+    );
+
+    cancel.cancel();
+    let _ = running.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn control_publishes_a_selected_preset_above_the_log_sequence() {
+    let dir = scratch("control-preset");
+    let session_id = "preset-control-session";
+    seed(&dir, session_id, 1);
+    girder_core::preset::agent_presets::forget(session_id);
+    let registry = registry(&catalog(&dir), &projections());
+    let request = call(json!({}));
+    let handler = registry
+        .stream_method(NAMESPACE, "control", &request)
+        .expect("control is a stream");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (open, mut frames) = girder_core::StreamOpen::pair(
+        request,
+        Arc::new(girder_core::api::extra::UplinkInbox::new(
+            1024,
+            "session/control",
+        )),
+        cancel.clone(),
+    );
+    let running = tokio::spawn(async move {
+        handler(open).await;
+    });
+    let baseline = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("baseline")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(baseline["type"], "baseline");
+    let as_of = baseline["value"]["projections"][session_id]["asOfSeq"]
+        .as_u64()
+        .expect("asOfSeq");
+
+    girder_core::preset::agent_presets::remember(session_id, "reviewer");
+    let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("preset")
+        .expect("stream")
+        .expect("frame");
+    assert_eq!(frame["type"], "projection");
+    assert_eq!(frame["sessionId"], session_id);
+    assert_eq!(frame["seq"], as_of + 1);
+    assert_eq!(frame["changes"][0]["key"], "agentPreset");
+    assert_eq!(frame["changes"][0]["val"], "reviewer");
+
+    girder_core::preset::agent_presets::forget(session_id);
+    cancel.cancel();
+    let _ = running.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn wait_returns_idle_with_the_newest_assistant_message() {
     let dir = scratch("wait-idle");
     let session = store(&dir, "s");

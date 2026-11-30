@@ -1533,7 +1533,10 @@ impl SessionEvent {
                 crate::util::brand::MessageId::new("msg-invalid").expect("constant is valid")
             }),
             crate::session::message::Role::User,
-            crate::session::message::MessageSource::User { form: None },
+            crate::session::message::MessageSource::User {
+                form: None,
+                rpc_id: None,
+            },
             vec![ContentBlock::Text { text: text.into() }],
         );
         Self::UserMessage { message }

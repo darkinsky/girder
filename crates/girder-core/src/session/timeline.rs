@@ -492,7 +492,7 @@ fn human_prompt_text(message: &ChatMessage) -> Option<String> {
     if message.role != ChatRole::User {
         return None;
     }
-    let is_person = matches!(message.source, MessageSource::User { form: None });
+    let is_person = matches!(message.source, MessageSource::User { form: None, .. });
     if !is_person {
         return None;
     }

@@ -717,7 +717,10 @@ fn assemble(inbound: &[Inbound], advisory: &[String]) -> Result<Vec<SessionEvent
                     message: build_message(
                         &mut ids,
                         ChatRole::Developer,
-                        MessageSource::User { form: None },
+                        MessageSource::User {
+                            form: None,
+                            rpc_id: None,
+                        },
                         text,
                     )?,
                 });
@@ -731,7 +734,10 @@ fn assemble(inbound: &[Inbound], advisory: &[String]) -> Result<Vec<SessionEvent
                     message: build_message(
                         &mut ids,
                         ChatRole::User,
-                        MessageSource::User { form: None },
+                        MessageSource::User {
+                            form: None,
+                            rpc_id: None,
+                        },
                         &item.text,
                     )?,
                 }),

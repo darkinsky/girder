@@ -152,7 +152,10 @@ fn message_from(content: &Value) -> Result<Message, RemoteError> {
     Ok(Message::new(
         id,
         Role::User,
-        crate::session::message::MessageSource::User { form: None },
+        crate::session::message::MessageSource::User {
+            form: None,
+            rpc_id: None,
+        },
         blocks,
     ))
 }

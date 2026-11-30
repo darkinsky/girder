@@ -357,6 +357,16 @@ impl std::fmt::Debug for Agent {
     }
 }
 
+/// Wakes session control after an inbox edit.
+///
+/// `notify_waiters` does not store a permit. A control stream enables this before it reads the
+/// live queues, so a steer that lands in that window still produces an `inbox` frame.
+pub fn inbox_changes() -> std::sync::Arc<tokio::sync::Notify> {
+    static CHANGES: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(CHANGES.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
+}
+
 impl Agent {
     /// Creates an agent.
     #[must_use]
@@ -390,6 +400,7 @@ impl Agent {
         {
             wake.notify_waiters();
         }
+        inbox_changes().notify_waiters();
     }
 
     /// Its identity.

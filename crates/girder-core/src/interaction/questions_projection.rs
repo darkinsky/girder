@@ -44,6 +44,7 @@ impl Projection for UserQuestionsProjection {
                 content,
                 is_error,
             } => apply_result(&mut state, id.as_str(), content, *is_error),
+            SessionEvent::UserMessage { message } => apply_late_reply(&mut state, message),
             _ => {}
         }
         state
@@ -121,6 +122,23 @@ fn upsert(state: &mut Value, call_id: &str, questions: Vec<Value>, phase: &str) 
         "questions": questions,
         "state": phase,
     }));
+}
+
+fn apply_late_reply(state: &mut Value, message: &crate::session::message::Message) {
+    let text = message.text();
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    if value.get("kind").and_then(Value::as_str) != Some("answer_to_pending_question") {
+        return;
+    }
+    let Some(call_id) = value.get("callId").and_then(Value::as_str) else {
+        return;
+    };
+    if !active_has(state, call_id) {
+        return;
+    }
+    settle(state, call_id, answers_of(&text).unwrap_or_default());
 }
 
 fn apply_result(state: &mut Value, call_id: &str, content: &[ContentBlock], is_error: bool) {
@@ -301,6 +319,20 @@ mod tests {
         assert!(settled["active"].as_array().unwrap().is_empty());
         assert_eq!(settled["settled"][0]["answers"][0]["selected"][0], "Yes");
         assert_eq!(settled["settled"][0]["answers"][0]["custom"], "now");
+
+        let replied = project(&[
+            header(true),
+            call(arguments),
+            result(r#"{"pending":true}"#, false),
+            SessionEvent::UserMessage {
+                message: crate::session::message::Message::user(
+                    crate::util::brand::MessageId::new("reply-1").expect("id"),
+                    r#"{"kind":"answer_to_pending_question","callId":"call-1","answers":[{"id":"q","selected":["Yes"]}]}"#,
+                ),
+            },
+        ]);
+        assert!(replied["active"].as_array().expect("active").is_empty());
+        assert_eq!(replied["settled"][0]["answers"][0]["selected"][0], "Yes");
     }
 
     #[test]

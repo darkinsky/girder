@@ -92,6 +92,12 @@ pub enum MessageSource {
         /// What kind of context this is, when the producer declared one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form: Option<ContextForm>,
+        /// The browser prompt that produced this message.
+        ///
+        /// The composer retires its local echo only when a user message or an inbox row carries
+        /// this id. Absent on messages that were not admitted through `session.prompt`.
+        #[serde(default, rename = "rpcId", skip_serializing_if = "Option::is_none")]
+        rpc_id: Option<String>,
     },
 
     /// The model, with the provider identity needed to replay its response.
@@ -118,6 +124,18 @@ pub enum MessageSource {
     Relay {
         /// The sending agent.
         from: crate::util::brand::AgentId,
+    },
+
+    /// A late answer to a continued `ask_user_question`.
+    ///
+    /// The browser hides the card while this message sits in the inbox, and shows it again if the
+    /// reply is discarded before the turn admits it. The text still carries the answer batch.
+    UserQuestionReply {
+        /// The continued tool call this answers.
+        #[serde(rename = "callId")]
+        call_id: String,
+        /// `answered` once the person submitted the batch.
+        outcome: String,
     },
 }
 
@@ -194,7 +212,10 @@ impl Message {
         Self {
             id,
             role: Role::User,
-            source: MessageSource::User { form: None },
+            source: MessageSource::User {
+                form: None,
+                rpc_id: None,
+            },
             content: vec![ContentBlock::Text { text: text.into() }],
         }
     }

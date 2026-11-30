@@ -467,6 +467,7 @@ pub fn checkpoint_message(
         crate::session::message::Role::User,
         crate::session::message::MessageSource::User {
             form: Some(crate::session::message::ContextForm::Recall),
+            rpc_id: None,
         },
         vec![crate::llm::ContentBlock::Text { text }],
     )

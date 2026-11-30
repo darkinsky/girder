@@ -23,11 +23,13 @@
 //! first would make every newly declared preset jump to the top of a picker.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
-use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
+use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry, SessionCatalog};
+use crate::session::SessionEvent;
 use crate::session::projection::{Projection, Seq};
 
 /// The namespace these methods register under, as upstream spells it.
@@ -35,9 +37,9 @@ pub const NAMESPACE: &str = "agentPresets";
 
 /// The `agentPreset` projection the composer reads.
 ///
-/// The published value is the preset id, or `null` before one is known. A later
-/// `agent-preset/selected` event is not in this log yet, so a null fold is filled from the
-/// creation header by [`crate::session::projection::Projected::with_header_preset`].
+/// The published value is the preset id, or `null` before one is known. The log does not
+/// carry `agent-preset/selected` yet. A blank session's `select` stores the id on the session
+/// header and on the process-local board, and the projection outlets overlay that board.
 pub struct AgentPresetProjection;
 
 impl Projection for AgentPresetProjection {
@@ -180,7 +182,14 @@ fn composition(preset: &Preset) -> Value {
 }
 
 /// Registers `agentPresets.{list, read, select}`.
-pub fn register_agent_preset_methods(registry: &mut RemoteRegistry, presets: &Arc<Registry>) {
+///
+/// `select` binds the preset to one blank session in `catalog`. A session that has already
+/// opened a turn keeps the composition its history was produced under.
+pub fn register_agent_preset_methods(
+    registry: &mut RemoteRegistry,
+    presets: &Arc<Registry>,
+    catalog: &Arc<dyn SessionCatalog>,
+) {
     let listing = Arc::clone(presets);
     registry.register(NAMESPACE, "list", move |_call: RemoteCall| {
         let presets = Arc::clone(&listing);
@@ -241,35 +250,124 @@ pub fn register_agent_preset_methods(registry: &mut RemoteRegistry, presets: &Ar
     });
 
     let selecting = Arc::clone(presets);
+    let sessions = Arc::clone(catalog);
     registry.register(NAMESPACE, "select", move |call: RemoteCall| {
         let presets = Arc::clone(&selecting);
-        Box::pin(async move {
-            let id = call
-                .args
-                .get("agentPreset")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RemoteError::InvalidArguments {
-                    namespace: NAMESPACE.to_owned(),
-                    method: "select".to_owned(),
-                    message: "`agentPreset` is required".to_owned(),
-                })?;
-            if presets.get(id).is_none() {
-                return Err(RemoteError::InvalidArguments {
-                    namespace: NAMESPACE.to_owned(),
-                    method: "select".to_owned(),
-                    message: format!("unknown agent preset `{id}`"),
-                });
-            }
-            // Binding needs a live agent, which this registration does not hold. Answered rather
-            // than claimed: `ok: true` would tell a caller a session had changed preset.
-            Ok(json!({
-                "ok": false,
-                "code": "agent_unavailable",
-                "message": "selecting a preset binds it to a live agent; this deployment has none attached to this call",
-                "agentPreset": id,
-            }))
-        })
+        let catalog = Arc::clone(&sessions);
+        Box::pin(async move { select(&call.args, &presets, &catalog).await })
     });
+}
+
+/// Binds `agentPreset` to one blank session and returns that preset id.
+async fn select(
+    args: &Value,
+    presets: &Registry,
+    catalog: &Arc<dyn SessionCatalog>,
+) -> Result<Value, RemoteError> {
+    let id = args
+        .get("agentPreset")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| invalid("select", "`agentPreset` is required"))?;
+    if presets.get(id).is_none() {
+        return Err(invalid("select", format!("unknown agent preset `{id}`")));
+    }
+    let Some(session_id) = session_of(args) else {
+        return Err(invalid(
+            "select",
+            "`agent` is required and must name a session",
+        ));
+    };
+    let Some(record) = catalog.read(session_id).await else {
+        return Err(invalid(
+            "select",
+            format!("no session named `{session_id}`"),
+        ));
+    };
+    if record
+        .events
+        .iter()
+        .any(|event| matches!(event, SessionEvent::TurnStart { .. }))
+    {
+        return Err(invalid("select", "This session has already started"));
+    }
+    let mut header = catalog.session_header(session_id).unwrap_or_default();
+    header.agent_preset = Some(id.to_owned());
+    catalog.store_session_header(session_id, &header)?;
+    remember(session_id, id);
+    Ok(Value::String(id.to_owned()))
+}
+
+fn session_of(args: &Value) -> Option<&str> {
+    if let Some(id) = args.get("sessionId").and_then(Value::as_str) {
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    match args.get("agent") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(value) => value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                value
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+            }),
+        None => None,
+    }
+}
+
+fn invalid(method: &str, message: impl Into<String>) -> RemoteError {
+    RemoteError::InvalidArguments {
+        namespace: NAMESPACE.to_owned(),
+        method: method.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn board() -> &'static Mutex<BTreeMap<String, String>> {
+    static BOARD: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+    BOARD.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn board_guard() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+    board().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wakes projection streams after a session's selected preset changes.
+pub fn changes() -> Arc<Notify> {
+    static CHANGES: OnceLock<Arc<Notify>> = OnceLock::new();
+    Arc::clone(CHANGES.get_or_init(|| Arc::new(Notify::new())))
+}
+
+/// Records the preset a session's open projection should show.
+pub fn remember(session_id: &str, preset: &str) {
+    let mut guard = board_guard();
+    if guard
+        .get(session_id)
+        .is_some_and(|current| current == preset)
+    {
+        return;
+    }
+    guard.insert(session_id.to_owned(), preset.to_owned());
+    drop(guard);
+    changes().notify_waiters();
+}
+
+/// Removes one session's selected preset.
+pub fn forget(session_id: &str) {
+    if board_guard().remove(session_id).is_some() {
+        changes().notify_waiters();
+    }
+}
+
+/// The preset selected for one session during this process.
+#[must_use]
+pub fn selected(session_id: &str) -> Option<String> {
+    board_guard().get(session_id).cloned()
 }
 
 /// The presets a deployment gets when it configures none.
@@ -339,5 +437,158 @@ mod tests {
     fn the_default_registry_is_not_empty() {
         // An empty one would leave `list` answering nothing, which a picker cannot show.
         assert!(!default_registry().ordered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_binds_a_blank_session_and_refuses_a_started_one() {
+        let catalog = MemCatalog::new();
+        catalog.insert("preset-blank", Vec::new());
+        catalog.insert("preset-started", vec![SessionEvent::TurnStart { turn: 1 }]);
+        let shared: Arc<dyn SessionCatalog> = Arc::new(catalog);
+        let mut presets = Registry::new();
+        presets.insert(Preset::new("reviewer"));
+        let mut remote = RemoteRegistry::new();
+        register_agent_preset_methods(&mut remote, &Arc::new(presets), &shared);
+        forget("preset-blank");
+        forget("preset-started");
+
+        let bound = remote
+            .dispatch(
+                NAMESPACE,
+                "select",
+                call(json!({
+                    "agent": "preset-blank",
+                    "agentPreset": "reviewer",
+                })),
+            )
+            .await
+            .expect("bound");
+        assert_eq!(bound, json!("reviewer"));
+        assert_eq!(selected("preset-blank").as_deref(), Some("reviewer"));
+        assert_eq!(
+            shared
+                .session_header("preset-blank")
+                .and_then(|header| header.agent_preset)
+                .as_deref(),
+            Some("reviewer")
+        );
+
+        let started = remote
+            .dispatch(
+                NAMESPACE,
+                "select",
+                call(json!({
+                    "sessionId": "preset-started",
+                    "agentPreset": "reviewer",
+                })),
+            )
+            .await
+            .expect_err("started");
+        assert!(started.to_string().contains("already started"), "{started}");
+
+        let unknown = remote
+            .dispatch(
+                NAMESPACE,
+                "select",
+                call(json!({
+                    "agent": "preset-blank",
+                    "agentPreset": "missing",
+                })),
+            )
+            .await
+            .expect_err("unknown");
+        assert!(unknown.to_string().contains("unknown"), "{unknown}");
+
+        forget("preset-blank");
+        forget("preset-started");
+    }
+
+    fn call(args: Value) -> RemoteCall {
+        RemoteCall {
+            args,
+            peer: "test".to_owned(),
+        }
+    }
+
+    struct MemCatalog {
+        events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
+        headers: Mutex<BTreeMap<String, crate::api::remote::SessionHeaderMeta>>,
+    }
+
+    impl MemCatalog {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(BTreeMap::new()),
+                headers: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn insert(&self, id: &str, events: Vec<SessionEvent>) {
+            self.events
+                .lock()
+                .expect("events")
+                .insert(id.to_owned(), events);
+        }
+    }
+
+    impl SessionCatalog for MemCatalog {
+        fn list(&self) -> crate::BoxFut<Vec<crate::api::remote::SessionRecord>> {
+            let records = self
+                .events
+                .lock()
+                .expect("events")
+                .iter()
+                .map(|(id, events)| session_record(id, events.clone()))
+                .collect();
+            Box::pin(async move { records })
+        }
+
+        fn read(&self, id: &str) -> crate::BoxFut<Option<crate::api::remote::SessionRecord>> {
+            let found = self
+                .events
+                .lock()
+                .expect("events")
+                .get(id)
+                .map(|events| session_record(id, events.clone()));
+            Box::pin(async move { found })
+        }
+
+        fn create(
+            &self,
+            id: &str,
+        ) -> crate::BoxFut<Result<crate::api::remote::SessionRecord, RemoteError>> {
+            let record = session_record(id, Vec::new());
+            self.events
+                .lock()
+                .expect("events")
+                .insert(id.to_owned(), Vec::new());
+            Box::pin(async move { Ok(record) })
+        }
+
+        fn session_header(&self, id: &str) -> Option<crate::api::remote::SessionHeaderMeta> {
+            self.headers.lock().expect("headers").get(id).cloned()
+        }
+
+        fn store_session_header(
+            &self,
+            id: &str,
+            header: &crate::api::remote::SessionHeaderMeta,
+        ) -> Result<(), RemoteError> {
+            self.headers
+                .lock()
+                .expect("headers")
+                .insert(id.to_owned(), header.clone());
+            Ok(())
+        }
+    }
+
+    fn session_record(id: &str, events: Vec<SessionEvent>) -> crate::api::remote::SessionRecord {
+        crate::api::remote::SessionRecord {
+            id: id.to_owned(),
+            updated_at: 0,
+            blank: events.is_empty(),
+            integrity: crate::session::log_integrity::Integrity::default(),
+            events,
+        }
     }
 }

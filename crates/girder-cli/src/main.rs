@@ -518,7 +518,12 @@ async fn serve(
     // Resolved before the banner so the banner reports what is actually forwarded: printing "no events
     // forwarded" and then forwarding one would make the line lie.
     let selected = if watch.is_empty() {
-        vec![<girder_core::AgentTurn as girder_core::Event>::NAME]
+        vec![
+            <girder_core::AgentTurn as girder_core::Event>::NAME,
+            <girder_core::SessionActivity as girder_core::Event>::NAME,
+            <girder_core::SessionAgentError as girder_core::Event>::NAME,
+            <girder_core::SessionStatus as girder_core::Event>::NAME,
+        ]
     } else {
         resolve_watched(&watch)
     };
@@ -692,6 +697,13 @@ async fn serve(
         Arc::new(RuntimeQueues(Arc::clone(&runtime)));
     register_lifecycle_surface(&mut remote, &runtime, &projections, &questions, &queues);
     girder_core::register_session_queue_methods(&mut remote, &session_catalog(), &queues);
+    // A continued question is answered by steering into the turn that is already running.
+    girder_core::register_question_answers(
+        &mut remote,
+        Arc::clone(&questions),
+        Some(session_catalog()),
+        Some(Arc::clone(&queues)),
+    );
     girder_core::register_workspace_methods(&mut remote, &workspaces);
     let places = Arc::new(std::sync::Mutex::new(girder_core::WorkspaceIndex::new()));
     girder_core::bind_session_places(
@@ -1174,6 +1186,7 @@ fn register_workspace_file_surface(
     girder_core::preset::agent_presets::register_agent_preset_methods(
         remote,
         &girder_core::preset::agent_presets::default_registry(),
+        &session_catalog(),
     );
     // `messageFeedback.*` and `sessionFeedback.record`: both append to the session log. A catalog
     // that can name a session but cannot open it still answers `store_unavailable`.
