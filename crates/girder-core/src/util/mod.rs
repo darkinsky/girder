@@ -8,7 +8,6 @@ pub mod canonical;
 pub mod chunked_list;
 pub mod code_language;
 pub mod error_recovery;
-pub mod error_taxonomy;
 pub mod home_paths;
 pub mod json;
 pub mod launch_environment;

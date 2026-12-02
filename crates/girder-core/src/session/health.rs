@@ -250,9 +250,8 @@ impl Walker {
     /// The record at `at` opened a turn.
     fn turn_started(&mut self, at: usize, number: u64) {
         match self.turn.take() {
-            // The writer has produced two `turn/start` records for one boundary before (see
-            // `event_index`), so this is a hint rather than a fault: splitting the turn here would
-            // report one turn as two.
+            // The writer has produced two `turn/start` records for one boundary before, so this is
+            // a hint rather than a fault: splitting the turn here would report one turn as two.
             Some(open) if open.number == number => {
                 self.issue(
                     at,

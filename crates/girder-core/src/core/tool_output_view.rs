@@ -47,8 +47,7 @@
 //!
 //! It does not choose which block matters — a function that sees blocks cannot know whether the
 //! screenshot or the paragraph explains the failure. It does not spill, and it does not split a
-//! round across results; that is [`output_budget`](crate::core::output_budget). It only enforces a
-//! budget, in order, and reports what it did.
+//! round across results. It only enforces a budget, in order, and reports what it did.
 
 use girder_core::ContentBlock;
 

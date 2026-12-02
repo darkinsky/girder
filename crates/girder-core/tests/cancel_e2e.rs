@@ -1,7 +1,7 @@
 //! Cancellation as a *client* sees it, on real files and a real runtime.
 //!
-//! `tests/cancel_scope.rs` pins the scope tree, `tests/subagent_interrupt.rs` pins the child
-//! interrupt verb, and `tests/remote.rs` checks that `session.cancel` is accepted. None of them
+//! `tests/subagent_interrupt.rs` pins the child interrupt verb, and `tests/remote.rs` checks that
+//! `session.cancel` is accepted. None of them
 //! answers the question an operator asks after pressing stop: **what did the log end up saying, and
 //! can the session still be read?** A cancel that is accepted and silently swallowed, or one that
 //! writes half a record, passes all three of those tests.
@@ -30,12 +30,9 @@
 //! it to. The runtime now reports `FinishReason::Aborted` for a cancellation and keeps `Error` for
 //! real failures; the assertions here pin that split.
 //!
-//! Also confirmed here: a scope `cancel()` marks the tree but does **not** stop in-flight work by
-//! itself — the work's token is only cancelled by the owner's `run_cleanups`. That is the documented
-//! design, and it means an owner that forgets `run_cleanups` leaves the loop running under a
-//! cancelled scope. `parent_cancel_marks_and_releases_the_child` asserts the two phases separately
-//! so a future change that makes `cancel` sufficient, or that makes `run_cleanups` unnecessary,
-//! fails loudly.
+//! Also confirmed here: cancelling the token an endless stream is running under stops the loop
+//! between chunks, not at the end — `a_cancelled_endless_stream_stops_between_chunks_and_leaves_one_open_turn`
+//! drives a stream that never finishes on its own and asserts the interruption reaches the log.
 
 #![allow(
     clippy::unwrap_used,
@@ -52,13 +49,12 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use girder_core::{
-    AgentEvent, AgentId, AgentRuntime, CancelReason, CancelScope as Scope, Ceiling, ChatMessage,
-    ChunkStream, ContentBlock, DirectoryCatalog, EventBus, FinishReason, LiveTurns, LlmError,
-    LlmProvider, LlmRequest, LoopContext, LoopError, ObservedEvent, ProjectionRegistry, RemoteCall,
-    RemoteError, RemoteRegistry, RuntimeConfig, Session, SessionCatalog, SessionEvent,
-    SessionStore, StreamChunk, TokenUsage, ToolRegistry, ToolRegistryView, digest_session,
-    open_turn, read_session_file, register_session_state_method_with, registry_with_runtime,
-    run as run_loop, run_cleanups,
+    AgentEvent, AgentId, AgentRuntime, Ceiling, ChatMessage, ChunkStream, ContentBlock,
+    DirectoryCatalog, EventBus, FinishReason, LiveTurns, LlmError, LlmProvider, LlmRequest,
+    LoopContext, LoopError, ObservedEvent, ProjectionRegistry, RemoteCall, RemoteError,
+    RemoteRegistry, RuntimeConfig, Session, SessionCatalog, SessionEvent, SessionStore, StreamChunk,
+    TokenUsage, ToolRegistry, ToolRegistryView, digest_session, open_turn, read_session_file,
+    register_session_state_method_with, registry_with_runtime, run as run_loop,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -675,120 +671,53 @@ async fn cancelling_one_session_does_not_stop_a_concurrent_sibling() {
     );
 }
 
-// ---- 5. a parent cancel reaches the child -------------------------------------------------------
+// ---- 5. an endless stream stops between chunks, and the log says so ----------------------------
 
 #[tokio::test]
-async fn a_parent_cancel_marks_the_child_and_releases_its_work() {
-    // The core propagation case, driven through the real cancellation machinery: a cancellation tree
-    // whose child owns the token an agent loop is running under. Two phases are asserted separately
-    // because they are two different guarantees:
-    //
-    //   1. `cancel()` *marks* the whole subtree synchronously -- the child reports `Parent`, not
-    //      `UserRequest`, because the scope that stopped is not the scope that was asked to stop.
-    //   2. `run_cleanups()` is what *releases* the work: the token is cancelled then, and only then.
-    //      The design puts teardown in the owner's hands deliberately, so an owner that forgets it
-    //      leaves its loop running under a cancelled scope -- which is the failure this ordering makes
-    //      visible instead of hiding.
-    let dir = Scratch(scratch("parent-child"));
-    let root = Scope::root();
-    let child = root.child();
-
-    let work_token = CancellationToken::new();
-    let released = {
-        let token = work_token.clone();
-        Box::new(move || token.cancel()) as Box<dyn FnOnce() + Send>
-    };
-    child.on_cancel(released);
-
-    let cleaned = Arc::new(AtomicUsize::new(0));
-    let counted = {
-        let cleaned = Arc::clone(&cleaned);
-        Box::new(move || {
-            cleaned.fetch_add(1, Ordering::SeqCst);
-        }) as Box<dyn FnOnce() + Send>
-    };
-    child.on_cancel(counted);
-
-    // A real loop, writing a real zstd log, watching the token the child will cancel.
-    let path = dir.0.join("child.jsonl.zst");
+async fn a_cancelled_endless_stream_stops_between_chunks_and_leaves_one_open_turn() {
+    // A provider that ignores the token can keep a turn alive for as long as it likes, so the loop
+    // checks cancellation itself between chunks. This drives that check with a stream that never
+    // ends on its own: the token is cancelled from outside once the provider reports it is streaming,
+    // and the loop must return `Cancelled` promptly rather than wait for a `Finish` the stream will
+    // never send. What the log ends up saying is the second half of the claim — one `turn/start`, no
+    // `turn/end` — which is how every reader in this crate recognises an interrupted turn.
+    let dir = Scratch(scratch("endless"));
+    let path = dir.0.join("endless.jsonl.zst");
     let store = SessionStore::new(&path);
-    store.touch().expect("the child log is created");
+    store.touch().expect("the log is created");
+
+    let slow_started = Arc::new(AtomicUsize::new(0));
     let context = Arc::new(LoopContext::new(
         Arc::new(Scripted {
-            slow_started: Arc::new(AtomicUsize::new(0)),
+            slow_started: Arc::clone(&slow_started),
         }),
         Arc::new(ToolRegistry::new()) as Arc<dyn ToolRegistryView>,
         Arc::new(SessionStore::new(&path)) as Arc<dyn Session>,
         Arc::new(EventBus::new()),
         "test-model",
-        AgentId::new("cancel-e2e-child").expect("a constant id is valid"),
+        AgentId::new("cancel-e2e-endless").expect("a constant id is valid"),
     ));
-    let mut stream = Box::pin(run_loop(context, "slow forever", work_token.clone()));
 
-    // The parent is cancelled from another task once the loop has opened its turn, so the
-    // cancellation lands on work that is genuinely in progress rather than on a stream that has not
-    // started.
+    let token = CancellationToken::new();
+    let mut stream = Box::pin(run_loop(context, "slow forever", token.clone()));
+
     let canceller = {
-        let root = root.clone();
-        let child = child.clone();
-        let token = work_token.clone();
-        let cleaned = Arc::clone(&cleaned);
-        let path = path.clone();
+        let token = token.clone();
+        let slow_started = Arc::clone(&slow_started);
         tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let opened = SessionStore::new(&path).read_all().is_ok_and(|events| {
-                    events.iter().any(|event| event.type_name() == "step/start")
-                });
-                if opened {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "the child loop never started");
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            while slow_started.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "the endless stream never started");
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-
-            root.cancel();
-
-            // Phase 1: the whole subtree is marked, and says why.
-            assert!(
-                child.is_cancelled(),
-                "a child must stop being live the moment its parent is cancelled"
-            );
-            assert_eq!(
-                child.reason(),
-                Some(CancelReason::Parent),
-                "the child was not asked to stop, so its reason must name the parent rather than \
-                 copy the parent's own cause"
-            );
-            assert!(
-                !token.is_cancelled(),
-                "cancel marks; it does not run teardown, so the in-flight token is still live here"
-            );
-
-            // Phase 2: teardown is the owner's call, and it runs once.
-            run_cleanups(&root);
-            assert!(
-                token.is_cancelled(),
-                "run_cleanups must release the work the cancelled scope owned"
-            );
-            assert_eq!(
-                cleaned.load(Ordering::SeqCst),
-                1,
-                "each cleanup runs exactly once, which is what makes teardown safe to call twice"
-            );
-            run_cleanups(&root);
-            assert_eq!(
-                cleaned.load(Ordering::SeqCst),
-                1,
-                "a second run_cleanups must not run an action again"
-            );
+            token.cancel();
         })
     };
 
     let steps: Vec<Result<girder_core::LoopStep, LoopError>> =
         tokio::time::timeout(Duration::from_secs(5), stream.by_ref().collect())
             .await
-            .expect("the child loop must stop once its scope is cancelled");
+            .expect("a cancelled endless stream must stop, not run forever");
     canceller.await.expect("the cancelling task did not panic");
 
     assert!(
@@ -796,16 +725,29 @@ async fn a_parent_cancel_marks_the_child_and_releases_its_work() {
         "the loop must report a cancellation rather than a truncated success: {:?}",
         steps.last()
     );
+    assert!(
+        slow_started.load(Ordering::SeqCst) >= 1,
+        "the prototype provider must actually have been reached, or the token was cancelled before \
+         any streaming happened"
+    );
 
-    let events = store.read_all().expect("the child log is readable");
+    let events = store.read_all().expect("the log is readable");
     assert_eq!(
         open_turn(&events),
         Some(1),
-        "the child's log records the interruption the same way the parent's does"
+        "the interrupted turn must stay open rather than be closed by the cancellation"
+    );
+    let turn_ends = events
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::TurnEnd { .. }))
+        .count();
+    assert_eq!(
+        turn_ends, 0,
+        "a cancelled turn writes no `turn/end`; a closer here would hide the interruption"
     );
     assert!(
         !digest_session(&events).finished,
-        "the child's digest must not claim a finished conversation"
+        "the digest must not claim a finished conversation"
     );
 }
 

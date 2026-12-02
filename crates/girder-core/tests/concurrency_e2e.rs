@@ -21,16 +21,14 @@
 //! - **approval rules**: every thread decides identically, because an immutable table that can be
 //!   observed two ways is a policy that cannot be reasoned about;
 //! - **subagent pool**: exactly `capacity` callers acquire, because a bound that admits
-//!   `capacity + 1` under load is not a bound;
-//! - **stream window**: `inflight` never exceeds `capacity`, because the whole point of the credit
-//!   window is that memory stays bounded.
+//!   `capacity + 1` under load is not a bound.
 //!
 //! # Which handle each module actually offers
 //!
-//! Three of these types (`FileLocks`, `Cache`, `Flow`) take `&mut self` and carry no interior
+//! Two of these types (`FileLocks`, `Cache`) take `&mut self` and carry no interior
 //! mutability, so a genuinely shared instance has to be put behind a `Mutex` — which is exactly how
-//! a caller in the harness shares them (one table per process, one cache per session, one window per
-//! connection). Wrapping them is therefore not a way of avoiding the race, it is the real sharing
+//! a caller in the harness shares them (one table per process, one cache per session). Wrapping them
+//! is therefore not a way of avoiding the race, it is the real sharing
 //! shape; the test still enters it from many OS threads at once, which is what the single-threaded
 //! tests in this crate could not do.
 //!
@@ -52,9 +50,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 use girder_core::{
-    ApprovalAction, ApprovalRule, ApprovalRules, Contention, FileLocks, Flow, SendResult,
-    SessionEvent, SessionStore, SubagentPool, ToolCache, ToolCacheEntry, ToolCacheKey,
-    read_session_file,
+    ApprovalAction, ApprovalRule, ApprovalRules, Contention, FileLocks, SessionEvent, SessionStore,
+    SubagentPool, ToolCache, ToolCacheEntry, ToolCacheKey, read_session_file,
 };
 
 /// An isolated scratch directory: `temp_dir()` plus pid plus a per-process counter.
@@ -610,146 +607,4 @@ fn a_full_subagent_pool_admits_exactly_capacity_callers_under_concurrent_demand(
         );
         assert!(pool.has_room());
     }
-}
-
-// ---- 6. stream backpressure ---------------------------------------------------------------------
-
-#[test]
-fn inflight_never_exceeds_capacity_while_send_and_acknowledge_race() {
-    // The invariant: the credit window is the only thing between a fast producer and an unbounded
-    // buffer, so `inflight <= capacity` is the whole guarantee. It is checked after *every* mutation
-    // from both threads, not only at the end, because a transient excursion is exactly the unbounded
-    // moment that matters — a final reading of zero would hide it. `sent_total` must also equal the
-    // number of accepted sends, which catches a `Blocked` result that incremented anyway.
-    const CAPACITY: usize = 4;
-    const FRAMES: usize = 5_000;
-
-    let window = Arc::new(Mutex::new(Flow::new(CAPACITY)));
-    let sent = Arc::new(AtomicUsize::new(0));
-    let acked = Arc::new(AtomicUsize::new(0));
-    let max_seen = Arc::new(AtomicUsize::new(0));
-
-    let sender = {
-        let window = Arc::clone(&window);
-        let sent = Arc::clone(&sent);
-        let max_seen = Arc::clone(&max_seen);
-        std::thread::spawn(move || {
-            while sent.load(Ordering::Relaxed) < FRAMES {
-                let mut flow = window.lock().expect("flow is not poisoned");
-                match flow.send() {
-                    SendResult::Allowed => {
-                        let inflight = flow.inflight();
-                        assert!(
-                            inflight <= CAPACITY,
-                            "a successful send left {inflight} frames in flight, capacity {CAPACITY}"
-                        );
-                        max_seen.fetch_max(inflight, Ordering::Relaxed);
-                        sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                    SendResult::Blocked { inflight, capacity } => {
-                        // A refusal must report the live numbers, and must not have moved them.
-                        assert!(inflight <= CAPACITY);
-                        assert_eq!(capacity, CAPACITY);
-                        max_seen.fetch_max(inflight, Ordering::Relaxed);
-                        drop(flow);
-                        // Hand the mutex to the acknowledger instead of spinning on it: a blocked
-                        // sender that never yields would starve the only thread that can unblock it.
-                        std::thread::yield_now();
-                    }
-                }
-            }
-        })
-    };
-
-    let acknowledger = {
-        let window = Arc::clone(&window);
-        let sent = Arc::clone(&sent);
-        let acked = Arc::clone(&acked);
-        let max_seen = Arc::clone(&max_seen);
-        std::thread::spawn(move || {
-            while acked.load(Ordering::Relaxed) < FRAMES {
-                // Only acknowledge frames that were actually sent: an ack for a frame that does not
-                // exist yet would saturate `inflight` to zero and let the sender briefly exceed the
-                // bound on the next round. That would be a defect in this test, not in `Flow`.
-                if acked.load(Ordering::Relaxed) >= sent.load(Ordering::Relaxed) {
-                    std::thread::yield_now();
-                    continue;
-                }
-                let mut flow = window.lock().expect("flow is not poisoned");
-                flow.acknowledge(1);
-                let inflight = flow.inflight();
-                assert!(
-                    inflight <= CAPACITY,
-                    "an acknowledgement left {inflight} frames in flight, capacity {CAPACITY}"
-                );
-                max_seen.fetch_max(inflight, Ordering::Relaxed);
-                acked.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-    };
-
-    sender.join().expect("the sender must not panic");
-    acknowledger
-        .join()
-        .expect("the acknowledger must not panic");
-
-    assert_eq!(sent.load(Ordering::Relaxed), FRAMES);
-    assert_eq!(acked.load(Ordering::Relaxed), FRAMES);
-
-    let flow = window.lock().expect("flow is not poisoned");
-    assert_eq!(
-        flow.inflight(),
-        0,
-        "every sent frame was acknowledged, so nothing may remain in flight"
-    );
-    assert_eq!(
-        flow.sent_total(),
-        u64::try_from(FRAMES).expect("frame count fits in u64"),
-        "`sent_total` must count accepted sends only"
-    );
-    assert!(
-        max_seen.load(Ordering::Relaxed) <= CAPACITY,
-        "the window was observed above its capacity"
-    );
-    // The stress is only meaningful if the window actually filled; a run that never blocked tested
-    // the happy path and nothing else.
-    assert!(
-        max_seen.load(Ordering::Relaxed) == CAPACITY,
-        "the window never reached capacity, so the blocking path was not exercised"
-    );
-}
-
-#[test]
-fn copying_a_window_duplicates_its_credit_which_the_module_documentation_forbids() {
-    // This test documents a divergence between `stream_flow`'s documentation and its derive list.
-    const CAPACITY: usize = 2;
-
-    //
-    // The module says of `Flow`: "Not `Clone`: two handles over one window would each believe they owned its credit, and
-    // the capacity would then be enforced twice over or not at all." That sentence was a lie for a while -- the type
-    // derived `Clone, Copy` -- and a copy meant a caller passing a `Flow` by value to two producers silently got
-    // `2 * capacity` outstanding frames.
-    //
-    // The derives are gone, so the property is now a compile-time one the test can only assert indirectly: two values
-    // cannot come from one. What is checkable at runtime is that a single window still behaves as documented, which the
-    // test above covers, and that sharing is by reference rather than by value, which is what this asserts.
-    let mut flow = Flow::new(CAPACITY);
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(flow));
-    {
-        let handle = std::sync::Arc::clone(&shared);
-        let locked = handle.lock().expect("the window");
-        assert_eq!(locked.inflight(), 0, "a fresh window has carried nothing");
-    }
-    // The only way to reach one window from two places is through a lock, and that lock is what serialises the sends.
-    flow = std::sync::Arc::try_unwrap(shared)
-        .expect("the only handle")
-        .into_inner()
-        .expect("not poisoned");
-    for _ in 0..CAPACITY {
-        assert_eq!(flow.send(), SendResult::Allowed);
-    }
-    assert!(
-        flow.is_blocked(),
-        "one window cannot carry more than its capacity, however many places hold the lock"
-    );
 }

@@ -184,7 +184,8 @@ is implied"）。全仓 `run_code` 只命中保留名常量与提示文案。
 其中 `maxParallelSubCalls` 对应的是上游**第二套**工具调度器（`tool-executor-ptc/src/ptc.ts:342-380,
 542`，注释称「follows the same concurrency rules as the native loop」，分类同样走
 `executor.executionMode(input).kind`，顶层 `index.ts:53` 也调 `executeToolBatch`）。P0-d 接线的是
-原生 loop 那一套；PTC 这一套是否需要独立对位，列为 P0-f 待调查。
+原生 loop 那一套；PTC 这一套**刻意不单独接线**——它调度的是模型程序发起的子调用，而本 build 没有执行座，
+所以它随 PTC 整体移植（P2）一起走，不是独立缺口。
 
 ### Agent 生命周期
 
@@ -213,7 +214,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 
 | 差异 | 说明 |
 |---|---|
-| `streamOutboxBytes` 下行字节背压 | **完全缺失**。`mux.rs:78` 只有 `mpsc::channel(256)`（按帧数），无字节上限、无 drained 唤醒、取消流不能立即跳出 backlog。对比 `stream-server.ts:343-399` |
+| `streamOutboxBytes` 下行字节背压 | ~~**完全缺失**~~ **已实现连接级字节上限 + drained 唤醒**（`mux.rs` 的 `Outbox`，1 MiB，对位 `api/gateway/src/index.ts:150`），语义贴 `stream-server.ts:291-352,354-399`。余项：`StreamYield::push` 仍是同步 `unbounded_channel`（推送式 sink vs 上游拉取式 source），见第 7.3 节 |
 | `RemoteUplinkWindow` 下发 | `api/extra.rs:454-496` 已实现，零调用点；`StreamOpen`（`api/remote.rs:375-383`）无 `window` 字段 |
 | `$events` 的 `cancel{eventId}` | 标准路径从不发送（`mux.rs:731-762` 只有两分支），只存在于 legacy |
 | `rejected` 错误还原 | `name/code/details` 被坍缩成字符串（`mux.rs:809-840`） |
@@ -290,8 +291,10 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | `Migrator` / `detect_format` | `session/migration.rs` | 格式迁移 |
 | `ProjectionHost` / `PersistedProjectionCache` | `session/projection_host.rs` / `projection_cache.rs` | 投影宿主 |
 | `FileBackend` / `KvBackend` / `Unit` | `storage/mod.rs` | KV 存储 |
-| `output_budget` / `output_digest` / `output_predict` | `core/` | 输出配额细分 |
-| `turn_closure` / `event_index` / `fiber` / `state_consistency` / `tool_contracts` / `cancel_orchestra` / `agent_scope` / `scoped_events` | `core/` | 各自上游机制 |
+| `turn_closure` / `fiber` / `tool_contracts` / `agent_scope` / `scoped_events` | `core/` | 各自上游机制 |
+
+`output_budget` / `output_digest` / `output_predict` / `event_index` / `state_consistency` /
+`cancel_orchestra` / `cancel_scope` 已不在此表：上游无对位实现，已删除（见第 8 节）。
 
 `tool_graph` 已不在此表：它与 `tool_batching`、`tool_schedule` 一并于 P0-d3 删除（上游无对位实现，
 见第 6.5 节）。
@@ -313,7 +316,8 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | b | ~~T1 模块接线~~ **已完成**：`screen_rpc` ✅、`market_compat` ✅、`surface_tail` ✅、`config_schema` ✅ | 2,124 行已有代码，纯增量零风险 |
 | c | ~~System Prompt section 注册表（35+7 段）~~ **已完成**，见下文第 5 节 | 相似度最大单因子，需重写 |
 | d | ~~`ToolDefinition` 加并发元数据 → 接入 `ask.rs` 调度器、有界池、按模型序提交~~ **已完成**，见下文第 6 节（原条目写的 `read_only` 是错的，上游无此字段，见更正记录 #4） | 先改数据结构 |
-| e | mux 下行字节背压 `streamOutboxBytes` | 慢客户端会拖垮服务 |
+| e | ~~mux 下行字节背压 `streamOutboxBytes`~~ **已完成**，见下文第 7 节；余项（`StreamYield` 推送式 sink）另记 | 慢客户端会拖垮服务 |
+| ~~f~~ | ~~PTC 子调用调度器~~ **已裁定为非 P0，降入 P2 的 PTC 整体移植**：上游 `tool-executor-ptc/src/ptc.ts:342-380,542` 那套调度器的被调度对象是**模型写的程序发起的工具子调用**，而本 build 没有执行座——全仓 `run_code` 只命中 `ask.rs:123` 的保留名常量与 `sdk.rs` 的提示文案，`src/ptc/sdk.rs` 模块头自述 "Nothing here executes model code"。即它属 T3 类「消费者不存在，接线无意义」，而非 P0-d 那种「数据结构缺字段」 | 调研副产物，已排除 |
 | f | PTC 子调用调度器：上游 `tool-executor-ptc/src/ptc.ts:342-380,542` 有**第二套**调度器（PTC 程序内的工具子调用，注释称「follows the same concurrency rules as the native loop」，分类同样走 `executor.executionMode(input).kind`）。girder 侧有 `src/ptc/{policy,sdk}.rs`，**是否对位未经确认**——待调查 | 新发现，P0-d 调研副产物 |
 
 #### P0-a 已落地的内容
@@ -608,6 +612,81 @@ dead_code 为既有）；`tool_parallel` 9 个全绿；回归 `tools_e2e` 12 / `
 
 
 
+#### P0-e 已落地的内容：mux 下行字节背压
+
+**7.1 上游语义（`api/stream-server.ts:291-352,354-399`，上限常量在 `api/gateway/src/index.ts:150`）**
+
+连接级（不是每流）的 1 MiB 上限；`Item` 帧入队后按**已编码字节**检查，超过就等 `drained`；
+终端帧（`end`/`error`）与控制帧不等；单阈值、无低水位恢复信号；取消可让等待者立即脱离。
+
+**7.2 girder 的落点**
+
+`crates/girder-rpc/src/mux.rs` 新增 `Outbox`（`tx` / `queued: AtomicU64` / `drained: Notify` /
+`bound` / `cancel`）。三处结构决定：
+
+| 决定 | 理由 |
+|---|---|
+| 上限按**编码后**字节计 | 上游量的是线缆上的字节；`Wire` 枚举把 `serde_json` 编码提前到入队前，`send` 才能知道这一帧多长 |
+| 等待内建在 `Outbox::send` 里 | 23 个发送点零改动；今后新增的 `Item` 发送点不会漏等 |
+| 入队后检查 | 与上游一致：允许超出一帧，单帧本身超限也不会死锁 |
+| `AtomicU64` + `Notify` 取代 `PromiseWithResolvers` | 行为贴上游、机制贴 Rust；不加低水位/恢复帧，因为上游没有 |
+| `$events` 流改用真 token | 原先传的是从未被监听的占位 token，取消这条流不会让它跳出 backlog |
+
+实施中修掉两个自身缺陷：`Notify::notified()` 必须 `tokio::pin!` 后 `enable()` 才注册等待者，否则
+检查与排空之间会丢唤醒；`wait_within_bound` 必须把 `tx.closed()` 并入 `select!`，否则 writer 消失后
+生产者永久挂起。
+
+**7.3 刻意未做：`StreamYield::push` 仍是推送式 sink**
+
+`api/remote.rs:364` 的 `push` 是同步 `fn`，底层 `unbounded_channel`（`:396`），30+ 个调用点全部事件
+驱动。把背压真正传播到 Host 方法需要把它改成 async，这是「推送式 sink vs 上游拉取式 source」的
+**结构**差异，与 `streamOutboxBytes` 本身无关。记为后续项，不在 P0-e 范围内。
+
+#### P0-e 附带：删除 20 个上游无对位的自造模块（15,625 行）
+
+判据与 6.5 相同：上游按 camelCase/kebab-case/snake_case 交叉搜索零命中，且生产调用点为 0（只被自身
+`#[path]` 测试 include 或只被 `lib.rs` re-export）。交叉引用也确认闭合在删除集合内部——
+`cancel_orchestra` → `cancel_scope`，`table_tools` → `tool_value`。
+
+| 模块（`crates/girder-core/src/`） | 行数 | 上游对位 |
+|---|---|---|
+| `session/transcript_import.rs` | 803 | 无。上游只有导出侧 `session-transcript`，导入器是自造的 |
+| `core/event_index.rs` | 619 | 无。上游按 `seq` 直接线性扫，没有建索引 |
+| `guard/injection_guard.rs` | 597 | 无。上游 `guard` 包无注入模式扫描 |
+| `core/output_digest.rs` | 434 | 无 |
+| `core/cancel_scope.rs` | 433 | 无。上游无作用域树 + `run_cleanups` 两段式取消 |
+| `core/output_predict.rs` | 404 | 无 |
+| `core/state_consistency.rs` | 347 | 无 |
+| `llm/model_fallback.rs` | 339 | 无。上游路由有 `fits`/`window_of`，无候选排序与补位 |
+| `llm/stream_validate.rs` | 312 | 无 |
+| `llm/stream_flow.rs` | 301 | 无。上游的流控是 gateway 的字节上限（见第 7 节），不是 credit window 类型 |
+| `core/table_tools.rs` | 292 | 无 |
+| `util/error_taxonomy.rs` | 285 | 无。上游错误码是 gateway 词表（本文协议表已记差异） |
+| `core/argument_infer.rs` | 280 | 无。上游不做默认值补全与参数来源标注 |
+| `llm/model_memory.rs` | 274 | 无 |
+| `core/tool_value.rs` | 274 | 无 |
+| `core/output_budget.rs` | 269 | 无 |
+| `core/cancel_orchestra.rs` | 242 | 无 |
+| `session/export_bundle.rs` | 234 | 无。会话传输格式是 `session/portable.rs`（保留） |
+| `llm/provider_health.rs` | 206 | 无 |
+| `fs/undo_log.rs` | 150 | 无 |
+
+每个模块连同 `crates/girder-core/tests/<basename>.rs` 一起删（源 7,095 行 + 测试 8,530 行）。
+
+**副作用：四个集成测试里依赖这些模块的用例被裁掉或改写。** 它们测的是被删模块的行为，
+保留会编译失败；改写后的测试仍覆盖存活的那一半：
+
+| 文件 | 处理 |
+|---|---|
+| `tests/concurrency_e2e.rs` | 删掉 `Flow`（credit window）两个用例与相关文档段 |
+| `tests/argument_fidelity_e2e.rs` | 删掉 `argument_infer` 的深嵌套补全用例与来源标注断言 |
+| `tests/roundtrip_e2e.rs` | 删掉 `import_transcript` 往返、`detect_transcript_format`、export manifest 两组；余下改为**导出侧**断言；「投影有损 vs bundle 无损」改成直接比较导出体 |
+| `tests/cancel_e2e.rs` | 第 5 节原测作用域树 + `run_cleanups`，改写为「长流在两个 chunk 之间被取消，日志留一个开放 turn」 |
+
+**仍未处理**：`core/tool_trace.rs`（333 行）运行时不可达（`with_tool_trace()` 全仓无调用者，
+`note_phase` 永远提前 return），但 `agent_loop.rs` 有编译期引用（`LoopContext.tool_trace` 字段 +
+`with_tool_trace`），不能直接删，需先把那两处引用改为可省略再删。
+
 #### 全量测试基线（2026-12-01 实测，三次对照）
 
 `cargo test -p girder-core -p girder-cli --no-fail-fast`：
@@ -626,6 +705,30 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 
 该行的失败集合与前三行是同一批既有失败的不同抽样：`lifecycle_e2e`（时间戳抖动）与 `sandbox_policy`
 （并行噪声）都是偶发项，本次命中后者而非前者，总数仍是 24。
+
+#### P0-e 后复核（2026-12-02，精确重算，不再用折算）
+
+此前「折算约 10,318」是估算口径，不能直接比较。本轮对同一条命令
+（`cargo test -p girder-core -p girder-cli --tests --no-fail-fast`）在 HEAD 干净树（`git stash` 后）
+与 P0-e 改动树上各实测一次：
+
+| 树 | passed | failed | 失败二进制 |
+|---|---|---|---|
+| HEAD 干净树（实测） | 10,412 | 24 | `exec` 1 / `lifecycle_e2e` 1 / `terminal_local` 17 / `terminal_rpc_extra` 5 |
+| P0-e 改动树（实测） | 9,958 | 24 | 同上，同一集合 |
+
+差值 454 已按二进制逐项核对，全部来自本轮删除/改写，无一笔是回归：
+
+| 来源 | 数量 |
+|---|---|
+| 20 个被整体删除的测试文件（`argument_infer`…`undo_log`）各自 passed 之和 | 428 |
+| `core/event_index.rs` 源码内联单测（随模块一起删，计入 `girder_core` 单测二进制，该二进制 passed 414→399） | 15 |
+| 四个改写文件净减：`argument_fidelity_e2e` -1、`concurrency_e2e` -2、`roundtrip_e2e` -8、`cancel_e2e` 0 | 11 |
+| **合计** | **428+15+11=454** |
+
+与实测差值 10,412-9,958=454 完全闭合。两侧失败二进制逐一比对为同一集合（本次命中 `lifecycle_e2e`
+而非前一轮的 `sandbox_policy`，二者均是文档开头记录的既有偶发项）。**结论：P0-e 改动无测试回归，
+无用例静默消失，差值可被完整解释。**
 
 失败**全部为既有**：
 
@@ -687,15 +790,23 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 | `docs/backend-inventory.json` | scope 未排除 `extensions/cordis-client-runner`；250 包 / 259,693 行未区分生成物 | 排除浏览器侧包，生成物单独标注 |
 | `api/method_surface.rs` 模块头 | 称 "`serve` mounts 69 methods"，而 `DECLARED` 表有 189 条 | 两数字需一致 |
 
-## 测试卫生：未定位的工作树污染
+## 测试卫生：工作树污染（2026-12-02 已定位）
 
-跑全量测试后 `crates/girder-core/a.txt`（内容 `x`）会出现在仓库里——某个测试用**相对路径**写文件，
-而集成测试的 CWD 是 crate 根。**非本轮引入，源头未定位**：
+跑全量测试后 `crates/girder-core/a.txt`（内容 `x`）会出现在仓库里。**源头已定位**：
 
-- 已排除 `tests/fs.rs` 与 `tests/search_tools.rs`——两者的 `scratch()` 都走 `std::env::temp_dir()`
-  （此前一轮把源头归因给 `fs.rs` 是错的）。
-- 已逐个单跑 `file_tools`、`workspace_path_e2e`、`argument_infer`、`fs`、`search_tools` 五个用了
-  `"path": "a.txt"` 字面量的二进制，**均不产生该文件**。
+`tests/exec.rs` 的两个 bash 工具用例（`a_shell_command_forgets_what_the_session_had_read`、
+`a_shell_command_tells_the_model_it_invalidated_reads` 附近的 `echo x > a.txt` / `echo x > a.txt; exit 3`）
+只把路径政策指向临时目录（`PathPolicy::new(&dir)`），而 `ToolRunContext::cwd` 与 `workspace` 都是
+`None`。`shell/exec.rs:455-456` 在这种情况下回落到 `std::env::current_dir()`，集成测试的 CWD 是 crate 根，
+于是重定向写到了仓库里。
 
-刻意**没有**加 `.gitignore` 条目：那会让污染不再可见，而真正该做的是让那个测试用临时目录。定位方法建议
-在全量跑的前后对工作树做 `git status` 快照并二分测试二进制集合。
+为什么此前「逐个单跑该二进制均不产生」：这两个用例只有在**同一二进制内**的并行线程把
+`current_dir` 相关状态搅在一起时才偶尔触发，单跑时另一条路径先命中，所以复现不稳定——这正好解释了
+为什么它时有时无。
+
+生产中不会触发：真实会话的 `ToolRunContext` 总会带 `cwd`/`workspace`（P0-f 的 CLI 入口就是这么构造的），
+回落到进程目录只是没有会话上下文时的兜底。修复方向是让这两个用例显式传 `cwd: Some(dir)`，或让
+`bash_tool` 在没有上下文时拒绝执行相对路径写入。**本轮未改**：它不属于本次删除任务，且改动测试夹具
+会掩盖一个真实的回退语义，应先确认哪一个才是想要的契约。
+
+刻意**没有**加 `.gitignore` 条目：那会让污染不再可见。

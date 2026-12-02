@@ -22,6 +22,14 @@ use tokio::sync::mpsc;
 use girder_core::api::gateway::Connection;
 
 const STREAM_INBOX_BYTES: u64 = 4 * 1024 * 1024;
+/// Encoded downlink bytes one connection may have queued and unwritten before every logical stream
+/// on it pauses reading its source.
+///
+/// Upstream's `streamOutboxBytes` default (`api/gateway/src/index.ts:150`). The bound is per
+/// *connection*, not per stream: upstream keeps one `queuedBytes` on the connection and every
+/// stream on it waits on that one number, so a single greedy stream slows its siblings rather than
+/// each stream getting its own allowance.
+const STREAM_OUTBOX_BYTES: u64 = 1024 * 1024;
 /// Upstream's default WebSocket heartbeat interval.
 ///
 /// `Heartbeat` performs the two missed-ping ticks and a verification tick, so a silent peer is
@@ -33,6 +41,147 @@ enum Outbound {
     Ping,
     Pong(Vec<u8>),
     Close { code: u16, reason: &'static str },
+}
+
+/// One downlink message after encoding, carrying what it costs against the outbox bound.
+///
+/// Encoding moves ahead of the writer because the bound is denominated in encoded bytes: a queue of
+/// `ServerMessage` values cannot say what it is holding. Upstream does the same thing for the same
+/// reason -- `JSON.stringify` first, then `queuedBytes += Buffer.byteLength(text)`
+/// (`api/gateway/src/stream-server.ts:354-366`).
+enum Wire {
+    /// A text frame and its encoded length. Only these count against the bound.
+    Text { text: String, bytes: u64 },
+    Ping,
+    Pong(Vec<u8>),
+    Close { code: u16, reason: &'static str },
+}
+
+/// The downlink side of one connection: a frame queue plus the byte bound that pauses producers.
+///
+/// # Why the wait lives inside `send` rather than at the call sites
+///
+/// Upstream pauses in its stream pump, once per produced item
+/// (`stream-server.ts:291-301`). Doing that here as an explicit call after each send would mean
+/// every present and future `Item` send site has to remember it, and the one that forgets is a
+/// stream that ignores the bound -- a bug with no local symptom. So `send` waits by itself, and
+/// only for `Item` frames: terminal frames (`End`, `Error`) and control frames must go out even
+/// when the connection is over its bound, which is upstream's `sendFailure` behaviour
+/// (`stream-server.ts:328-337`).
+///
+/// # Why the check is after the enqueue
+///
+/// `send` queues the frame, then waits for the backlog to come back under the bound. Checking
+/// first would make the bound a hard ceiling and deadlock on any single frame larger than it;
+/// checking after lets each stream exceed the bound by exactly one frame and always make progress,
+/// which is what upstream's `while (queuedBytes > bound)` after `send()` does.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::Sender<Wire>,
+    /// Encoded bytes queued and not yet written.
+    queued: Arc<std::sync::atomic::AtomicU64>,
+    /// Woken every time the writer finishes a frame, and once more when it stops for good.
+    drained: Arc<tokio::sync::Notify>,
+    bound: u64,
+    /// The stream whose cancellation releases a producer waiting on the backlog.
+    ///
+    /// `None` for the connection's own control frames, which never wait.
+    cancel: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl Outbox {
+    fn new(bound: u64, capacity: usize) -> (Self, mpsc::Receiver<Wire>) {
+        let (tx, rx) = mpsc::channel::<Wire>(capacity);
+        (
+            Self {
+                tx,
+                queued: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                drained: Arc::new(tokio::sync::Notify::new()),
+                bound,
+                cancel: None,
+            },
+            rx,
+        )
+    }
+
+    /// The same outbox, with a token that releases this stream's producer when it is cancelled.
+    fn with_cancel(&self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            cancel: Some(cancel),
+            ..self.clone()
+        }
+    }
+
+    /// Queues one message, and for an `Item` waits until the connection is back under its bound.
+    ///
+    /// `Err` means the connection is gone, matching what `mpsc::Sender::send` reported before.
+    async fn send(&self, message: Outbound) -> Result<(), ()> {
+        let (wire, bytes, item) = match message {
+            Outbound::Frame(frame) => {
+                let item = matches!(frame, ServerMessage::Item { .. });
+                let text = frame.encode();
+                let bytes = text.len() as u64;
+                (Wire::Text { text, bytes }, bytes, item)
+            }
+            Outbound::Ping => (Wire::Ping, 0, false),
+            Outbound::Pong(payload) => (Wire::Pong(payload), 0, false),
+            Outbound::Close { code, reason } => (Wire::Close { code, reason }, 0, false),
+        };
+        // Charged before the enqueue so a frame is never in the queue uncounted; refunded below if
+        // it never got there, because the writer only discounts what it actually wrote.
+        if bytes > 0 {
+            self.queued
+                .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self.tx.send(wire).await.is_err() {
+            if bytes > 0 {
+                self.queued
+                    .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(());
+        }
+        if item {
+            self.wait_within_bound().await;
+        }
+        Ok(())
+    }
+
+    /// Waits until the queued bytes are back within the bound, the connection ends, or this stream
+    /// is cancelled.
+    async fn wait_within_bound(&self) {
+        loop {
+            let drained = self.drained.notified();
+            tokio::pin!(drained);
+            // Registered *before* the load, and `enable` is what actually registers it: a bare
+            // `notified()` future does not subscribe until it is first polled, so a writer that
+            // drained between the load and the await would notify nobody and park this producer
+            // for a wake-up that already happened.
+            drained.as_mut().enable();
+            if self.queued.load(std::sync::atomic::Ordering::SeqCst) <= self.bound
+                || self.tx.is_closed()
+            {
+                return;
+            }
+            // `closed()` is raced rather than only tested above: the writer stopping is the one
+            // event that guarantees nothing will ever discount these bytes, and a producer that
+            // only woke on `drained` would wait for a notification that is no longer coming.
+            match self.cancel.as_ref() {
+                Some(cancel) => {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = self.tx.closed() => return,
+                        () = drained => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        () = self.tx.closed() => return,
+                        () = drained => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum Done {
@@ -75,23 +224,39 @@ pub async fn serve(
         .map(|connection| connection.peer().clone());
     let directory = connection.as_ref().map(Connection::directory);
     let (mut sink, mut stream) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(256);
+    let (out_tx, mut out_rx) = Outbox::new(STREAM_OUTBOX_BYTES, 256);
+    let writer_queued = Arc::clone(&out_tx.queued);
+    let writer_drained = Arc::clone(&out_tx.drained);
     let mut writer = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
-            let wire = match message {
-                Outbound::Frame(frame) => Message::Text(frame.encode().into()),
-                Outbound::Ping => Message::Ping(Vec::new().into()),
-                Outbound::Pong(payload) => Message::Pong(payload.into()),
-                Outbound::Close { code, reason } => Message::Close(Some(CloseFrame {
-                    code,
-                    reason: reason.into(),
-                })),
+            let (wire, bytes) = match message {
+                Wire::Text { text, bytes } => (Message::Text(text.into()), bytes),
+                Wire::Ping => (Message::Ping(Vec::new().into()), 0),
+                Wire::Pong(payload) => (Message::Pong(payload.into()), 0),
+                Wire::Close { code, reason } => (
+                    Message::Close(Some(CloseFrame {
+                        code,
+                        reason: reason.into(),
+                    })),
+                    0,
+                ),
             };
             let close = matches!(wire, Message::Close(_));
-            if sink.send(wire).await.is_err() || close {
+            let failed = sink.send(wire).await.is_err();
+            // Discounted after the write resolves, not after the enqueue: the bound is about bytes
+            // the connection is still holding, so a slow socket keeps them charged.
+            if bytes > 0 {
+                writer_queued.fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+                writer_drained.notify_waiters();
+            }
+            if failed || close {
                 break;
             }
         }
+        // Nothing will drain the backlog again, so anything still waiting on it is released rather
+        // than left parked on a connection that has stopped writing.
+        writer_queued.store(0, std::sync::atomic::Ordering::SeqCst);
+        writer_drained.notify_waiters();
     });
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
@@ -246,7 +411,7 @@ pub async fn serve(
 async fn receive(
     table: &mut StreamTable,
     tasks: &mut BTreeMap<String, Running>,
-    out_tx: &mpsc::Sender<Outbound>,
+    out_tx: &Outbox,
     done_tx: &mpsc::UnboundedSender<Done>,
     message: ClientMessage,
     remote: Option<&Arc<RemoteRegistry>>,
@@ -324,7 +489,11 @@ async fn receive(
             let owner = peer.is_none_or(|peer| peer.principal().is_owner());
             let peer_for_task = peer.cloned();
             let directory_for_task = directory.cloned();
-            let out_tx = out_tx.clone();
+            // One real token, shared between the outbox and the `Running` entry: the previous
+            // placeholder was never observed by anything, so a cancel could only reach this stream
+            // by aborting the task -- including when it was parked on the connection backlog.
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let out_tx = out_tx.with_cancel(cancel.clone());
             let done_tx = done_tx.clone();
             let pending = Arc::clone(pending);
             let task = tokio::spawn(async move {
@@ -390,13 +559,7 @@ async fn receive(
                 event_streams_for_task.close(&client_id);
                 let _ = done_tx.send(Done::Stream(wire_stream_id));
             });
-            tasks.insert(
-                stream_id,
-                Running {
-                    task,
-                    cancel: tokio_util::sync::CancellationToken::new(),
-                },
-            );
+            tasks.insert(stream_id, Running { task, cancel });
             return true;
         }
         if endpoint == "$events/result" {
@@ -524,6 +687,11 @@ async fn receive(
             match remote.stream_method(&namespace, &method, &call) {
                 Ok(handler) => {
                     let cancel_for_open = cancel.clone();
+                    // Bound to this stream's token so a cancel releases it from the connection
+                    // backlog at once, rather than leaving it parked until the socket drains --
+                    // upstream races the drain against the abort signal for the same reason
+                    // (`stream-server.ts:339-352`).
+                    let out_tx = out_tx.with_cancel(cancel.clone());
                     tokio::spawn(async move {
                         let (open, mut items) =
                             StreamOpen::pair(call, uplink, cancel_for_open.clone());
@@ -920,7 +1088,7 @@ fn message_to_value(message: &ClientMessage) -> serde_json::Value {
 }
 
 async fn send_failure(
-    out_tx: &mpsc::Sender<Outbound>,
+    out_tx: &Outbox,
     stream_id: &str,
     code: &str,
     message: &str,
@@ -940,7 +1108,7 @@ async fn send_failure(
 }
 
 async fn send_remote_error(
-    out_tx: &mpsc::Sender<Outbound>,
+    out_tx: &Outbox,
     stream_id: &str,
     error: RemoteError,
     namespace: &str,
@@ -969,7 +1137,215 @@ fn remote_violation(reason: &girder_core::api::extra::AbortReason) -> Option<&Up
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingEvent, PendingEvents, detach_client, replay_detached, settle_result};
+    use super::{
+        Outbound, Outbox, PendingEvent, PendingEvents, STREAM_OUTBOX_BYTES, ServerMessage, Wire,
+        detach_client, replay_detached, settle_result,
+    };
+
+    /// An `Item` frame whose encoded size is at least `bytes`.
+    fn item_of(bytes: usize) -> Outbound {
+        Outbound::Frame(ServerMessage::Item {
+            stream_id: "s1".to_owned(),
+            value: Some(serde_json::Value::String("x".repeat(bytes))),
+        })
+    }
+
+    /// Drains one frame the way the real writer does: take it off the queue, discount its bytes,
+    /// then wake whoever is waiting on the backlog.
+    ///
+    /// Awaits the frame rather than polling for it: the producer runs on its own task, so a
+    /// `try_recv` here races the spawn and fails on an empty queue that is about to be filled.
+    async fn drain_one(outbox: &Outbox, rx: &mut tokio::sync::mpsc::Receiver<Wire>) {
+        let wire = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("a frame was queued")
+            .expect("the queue is open");
+        if let Wire::Text { bytes, .. } = wire {
+            outbox
+                .queued
+                .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        outbox.drained.notify_waiters();
+    }
+
+    /// Starts a send on its own task, because a send that is over the bound does not return until
+    /// something drains -- awaiting it inline would hang the test rather than observe the pause.
+    fn send_on_task(
+        outbox: &Outbox,
+        message: Outbound,
+    ) -> tokio::task::JoinHandle<Result<(), ()>> {
+        let outbox = outbox.clone();
+        tokio::spawn(async move { outbox.send(message).await })
+    }
+
+    /// Lets a spawned send reach its parking point and reports whether it is still there.
+    ///
+    /// Asserting *not finished* is the safe direction under load: a slow machine can only make a
+    /// task less likely to have completed, so this cannot produce a false pass.
+    async fn still_waiting(handle: &tokio::task::JoinHandle<Result<(), ()>>) -> bool {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        !handle.is_finished()
+    }
+
+    #[tokio::test]
+    async fn an_item_that_fits_the_bound_does_not_wait() {
+        // The ordinary case, and the one a wrong comparison would break: a connection with room
+        // must not pay a round trip through the writer before its producer may continue.
+        let (outbox, mut rx) = Outbox::new(STREAM_OUTBOX_BYTES, 8);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), outbox.send(item_of(16)))
+            .await
+            .expect("a frame within the bound returns without waiting")
+            .expect("queued");
+
+        assert!(
+            matches!(rx.try_recv(), Ok(Wire::Text { .. })),
+            "the frame reached the writer queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_producer_over_the_bound_waits_until_the_writer_drains() {
+        // The whole point of the bound: once the connection is holding more than it may, the
+        // producer stops reading its source instead of queueing more.
+        let (outbox, mut rx) = Outbox::new(64, 8);
+
+        let first = send_on_task(&outbox, item_of(256));
+        assert!(
+            still_waiting(&first).await,
+            "a frame that put the connection over its bound must park its producer"
+        );
+
+        drain_one(&outbox, &mut rx).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), first)
+            .await
+            .expect("the drained backlog released the producer")
+            .expect("the task did not panic")
+            .expect("the send succeeded");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_frame_goes_out_while_the_connection_is_over_its_bound() {
+        // Upstream's `sendFailure` never waits: a stream that failed has to be able to say so, and
+        // a backlogged connection is exactly when it matters. An `End` or `Error` parked behind
+        // the bound would strand the client waiting for a terminator that cannot come.
+        let (outbox, _rx) = Outbox::new(1, 8);
+        let parked = send_on_task(&outbox, item_of(512));
+        assert!(
+            still_waiting(&parked).await,
+            "the fixture is only meaningful while the connection is actually over its bound"
+        );
+
+        for terminal in [
+            Outbound::Frame(ServerMessage::End {
+                stream_id: "s1".to_owned(),
+            }),
+            Outbound::Close {
+                code: 1011,
+                reason: "done",
+            },
+            Outbound::Ping,
+        ] {
+            tokio::time::timeout(std::time::Duration::from_millis(500), outbox.send(terminal))
+                .await
+                .expect("a non-item frame never waits on the backlog")
+                .expect("queued");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_stream_leaves_the_backlog_at_once() {
+        // Without this a cancelled stream stays parked until the socket drains, so cancelling is
+        // only as fast as the slowest reader on the connection.
+        let (outbox, _rx) = Outbox::new(1, 8);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let outbox = outbox.with_cancel(cancel.clone());
+
+        let waiting = send_on_task(&outbox, item_of(512));
+        assert!(
+            still_waiting(&waiting).await,
+            "the producer must be parked before cancelling proves anything"
+        );
+
+        cancel.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("cancelling released the producer")
+            .expect("the task did not panic")
+            .expect("the frame had already been queued, so the send itself succeeded");
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_releases_a_waiting_producer() {
+        // The writer stops on a socket error and nothing will ever discount those bytes again. A
+        // producer still waiting on them would be a task that never finishes and never reports.
+        let (outbox, rx) = Outbox::new(1, 8);
+        let waiting = send_on_task(&outbox, item_of(512));
+        assert!(
+            still_waiting(&waiting).await,
+            "the producer must be parked before closing proves anything"
+        );
+
+        drop(rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("the closed connection released the producer")
+            .expect("the task did not panic")
+            .expect("the frame had already been queued, so the send itself succeeded");
+    }
+
+    #[tokio::test]
+    async fn a_single_frame_larger_than_the_bound_is_not_a_permanent_stall() {
+        // The reason the bound is checked after the enqueue rather than before it. Checking first
+        // would refuse or park this frame on a bound it can never satisfy; checking after lets it
+        // through and simply pauses until the writer has taken it.
+        let (outbox, mut rx) = Outbox::new(8, 8);
+
+        let oversized = send_on_task(&outbox, item_of(1024));
+        drain_one(&outbox, &mut rx).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), oversized)
+            .await
+            .expect("an oversized frame makes progress once the writer takes it")
+            .expect("the task did not panic")
+            .expect("queued");
+
+        assert_eq!(
+            outbox.queued.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the writer discounted exactly what was charged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_to_a_closed_connection_refunds_its_bytes() {
+        // A frame that never reached the queue is a frame the writer will never discount, so
+        // charging it would raise the floor of the counter permanently and eventually pause every
+        // stream on a connection that is not actually backlogged.
+        let (outbox, rx) = Outbox::new(STREAM_OUTBOX_BYTES, 8);
+        drop(rx);
+
+        outbox
+            .send(item_of(512))
+            .await
+            .expect_err("the connection is gone");
+
+        assert_eq!(
+            outbox.queued.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the refund leaves the counter where it started"
+        );
+    }
+
+    #[test]
+    fn the_outbox_bound_is_upstreams_default() {
+        // `api/gateway/src/index.ts:150`. A deployment reading upstream's documentation gets the
+        // behaviour it describes only if the number matches.
+        assert_eq!(STREAM_OUTBOX_BYTES, 1_048_576);
+    }
 
     fn pending_with(id: &str, client_id: Option<&str>) -> (String, PendingEvent) {
         let frame = serde_json::json!({

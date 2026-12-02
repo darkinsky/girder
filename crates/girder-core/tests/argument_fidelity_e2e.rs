@@ -18,8 +18,7 @@
 use serde_json::{Value, json};
 
 use girder_core::{
-    ArgumentLimitKind, ArgumentLimits, ArgumentProvenance, ContentBlock, ToolResult,
-    ToolRunContext, argument_provenance, check_arguments, complete_from_defaults,
+    ArgumentLimitKind, ArgumentLimits, ContentBlock, ToolResult, ToolRunContext, check_arguments,
     default_argument_limits, is_text_safe, move_tool, scan_text, validate_tool_arguments,
 };
 
@@ -373,20 +372,6 @@ fn deep_nesting_is_refused_by_the_parser_instead_of_overflowing_the_stack() {
     assert!(validate_tool_arguments(&nested_object_schema(64), &nested_object_value(64)).is_ok());
 }
 
-#[test]
-fn default_completion_on_deep_arguments_stops_instead_of_recursing() {
-    // `argument_infer` fills nested defaults recursively. Its own cap (64) has to hold for a
-    // hand-built value that `serde_json` could never have parsed, or the fill is a stack overflow
-    // waiting for a caller that builds arguments in code.
-    let schema = nested_object_schema(200);
-    let mut arguments = nested_object_value(200);
-
-    let completion = complete_from_defaults(&schema, &mut arguments);
-    // Nothing to fill: the fixture supplies every level, so the walk only has to stop safely.
-    assert!(completion.is_empty(), "no defaults were declared to fill");
-    assert_eq!(completion.arguments, arguments);
-}
-
 // ---- empty versus absent ------------------------------------------------------------------------
 
 #[test]
@@ -414,17 +399,6 @@ fn an_empty_string_and_an_absent_key_are_different_arguments() {
         missing.message.contains("required but was not supplied"),
         "got: {}",
         missing.message
-    );
-
-    // Provenance reports the same distinction from the other side, which is what lets a message say
-    // "the model omitted `a`" rather than "`a` is missing".
-    assert_eq!(
-        argument_provenance(&schema, &empty),
-        vec![("a".to_owned(), ArgumentProvenance::Provided)]
-    );
-    assert_eq!(
-        argument_provenance(&schema, &absent),
-        vec![("a".to_owned(), ArgumentProvenance::Absent)]
     );
 
     // The size checker is value-blind here by design — it measures bytes, not intent — so this

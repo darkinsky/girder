@@ -241,10 +241,6 @@ pub use core::agent_scope::{
     Binding as ScopeBinding, ConsumedWork, EndedTurn, Event as ConsumedWorkEvent, ScopeError,
     ScopeGraph, ScopeKey as ScopeGraphKey, SpliceOutcome, accounts_for_claim, fold_consumed_work,
 };
-pub use core::argument_infer::{
-    Completion as ArgumentCompletion, Provenance as ArgumentProvenance, complete_from_defaults,
-    provenance as argument_provenance,
-};
 pub use core::argument_limits::{
     Kind as ArgumentLimitKind, Limits as ArgumentLimits, Violation as ArgumentViolation,
     check as check_arguments, defaults as default_argument_limits,
@@ -258,9 +254,6 @@ pub use core::cache_invalidate::{
     Effect as CacheEffect, apply as apply_cache_effect, effect as cache_effect,
     normalized_path as normalize_cache_path,
 };
-pub use core::cancel_orchestra::{Cancelled as CancelOutcome, cancel_and_clean, is_quiescent};
-pub use core::cancel_scope::{CancelReason, Scope as CancelScope, run_cleanups};
-pub use core::event_index::{Index as EventIndex, TurnSpan};
 pub use core::events::{
     Bail, Chain, DispatchError, Event, EventBus, Layer, ListenerId, ListenerScope, Next,
     ObservedEvent, Order, Parallel, ScopeKey, Serial, Terminal, Waterfall, child_scope,
@@ -270,14 +263,6 @@ pub use core::observation::{
     Conflict as ObservationConflict, EditError, Observation, Session as ObservationSession,
     Version as FileVersion, replace_exactly_once, replace_lines, version_of,
 };
-pub use core::output_budget::{
-    Allocation as OutputAllocation, Budget as OutputBudget, allocate as allocate_output,
-};
-pub use core::output_digest::{
-    Importance as DigestImportance, Line as DigestLine, classify as classify_output,
-    digest as digest_output, has_errors as output_has_errors,
-};
-pub use core::output_predict::{Prediction as OutputPrediction, predict as predict_output};
 pub use core::present_tool::present_tool;
 pub use core::prompt_template::{TemplateError, Variables, render as render_template};
 pub use core::registry::{Label, Registry, RegistryContext, RegistryError};
@@ -287,10 +272,6 @@ pub use core::runtime::{
 };
 pub use core::scope::{BoxDisposer, BoxFut, Scope};
 pub use core::service::ServiceKey;
-pub use core::state_consistency::{
-    Inconsistency, Severity as InconsistencySeverity, Values as ConsistencyValues,
-    check as check_state_consistency,
-};
 pub use core::surface::{
     EncodedSeq, OpenTurnCloseCause, SeqRangeError, SurfaceEnvelope, SurfaceError, SurfaceFold,
     SurfaceOp, SurfaceReplacement, SyntheticToolResult, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN,
@@ -306,9 +287,6 @@ pub use core::system_prompt::{
     SectionSpec as PromptSectionSpec, assemble as assemble_prompt,
     context_order as prompt_context_order, join_context_sections,
     section_order as prompt_section_order,
-};
-pub use core::table_tools::{
-    FileRow, MatchRow, file_table, match_table, render_table as render_aligned_table,
 };
 pub use core::tool_budget_config::{
     Budget as ToolBudget, DEFAULT_MAX_CALLS, MAX_CALLS_KEY, Warning as BudgetWarning,
@@ -346,10 +324,6 @@ pub use core::tool_trace::{
     summarize as summarize_tool_traces,
 };
 pub use core::tool_usage::{ToolStats, usage as tool_usage};
-pub use core::tool_value::{
-    Table as RenderedTable, Value as StructuredValue, infer as infer_tool_value,
-    render as render_tool_value,
-};
 pub use core::tool_watchdog::{Policy as WatchdogPolicy, Verdict as WatchdogVerdict, Watch};
 pub use core::tools::{
     PostExecuteArgs, PostToolDecision, PreToolDecision, ToolBody, ToolDefinition, ToolError,
@@ -414,7 +388,6 @@ pub use fs::str_replace_editor::{
     EditFailure as ReplaceFailure, Replacement, apply as apply_replacements,
 };
 pub use fs::tools::{copy_tool, delete_tool, make_dir_tool, move_tool, register_fs_tools};
-pub use fs::undo_log::{Change as UndoChange, Log as UndoLog};
 pub use fs::{
     FileSystem, FsDirEntry, FsError, FsInfo, FsTarget, FsTargetKey, FsType, FsVersion,
     LocalFileSystem, read_file as read_file_via_fs, target_at,
@@ -432,10 +405,6 @@ pub use goal::{
 pub use guard::access::{
     Access, AllowList, Decision as AccessDecision, Declaration, DenyAll, Policy, ReadOnly,
     Request as AccessRequest, Resource as AccessResource,
-};
-pub use guard::injection_guard::{
-    Pattern as InjectionPattern, Severity as InjectionSeverity, Signal as InjectionSignal,
-    annotate as annotate_injection, default_patterns as injection_patterns, scan as scan_injection,
 };
 pub use guard::pattern_check::{
     Outcome as PatternOutcome, check as check_pattern, check_enum as check_pattern_enum,
@@ -507,18 +476,12 @@ pub use llm::model_catalog_extra::{
     Capabilities as ModelCapabilities, ModelEntry, filter_by as filter_models,
     to_catalog_json as models_to_catalog_json,
 };
-pub use llm::model_fallback::{
-    Candidate as FallbackCandidate, Needs as ModelNeeds, Shortfall as ModelShortfall,
-    candidates_from_routes, choose as choose_model,
-};
-pub use llm::model_memory::{Memory as ModelMemory, Selection as ModelSelectionRecord};
 pub use llm::openai::{
     DEFAULT_BASE_URL as OPENAI_DEFAULT_BASE_URL, OpenAiConfig, OpenAiProvider,
     SseParser as OpenAiSseParser, Translator as OpenAiTranslator,
     provider_from_env as provider_from_environment,
     provider_from_lookup as provider_from_environment_lookup,
 };
-pub use llm::provider_health::{Health as ProviderHealth, HealthTracker};
 pub use llm::providers::{
     Modality, ModelInfo, MountedProvider, ProviderRoute, Providers, Route, RouteError,
     RouteRegistry, deepseek_route, deepseek_route_with_models, fits as model_fits, window_of,
@@ -532,15 +495,9 @@ pub use llm::retry::{Backoff, FailureCode, RetryError, RetryMode, RetryPolicy, r
 pub use llm::retrying_provider::RetryingProvider;
 pub use llm::stats::Stats as LlmStats;
 pub use llm::stream_blocks::{StreamObserver, assemble_message};
-pub use llm::stream_flow::{Flow, SendResult, SlowDetector};
 pub use llm::stream_method::{StreamError, StreamHandle, StreamMethod, Streams};
 pub use llm::stream_stall::{
     Detector as StallDetector, Health as StreamHealth, Policy as StallPolicy,
-};
-pub use llm::stream_validate::{
-    Ending as StreamEnding, Problem as StreamProblem, ProblemKind as StreamProblemKind,
-    is_fatal as stream_is_fatal, validate as validate_stream,
-    validate_with as validate_stream_ended,
 };
 pub use llm::token_meter::{
     Price, cost as token_cost, estimate_blocks, estimate_message, estimate_text, price_for,
@@ -634,10 +591,6 @@ pub use session::digest::{Digest, digest as digest_session, one_line as digest_o
 pub use session::engine::{
     Channel as ProjectionChannel, ListenerId as ProjectionListenerId, Notifier,
     ProjectionValueStore, Publish, PublishKind, SeqCursor,
-};
-pub use session::export_bundle::{
-    Bundle as ExportBundle, BundleError as ExportBundleError, Entry as ExportBundleEntry,
-    manifest as export_manifest, validate as validate_export_bundle,
 };
 pub use session::export_rpc::register_session_export_method;
 pub use session::filter::{
@@ -762,10 +715,6 @@ pub use session::title::{Source as TitleSource, derive as derive_title};
 pub use session::transcript::{
     Format as TranscriptFormat, Message as TranscriptMessage, Transcript as SessionTranscript,
     export as export_transcript, to_json as transcript_to_json,
-};
-pub use session::transcript_import::{
-    IMPORTED_PROVIDER, ImportError as TranscriptImportError, Imported as ImportedTranscript,
-    detect as detect_transcript_format, import as import_transcript,
 };
 pub use session::workspace::{
     Association as WorkspaceAssociation, Index as WorkspaceIndex,
@@ -939,10 +888,6 @@ pub use util::code_language::{for_extension, for_path, read_hint};
 pub use util::error_recovery::{
     Action as RecoveryAction, Kind as RecoveryKind, Suggestion as RecoverySuggestion,
     suggest as suggest_recovery,
-};
-pub use util::error_taxonomy::{
-    Category as ErrorCategory, categorize as categorize_error, categorize_removal, looks_missing,
-    tag as error_tag,
 };
 pub use util::home_paths::Paths as HomePaths;
 pub use util::json::{

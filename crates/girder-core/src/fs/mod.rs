@@ -34,7 +34,6 @@ pub mod search_tools;
 pub mod search_view;
 pub mod str_replace_editor;
 pub mod tools;
-pub mod undo_log;
 
 use std::hash::Hasher as _;
 use std::path::{Path, PathBuf};

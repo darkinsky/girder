@@ -1,22 +1,21 @@
 //! End-to-end round-trip verification for every session format this crate writes.
 //!
-//! Four formats leave a session and two of them can come back, so "does it round-trip" is not one
-//! question but five, each with a different *contract*:
+//! Three formats leave a session and one of them can come back, so "does it round-trip" is not one
+//! question but four, each with a different *contract*:
 //!
 //! | format | what a round trip is allowed to preserve |
 //! |---|---|
-//! | [`girder_core::session::export_bundle`] (own transport) | every event, field for field, in order |
+//! | [`girder_core::session::portable`] (own transport) | every event, field for field, in order |
 //! | [`girder_core::export_transcript`] (`OpenAI`) | the conversation text of the user and assistant turns |
 //! | [`girder_core::export_transcript`] (`Anthropic`) | the same text, with the prompt lifted to a top-level field |
 //! | [`girder_core::compact_log`] | every derived view (transcript, digest) of the same log |
 //! | [`girder_core::parse_diff_patch`] | the exact text a patch was made against |
-//! | [`girder_core::export_manifest`] | a total that agrees with the entries it declares |
 //!
 //! The point of testing them together is that the lossy ones must be *knowably* lossy. The portable
 //! bundle is a transport format and is asserted to be lossless; the two chat vocabularies are
-//! deliberate projections and are asserted to preserve exactly the part their documentation claims,
-//! so a regression that started dropping conversation text would fail here rather than pass silently
-//! under a weaker "the import returned Ok".
+//! deliberate projections and are asserted to carry exactly the conversation their documentation
+//! claims, so a regression that started dropping conversation text would fail here rather than pass
+//! silently under a weaker "the export returned a body".
 //!
 //! Every assertion compares concrete content. "It parsed" is not a round trip: an importer that
 //! returned an empty transcript would satisfy that and lose the entire session.
@@ -24,16 +23,15 @@
 //! # Why these are reached through the crate root
 //!
 //! Unlike the per-module tests beside this file, these go through the public re-exports
-//! (`girder_core::session::export_bundle`, `girder_core::import_bundle`, …) on purpose. That is the surface a
+//! (`girder_core::export_bundle`, `girder_core::import_bundle`, …) on purpose. That is the surface a
 //! consumer actually calls, and it is where a mis-wired re-export would hide. Including the modules
 //! by path would test the implementations while bypassing the wiring that makes them reachable.
 //!
 //! # Finds reported, not repaired
 //!
-//! Three lossy round trips were found while writing this file and are pinned by the tests named
-//! `*_loses_*`, with a comment stating what is lost. They are properties of the design as
-//! documented, not defects introduced here, and the production code was deliberately left alone:
-//! a test that silently "fixed" them would be claiming a contract the modules do not offer.
+//! The projection's losses are measured against the bundle in
+//! [`portable_bundle_is_lossless_where_the_transcript_projection_is_not`], so "the chat vocabulary
+//! is lossy" stays a checked fact rather than a comment.
 
 #![allow(
     clippy::unwrap_used,
@@ -47,9 +45,8 @@ use std::fmt::Write as _;
 use girder_core::{
     ChatMessage, ChatRole, ContentBlock, DEFAULT_CONTEXT, LineDiff, MessageId, MessageSource,
     ModelSelection, SessionEvent, SessionTranscript, ToolCallId, TranscriptFormat, TurnEndReason,
-    apply_diff_patch, compact_log, detect_transcript_format, diff_text, digest_session,
-    export_bundle, export_manifest, export_transcript, import_bundle, import_transcript,
-    is_compactable, parse_diff_patch, transcript_to_json, validate_export_bundle,
+    apply_diff_patch, compact_log, diff_text, digest_session, export_bundle, export_transcript,
+    import_bundle, is_compactable, parse_diff_patch, transcript_to_json,
 };
 use serde_json::{Value, json};
 
@@ -384,45 +381,7 @@ fn portable_bundle_rejects_an_event_it_cannot_reconstruct() {
 // ---- 2. OpenAI shape -------------------------------------------------------------------------
 
 #[test]
-fn openai_round_trip_preserves_user_and_assistant_text() {
-    // The lossy formats project a log onto two roles and text. Tool calls become labelled text (so
-    // they deliberately do *not* come back as tool calls), but what the person and the model said is
-    // the transcript, and losing any of it would make the export a different conversation.
-    let events = all_event_types();
-    let original = log_turns(&events);
-    assert!(
-        original.len() >= 5,
-        "the fixture must contain several conversational turns, found {}",
-        original.len()
-    );
-
-    let transcript = export_transcript(&events, TranscriptFormat::OpenAi);
-    let body = transcript_to_json(&transcript, TranscriptFormat::OpenAi);
-    let imported = import_transcript(&body, TranscriptFormat::OpenAi)
-        .expect("a body this build wrote is one it reads");
-
-    // The exact contract: what the transcript says must be what the import reconstructs, turn for
-    // turn, in order. Comparing against the transcript rather than against the original log is the
-    // difference between testing the round trip and testing the projection twice.
-    let restored = log_turns(&imported.events);
-    assert_eq!(
-        restored,
-        transcript_turns(&transcript),
-        "the imported conversation must equal the transcript it was read from"
-    );
-    assert_eq!(
-        turns_without_tool_labels(&restored),
-        original,
-        "every user and assistant message must survive verbatim, in order"
-    );
-    assert_eq!(
-        imported.skipped, 0,
-        "no message may be skipped: every role this format writes is one the importer handles"
-    );
-}
-
-#[test]
-fn openai_round_trip_keeps_the_system_prompt_as_a_message() {
+fn openai_export_keeps_the_system_prompt_as_a_message() {
     // `OpenAI` has a `system` role *inside* `messages`, which is the one structural difference from
     // `Anthropic`. The prompt records are re-announced per step and unchanged ones are collapsed, so
     // a session that changed its prompt mid-way must still show both texts.
@@ -443,25 +402,20 @@ fn openai_round_trip_keeps_the_system_prompt_as_a_message() {
         "OpenAI has no top-level `system` field; writing one would be the Anthropic shape"
     );
 
-    // The importer translates a foreign prompt into an advisory developer message rather than this
-    // harness's own prompt — documented, and asserted here so the choice cannot silently change.
-    let imported =
-        import_transcript(&body, TranscriptFormat::OpenAi).expect("the body is OpenAI shaped");
-    let developer: Vec<String> = imported
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::DeveloperMessage { message, .. } => Some(message.text()),
-            _ => None,
-        })
+    // Both prompt texts are carried. `OpenAI` accepts a `system` message at any position, so the
+    // exporter writes one per change, in log order, rather than collapsing them into one.
+    let prompts: Vec<String> = json_messages(&body)
+        .into_iter()
+        .filter(|(role, _)| role == "system")
+        .map(|(_, text)| text)
         .collect();
     assert_eq!(
-        developer,
-        // One advisory message, holding both prompts joined with a blank line: the importer has a
-        // single slot for a source's instructions, and it fills it in log order rather than
-        // choosing one text and dropping the other.
-        vec!["you are a careful agent\n\nyou are a careful agent, now with tools".to_owned()],
-        "both prompt texts must arrive, joined in log order"
+        prompts,
+        vec![
+            "you are a careful agent".to_owned(),
+            "you are a careful agent, now with tools".to_owned()
+        ],
+        "every prompt text must be written, in log order"
     );
 }
 
@@ -496,43 +450,20 @@ fn anthropic_round_trip_preserves_text_and_lifts_the_prompt_out_of_messages() {
         "Anthropic has no `system` role inside `messages`, got roles: {roles:?}"
     );
 
-    // Content: the conversation text is the same projection the OpenAI body carries.
-    let imported = import_transcript(&body, TranscriptFormat::Anthropic)
-        .expect("a body this build wrote is one it reads");
-    let restored = log_turns(&imported.events);
+    // Content: the body holds the conversation, in order, with the tool annotations the projection
+    // adds on the `user` channel set aside.
     assert_eq!(
-        restored,
-        transcript_turns(&transcript),
-        "the top-level `system` field must not swallow or reorder the conversation"
-    );
-    assert_eq!(
-        turns_without_tool_labels(&restored),
+        turns_without_tool_labels(&json_messages(&body)),
         original,
-        "every user and assistant message must survive verbatim, in order"
+        "every user and assistant message must be carried verbatim, in order"
     );
-}
-
-#[test]
-fn transcript_format_detection_agrees_with_what_export_wrote() {
-    // Detection is layered and the two shapes overlap, so a round trip that passed only because the
-    // caller hard-coded the format would hide a body that could not be recognised. Both bodies here
-    // are round-tripped through `detect` as well.
-    let events = all_event_types();
-
-    for format in [TranscriptFormat::OpenAi, TranscriptFormat::Anthropic] {
-        let body = transcript_to_json(&export_transcript(&events, format), format);
-        assert_eq!(
-            detect_transcript_format(&body),
-            Some(format),
-            "a body this build wrote for {format:?} must be detected as {format:?}"
-        );
-        // And the detected format is the one the importer accepts.
-        let detected = detect_transcript_format(&body).expect("detection succeeded above");
-        assert!(
-            import_transcript(&body, detected).is_ok(),
-            "the detected format must be one import accepts for {format:?}"
-        );
-    }
+    assert_eq!(
+        turns_without_tool_labels(
+            &transcript_turns(&transcript)
+        ),
+        original,
+        "the typed transcript and its JSON body must agree once tool labels are removed"
+    );
 }
 
 // ---- 4. compaction playback equivalence -------------------------------------------------------
@@ -765,260 +696,13 @@ fn patch_application_is_refused_when_the_text_moved() {
     );
 }
 
-// ---- 6. export-package manifest --------------------------------------------------------------
+// ---- the lossy projection, measured -----------------------------------------------------------
 
 #[test]
-fn manifest_validates_and_a_broken_total_is_rejected() {
-    // The manifest's only job is to be trustworthy before anything expensive is read, and the total is
-    // the checksum that makes that possible. So both directions are asserted: the honest one passes,
-    // and a deliberately wrong total is refused *with the numbers that disagree* — a rejection that
-    // said only "invalid" would leave the caller unable to tell damage from a format mismatch.
-    let manifest = export_manifest(
-        vec![
-            ("session-a".to_owned(), Some("First".to_owned()), 12),
-            ("session-b".to_owned(), None, 7),
-            ("session-c".to_owned(), Some("Third".to_owned()), 0),
-        ],
-        1_700_000_000_000,
-    );
-
-    assert_eq!(
-        manifest.total_events, 19,
-        "the builder must sum the entries"
-    );
-    assert_eq!(manifest.entries.len(), 3);
-    assert!(
-        validate_export_bundle(&manifest).is_ok(),
-        "a manifest this build wrote must validate"
-    );
-
-    let mut damaged = manifest.clone();
-    damaged.total_events = 20;
-    let error = validate_export_bundle(&damaged)
-        .expect_err("a total that disagrees with the entries must be refused");
-    let rendered = error.to_string();
-    assert!(
-        rendered.contains("20") && rendered.contains("19"),
-        "the refusal must name both numbers so the caller can see the disagreement, got: {rendered}"
-    );
-
-    // An empty package is the one manifest that is always a mistake: it is what an export pointed at
-    // the wrong directory produces, and a caller reading that as success deletes its source.
-    let empty = export_manifest(Vec::new(), 1);
-    assert!(
-        validate_export_bundle(&empty).is_err(),
-        "an empty package must be refused rather than reported as a complete backup"
-    );
-}
-
-#[test]
-fn manifest_survives_being_written_as_json() {
-    // A manifest travels between instances as bytes, not as a Rust value, so the round trip that
-    // matters is through JSON. Equality of the whole struct proves the field names and the optional
-    // title encoding survive, which a "it deserialised" check would not.
-    let manifest = export_manifest(
-        vec![("session-a".to_owned(), Some("First".to_owned()), 12)],
-        42,
-    );
-    let encoded = serde_json::to_string(&manifest).expect("the manifest is plain data");
-    let restored: girder_core::ExportBundle =
-        serde_json::from_str(&encoded).expect("the manifest is JSON this build reads");
-
-    assert_eq!(
-        restored, manifest,
-        "a manifest must come back unchanged through its wire form"
-    );
-    assert!(
-        validate_export_bundle(&restored).is_ok(),
-        "a manifest that survived transit must still validate"
-    );
-}
-
-// ---- findings: round trips that lose data ----------------------------------------------------
-
-#[test]
-fn transcript_round_trip_loses_tool_calls_by_design() {
-    // FINDING, pinned rather than repaired. A tool call and its result are flattened into labelled
-    // `user` text on export (see `session_transcript`), and the importer deliberately does not turn
-    // that text back into a `tool/call` — it cannot invent a provider-issued call id. So a session
-    // that called a tool comes back with the *prose* of the call and none of its structure.
-    //
-    // This is documented behaviour, not a defect, and the test exists so that a future change which
-    // silently started dropping the text as well would be caught: the call must remain *visible*.
-    let events = all_event_types();
-    let body = transcript_to_json(
-        &export_transcript(&events, TranscriptFormat::OpenAi),
-        TranscriptFormat::OpenAi,
-    );
-    let imported =
-        import_transcript(&body, TranscriptFormat::OpenAi).expect("the body is OpenAI shaped");
-
-    let restored_calls = imported
-        .events
-        .iter()
-        .filter(|event| matches!(event, SessionEvent::ToolCall { .. }))
-        .count();
-    assert_eq!(
-        restored_calls, 0,
-        "the importer must not fabricate tool calls: the id a replay depends on is not in the export"
-    );
-
-    let rendered = json_messages(&body)
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        rendered.contains("[tool call] read_file"),
-        "the call must still be visible as labelled text, or the exchange is lost entirely"
-    );
-    assert!(
-        rendered.contains("[tool result] read_file"),
-        "the result must still be visible as labelled text"
-    );
-}
-
-#[test]
-fn transcript_round_trip_loses_whitespace_at_the_edges_of_a_message() {
-    // FINDING, pinned rather than repaired. `session_transcript` trims every message's text on export
-    // (`blocks_text` ends in `.trim()`), so a message whose text began or ended with spaces comes back
-    // without them. For prose this is invisible; for a pasted code block or an aligned table it is a
-    // real change to what the person or the model said.
-    //
-    // The production behaviour is left alone — trimming is what keeps the transcript free of blank
-    // bubbles around tool labels — but the loss is asserted so it cannot widen unnoticed.
-    let events = vec![
-        SessionEvent::UserMessage {
-            message: user_message("msg-user-1", "  indented prompt  "),
-        },
-        SessionEvent::AssistantMessage {
-            message: assistant_message("msg-asst-1", "\ttabbed reply\n"),
-        },
-    ];
-    let body = transcript_to_json(
-        &export_transcript(&events, TranscriptFormat::OpenAi),
-        TranscriptFormat::OpenAi,
-    );
-    let imported =
-        import_transcript(&body, TranscriptFormat::OpenAi).expect("the body is OpenAI shaped");
-
-    assert_eq!(
-        log_turns(&imported.events),
-        vec![
-            ("user".to_owned(), "indented prompt".to_owned()),
-            ("assistant".to_owned(), "tabbed reply".to_owned()),
-        ],
-        "edge whitespace is trimmed on export and does not come back"
-    );
-    // The same surface, stated as the difference: the round trip is *not* lossless here.
-    assert_ne!(
-        log_turns(&imported.events),
-        log_turns(&events),
-        "this round trip is lossy: the texts differ by their surrounding whitespace"
-    );
-}
-
-#[test]
-fn transcript_round_trip_does_not_restore_the_system_role() {
-    // FINDING, pinned rather than repaired. Both formats carry the prompt, and both come back as a
-    // `developer/message` rather than a `system/message` — `transcript_import` documents this as a
-    // provenance decision, since the harness never assembled that prompt. The consequence for a round
-    // trip is that the *role* is not preserved even though the text is, and a second export therefore
-    // has no prompt to write at all.
-    let events = all_event_types();
-    let original_prompts = events
-        .iter()
-        .filter(|event| matches!(event, SessionEvent::SystemMessage { .. }))
-        .count();
-    assert!(original_prompts > 0, "the fixture must carry prompts");
-
-    for format in [TranscriptFormat::OpenAi, TranscriptFormat::Anthropic] {
-        let body = transcript_to_json(&export_transcript(&events, format), format);
-        let imported = import_transcript(&body, format).expect("a body this build wrote");
-
-        let restored_system = imported
-            .events
-            .iter()
-            .filter(|event| matches!(event, SessionEvent::SystemMessage { .. }))
-            .count();
-        assert_eq!(
-            restored_system, 0,
-            "an imported prompt must not be passed off as this harness's own for {format:?}"
-        );
-
-        // The text survives, in the advisory slot, and the import says so rather than dropping it
-        // silently.
-        assert!(
-            imported
-                .events
-                .iter()
-                .any(|event| matches!(event, SessionEvent::DeveloperMessage { .. })),
-            "the prompt's text must arrive as an advisory developer message for {format:?}"
-        );
-        assert!(
-            imported
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("system prompt")),
-            "the translation must be reported to the caller for {format:?}, got: {:?}",
-            imported.warnings
-        );
-    }
-}
-
-#[test]
-fn openai_round_trip_moves_a_mid_session_prompt_to_the_front() {
-    // FINDING, pinned rather than repaired. `OpenAI` can hold a `system` message at any position, and
-    // the exporter puts a *changed* prompt where it changed. The importer has one advisory slot at the
-    // start of turn 1, so on the way back the mid-conversation prompt is hoisted to the front and
-    // joined with the first one.
-    //
-    // The information is not lost — both texts arrive, in log order — but the *position* is. A caller
-    // that cares about when the prompt changed cannot recover it from the import.
-    let events = all_event_types();
-    let body = transcript_to_json(
-        &export_transcript(&events, TranscriptFormat::OpenAi),
-        TranscriptFormat::OpenAi,
-    );
-
-    let roles: Vec<String> = json_messages(&body)
-        .into_iter()
-        .map(|(role, _)| role)
-        .collect();
-    assert!(
-        roles.iter().skip(1).any(|role| role == "system"),
-        "the export places the changed prompt where it changed, got roles: {roles:?}"
-    );
-
-    let imported =
-        import_transcript(&body, TranscriptFormat::OpenAi).expect("the body is OpenAI shaped");
-    let developer_positions: Vec<usize> = imported
-        .events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, event)| {
-            matches!(event, SessionEvent::DeveloperMessage { .. }).then_some(index)
-        })
-        .collect();
-    assert_eq!(
-        developer_positions.len(),
-        1,
-        "both prompt texts collapse into one advisory message"
-    );
-    assert!(
-        matches!(
-            imported.events.first(),
-            Some(SessionEvent::TurnStart { turn: 1 })
-        ) && developer_positions[0] < 4,
-        "the advisory message must sit at the start of turn 1, not where the prompt changed"
-    );
-}
-
-#[test]
-fn portable_bundle_round_trip_is_lossless_where_the_transcripts_are_not() {
-    // The reason the transport format exists beside the reader-facing ones. Same log, two round trips:
-    // the portable bundle restores it exactly, while a transcript restores only the conversation. This
-    // is the comparison that makes "lossy projection" a measured claim rather than an assertion.
+fn portable_bundle_is_lossless_where_the_transcript_projection_is_not() {
+    // The reason the transport format exists beside the reader-facing ones. Same log, two encodings:
+    // the portable bundle restores it exactly, while a transcript body carries only the conversation.
+    // This is the comparison that makes "lossy projection" a measured claim rather than an assertion.
     let events = all_event_types();
 
     let encoded = export_bundle(&events, None, 7).expect("the fixture is representable");
@@ -1032,20 +716,25 @@ fn portable_bundle_round_trip_is_lossless_where_the_transcripts_are_not() {
         &export_transcript(&events, TranscriptFormat::OpenAi),
         TranscriptFormat::OpenAi,
     );
-    let projected = import_transcript(&body, TranscriptFormat::OpenAi)
-        .expect("the body is OpenAI shaped")
-        .events;
-    assert_ne!(
-        projected, events,
-        "the chat vocabulary must not be lossless: it is a projection, not a transport"
-    );
-    // What it does keep is the conversation, which is the contract asserted in the tests above —
-    // once the tool annotations it adds on the user channel are set aside.
+    // The body also carries the prompts, which are not part of the conversation proper; set them
+    // aside along with the tool annotations before comparing.
+    let conversation: Vec<(String, String)> = json_messages(&body)
+        .into_iter()
+        .filter(|(role, _)| role != "system")
+        .collect();
     assert_eq!(
-        turns_without_tool_labels(&log_turns(&projected)),
+        turns_without_tool_labels(&conversation),
         log_turns(&events),
         "the projection keeps the conversation even though it drops the frame"
     );
+    // The frame is gone: no tool call, usage, model selection or turn boundary survives as such.
+    let rendered = serde_json::to_string(&body).expect("a body is JSON");
+    for dropped in ["tool/call", "model/usage", "model/selection", "turn/start"] {
+        assert!(
+            !rendered.contains(dropped),
+            "the chat vocabulary must not carry the `{dropped}` frame; it is a projection"
+        );
+    }
 }
 
 // ---- a small guard on the fixture itself ------------------------------------------------------

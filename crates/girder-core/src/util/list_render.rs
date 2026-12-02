@@ -1,10 +1,9 @@
 //! Aligned text for the tools that list files and search through them.
 //!
 //! `glob`, `grep` and `ls` each build their output by concatenating strings, so a model reading a
-//! listing has to infer which column is which from the prose. [`crate::core::tool_value`] can render a
-//! table, but nothing in the crate has ever handed it one, and it pads by character count. This
-//! module does the two things neither does: it turns the tools' own line-oriented output back into
-//! rows ([`parse_glob_output`], [`parse_grep_output`]), and it renders those rows with every column
+//! listing has to infer which column is which from the prose. This module does the two things
+//! concatenation cannot: it turns the tools' own line-oriented output back into rows
+//! ([`parse_glob_output`], [`parse_grep_output`]), and it renders those rows with every column
 //! padded to its widest cell ([`render_files`], [`render_matches`]).
 //!
 //! # Why alignment is measured in display cells
@@ -191,9 +190,9 @@ impl Column {
 
 /// Lays rows out under their headings, padded in display cells.
 ///
-/// The shape — headings, a rule, then rows, each cell wrapped in a space and a bar — is the one
-/// [`crate::render_tool_value`] produces for a table, so a listing built here and one built there
-/// read the same way. Only the padding unit differs: display cells here.
+/// The shape — headings, a rule, then rows, each cell wrapped in a space and a bar — is the
+/// familiar pipe-delimited table, so a listing reads the way any other table does. What differs is
+/// the padding unit: display cells, not characters.
 fn layout(columns: &[Column], rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return String::new();
