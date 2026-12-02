@@ -264,6 +264,21 @@ impl Registry {
         })
     }
 
+    /// The same exemptions as a map, for a caller that evaluates them rather than reports them.
+    ///
+    /// [`version_exemptions`](Self::version_exemptions) answers a client, so it serializes. The
+    /// market listing *decides* with these — [`crate::boot::market_compat::compatibility_of`] takes
+    /// exactly this type — and routing a decision through JSON and back would turn a typed map into
+    /// a parse that can fail.
+    #[must_use]
+    pub fn version_exemption_table(&self) -> BTreeMap<String, Vec<String>> {
+        let state = self
+            .enabled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        compatibility_of(&state).exemptions
+    }
+
     /// Grants or revokes one exact package/runtime exemption, as `setVersionExemption` answers.
     ///
     /// A saved change waits for the next start. The running version is this crate's version, so a

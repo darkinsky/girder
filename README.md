@@ -54,7 +54,12 @@ server. No key is stored in this repository.
   the `/api` routes remain on the same origin.
 
 The [event inventory](docs/event-inventory.md) records the events upstream actually dispatches:
-97 events across 44 domains.
+96 events across 37 domains on the backend scope this repository targets. The 97 across 44 the
+inventory leads with is the whole-repository count, which includes the front-end contracts that
+same document lists as out of scope.
+
+[Parity gaps](docs/parity-gap.md) is the standing list of what upstream does that this build does
+not yet, and the order the gaps are being closed in.
 
 ## License
 

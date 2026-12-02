@@ -911,9 +911,28 @@ pub fn tool_parameters() -> Value {
 ///
 /// `additionalProperties: false` is what makes the result checkable — a tool that added a field would
 /// fail validation rather than silently widen a contract a client renders.
+///
+/// # Why this is compiled rather than written out
+///
+/// The spec below is the **author DSL**: it spells requiredness as a per-property `required: true`,
+/// which is where an author thinks about it. Raw JSON Schema spells it on the *object*, as a
+/// `required` array of names. The two are different languages, and the literal that was returned
+/// here before was the author one — so what this function advertised as "the output schema" was a
+/// schema no JSON Schema reader accepts: `assert_supported_schema` refuses it with
+/// `schema.properties.cwd.required is not supported on type "string"`.
+///
+/// [`compile_value_schema`] is the hoist, and it is upstream's own path —
+/// `valueSchemaSpecToJsonSchema` compiles and then asserts the subset, so a declared schema is
+/// raw-valid by construction rather than by review.
+///
+/// # Panics
+///
+/// Never, for the literal below: it is a constant the compilation accepts, and the tests assert the
+/// compiled shape. A panic here would mean this literal was edited into something outside the
+/// subset, which is a mistake to find at the first call rather than in a model's arguments.
 #[must_use]
 pub fn tool_output_schema() -> Value {
-    json!({
+    let spec = json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -923,7 +942,9 @@ pub fn tool_output_schema() -> Value {
                 "description": "Current absolute working directory."
             }
         }
-    })
+    });
+    crate::core::surface_tail::compile_value_schema(&spec)
+        .unwrap_or_else(|error| panic!("the working_directory output schema is unusable: {}", error.message()))
 }
 
 /// Parsed `working_directory` arguments.

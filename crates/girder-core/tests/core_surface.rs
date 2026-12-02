@@ -28,8 +28,9 @@ use core_gap::{
     EncodedSeq, OpenTurnCloseCause, SeqRangeError, SurfaceEnvelope, SurfaceError, SurfaceOp,
     TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, ToolCallRecovery, decode_seq_ranges,
     derive_event_message, encode_seq_ranges, fold_surface, interrupted_turn_closers,
-    is_append_surface_event, is_replacement_surface_event, is_surface_eligible_type,
-    needs_message_projection, open_turn_closers, tool_result_content,
+    interrupted_turn_closers_over_events, is_append_surface_event, is_replacement_surface_event,
+    is_surface_eligible_type, needs_message_projection, open_step_closers, open_turn_closers,
+    open_turn_closers_over_events, tool_result_content,
 };
 // The crate root re-exports these; the underlying modules are private, which is why the test
 // imports through the root exactly as any downstream user would.
@@ -737,6 +738,98 @@ fn an_open_step_is_closed_before_its_turn() {
         SessionEvent::StepEnd { turn: 1, step: 1 }
     ));
     assert!(matches!(closers[1], SessionEvent::TurnEnd { turn: 1, .. }));
+}
+
+/// The events of an envelope log, for the APIs that take a bare log.
+fn events_of(log: &[SurfaceEnvelope]) -> Vec<SessionEvent> {
+    log.iter().map(|envelope| envelope.event.clone()).collect()
+}
+
+#[test]
+fn the_bare_event_variant_decides_exactly_what_the_envelope_one_does() {
+    // `Session::replay` hands back events with no `seq`. If the two entry points could disagree,
+    // the repair a resume applies would differ from the one a surface-aware caller applies, and the
+    // log would depend on which door the caller came through.
+    let log = vec![
+        turn_start(0, 1),
+        SurfaceEnvelope::log_only(SessionEvent::StepStart { turn: 1, step: 1 }, 1),
+        assistant_requesting(2, "call-1"),
+    ];
+    assert_eq!(
+        interrupted_turn_closers_over_events(&events_of(&log)),
+        interrupted_turn_closers(&log)
+    );
+    assert_eq!(
+        open_turn_closers_over_events(&events_of(&log), OpenTurnCloseCause::Forked),
+        open_turn_closers(&log, OpenTurnCloseCause::Forked)
+    );
+}
+
+#[test]
+fn a_failed_step_is_closed_without_a_turn_end() {
+    // The live-failure half. The turn's own closer carries the error's message and code, so a
+    // `turn/end` emitted here would overwrite that with a less specific `aborted`.
+    let log = events_of(&[
+        turn_start(0, 1),
+        SurfaceEnvelope::log_only(SessionEvent::StepStart { turn: 1, step: 1 }, 1),
+        assistant_requesting(2, "call-1"),
+    ]);
+    let closers = open_step_closers(&log, OpenTurnCloseCause::Interrupted);
+    assert_eq!(closers.len(), 2, "one result plus the step/end");
+    assert!(
+        matches!(&closers[0], SessionEvent::ToolResult { id, is_error, .. }
+            if id.as_str() == "call-1" && *is_error),
+        "the unanswered call is answered first: {:?}",
+        closers[0]
+    );
+    assert!(matches!(
+        closers[1],
+        SessionEvent::StepEnd { turn: 1, step: 1 }
+    ));
+    assert!(
+        !closers
+            .iter()
+            .any(|event| matches!(event, SessionEvent::TurnEnd { .. })),
+        "the turn's reason belongs to the caller that knows the error"
+    );
+}
+
+#[test]
+fn a_failed_step_with_no_open_step_still_answers_its_calls() {
+    // The error can land between `step/end` and the next `step/start`. The calls are still owed an
+    // answer; there is simply no step to close.
+    let log = events_of(&[turn_start(0, 1), assistant_requesting(1, "call-1")]);
+    let closers = open_step_closers(&log, OpenTurnCloseCause::Interrupted);
+    assert_eq!(closers.len(), 1);
+    assert!(matches!(closers[0], SessionEvent::ToolResult { .. }));
+}
+
+#[test]
+fn a_balanced_log_owes_no_step_closers() {
+    let log = events_of(&[
+        turn_start(0, 1),
+        user(1, "go"),
+        turn_end(2, 1, TurnEndReason::Completed),
+    ]);
+    assert!(open_step_closers(&log, OpenTurnCloseCause::Interrupted).is_empty());
+}
+
+#[test]
+fn applying_the_closers_leaves_nothing_more_to_repair() {
+    // Repair runs on every prompt, so it has to be idempotent: a second pass over a log that was
+    // already closed must append nothing, or each resume would grow the log by one more turn/end.
+    let mut log = events_of(&[
+        turn_start(0, 1),
+        SurfaceEnvelope::log_only(SessionEvent::StepStart { turn: 1, step: 1 }, 1),
+        assistant_requesting(2, "call-1"),
+    ]);
+    let closers = interrupted_turn_closers_over_events(&log);
+    assert_eq!(closers.len(), 3, "one result, the step/end, the turn/end");
+    log.extend(closers);
+    assert!(
+        interrupted_turn_closers_over_events(&log).is_empty(),
+        "a repaired log is balanced"
+    );
 }
 
 #[test]

@@ -76,12 +76,68 @@ impl Finding {
 ///
 /// Each one is a finished decision with nowhere to run it: a driver, a notifier, or a bridge this
 /// build does not have.
+///
+/// # What this list is, and what it is not
+///
+/// It is the *module-level* gaps: a file whose contents nothing outside its own tests reaches.
+/// It is deliberately not the whole parity gap, because the more consequential omissions are
+/// symbol-level — `core::ask`'s batch scheduler, `core::system_prompt::assemble`,
+/// `api::remote_access::MethodAccessResolver`, `host::webserver::WebRouter` all live in modules
+/// that *are* mounted for other reasons, so no module-granular check can see them.
+/// `docs/parity-gap.md` carries that list and the order it is being worked in; this function stays
+/// the narrow thing a startup check can assert cheaply.
+///
+/// `core::system_prompt` is the example of why the distinction matters: its
+/// [`Registry`](crate::PromptRegistry) **is** mounted — `core::agent_loop` assembles every system
+/// prompt through it — while [`assemble`](crate::assemble_prompt) beside it still is not. A
+/// module-granular check sees a mounted module and says nothing about either.
+///
+/// The entries are grouped by *why* they are unmounted, because the reasons need different work and
+/// a flat list hides that: a missing call site is an afternoon, a missing host is a project.
+///
+/// There were three groups. The first — *reachable*, meaning the collaborator exists and nothing
+/// calls through yet — is **empty**, and the empty group is the result rather than an omission:
+/// `terminal::screen_rpc` and `boot::market_compat` were wired, `core::surface_tail` reached the
+/// call sites upstream actually has, and `settings::config_schema` became the gate every
+/// `settings` write passes through — the schema `settings.describe` publishes is now read back and
+/// enforced rather than only handed to a browser. What is left needs a mechanism or a host, which
+/// is why the two remaining groups are the two expensive ones.
 #[must_use]
 pub fn unmounted_gaps() -> &'static [(&'static str, &'static str)] {
     &[
+        // Blocked: the consumer needs one mechanism this build has not built yet.
         (
-            "api::extra",
-            "the mux carrier is not installed; the server still owns its own frames",
+            "core::surface_tail",
+            "the subset gate runs on subagent output schemas and the author DSL compiles declared ones; upstream's remaining call site is `register`'s `output.schema`, and a tool here declares no output",
+        ),
+        (
+            "core::presentation",
+            "a tool cannot declare a presentation intent, so nothing produces these views",
+        ),
+        (
+            "llm::retry_event",
+            "no agent/request-error dispatch and no projection registry to hold the retry state",
+        ),
+        (
+            "session::window",
+            "the projection host that would own the window is itself unmounted",
+        ),
+        (
+            "session::projection_cache",
+            "same projection host; the persisted cache has nothing to cache for",
+        ),
+        (
+            "shell::subprocess_deep",
+            "no privileged runner speaks the protocol and no process table is inspected",
+        ),
+        // Absent: the thing that would call these does not exist in this build at all.
+        (
+            "boot::loader",
+            "entry-tree reconciliation needs the fiber-based plugin runtime this build has none of",
+        ),
+        (
+            "boot::hmr",
+            "reload planning is pure; this build does not watch files or replace modules",
         ),
         (
             "hooks::audit",
@@ -92,12 +148,12 @@ pub fn unmounted_gaps() -> &'static [(&'static str, &'static str)] {
             "no session writes a subagent/descriptor event for the fold to read",
         ),
         (
-            "boot::hmr",
-            "reload planning is pure; this build does not watch files or replace modules",
-        ),
-        (
             "core::intercept",
             "no service resolves its config through an intercept stack",
+        ),
+        (
+            "subagent::deep",
+            "the Codex app-server protocol is ported; this build has no Codex backend to speak it to",
         ),
     ]
 }

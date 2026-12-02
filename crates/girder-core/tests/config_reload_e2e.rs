@@ -551,9 +551,11 @@ fn two_threads_writing_same_and_different_keys_drop_nothing() {
 
 #[test]
 fn an_out_of_range_value_is_refused_with_a_message_naming_the_range() {
-    // The crate's only range validator is `ConfigSchema`; `settings.set` checks nothing (see the
-    // test below). A refusal a user can act on has to name the bound *and* the field, or the next
-    // thing they do is guess a number.
+    // `ConfigSchema` is the range validator for the *config* layer: a plugin entry in the YAML
+    // file, named by plugin and field. The settings RPC checks a different thing -- the namespace
+    // schema `describe` publishes -- and neither covers a free-form key (see the test below). A
+    // refusal a user can act on has to name the bound *and* the field, or the next thing they do
+    // is guess a number.
     let schema = ConfigSchema::new("dsh-llm-deepseek").field(FieldSchema {
         name: "maxTokens",
         rule: FieldRule::Integer {
@@ -597,14 +599,16 @@ fn an_out_of_range_value_is_refused_with_a_message_naming_the_range() {
 }
 
 #[tokio::test]
-async fn settings_set_stores_an_out_of_range_value_because_the_write_path_checks_no_range() {
-    // FINDING, pinned. `settings.set` validates the *key* (path separators, length, control
-    // characters) and stores the *value* verbatim. There is no schema lookup on the write path, so
-    // `SchemaRegistry::validate` — the crate's documented pre-write check — is never called by any
-    // registered method. A client that writes 999999 is told it succeeded.
+async fn settings_set_stores_an_out_of_range_value_for_a_key_no_schema_describes() {
+    // FINDING, narrowed. `settings.set` now consults the schema `settings.describe` publishes for
+    // the namespace being written, so a value that contradicts a *declared* schema is refused (see
+    // `tests/settings_rpc.rs`). What is pinned here is the remaining hole: a key no schema
+    // describes is stored verbatim, because this build declares schemas for two namespaces and
+    // nothing at all for a free-form key like the two below.
     //
-    // Reported, not fixed: making the RPC consult a schema is a wiring decision that belongs to the
-    // integrator, and the honest description of today's behaviour is this test.
+    // That is upstream's shape too -- a namespace with no schema has no contract to check against
+    // -- but it means a client writing 999999 to an undeclared key is still told it succeeded, and
+    // a range check for such a key has to come from `ConfigSchema` at the config layer instead.
     let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::new());
     let registry = registry(&store);
 
@@ -614,7 +618,7 @@ async fn settings_set_stores_an_out_of_range_value_because_the_write_path_checks
         json!({"key": "provider.maxTokens", "value": 999_999}),
     )
     .await
-    .expect("the write path performs no range check, so it accepts the value");
+    .expect("no schema describes this key, so no range is known to check");
     assert_eq!(written["value"], json!(999_999));
     assert_eq!(
         store.get("provider.maxTokens"),

@@ -15,6 +15,11 @@
       "packages/extensions/ui-cordis",
       "apps/web",
       "apps/desktop"
+    ],
+    "caveats": [
+      "packages/extensions/cordis-client-runner (10,072 lines) is counted as backend here, but its package.json describes it as the 'Browser half' of dual-half plugin packages. By the README's stated scope it belongs with packages/client. Totals below have not been recomputed; see docs/parity-gap.md.",
+      "Line counts are raw and include generated tables that are not porting work: extensions/tool-cordis/src/api-catalog.ts (12,067, scripts/gen-cordis-api.ts) and extensions/cordis-client-runner/src/client/slot-catalog.ts (6,689, scripts/gen-client-catalog.ts).",
+      "surface_comparison matches method name strings only. A matched name means a client can call it, not that the handler is equivalent; docs/parity-gap.md carries the behavioural comparison."
     ]
   },
   "upstream": {

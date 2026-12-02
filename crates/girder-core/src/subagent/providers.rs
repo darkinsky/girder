@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::core::scope::BoxFut;
+use crate::core::surface_tail::assert_object_schema;
 use crate::util::brand::SessionId;
 
 /// What a backend can do.
@@ -200,6 +201,21 @@ pub enum StartError {
         /// The ceiling.
         ceiling: u32,
     },
+
+    /// The declared output schema is outside the enforced subset, or is not object-rooted.
+    ///
+    /// Upstream `create` ends its precondition sequence with
+    /// `if (spec.outputSchema !== undefined) assertObjectJsonSchema(spec.outputSchema)`, and this is
+    /// that refusal. It is a *separate* variant from [`StartError::Unsupported`] because the two
+    /// name different mistakes: `Unsupported` says the backend cannot honour structured output at
+    /// all, while this says the backend could, and the schema the caller wrote is the problem.
+    /// Collapsing them would send an author looking for a different backend when the fix is in
+    /// their schema.
+    #[error("the declared output schema is unusable: {reason}")]
+    InvalidOutputSchema {
+        /// Every violation, as the subset gate words them.
+        reason: String,
+    },
 }
 
 /// A child that has been established and handed to the caller.
@@ -343,13 +359,16 @@ impl ProviderRegistry {
 
     /// Starts a child through a named backend.
     ///
-    /// The order is capability check, then depth check, then start. Checking in that order means a
-    /// refusal costs nothing: no child, no session, no process.
+    /// The order is capability check, then depth check, then the output-schema gate, then start.
+    /// Checking in that order means a refusal costs nothing: no child, no session, no process. The
+    /// schema gate is last of the three because it is the only one that walks a value — upstream
+    /// orders `create` the same way, with `assertObjectJsonSchema` as the final precondition before
+    /// the provider is handed the request.
     ///
     /// # Errors
     ///
-    /// Returns [`StartError::UnknownProvider`], [`StartError::Unsupported`], or
-    /// [`StartError::TooDeep`].
+    /// Returns [`StartError::UnknownProvider`], [`StartError::Unsupported`],
+    /// [`StartError::TooDeep`], or [`StartError::InvalidOutputSchema`].
     pub async fn start(
         &self,
         name: &str,
@@ -366,6 +385,17 @@ impl ProviderRegistry {
                 depth: depth.get(),
                 ceiling,
             });
+        }
+
+        // The declared schema is what the child's result is held to, and a schema outside the
+        // enforced subset cannot be held to anything: the grammar the prompt renderers and the
+        // generated PTC types promise to understand is the one this gate defines. Refusing here is
+        // the difference between an author learning their schema is wrong and a child running a
+        // whole task whose output nothing can check.
+        if let Some(schema) = &request.output_schema {
+            assert_object_schema(schema).map_err(|error| StartError::InvalidOutputSchema {
+                reason: error.message(),
+            })?;
         }
 
         provider.start(request, parent, depth).await

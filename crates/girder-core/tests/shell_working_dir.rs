@@ -467,7 +467,14 @@ fn the_tool_schema_is_the_one_the_model_sees() {
     assert!(parameters.get("required").is_none());
     let output = working_dir_gap::tool_output_schema();
     assert_eq!(output["additionalProperties"], false);
-    assert_eq!(output["properties"]["cwd"]["required"], true);
+    // Compiled, not as authored: the author DSL's per-property `required: true` is hoisted onto the
+    // object as a name list, which is the only spelling a JSON Schema reader accepts.
+    assert!(
+        output["properties"]["cwd"].get("required").is_none(),
+        "the per-property flag must not survive compilation: {output}"
+    );
+    assert_eq!(output["required"], json!(["cwd"]));
+    assert_eq!(output["properties"]["cwd"]["type"], "string");
 }
 
 #[test]
@@ -846,4 +853,11 @@ fn a_range_slices_the_original_text() {
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod shell {
     pub use super::working_dir_gap as working_dir;
+}
+
+// `tool_output_schema` compiles its author spec through the real gate, so the alias resolves to the
+// crate's own module rather than a second copy: the compilation these tests assert is the one the
+// crate performs.
+mod core {
+    pub use girder_core::core::surface_tail;
 }

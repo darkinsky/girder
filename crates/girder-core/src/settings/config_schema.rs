@@ -87,6 +87,12 @@ pub enum Kind {
     },
     /// A sequence whose members all match `inner`.
     Array(Box<Schema>),
+    /// An object with **undeclared** keys, every value matching `inner` — upstream `Schema.dict`.
+    ///
+    /// Distinct from [`Kind::Dict`], which declares its entries: a record says "any key, this kind
+    /// of value" and a dict says "these keys". Upstream spells them `dict` and `object`
+    /// respectively, which is the one place its vocabulary inverts this module's.
+    Record(Box<Schema>),
     /// A fixed-length sequence, one schema per position.
     Tuple(Vec<Schema>),
     /// One of several schemas, first match wins.
@@ -169,6 +175,12 @@ impl Schema {
     #[must_use]
     pub fn tuple(items: impl IntoIterator<Item = Schema>) -> Self {
         Self::of(Kind::Tuple(items.into_iter().collect()))
+    }
+
+    /// An object with undeclared keys, every value matching `inner` — upstream `Schema.dict`.
+    #[must_use]
+    pub fn record(inner: Schema) -> Self {
+        Self::of(Kind::Record(Box::new(inner)))
     }
 
     /// One of several schemas.
@@ -328,7 +340,7 @@ fn resolve_strict(value: &Value, schema: &Schema, path: &str) -> Result<Value, V
         | Kind::Percent
         | Kind::Boolean
         | Kind::List => resolve_scalar(value, schema, path),
-        Kind::Array(_) | Kind::Tuple(_) | Kind::Dict { .. } => {
+        Kind::Array(_) | Kind::Tuple(_) | Kind::Dict { .. } | Kind::Record(_) => {
             resolve_container(value, schema, path)
         }
         Kind::Union(parts) => resolve_composed(value, parts, path, true),
@@ -492,6 +504,21 @@ fn resolve_container(value: &Value, schema: &Schema, path: &str) -> Result<Value
             }
             Ok(Value::Array(resolved))
         }
+        Kind::Record(inner) => {
+            let Some(object) = value.as_object() else {
+                return Err(ValidationError::new(path, "must be an object"));
+            };
+            // Every key is undeclared by construction, so there is no "extra key" case and nothing
+            // to close over: a record's contract is about the *values*. A resolved `null` is kept
+            // here rather than dropped, because in a record an absent key and a key whose value
+            // resolved away are the same key the caller wrote.
+            let mut resolved = Map::new();
+            for (key, item) in object {
+                let at = join(path, key);
+                resolved.insert(key.clone(), resolve_at(item, inner, &at)?);
+            }
+            Ok(Value::Object(resolved))
+        }
         Kind::Dict { entries, closed } => {
             let Some(object) = value.as_object() else {
                 return Err(ValidationError::new(path, "must be an object"));
@@ -567,4 +594,227 @@ fn resolve_composed(
         current = resolve_at(&current, part, path)?;
     }
     Ok(current)
+}
+
+// ============================================================================================
+// The serialized form
+// ============================================================================================
+//
+// Upstream's `Schema` serializes to `{ uid, refs }`: a **graph** of nodes keyed by number, with
+// `uid` naming the root. The graph exists so a settings UI can share one sub-schema between two
+// places, which the module header says is deliberately not modelled here — a tree is enough to
+// validate with.
+//
+// But the serialized form is what this crate already *produces*: `settings::rpc`'s
+// `schema_for_namespace` emits exactly these documents so `settings.describe` can hand a browser
+// the schema it rehydrates. Nothing read them back, so nothing validated against them. Reading one
+// into a [`Schema`] is what closes that: the schema a client is told to obey becomes the schema a
+// write is checked against, from one document rather than two declarations that can drift.
+//
+// A shared node is *expanded* at each use. That is the tree the validator needs and it is why the
+// expansion must refuse a cycle rather than follow it: a graph that refers to itself describes an
+// infinitely deep value, and expanding it does not terminate.
+
+/// Why a serialized schema could not be read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SchemaReadError {
+    /// The document is not `{ uid, refs }`.
+    #[error("not a serialized schema: {reason}")]
+    Malformed {
+        /// What was wrong.
+        reason: String,
+    },
+
+    /// A node referred to a uid that `refs` does not hold.
+    #[error("schema node {uid} is not in `refs`")]
+    UnknownNode {
+        /// The missing uid.
+        uid: u64,
+    },
+
+    /// A node reaches itself.
+    #[error("schema node {uid} refers to itself; a cyclic schema describes no finite value")]
+    Cyclic {
+        /// The uid the cycle closes on.
+        uid: u64,
+    },
+
+    /// A node declared a `type` this port has no shape for.
+    #[error("unsupported schema node type \"{declared}\" at node {uid}")]
+    UnsupportedType {
+        /// What the node declared.
+        declared: String,
+        /// Where it was.
+        uid: u64,
+    },
+}
+
+impl SchemaReadError {
+    fn malformed(reason: impl Into<String>) -> Self {
+        Self::Malformed {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Reads a serialized `{ uid, refs }` schema document into a [`Schema`].
+///
+/// # What each upstream node type becomes
+///
+/// | serialized `type` | here | note |
+/// |---|---|---|
+/// | `any`, `never` | [`Kind::Any`], [`Kind::Never`] | |
+/// | `string`, `number`, `boolean` | the matching scalar | `meta.step == 1` promotes a number to [`Kind::Natural`] |
+/// | `const` | [`Kind::Const`] | takes the node's `value` |
+/// | `object` | [`Kind::Dict`] | declared entries, **open**: upstream's object admits undeclared keys |
+/// | `dict` | [`Kind::Record`] | undeclared keys, `inner` for every value |
+/// | `array` | [`Kind::Array`] | |
+/// | `tuple` | [`Kind::Tuple`] | |
+/// | `union`, `intersect` | the matching composite | |
+///
+/// `meta.required`, `meta.default`, `meta.min` and `meta.max` map onto the matching [`Schema`]
+/// fields. Every other `meta` key — `role`, `hidden`, `comment`, the badge list — is **ignored**
+/// rather than refused: they describe a form, and the module header already says this port has no
+/// form to describe. Refusing them would make a schema unreadable for carrying presentation.
+///
+/// `sKey` (the key schema of a `dict`) is also ignored: the keys of a settings record are strings
+/// by construction, and a key schema that refused one would reject a value a browser already wrote.
+///
+/// # Errors
+///
+/// [`SchemaReadError`] naming the node: a missing `refs` entry, a cycle, an unreadable shape, or a
+/// `type` with no counterpart here.
+pub fn read_serialized(document: &Value) -> Result<Schema, SchemaReadError> {
+    let Some(object) = document.as_object() else {
+        return Err(SchemaReadError::malformed("the document is not an object"));
+    };
+    let Some(refs) = object.get("refs").and_then(Value::as_object) else {
+        return Err(SchemaReadError::malformed("`refs` is missing or not an object"));
+    };
+    let Some(uid) = object.get("uid").and_then(Value::as_u64) else {
+        return Err(SchemaReadError::malformed("`uid` is missing or not a number"));
+    };
+    expand(uid, refs, &mut Vec::new())
+}
+
+/// Expands one node, with `open` holding the uids currently being expanded so a cycle is caught.
+///
+/// A `Vec` rather than a set: the chains are a handful of nodes deep, and the vector is also the
+/// evidence — the uid a cycle closes on is the one already in it.
+fn expand(
+    uid: u64,
+    refs: &Map<String, Value>,
+    open: &mut Vec<u64>,
+) -> Result<Schema, SchemaReadError> {
+    if open.contains(&uid) {
+        return Err(SchemaReadError::Cyclic { uid });
+    }
+    let Some(node) = refs.get(&uid.to_string()).and_then(Value::as_object) else {
+        return Err(SchemaReadError::UnknownNode { uid });
+    };
+    open.push(uid);
+    let expanded = expand_node(uid, node, refs, open);
+    open.pop();
+    expanded
+}
+
+/// The body of [`expand`], split so the `open` bookkeeping has one exit.
+fn expand_node(
+    uid: u64,
+    node: &Map<String, Value>,
+    refs: &Map<String, Value>,
+    open: &mut Vec<u64>,
+) -> Result<Schema, SchemaReadError> {
+    let declared = node.get("type").and_then(Value::as_str).unwrap_or("");
+    let meta = node.get("meta").and_then(Value::as_object);
+    let number_meta = |key: &str| meta.and_then(|meta| meta.get(key)).and_then(Value::as_f64);
+    let step = number_meta("step");
+
+    let kind = match declared {
+        "any" => Kind::Any,
+        "never" => Kind::Never,
+        "string" => Kind::String,
+        "boolean" => Kind::Boolean,
+        // Upstream has one numeric node and spells "integer" as a step of exactly one. A step of
+        // anything else is a UI increment, not a type, so only the integral case changes the kind.
+        "number" if step == Some(1.0) => Kind::Natural,
+        "number" => Kind::Number,
+        "const" => Kind::Const(node.get("value").cloned().unwrap_or(Value::Null)),
+        "object" => {
+            let declared_entries = node.get("dict").and_then(Value::as_object);
+            let mut entries = Vec::new();
+            if let Some(declared_entries) = declared_entries {
+                for (key, child) in declared_entries {
+                    let Some(child) = child.as_u64() else {
+                        return Err(SchemaReadError::malformed(format!(
+                            "node {uid} entry \"{key}\" is not a uid"
+                        )));
+                    };
+                    entries.push((key.clone(), expand(child, refs, open)?));
+                }
+            }
+            // Open, because upstream's `object` admits undeclared keys: a settings section that
+            // closed them would refuse a key a newer client writes, which is the opposite of what
+            // a forward-compatible settings surface needs.
+            Kind::Dict {
+                entries,
+                closed: false,
+            }
+        }
+        "dict" => Kind::Record(Box::new(expand(inner_uid(uid, node)?, refs, open)?)),
+        "array" => Kind::Array(Box::new(expand(inner_uid(uid, node)?, refs, open)?)),
+        "tuple" => Kind::Tuple(expand_list(uid, node, refs, open)?),
+        "union" => Kind::Union(expand_list(uid, node, refs, open)?),
+        "intersect" => Kind::Intersect(expand_list(uid, node, refs, open)?),
+        other => {
+            return Err(SchemaReadError::UnsupportedType {
+                declared: other.to_owned(),
+                uid,
+            });
+        }
+    };
+
+    Ok(Schema {
+        kind,
+        required: meta
+            .and_then(|meta| meta.get("required"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        default: meta.and_then(|meta| meta.get("default")).cloned(),
+        // `loose` has no serialized spelling upstream: it is a builder flag, not a wire field.
+        loose: false,
+        min: number_meta("min"),
+        max: number_meta("max"),
+    })
+}
+
+/// The `inner` uid of a node that wraps exactly one child.
+fn inner_uid(uid: u64, node: &Map<String, Value>) -> Result<u64, SchemaReadError> {
+    node.get("inner")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| SchemaReadError::malformed(format!("node {uid} has no `inner` uid")))
+}
+
+/// The expanded members of a node whose `list` is a uid array.
+fn expand_list(
+    uid: u64,
+    node: &Map<String, Value>,
+    refs: &Map<String, Value>,
+    open: &mut Vec<u64>,
+) -> Result<Vec<Schema>, SchemaReadError> {
+    let Some(list) = node.get("list").and_then(Value::as_array) else {
+        return Err(SchemaReadError::malformed(format!(
+            "node {uid} has no `list` of uids"
+        )));
+    };
+    let mut parts = Vec::with_capacity(list.len());
+    for member in list {
+        let Some(member) = member.as_u64() else {
+            return Err(SchemaReadError::malformed(format!(
+                "node {uid} lists a member that is not a uid"
+            )));
+        };
+        parts.push(expand(member, refs, open)?);
+    }
+    Ok(parts)
 }

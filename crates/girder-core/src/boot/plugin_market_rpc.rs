@@ -33,8 +33,13 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
+use crate::boot::market_compat::{
+    MarketCompatibility, MarketInstallation, MarketListingEntry, MarketListingVersion, listing_of,
+};
+use crate::boot::plugin_entries::Registry;
 use crate::boot::plugin_market::{
-    MarketIndex, MarketQuery, MarketSort, QueryError, SearchIndex, validate_page,
+    LocalizedText, MarketIndex, MarketInstallTarget, MarketPlugin, MarketQuery, MarketSort,
+    MarketRepository, MarketSource, MarketVersion, QueryError, SearchIndex, validate_page,
 };
 use crate::core::scope::BoxFut;
 
@@ -46,6 +51,25 @@ pub const NAMESPACE: &str = "pluginMarket";
 /// Upstream's `MAX_LIMIT`. A market listing is read by a person, and a page larger than this is one
 /// nobody scrolls.
 pub const MAX_LIMIT: usize = 100;
+
+/// The DSH version a listed `engines.dsh` range is measured against.
+///
+/// Upstream calls `getDshRuntimeVersion()`, which reads the running harness's own package version.
+/// This crate *is* the running harness, so its own version is that answer — the same substitution
+/// [`crate::boot::plugin_entries::Registry::set_version_exemption`] already makes when it refuses a
+/// grant for any other runtime.
+pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The bundles the profile holds, for the installation half of a listing.
+///
+/// **Empty, and not a placeholder.** Upstream reads `pluginManager.listBundles()`, which answers
+/// from a package manager that installed plugins into a profile directory. This build mounts every
+/// plugin at compile time and `pluginManager.listBundles` answers `[]` for that reason, so the
+/// truthful input here is the same empty list: nothing was installed by a package manager, and
+/// every listed version is therefore `not-installed`. A deployment that grows an installer replaces
+/// this with its own bundle facts, and [`listing_of`] then reports `installed`,
+/// `update-available`, or `different-version` without any other change here.
+const INSTALLED_BUNDLES: &[crate::boot::market_compat::BundleFacts] = &[];
 
 /// The indices a deployment configured, keyed by url.
 ///
@@ -194,7 +218,11 @@ fn market_query(args: &Value) -> Result<MarketQuery, RemoteError> {
     clippy::too_many_lines,
     reason = "four handlers over one catalogue; splitting them would put each in a function that needs the same three lines of argument extraction, and the four are read together"
 )]
-pub fn register_market_methods(registry: &mut RemoteRegistry, catalog: &Arc<MarketCatalog>) {
+pub fn register_market_methods(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<MarketCatalog>,
+    entries: &Arc<Registry>,
+) {
     let listing = Arc::clone(catalog);
     registry.register(NAMESPACE, "listIndexes", move |_call: RemoteCall| {
         let catalog = Arc::clone(&listing);
@@ -255,8 +283,10 @@ pub fn register_market_methods(registry: &mut RemoteRegistry, catalog: &Arc<Mark
     });
 
     let searching = Arc::clone(catalog);
+    let searching_entries = Arc::clone(entries);
     registry.register(NAMESPACE, "search", move |call: RemoteCall| {
         let catalog = Arc::clone(&searching);
+        let entries = Arc::clone(&searching_entries);
         Box::pin(async move {
             let url = call
                 .args
@@ -279,11 +309,41 @@ pub fn register_market_methods(registry: &mut RemoteRegistry, catalog: &Arc<Mark
             let page = SearchIndex::new(&document)
                 .select(&query)
                 .map_err(|error| query_error(&error))?;
-            Ok(json!({
-                "positions": page.positions,
-                "total": page.total,
-                "nextOffset": page.next_offset,
-            }))
+            // Upstream's `annotator()`: the profile's facts as they are *now*, read once per page
+            // rather than per entry, so every row on one page is measured against one profile.
+            let exemptions = entries.version_exemption_table();
+            let rows: Vec<Value> = page
+                .positions
+                .iter()
+                .filter_map(|position| document.plugins.get(*position))
+                .map(|plugin| {
+                    listing_json(&listing_of(
+                        plugin,
+                        INSTALLED_BUNDLES,
+                        &exemptions,
+                        RUNTIME_VERSION,
+                    ))
+                })
+                .collect();
+            let mut answer = serde_json::Map::new();
+            answer.insert("url".to_owned(), json!(url));
+            answer.insert("title".to_owned(), localized_json(&document.title));
+            // Omitted rather than null when the index declares none, as upstream's spread does.
+            if let Some(description) = &document.description {
+                answer.insert("description".to_owned(), localized_json(description));
+            }
+            // Upstream also returns the index's declaration tables (`metadata`) and the `fetchedAt`
+            // of the cached document. Both belong to the fetch layer this module deliberately does
+            // not have: nothing here reads a network, so there is no fetch time to report, and a
+            // client that renders categories reads them from the index it gave `setIndexes`.
+            //
+            // `positions` is this port's own addition and stays: it is the index position of each
+            // row, which is the id `readEntryDetail` and the search tests address a plugin by.
+            answer.insert("positions".to_owned(), json!(page.positions));
+            answer.insert("entries".to_owned(), Value::Array(rows));
+            answer.insert("total".to_owned(), json!(page.total));
+            answer.insert("nextOffset".to_owned(), json!(page.next_offset));
+            Ok(Value::Object(answer))
         }) as BoxFut<_>
     });
 
@@ -317,9 +377,303 @@ pub fn register_market_methods(registry: &mut RemoteRegistry, catalog: &Arc<Mark
     });
 }
 
+// ============================================================================================
+// The listing projection — upstream's `MarketListingEntry` and friends, as JSON
+// ============================================================================================
+//
+// Upstream's types *are* its wire shape: a `MarketListingEntry` is the object the client receives.
+// The Rust types are not `Serialize`, deliberately — a derive would bind the wire names to the
+// field names and rename every one of them on the next `rustfmt`-shaped refactor. Writing the
+// projection out means the camelCase name a client reads is spelled here, next to the upstream
+// field it answers, and an omitted optional stays omitted rather than becoming `null`: upstream
+// spreads `...x === undefined ? {} : { x }`, and a client that distinguishes "absent" from "null"
+// would read a different value.
+
+/// One annotated entry — upstream spreads the plugin, so `versions` is the annotated list and
+/// `defaultVersion`/`installation` sit beside the plugin's own fields.
+fn listing_json(entry: &MarketListingEntry) -> Value {
+    let mut object = match plugin_json(&entry.plugin) {
+        Value::Object(fields) => fields,
+        // `plugin_json` always builds an object; the arm exists because `Value` has no object type.
+        other => return other,
+    };
+    object.insert(
+        "versions".to_owned(),
+        Value::Array(entry.versions.iter().map(listing_version_json).collect()),
+    );
+    if let Some(version) = &entry.default_version {
+        object.insert("defaultVersion".to_owned(), json!(version));
+    }
+    object.insert(
+        "installation".to_owned(),
+        installation_json(&entry.installation),
+    );
+    Value::Object(object)
+}
+
+/// One version with its install arguments, compatibility and update flag — upstream
+/// `MarketListingVersion extends MarketVersion`, so the version's own fields are spread.
+fn listing_version_json(version: &MarketListingVersion) -> Value {
+    let mut object = match version_json(&version.version) {
+        Value::Object(fields) => fields,
+        other => return other,
+    };
+    object.insert("install".to_owned(), install_target_json(&version.install));
+    object.insert(
+        "compatibility".to_owned(),
+        compatibility_json(&version.compatibility),
+    );
+    object.insert("update".to_owned(), json!(version.update));
+    Value::Object(object)
+}
+
+/// Upstream `MarketCompatibility`: a tagged pair, not an enum name. `{ compatible: true }` carries
+/// nothing else, because a met requirement has no evidence to report.
+fn compatibility_json(compatibility: &MarketCompatibility) -> Value {
+    match compatibility {
+        MarketCompatibility::Compatible => json!({ "compatible": true }),
+        MarketCompatibility::Incompatible(issue) => json!({
+            "compatible": false,
+            "runtimeVersion": issue.runtime_version,
+            "requirements": issue.requirements,
+            "exempted": issue.exempted,
+        }),
+    }
+}
+
+/// Upstream `MarketInstallation`. `installedVersion` is omitted rather than null when unknown,
+/// which is the difference between "not installed" and "installed, version unreadable".
+fn installation_json(installation: &MarketInstallation) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("status".to_owned(), json!(installation.status.as_str()));
+    if let Some(version) = &installation.installed_version {
+        object.insert("installedVersion".to_owned(), json!(version));
+    }
+    Value::Object(object)
+}
+
+/// Upstream `MarketInstallTarget`.
+fn install_target_json(target: &MarketInstallTarget) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("spec".to_owned(), json!(target.spec));
+    if let Some(registry) = &target.registry {
+        object.insert("registry".to_owned(), json!(registry));
+    }
+    Value::Object(object)
+}
+
+/// Upstream `MarketVersion`.
+fn version_json(version: &MarketVersion) -> Value {
+    json!({
+        "version": version.version,
+        "publishTimestamp": version.publish_timestamp,
+        "source": source_json(&version.source),
+        // `engines` is always present upstream, with `dsh` absent when the version declares no
+        // range: an empty object means "runs on any version", which is not the same claim as a
+        // missing `engines`.
+        "engines": match &version.engines.dsh {
+            Some(range) => json!({ "dsh": range }),
+            None => json!({}),
+        },
+    })
+}
+
+/// Upstream `MarketSource`, a `type`-tagged union.
+fn source_json(source: &MarketSource) -> Value {
+    match source {
+        MarketSource::Npm { registry } => {
+            let mut object = serde_json::Map::new();
+            object.insert("type".to_owned(), json!("npm"));
+            if let Some(registry) = registry {
+                object.insert("registry".to_owned(), json!(registry));
+            }
+            Value::Object(object)
+        }
+        MarketSource::Git { url, commit, path } => {
+            let mut object = serde_json::Map::new();
+            object.insert("type".to_owned(), json!("git"));
+            object.insert("url".to_owned(), json!(url));
+            object.insert("commit".to_owned(), json!(commit));
+            if let Some(path) = path {
+                object.insert("path".to_owned(), json!(path));
+            }
+            Value::Object(object)
+        }
+    }
+}
+
+/// Upstream `MarketPlugin`, without `versions` — [`listing_json`] replaces that key with the
+/// annotated list, exactly as upstream's `Omit<MarketPlugin, 'versions'>` says.
+fn plugin_json(plugin: &MarketPlugin) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("name".to_owned(), json!(plugin.name));
+    for (key, text) in [
+        ("title", plugin.title.as_ref()),
+        ("description", plugin.description.as_ref()),
+    ] {
+        if let Some(text) = text {
+            object.insert(key.to_owned(), localized_json(text));
+        }
+    }
+    for (key, value) in [
+        ("icon", plugin.icon.as_ref()),
+        ("author", plugin.author.as_ref()),
+        ("homepage", plugin.homepage.as_ref()),
+    ] {
+        if let Some(value) = value {
+            object.insert(key.to_owned(), json!(value));
+        }
+    }
+    if let Some(repository) = &plugin.repository {
+        object.insert("repository".to_owned(), repository_json(repository));
+    }
+    object.insert(
+        "metadata".to_owned(),
+        json!({
+            // `category` is the one optional member; keywords, labels and sortKeys are always
+            // present because the parser defaults an absent list to an empty one.
+            "keywords": plugin.metadata.keywords,
+            "labels": plugin.metadata.labels,
+            "sortKeys": plugin.metadata.sort_keys,
+        }),
+    );
+    if let Some(category) = &plugin.metadata.category
+        && let Some(Value::Object(metadata)) = object.get_mut("metadata")
+    {
+        metadata.insert("category".to_owned(), json!(category));
+    }
+    Value::Object(object)
+}
+
+/// Upstream `MarketRepository`.
+fn repository_json(repository: &MarketRepository) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("url".to_owned(), json!(repository.url));
+    if let Some(directory) = &repository.directory {
+        object.insert("directory".to_owned(), json!(directory));
+    }
+    Value::Object(object)
+}
+
+/// Upstream `LocalizedText`: one string, or one per language id. The union is the wire shape, so a
+/// plain title stays a string rather than becoming `{ en: … }` — a client that renders the value
+/// directly would otherwise print an object.
+fn localized_json(text: &LocalizedText) -> Value {
+    match text {
+        LocalizedText::Plain(value) => json!(value),
+        LocalizedText::Languages(values) => json!(values),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boot::market_compat::ENGINES_DSH;
+
+    /// One index document with two versions of one plugin: one that declares a range this runtime
+    /// cannot meet, and one that declares none.
+    fn index_document() -> Value {
+        json!({
+            "format": 1,
+            "title": { "en": "Example Market" },
+            "metadata": { "categories": {}, "labels": {}, "sortKeys": {} },
+            "plugins": [{
+                "name": "@scope/dsh-foo",
+                "title": "Foo",
+                "metadata": { "keywords": ["a"], "labels": [], "sortKeys": {} },
+                "versions": [
+                    {
+                        "version": "2.0.0",
+                        "publishTimestamp": 1_790_476_800_i64,
+                        "source": { "type": "npm" },
+                        "engines": { "dsh": "^99.0.0" },
+                    },
+                    {
+                        "version": "1.0.0",
+                        "publishTimestamp": 1_790_476_700_i64,
+                        "source": { "type": "npm" },
+                    },
+                ],
+            }],
+        })
+    }
+
+    /// Dispatch one `pluginMarket.search` over a catalogue holding [`index_document`].
+    async fn search_once() -> Value {
+        let mut registry = RemoteRegistry::new();
+        let catalog = Arc::new(MarketCatalog::new());
+        catalog.set_indices(&[("https://market.example/i.json".to_owned(), index_document())]);
+        register_market_methods(
+            &mut registry,
+            &catalog,
+            &Arc::new(crate::boot::plugin_entries::Registry::new()),
+        );
+        registry
+            .dispatch(
+                NAMESPACE,
+                "search",
+                RemoteCall {
+                    args: json!({ "url": "https://market.example/i.json" }),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("search")
+    }
+
+    #[tokio::test]
+    async fn a_search_annotates_every_version_with_its_compatibility() {
+        let answer = search_once().await;
+        let entry = &answer["entries"][0];
+        // The plugin's own fields are spread, as upstream's `...plugin` does.
+        assert_eq!(entry["name"], json!("@scope/dsh-foo"));
+        assert_eq!(entry["title"], json!("Foo"));
+        let versions = entry["versions"].as_array().expect("versions");
+        assert_eq!(versions.len(), 2);
+        // `^99.0.0` cannot be met by any version this crate will carry, and no exemption was
+        // granted, so the listing says so with the evidence rather than omitting the version.
+        assert_eq!(versions[0]["version"], json!("2.0.0"));
+        assert_eq!(versions[0]["compatibility"]["compatible"], json!(false));
+        assert_eq!(
+            versions[0]["compatibility"]["requirements"][ENGINES_DSH],
+            json!("^99.0.0")
+        );
+        assert_eq!(versions[0]["compatibility"]["exempted"], json!(false));
+        assert_eq!(
+            versions[0]["compatibility"]["runtimeVersion"],
+            json!(RUNTIME_VERSION)
+        );
+        // An absent `engines.dsh` means every runtime, so the older version is the compatible one
+        // and therefore the version a plain install would take.
+        assert_eq!(versions[1]["version"], json!("1.0.0"));
+        assert_eq!(versions[1]["compatibility"], json!({ "compatible": true }));
+        assert_eq!(entry["defaultVersion"], json!("1.0.0"));
+    }
+
+    #[tokio::test]
+    async fn a_search_reports_the_install_arguments_and_installation_status() {
+        let answer = search_once().await;
+        let entry = &answer["entries"][0];
+        // `listBundles` answers `[]` in this build, so nothing is installed and no version is an
+        // update of anything.
+        assert_eq!(
+            entry["installation"],
+            json!({ "status": "not-installed" }),
+            "an empty bundle list must not invent an installed version"
+        );
+        let versions = entry["versions"].as_array().expect("versions");
+        assert_eq!(versions[1]["install"]["spec"], json!("@scope/dsh-foo@1.0.0"));
+        assert_eq!(versions[1]["update"], json!(false));
+        // The index header travels with the page, as upstream's `search` returns it.
+        assert_eq!(answer["url"], json!("https://market.example/i.json"));
+        assert_eq!(answer["title"], json!({ "en": "Example Market" }));
+        // Omitted, not null: this index declares no description.
+        assert!(
+            answer.get("description").is_none(),
+            "an absent description must stay absent: {answer}"
+        );
+        assert_eq!(answer["total"], json!(1));
+    }
 
     #[test]
     fn a_negative_offset_is_refused_before_the_index_is_touched() {

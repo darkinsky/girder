@@ -399,7 +399,43 @@ fn register_terminal_surface(
         )),
         &terminals,
     );
+    // `terminal.readScreen`: the rendered grid, which is what a terminal pane draws. Every other
+    // method on this namespace answers with the raw transcript; a client that wanted a screen got
+    // `NOT_IMPLEMENTED` while `terminal::controller::Screen` -- a full grid, cursor, scrolling
+    // regions and wide-character widths -- sat in the crate with no caller.
+    //
+    // The screen is parsed on demand from the session's transcript rather than kept live beside it.
+    // That is sound rather than merely convenient: the transcript *is* the byte stream the shell
+    // produced, and `Screen` is that stream's parser, so a page rendered here and one rendered by a
+    // screen that had been fed the same bytes agree by construction. The cost is re-parsing per
+    // call, bounded by the transcript's own byte ceiling. Keeping one screen live per session would
+    // avoid the re-parse and is the better end state, but it needs the pty read loop to feed it on
+    // every chunk -- a change to the read path, not a registration, so it does not belong here.
+    let screens = Arc::clone(&terminals);
+    girder_core::terminal::screen_rpc::register_screen_method(remote, move |args| {
+        // `id`, like every sibling method on this namespace. The module itself reads no key -- it
+        // takes a lookup closure precisely so the deployment names its own terminals.
+        let id = args.get("id").and_then(serde_json::Value::as_str)?;
+        let session = screens.get(id)?;
+        let size = session.size();
+        let mut screen = girder_core::terminal::controller::Screen::new(
+            usize::from(size.columns),
+            usize::from(size.rows),
+            SCREEN_SCROLLBACK_ROWS,
+        )
+        .ok()?;
+        screen.feed_str(&session.transcript());
+        Some(screen)
+    });
 }
+
+/// How many scrolled-off rows a rendered screen keeps.
+///
+/// Matched to `screen_rpc::MAX_COUNT`, the largest page a client may ask for: retaining rows no
+/// request can reach would cost memory to render something unreadable, and retaining fewer than a
+/// request may ask for would make the ceiling a lie. The transcript's own byte limit is the real
+/// bound on how much there is to retain.
+const SCREEN_SCROLLBACK_ROWS: usize = girder_core::terminal::screen_rpc::MAX_COUNT;
 
 /// The route table: the built-in provider, plus whatever the settings file declares.
 ///
@@ -1455,7 +1491,11 @@ fn register_workspace_file_surface(
     // `pluginManager.*`: the reads answer from an explicit entry registry. `setPluginEnabled` and
     // `setVersionExemption` record the choice beside the sessions and report that it takes effect
     // at the next start. Install, update, and remove still refuse with `no_installer`.
-    girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(remote, &{
+    //
+    // One instance, because `pluginMarket.search` annotates its listings with the exemptions this
+    // registry holds. Two registries would let a person grant an exemption through
+    // `setVersionExemption` and still see the version listed as incompatible.
+    let plugin_entries = {
         // The plugins this build actually mounts, as entries.
         let mut entries = girder_core::boot::plugin_entries::Registry::new();
         entries.insert(girder_core::boot::plugin_entries::Entry {
@@ -1466,7 +1506,11 @@ fn register_workspace_file_surface(
         entries.set_owner("cli");
         entries.load_enablement(sessions_root().join("plugin-enablement.json"));
         Arc::new(entries)
-    });
+    };
+    girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(
+        remote,
+        &plugin_entries,
+    );
     girder_core::boot::plugin_manager_rpc::register_plugin_inventory_methods(remote, &{
         let mut entries = girder_core::boot::plugin_entries::Registry::new();
         entries.insert(girder_core::boot::plugin_entries::Entry {
@@ -1542,9 +1586,15 @@ fn register_workspace_file_surface(
         girder_core::credentials::permission_presets_rpc::DEFAULT_PRESET,
         &session_catalog(),
     );
-    // `pluginMarket.*`: the market index this build already parses, reachable from a client.
+    // `pluginMarket.*`: the market index this build already parses, reachable from a client. Each
+    // listing is annotated with the running version and the profile's exemptions, which is why it
+    // takes the same entry registry `pluginManager` answers from.
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
-    girder_core::boot::plugin_market_rpc::register_market_methods(remote, &market);
+    girder_core::boot::plugin_market_rpc::register_market_methods(
+        remote,
+        &market,
+        &plugin_entries,
+    );
     // `workspace.initializeDefault`: creates the first workspace, and only when there is none. The
     // directory is the deployment's, taken from the same sessions root the catalog reads -- a server
     // that picked one itself would be writing into a path nobody chose.

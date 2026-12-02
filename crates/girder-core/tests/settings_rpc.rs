@@ -39,6 +39,11 @@
 #[path = "../src/settings/rpc.rs"]
 pub mod settings_rpc;
 
+// `rpc.rs` validates a section against the schema it publishes, so the validator has to be in this
+// binary too; it has no crate references of its own, so including it costs nothing else.
+#[path = "../src/settings/config_schema.rs"]
+pub mod settings_config_schema;
+
 use std::sync::Arc;
 
 use girder_core::{Policy, ReadOnly, RemoteCall, RemoteError, RemoteRegistry};
@@ -940,7 +945,165 @@ async fn settings_describe_includes_model_namespaces_and_pi_ai_schema_choices() 
     }
 }
 
+// ---- the schema gate ---------------------------------------------------------------------------
+//
+// `settings.describe` publishes a schema per namespace; these assert that the schema is a contract
+// the write path enforces rather than a document only the browser reads.
+
+/// One `llm-deepseek` section that satisfies the schema `describe` publishes for it.
+fn deepseek_section() -> Value {
+    json!({
+        "apiKeyEnv": "ACME_API_KEY",
+        "baseURL": "https://api.acme.test/v1",
+        "models": [{
+            "id": "acme-1",
+            "name": "Acme One",
+            "contextWindow": 128_000,
+            "inputModalities": ["text"]
+        }]
+    })
+}
+
+#[tokio::test]
+async fn a_section_matching_its_published_schema_is_kept() {
+    let (registry, store) = registry();
+    set(&registry, "llm-deepseek", deepseek_section()).await;
+    assert_eq!(
+        store.get("llm-deepseek").expect("the section is stored"),
+        deepseek_section(),
+        "the stored value is what was written, not a resolved copy with defaults filled in"
+    );
+}
+
+#[tokio::test]
+async fn a_section_that_contradicts_its_published_schema_is_refused() {
+    let (registry, store) = registry();
+    let mut section = deepseek_section();
+    section["models"][0]["contextWindow"] = json!("large");
+    let error = dispatch(
+        &registry,
+        SET_METHOD,
+        json!({"key": "llm-deepseek", "value": section}),
+    )
+    .await
+    .expect_err("a value that contradicts the schema is refused");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("models.0.contextWindow"),
+        "the refusal names where it failed: {message}"
+    );
+    assert!(
+        store.get("llm-deepseek").is_none(),
+        "a refused write keeps nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_required_field_the_schema_declares_cannot_be_omitted() {
+    let (registry, _store) = registry();
+    let mut section = deepseek_section();
+    section["models"][0]
+        .as_object_mut()
+        .expect("the model entry is an object")
+        .remove("id");
+    let error = dispatch(
+        &registry,
+        SET_METHOD,
+        json!({"key": "llm-deepseek", "value": section}),
+    )
+    .await
+    .expect_err("`id` is declared required");
+    assert!(
+        format!("{error:?}").contains("missing required value"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_undeclared_key_passes_because_the_published_object_is_open() {
+    // Upstream's `object` admits keys it does not declare, so a section carrying one a newer client
+    // writes is kept rather than refused. The gate must not be stricter than the published schema.
+    let (registry, store) = registry();
+    let mut section = deepseek_section();
+    section["somethingNewerClientsWrite"] = json!({"nested": [1, 2]});
+    set(&registry, "llm-deepseek", section.clone()).await;
+    assert_eq!(store.get("llm-deepseek"), Some(section));
+}
+
+#[tokio::test]
+async fn a_record_namespace_checks_every_value_it_holds() {
+    // `llm-pi-ai` keys its providers by name, so the schema constrains the values rather than the
+    // keys: this is the serialized `dict` node, which has no declared-entry list to check.
+    let (registry, _store) = registry();
+    let error = dispatch(
+        &registry,
+        SET_METHOD,
+        json!({
+            "key": "llm-pi-ai",
+            "value": {"providers": {"acme": {"api": "not-a-known-protocol"}}}
+        }),
+    )
+    .await
+    .expect_err("`api` is a union of the four known protocols");
+    assert!(
+        format!("{error:?}").contains("providers.acme.api"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn every_write_mode_passes_through_the_same_gate() {
+    // `set` validates the value it is given; the three section modes validate the section they
+    // computed. A mode that skipped the gate would be a way around it, so each is asked directly.
+    for (method, args) in [
+        (
+            SET_METHOD,
+            json!({"key": "llm-deepseek", "value": {"models": "not an array"}}),
+        ),
+        (
+            UPDATE_METHOD,
+            json!({"ns": "llm-deepseek", "patch": {"models": "not an array"}}),
+        ),
+        (
+            REPLACE_METHOD,
+            json!({"ns": "llm-deepseek", "section": {"models": "not an array"}}),
+        ),
+        (
+            MUTATE_METHOD,
+            json!({
+                "ns": "llm-deepseek",
+                "ops": [{"op": "set", "path": ["models"], "value": "not an array"}]
+            }),
+        ),
+    ] {
+        let (registry, store) = registry();
+        let error = dispatch(&registry, method, args)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("`{method}` kept a section the schema refuses"));
+        assert!(
+            format!("{error:?}").contains("does not match its schema"),
+            "`{method}`: {error:?}"
+        );
+        assert!(
+            store.get("llm-deepseek").is_none(),
+            "`{method}` kept nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_namespace_with_no_schema_of_its_own_accepts_any_shape() {
+    // The envelope `describe` publishes for these admits any field, so the gate has nothing to
+    // enforce; a write refused here would be stricter than the schema the browser was handed.
+    let (registry, _store) = registry();
+    for ns in ["ui-theme", "locale", "action-cards"] {
+        set(&registry, ns, json!({"anything": [1, "two", {"three": null}]})).await;
+    }
+}
+
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod settings {
+    pub use super::settings_config_schema as config_schema;
     pub use super::settings_rpc as rpc;
 }

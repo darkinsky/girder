@@ -15,8 +15,14 @@
 //! # Where the table comes from
 //!
 //! Every entry names the `register_*` function that adds it, and the table was read off those
-//! functions rather than copied from a running server. `serve` mounts 69 methods across the
-//! functions listed in [`DECLARED`]; each entry's `registration` field says which one.
+//! functions rather than copied from a running server. `serve` mounts the 190 methods in
+//! [`DECLARED`] across the 68 distinct `register_*` functions they name; each entry's
+//! `registration` field says which one.
+//!
+//! Both counts are mechanical rather than remembered — `DECLARED.len()`, and the number of distinct
+//! `registration` values — which matters because the sentence they replaced said "69 methods" while
+//! the table held 189. That reading had confused the two counts: 69 was the function tally, not the
+//! method tally.
 //!
 //! # What is deliberately absent
 //!
@@ -557,6 +563,11 @@ const DECLARED: &[Declared] = &[
         method: "terminal.retain",
         registration: "register_terminal_retain_method",
         capability: Some("TerminalPersistStore"),
+    },
+    Declared {
+        method: "terminal.readScreen",
+        registration: "register_screen_method",
+        capability: Some("TerminalRegistry"),
     },
     Declared {
         method: "workspace.rename",

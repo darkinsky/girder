@@ -12,6 +12,20 @@
 计划里写的「179 处 `declare module`」是准确的，但那 179 处里大部分扩展的是 `Context`
 （服务挂载点），只有一部分扩展 `Events`。真正的**事件契约是 97 个**，不是 179 个。
 
+> **复测补充（后端口径）**
+>
+> 上面的 97 / 44 是**全仓口径**，含本文 §「明确不迁移」列出的前端契约
+> （`theme/change`、`locale/change`、`slots/changed` 等）以及 `packages/experimental`。
+>
+> 按本仓实际移植范围——排除 `packages/client`、`packages/experimental`、
+> `packages/test-support` 与各包 `tests/`——复测结果是 **96 个事件、37 个领域**。
+> 两者都对，差的是口径；`docs/parity-gap.md` 用的是后端口径的 96 / 37。
+>
+> 复测方法：扫描 `packages/*/*/src/**/*.ts`，取 `interface Events { … }` 块内
+> `^\s*'([a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+)'\s*\(` 的成员。注意事件名**可以多于两段**
+> （`agent/inbox/inserted`、`agent/inbox/claimed`、`agent/inbox/discarded`），
+> 只匹配单个 `/` 的正则会把 `agent` 域少算 3 个。
+
 ### 分布
 
 | dispatch 模式 | 数量 | 语义 |

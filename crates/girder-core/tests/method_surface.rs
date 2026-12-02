@@ -169,7 +169,11 @@ fn register_runtime_surfaces(registry: &mut girder_core::RemoteRegistry) {
         let _ = girder_core::register_llm_remote(registry, &llm);
     }
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
-    girder_core::boot::plugin_market_rpc::register_market_methods(registry, &market);
+    girder_core::boot::plugin_market_rpc::register_market_methods(
+        registry,
+        &market,
+        &Arc::new(girder_core::boot::plugin_entries::Registry::new()),
+    );
     // A catalog over a path that need not exist: these tests check that a method is *routable*,
     // not that a session can be read from it.
     let feedback_catalog: Arc<dyn SessionCatalog> = Arc::new(girder_core::DirectoryCatalog::new(
@@ -268,6 +272,23 @@ fn register_terminal_surface(registry: &mut girder_core::RemoteRegistry) {
         )),
         &terminals,
     );
+    // `serve` renders the screen from the named session's transcript. The lookup is repeated rather
+    // than shared because this helper exists to mirror `serve`'s *registrations*, and a lookup that
+    // differed in shape would let the declaration agree with a registry `serve` does not build.
+    let screens = Arc::clone(&terminals);
+    girder_core::terminal::screen_rpc::register_screen_method(registry, move |args| {
+        let id = args.get("id").and_then(serde_json::Value::as_str)?;
+        let session = screens.get(id)?;
+        let size = session.size();
+        let mut screen = girder_core::terminal::controller::Screen::new(
+            usize::from(size.columns),
+            usize::from(size.rows),
+            girder_core::terminal::screen_rpc::MAX_COUNT,
+        )
+        .ok()?;
+        screen.feed_str(&session.transcript());
+        Some(screen)
+    });
 }
 
 /// The workspace browser: one filesystem, one workspace table.

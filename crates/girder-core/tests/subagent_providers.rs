@@ -252,6 +252,81 @@ async fn a_start_beyond_the_ceiling_is_refused_before_the_backend() {
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
+// ---- the output-schema gate ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_declared_output_schema_outside_the_subset_is_refused_before_the_backend() {
+    // Upstream's `create` ends its preconditions with `assertObjectJsonSchema(spec.outputSchema)`.
+    // `required: true` on a property is the *author* spelling; raw JSON Schema puts a name list on
+    // the object, so this schema is one no reader accepts and no child could be held to.
+    let provider = TestProvider::new("full", SubagentCapabilities::full());
+    let started = Arc::clone(&provider.started);
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider).unwrap();
+
+    let error = registry
+        .start(
+            "full",
+            StartRequest::new("x").with_output_schema(serde_json::json!({
+                "type": "object",
+                "properties": { "answer": { "type": "string", "required": true } }
+            })),
+            &parent(),
+            Depth::root(),
+            3,
+        )
+        .await
+        .expect_err("refused");
+
+    let StartError::InvalidOutputSchema { reason } = error else {
+        panic!("expected InvalidOutputSchema, got {error:?}");
+    };
+    assert!(reason.contains("required"), "{reason}");
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a schema refusal must cost no child"
+    );
+}
+
+#[tokio::test]
+async fn a_declared_output_schema_that_is_not_object_rooted_is_refused() {
+    // Structured output is object-rooted upstream: a scalar root is grammatically fine and still
+    // not something a result record can be read out of.
+    let provider = TestProvider::new("full", SubagentCapabilities::full());
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider).unwrap();
+
+    let error = registry
+        .start(
+            "full",
+            StartRequest::new("x").with_output_schema(serde_json::json!({ "type": "string" })),
+            &parent(),
+            Depth::root(),
+            3,
+        )
+        .await
+        .expect_err("refused");
+
+    let StartError::InvalidOutputSchema { reason } = error else {
+        panic!("expected InvalidOutputSchema, got {error:?}");
+    };
+    assert!(reason.contains("object-rooted"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_request_with_no_output_schema_is_not_gated() {
+    // The gate runs only when a schema was declared; a plain prompt must not pay for it.
+    let provider = TestProvider::new("full", SubagentCapabilities::full());
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider).unwrap();
+
+    registry
+        .start("full", StartRequest::new("x"), &parent(), Depth::root(), 3)
+        .await
+        .expect("started");
+}
+
 // ---- a successful start -----------------------------------------------------------------------
 
 #[tokio::test]

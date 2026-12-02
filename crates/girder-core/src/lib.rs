@@ -295,11 +295,18 @@ pub use core::surface::{
     EncodedSeq, OpenTurnCloseCause, SeqRangeError, SurfaceEnvelope, SurfaceError, SurfaceFold,
     SurfaceOp, SurfaceReplacement, SyntheticToolResult, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN,
     ToolCallRecovery, decode_seq_ranges, derive_event_message, encode_seq_ranges, fold_surface,
-    interrupted_turn_closers, is_append_surface_event, is_replacement_surface_event,
-    is_surface_eligible_type, needs_message_projection, open_turn_closers, tool_result_content,
+    interrupted_turn_closers, interrupted_turn_closers_over_events, is_append_surface_event,
+    is_replacement_surface_event, is_surface_eligible_type, needs_message_projection,
+    open_step_closers, open_turn_closers, open_turn_closers_over_events, tool_result_content,
     validate_surface_metadata,
 };
-pub use core::system_prompt::{Parts as PromptParts, assemble as assemble_prompt};
+pub use core::system_prompt::{
+    ContextSnapshotSection as PromptContextSnapshotSection, ContextSpec as PromptContextSpec,
+    Parts as PromptParts, PromptError, Registry as PromptRegistry,
+    SectionSpec as PromptSectionSpec, assemble as assemble_prompt,
+    context_order as prompt_context_order, join_context_sections,
+    section_order as prompt_section_order,
+};
 pub use core::table_tools::{
     FileRow, MatchRow, file_table, match_table, render_table as render_aligned_table,
 };

@@ -966,7 +966,34 @@ pub fn run_blocks(
             context.prior_messages.clone()
         } else {
             match context.session.replay().await {
-                Ok(events) => crate::session::model_messages(&events),
+                Ok(mut events) => {
+                    // Semantic crash repair, before the transcript is built from the log.
+                    //
+                    // `crate::SessionStore` and `crate::session::recovery` between them hand back a
+                    // *physically* valid log: a truncated zstd frame is already gone. What they
+                    // cannot know is that the log's last turn asked for tools and never recorded
+                    // their results, which is what a cancel or a kill leaves behind -- the shape
+                    // `tests/cancel_e2e.rs` pins as the interrupted marker. Folding that log into a
+                    // transcript produces a dangling `tool_use`, and a provider rejects the whole
+                    // request rather than the one block, so the session becomes unpromptable.
+                    //
+                    // Upstream repairs at the same point, for the same reason: `agent-loop`'s
+                    // session preparation appends `interruptedTurnClosers(persisted)` through the
+                    // write handle before seeding the session.
+                    //
+                    // The closers are appended rather than only folded in memory, so the next reader
+                    // sees a balanced log too. It is idempotent: once the `turn/end` lands there is
+                    // no open turn, so a later replay computes no closers. An append that fails is
+                    // left for the next attempt, and this request still uses the repaired transcript
+                    // -- a durability failure should not also make the prompt unanswerable.
+                    for closer in
+                        crate::core::surface::interrupted_turn_closers_over_events(&events)
+                    {
+                        let _ = context.session.append(closer.clone()).await;
+                        events.push(closer);
+                    }
+                    crate::session::model_messages(&events)
+                }
                 Err(_) => Vec::new(),
             }
         };
@@ -1236,8 +1263,29 @@ pub fn run_blocks(
 /// sources -- the caller's and the agent's -- and a provider only accepts one token.
 async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError) {
     if matches!(error, LoopError::Cancelled) {
+        // A cancelled turn deliberately writes no closer: the `turn/start` with no `turn/end` is the
+        // marker `open_turn`, `digest_session` and `session.state.interrupted` read as "stopped
+        // inside a turn", and `tests/cancel_e2e.rs` pins it. The repair happens when the session is
+        // next prompted, where `run_blocks` closes the open turn before building its transcript.
         return;
     }
+
+    // A failed step owes its log the results of the calls it never answered, and the `step/end` that
+    // `run_steps` skipped when `?` carried the error out. Written before the `turn/end` below, for
+    // two reasons: order, because a result that followed its turn's closer would fold into the wrong
+    // turn; and reachability, because the `turn/end` this function is about to write closes the turn,
+    // and after it lands the resume-time repair in `run_blocks` sees no open turn and would never
+    // touch these calls again. Upstream splits the same work the same way -- pending results in the
+    // step's `catch`, `step/end` in its `finally`, the turn's reason decided by the turn.
+    if let Ok(events) = context.session.replay().await {
+        for closer in crate::core::surface::open_step_closers(
+            &events,
+            crate::core::surface::OpenTurnCloseCause::Interrupted,
+        ) {
+            let _ = context.session.append(closer).await;
+        }
+    }
+
     let code = match error {
         LoopError::Stalled => "TIMEOUT".to_owned(),
         LoopError::Llm(crate::llm::LlmError::Provider(msg)) => {
@@ -1284,6 +1332,30 @@ fn classify_provider_error(message: &str) -> Option<String> {
         None
     }
 }
+
+/// The plan-mode section's registry name.
+///
+/// A name is the identity a later registration replaces, so it is a constant rather than a literal
+/// at the call site: two spellings would be two sections saying the same thing.
+const PLAN_POLICY_SECTION: &str = "core:plan-policy";
+
+/// The agent-teams section's registry name.
+const TEAM_POLICY_SECTION: &str = "team:policy";
+
+/// The browser-time-zone section's registry name.
+const TIME_ZONE_SECTION: &str = "girder:time-zone";
+
+/// Where the browser-time-zone line sits.
+///
+/// **Girder-local: upstream has no such section.** It reports the zone the client's browser was in
+/// when the turn was sent, which upstream never needed because it does not carry a browser zone
+/// through the session log.
+///
+/// The number is in the gap upstream left between `WEB_SURFACE` (10100) and
+/// `DEPLOYMENT_PERSONA_SUFFIX` (10200), which is what the sparse numbering is for: it keeps the
+/// line last among the reusable instructions — where the concatenation it replaces also put it —
+/// without taking a position upstream may later allocate.
+const TIME_ZONE_ORDER: i32 = 10150;
 
 fn request_time_zone_guidance(events: &[SessionEvent]) -> Option<String> {
     let mut zones: Vec<String> = Vec::new();
@@ -1808,22 +1880,47 @@ fn turn_stream<'a>(
             let planning =
                 crate::core::plan_mode::session_is_planning(context.session.as_ref()).await;
             let team = crate::team::agent_teams::is_enabled(&session_events);
-            let mut guidance = String::new();
+            // The system prompt is assembled through the ordered section registry rather than
+            // concatenated here, so a section ported later lands where upstream puts it instead of
+            // wherever the next `push_str` happens to go. Registration order is irrelevant — the
+            // numbers decide — which is the property the ad-hoc concatenation did not have.
+            let mut prompt = crate::core::system_prompt::Registry::new();
             if planning {
-                guidance.push_str(crate::core::plan_mode::SECTION);
+                prompt.section(
+                    crate::core::system_prompt::SectionSpec::new(
+                        PLAN_POLICY_SECTION,
+                        crate::core::system_prompt::section_order::PLAN_POLICY,
+                        crate::core::plan_mode::SECTION,
+                    )
+                    // Static prose this build does not template. Literal rather than interpolated
+                    // so a future `{{` in the text is prose, and so rendering has no error path.
+                    .literal(),
+                );
             }
             if team {
-                if !guidance.is_empty() {
-                    guidance.push_str("\n\n");
-                }
-                guidance.push_str(crate::team::tools::TEAM_POLICY);
+                prompt.section(
+                    crate::core::system_prompt::SectionSpec::new(
+                        TEAM_POLICY_SECTION,
+                        crate::core::system_prompt::section_order::TEAM_POLICY,
+                        crate::team::tools::TEAM_POLICY,
+                    )
+                    .literal(),
+                );
             }
             if let Some(zone_line) = request_time_zone_guidance(&session_events) {
-                if !guidance.is_empty() {
-                    guidance.push_str("\n\n");
-                }
-                guidance.push_str(&zone_line);
+                prompt.section(
+                    crate::core::system_prompt::SectionSpec::new(
+                        TIME_ZONE_SECTION,
+                        TIME_ZONE_ORDER,
+                        zone_line,
+                    )
+                    .literal(),
+                );
             }
+            // Every section above is literal and no variable is registered, so interpolation — the
+            // only thing `render` refuses for — cannot run. An empty prompt stays empty, which is
+            // what leaves `system_prompt` unset rather than sending a blank system field.
+            let guidance = prompt.render().unwrap_or_default();
             if !guidance.is_empty() {
                 request = request.with_system_prompt(guidance.clone());
             }

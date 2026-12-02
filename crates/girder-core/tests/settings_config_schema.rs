@@ -7,7 +7,7 @@
 #[path = "../src/settings/config_schema.rs"]
 pub mod config_schema_gap;
 
-use config_schema_gap::{Kind, Schema, ValidationError, resolve};
+use config_schema_gap::{Kind, Schema, SchemaReadError, ValidationError, read_serialized, resolve};
 use serde_json::{Value, json};
 
 // ---- absence -----------------------------------------------------------------------------------
@@ -297,6 +297,240 @@ fn a_list_requires_an_array_without_inspecting_members() {
     assert!(resolve(&json!({}), &schema).is_err());
 }
 
+// ---- records -----------------------------------------------------------------------------------
+//
+// Upstream's `dict`: undeclared keys, one schema for every value. The name is swapped here because
+// `Kind::Dict` was already taken by the declared-entry shape upstream spells `object`.
+
+#[test]
+fn a_record_resolves_every_value_and_names_the_failing_key() {
+    let schema = Schema::record(Schema::number());
+    assert_eq!(
+        resolve(&json!({"a": 1, "b": 2}), &schema).unwrap(),
+        json!({"a": 1, "b": 2})
+    );
+    let error = resolve(&json!({"a": 1, "b": "two"}), &schema).unwrap_err();
+    assert_eq!(error.path, "b");
+}
+
+#[test]
+fn a_record_fills_a_value_default_because_its_keys_are_all_undeclared() {
+    // A record has no entry list, so an absent *key* is simply not there; a key whose value is
+    // null, though, still meets the inner schema's default.
+    let schema = Schema::record(Schema::string().with_default(json!("fallback")));
+    assert_eq!(
+        resolve(&json!({"a": null}), &schema).unwrap(),
+        json!({"a": "fallback"})
+    );
+}
+
+#[test]
+fn a_record_refuses_a_non_object() {
+    let schema = Schema::record(Schema::any());
+    assert!(resolve(&json!([1]), &schema).is_err());
+}
+
+// ---- the serialized form -----------------------------------------------------------------------
+//
+// `settings.describe` publishes `{ uid, refs }` documents; reading one back is what lets a write be
+// checked against the same schema a client was handed.
+
+/// A one-node document rooted at uid 0.
+fn document(node: &Value) -> Value {
+    json!({"uid": 0, "refs": {"0": node}})
+}
+
+#[test]
+fn every_scalar_node_type_reads_back_as_its_shape() {
+    for (node, kind) in [
+        (json!({"type": "any", "meta": {}}), Kind::Any),
+        (json!({"type": "never", "meta": {}}), Kind::Never),
+        (json!({"type": "string", "meta": {}}), Kind::String),
+        (json!({"type": "number", "meta": {}}), Kind::Number),
+        (json!({"type": "boolean", "meta": {}}), Kind::Boolean),
+        (
+            json!({"type": "const", "meta": {}, "value": "x"}),
+            Kind::Const(json!("x")),
+        ),
+    ] {
+        let schema = read_serialized(&document(&node)).unwrap();
+        assert_eq!(schema.kind, kind, "{node}");
+    }
+}
+
+#[test]
+fn a_number_with_a_step_of_one_reads_back_as_an_integer() {
+    // Upstream has one numeric node and spells "integer" as a step of exactly one.
+    let integral = read_serialized(&document(
+        &json!({"type": "number", "meta": {"step": 1, "min": 1}}),
+    ))
+    .unwrap();
+    assert_eq!(integral.kind, Kind::Natural);
+    assert_eq!(integral.min, Some(1.0));
+
+    // Any other step is a form increment, not a type.
+    let stepped =
+        read_serialized(&document(&json!({"type": "number", "meta": {"step": 0.5}}))).unwrap();
+    assert_eq!(stepped.kind, Kind::Number);
+}
+
+#[test]
+fn the_meta_keys_that_constrain_a_value_are_carried_and_the_rest_ignored() {
+    let schema = read_serialized(&document(&json!({
+        "type": "string",
+        "meta": {"required": true, "default": "d", "min": 1, "max": 8, "role": "credential-ref"}
+    })))
+    .unwrap();
+    assert!(schema.required);
+    assert_eq!(schema.default, Some(json!("d")));
+    assert_eq!(schema.min, Some(1.0));
+    assert_eq!(schema.max, Some(8.0));
+    // `role` describes a form this port does not render; carrying it would mean refusing a schema
+    // for saying how it looks.
+    assert_eq!(resolve(&json!("abc"), &schema).unwrap(), json!("abc"));
+}
+
+#[test]
+fn a_serialized_object_reads_back_open() {
+    // Upstream's `object` admits undeclared keys, so a section carrying a key a newer client writes
+    // survives the round trip rather than being refused.
+    let schema = read_serialized(&json!({
+        "uid": 1,
+        "refs": {
+            "0": {"type": "string", "meta": {"required": true}},
+            "1": {"type": "object", "meta": {"default": {}}, "dict": {"id": 0}}
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        resolve(&json!({"id": "a", "extra": 1}), &schema).unwrap(),
+        json!({"id": "a", "extra": 1})
+    );
+    assert_eq!(resolve(&json!({}), &schema).unwrap_err().path, "id");
+}
+
+#[test]
+fn a_serialized_dict_reads_back_as_a_record_and_its_key_schema_is_ignored() {
+    // `sKey` constrains the *keys* upstream; a settings record's keys are strings by construction,
+    // and refusing one here would reject a value a browser already wrote.
+    let schema = read_serialized(&json!({
+        "uid": 2,
+        "refs": {
+            "0": {"type": "number", "meta": {}},
+            "1": {"type": "const", "meta": {}, "value": "only-this-key"},
+            "2": {"type": "dict", "meta": {"default": {}}, "inner": 0, "sKey": 1}
+        }
+    }))
+    .unwrap();
+    assert!(matches!(schema.kind, Kind::Record(_)));
+    assert_eq!(
+        resolve(&json!({"any-key": 3}), &schema).unwrap(),
+        json!({"any-key": 3})
+    );
+}
+
+#[test]
+fn the_composite_node_types_read_back_with_their_members() {
+    let refs = json!({
+        "0": {"type": "string", "meta": {}},
+        "1": {"type": "number", "meta": {}},
+        "2": {"type": "union", "meta": {}, "list": [0, 1]},
+        "3": {"type": "tuple", "meta": {}, "list": [0, 1]},
+        "4": {"type": "array", "meta": {"min": 1}, "inner": 0},
+        "5": {"type": "intersect", "meta": {}, "list": [0, 0]}
+    });
+    let at = |uid: u64| read_serialized(&json!({"uid": uid, "refs": refs})).unwrap();
+    assert!(matches!(at(2).kind, Kind::Union(parts) if parts.len() == 2));
+    assert!(matches!(at(3).kind, Kind::Tuple(parts) if parts.len() == 2));
+    assert!(matches!(at(4).kind, Kind::Array(_)));
+    assert!(matches!(at(5).kind, Kind::Intersect(parts) if parts.len() == 2));
+    assert_eq!(resolve(&json!([]), &at(4)).unwrap_err().path, "");
+}
+
+#[test]
+fn a_shared_node_is_expanded_at_each_use() {
+    // The serialized form is a graph so a UI can share a sub-schema; a tree is what validates, so
+    // the reader expands the shared node once per reference rather than refusing the sharing.
+    let schema = read_serialized(&json!({
+        "uid": 1,
+        "refs": {
+            "0": {"type": "string", "meta": {"required": true}},
+            "1": {"type": "object", "meta": {}, "dict": {"a": 0, "b": 0}}
+        }
+    }))
+    .unwrap();
+    let Kind::Dict { entries, .. } = &schema.kind else {
+        panic!("{schema:?}");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].1, entries[1].1);
+}
+
+#[test]
+fn a_cyclic_document_is_refused_rather_than_followed() {
+    // A node that reaches itself describes an infinitely deep value; expanding it does not
+    // terminate, so the refusal is what keeps the reader total.
+    let error = read_serialized(&json!({
+        "uid": 0,
+        "refs": {"0": {"type": "object", "meta": {}, "dict": {"self": 0}}}
+    }))
+    .unwrap_err();
+    assert_eq!(error, SchemaReadError::Cyclic { uid: 0 });
+}
+
+#[test]
+fn a_document_that_is_not_a_schema_says_what_was_wrong() {
+    for (document, reason) in [
+        (json!([]), "the document is not an object"),
+        (json!({"uid": 0}), "`refs` is missing or not an object"),
+        (json!({"refs": {}}), "`uid` is missing or not a number"),
+    ] {
+        assert_eq!(
+            read_serialized(&document).unwrap_err(),
+            SchemaReadError::Malformed {
+                reason: reason.to_owned()
+            },
+            "{document}"
+        );
+    }
+}
+
+#[test]
+fn a_reference_to_a_node_that_is_not_there_names_the_uid() {
+    let error = read_serialized(&json!({"uid": 7, "refs": {}})).unwrap_err();
+    assert_eq!(error, SchemaReadError::UnknownNode { uid: 7 });
+}
+
+#[test]
+fn a_node_type_with_no_counterpart_here_is_refused_by_name() {
+    let error = read_serialized(&document(&json!({"type": "function", "meta": {}}))).unwrap_err();
+    assert_eq!(
+        error,
+        SchemaReadError::UnsupportedType {
+            declared: "function".to_owned(),
+            uid: 0
+        }
+    );
+    assert!(error.to_string().contains("\"function\""), "{error}");
+}
+
+#[test]
+fn a_wrapper_node_without_its_child_is_refused() {
+    for node in [
+        json!({"type": "array", "meta": {}}),
+        json!({"type": "dict", "meta": {}}),
+        json!({"type": "union", "meta": {}}),
+        json!({"type": "object", "meta": {}, "dict": {"a": "not-a-uid"}}),
+    ] {
+        assert!(
+            matches!(
+                read_serialized(&document(&node)),
+                Err(SchemaReadError::Malformed { .. })
+            ),
+            "{node}"
+        );
+    }
+}
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod settings {

@@ -121,6 +121,8 @@ use serde_json::{Map, Value, json};
 
 use girder_core::{Declaration, RemoteCall, RemoteError, RemoteRegistry};
 
+use crate::settings::config_schema;
+
 // ---- surface constants ------------------------------------------------------------------------
 
 /// The namespace every method here is served under.
@@ -609,6 +611,10 @@ fn get(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteErro
 fn set(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
     let request: SetRequest = parse_request(args, SET_METHOD)?;
     let key = require_key_from(request.key.as_deref(), SET_METHOD)?;
+    // A key and a namespace share one keyspace in this store, so `set` can reach a namespace the
+    // schema describes. Validating only here would leave `update`/`replace`/`mutate` open and
+    // validating only there would leave this one open; both call the same gate.
+    check_against_schema(SET_METHOD, &key, &request.value)?;
     store
         .set(&key, request.value.clone())
         .map_err(|error| store_failure(SET_METHOD, &key, &error))?;
@@ -1273,11 +1279,51 @@ fn llm_pi_ai_schema() -> Value {
 }
 
 fn schema_for_namespace(ns: &str) -> Value {
+    declared_schema(ns).unwrap_or_else(loose_object_schema)
+}
+
+/// The schema for `ns` when that namespace declares one of its own.
+///
+/// [`schema_for_namespace`] answers for every namespace because `describe` has to publish something
+/// for each row; this one answers `None` wherever that something is the open envelope. An envelope
+/// that admits any field constrains nothing, so running a write through it would cost a parse and
+/// refuse nothing -- and, worse, would make the gate below look like it validates every namespace
+/// when it cannot.
+fn declared_schema(ns: &str) -> Option<Value> {
     match ns {
-        "llm-deepseek" => llm_deepseek_schema(),
-        "llm-pi-ai" => llm_pi_ai_schema(),
-        _ => loose_object_schema(),
+        "llm-deepseek" => Some(llm_deepseek_schema()),
+        "llm-pi-ai" => Some(llm_pi_ai_schema()),
+        _ => None,
     }
+}
+
+/// Refuses a write whose value does not satisfy the schema `settings.describe` publishes for `ns`.
+///
+/// Upstream validates a section against its schema before keeping it, which is what makes the
+/// published schema a contract rather than a hint: a browser that renders a form from `describe`
+/// and a backend that accepted anything would disagree the moment a second writer -- a plugin, a
+/// config file, a hand-written RPC call -- put something else there.
+///
+/// The resolved value is discarded rather than stored. Resolution fills defaults in, and the stored
+/// value here is the *user* layer that [`namespace_view`] reports separately from `base`; writing a
+/// resolved value back would promote every default into a user setting, so a later change to the
+/// default could no longer reach the deployment that never chose it.
+///
+/// A namespace with no schema of its own passes: see [`declared_schema`].
+fn check_against_schema(method: &str, ns: &str, value: &Value) -> Result<(), RemoteError> {
+    let Some(document) = declared_schema(ns) else {
+        return Ok(());
+    };
+    // A document this module built itself: an unreadable one is this crate's bug, not the caller's,
+    // and `InvalidArguments` would tell a client to fix a request that was never the problem.
+    let schema = config_schema::read_serialized(&document).map_err(|error| {
+        RemoteError::Failed(format!(
+            "`{NAMESPACE}.{method}` could not read the schema published for `{ns}`: {error}"
+        ))
+    })?;
+    config_schema::resolve(value, &schema)
+        .map_err(|error| invalid(method, format!("`{ns}` does not match its schema: {error}")))?;
+    Ok(())
 }
 
 fn base_for_namespace(ns: &str) -> Value {
@@ -1346,6 +1392,10 @@ fn store_section(
     ns: &str,
     value: &Value,
 ) -> Result<Value, RemoteError> {
+    // Every write mode -- `update`, `replace`, `mutate` -- lands here after it has computed the
+    // value it wants kept, which makes this the one place a patch can be checked as the whole
+    // section it will become rather than as the fragment it arrived as.
+    check_against_schema(method, ns, value)?;
     store
         .set(ns, value.clone())
         .map_err(|error| store_failure(method, ns, &error))?;

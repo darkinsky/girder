@@ -318,6 +318,320 @@ fn base_precedes_extra_even_when_extra_would_reframe_it() {
 }
 
 
+// ---- the ordered section registry --------------------------------------------------------------
+
+use system_prompt::{
+    CONTEXT_SNAPSHOT_HEADER, ContextSpec, PromptError, Registry, SectionSpec, context_order,
+    join_context_sections, section_order,
+};
+
+/// Upstream `SECTION_ORDERS`, transcribed from
+/// `packages/core/system-prompt/src/index.ts:191-228` and compared as a whole table.
+///
+/// A wrong number is invisible in prose and silently moves a section, so the evidence has to be the
+/// table rather than a spot check of two entries.
+const UPSTREAM_SECTION_ORDERS: &[(&str, i32)] = &[
+    ("HARNESS_IDENTITY", -1000),
+    ("DEPLOYMENT_PERSONA_PREFIX", 0),
+    ("PLAN_POLICY", 500),
+    ("TEAM_POLICY", 600),
+    ("PTC_ONLY", 800),
+    ("FILE_REFERENCE", 900),
+    ("TOOL_BASH", 1000),
+    ("TOOL_PWSH", 1010),
+    ("TOOL_READ", 1100),
+    ("TOOL_WRITE", 1200),
+    ("TOOL_EDIT", 1300),
+    ("TOOL_APPLY_PATCH", 1350),
+    ("TOOL_GLOB", 1400),
+    ("TOOL_GREP", 1500),
+    ("TOOL_JOBS", 1600),
+    ("TOOL_PTY", 1700),
+    ("TOOL_PTY_PANEL", 1710),
+    ("TOOL_WEB_SEARCH", 2000),
+    ("TOOL_WEB_FETCH", 2100),
+    ("TOOL_LSP", 2200),
+    ("TOOL_SESSION_QUERY", 2300),
+    ("TOOL_GOAL", 2400),
+    ("TOOL_SCHEDULE", 2500),
+    ("TOOL_WORKFLOW", 2600),
+    ("TOOL_RALPH", 2700),
+    ("TOOL_SUBAGENT", 2800),
+    ("TOOL_REPORT", 2900),
+    ("TOOL_COMPUTER_USE", 3000),
+    ("MCP_SERVERS", 3100),
+    ("TOOLS_SDK", 5000),
+    ("DELIVERABLE_FILE_REFERENCES", 9000),
+    ("STRUCTURED_OUTPUT", 9900),
+    ("HARNESS_SOURCE", 10000),
+    ("WEB_SURFACE", 10100),
+    ("DEPLOYMENT_PERSONA_SUFFIX", 10200),
+];
+
+/// Upstream `CONTEXT_ORDERS`, same file, `:233-242`.
+const UPSTREAM_CONTEXT_ORDERS: &[(&str, i32)] = &[
+    ("WORKING_DIRECTORY", 100),
+    ("SANDBOX_POLICY", 110),
+    ("APPROVAL_POLICY", 115),
+    ("SUBAGENT_DELEGATION", 120),
+    ("HARNESS_SOURCE", 200),
+    ("WEB_SURFACE", 210),
+    ("PLUGIN_CLIS", 220),
+];
+
+#[test]
+fn the_section_order_table_is_upstreams() {
+    assert_eq!(section_order::ALL, UPSTREAM_SECTION_ORDERS);
+    assert_eq!(section_order::ALL.len(), 35, "upstream allocates 35 sections");
+}
+
+#[test]
+fn the_context_order_table_is_upstreams() {
+    assert_eq!(context_order::ALL, UPSTREAM_CONTEXT_ORDERS);
+    assert_eq!(context_order::ALL.len(), 7, "upstream allocates 7 contexts");
+}
+
+#[test]
+fn harness_source_and_web_surface_are_in_both_tables_with_different_numbers() {
+    // Upstream's own comment: process-specific paths and endpoints stay out of the cached system
+    // prompt. Collapsing the two namespaces would put a per-process path in a cached prompt.
+    assert_ne!(
+        section_order::HARNESS_SOURCE,
+        context_order::HARNESS_SOURCE
+    );
+    assert_ne!(section_order::WEB_SURFACE, context_order::WEB_SURFACE);
+}
+
+#[test]
+fn sections_render_by_number_not_by_registration_order() {
+    // The whole point of a number: two registrations that know nothing about each other still land
+    // in the right order, whichever arrives first.
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new("b", section_order::TEAM_POLICY, "team"))
+        .section(SectionSpec::new(
+            "a",
+            section_order::HARNESS_IDENTITY,
+            "identity",
+        ));
+
+    assert_eq!(registry.render().unwrap(), "identity\n\nteam");
+}
+
+#[test]
+fn an_equal_order_breaks_the_tie_by_code_unit_name() {
+    // Code-unit order, not a locale collation: a prompt that differs by machine cannot be cached.
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new("Zulu", 100, "z"))
+        .section(SectionSpec::new("alpha", 100, "a"));
+
+    // 'Z' (0x5A) sorts before 'a' (0x61) by code unit, which a locale comparison would reverse.
+    assert_eq!(registry.render().unwrap(), "z\n\na");
+}
+
+#[test]
+fn a_same_name_registration_replaces_the_previous_one() {
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new("policy", 100, "first"))
+        .section(SectionSpec::new("policy", 100, "second"));
+
+    assert_eq!(registry.render().unwrap(), "second");
+}
+
+#[test]
+fn an_empty_section_leaves_no_trace() {
+    // Upstream's `.filter(text => text.length > 0)` after trimming: a blank block would be a
+    // separator with nothing on either side.
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new("a", 100, "first"))
+        .section(SectionSpec::new("blank", 150, "   \n  "))
+        .section(SectionSpec::new("b", 200, "second"));
+
+    assert_eq!(registry.render().unwrap(), "first\n\nsecond");
+}
+
+#[test]
+fn a_complete_section_becomes_the_whole_prompt() {
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new(
+            "identity",
+            section_order::HARNESS_IDENTITY,
+            "identity",
+        ))
+        .section(SectionSpec::new("only", 100, "the whole thing").complete())
+        .section(SectionSpec::new("team", section_order::TEAM_POLICY, "team"));
+
+    assert_eq!(registry.render().unwrap(), "the whole thing");
+}
+
+#[test]
+fn two_complete_sections_are_refused() {
+    // No sensible resolution exists: each claims to be the entire prompt.
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new("a", 100, "one").complete())
+        .section(SectionSpec::new("b", 200, "two").complete());
+
+    let error = registry.render().expect_err("two complete sections");
+    assert!(
+        matches!(error, PromptError::TwoCompleteSections { .. }),
+        "{error}"
+    );
+}
+
+// ---- interpolation ------------------------------------------------------------------------------
+
+#[test]
+fn a_registered_variable_is_substituted() {
+    let mut registry = Registry::new();
+    registry
+        .variable("agent", Some("Girder".to_owned()))
+        .section(SectionSpec::new("a", 100, "You are {{agent}}."));
+
+    assert_eq!(registry.render().unwrap(), "You are Girder.");
+}
+
+#[test]
+fn a_substituted_value_is_not_scanned_again() {
+    // A value that happens to contain a reference stays data. Re-scanning is how injection starts.
+    let mut registry = Registry::new();
+    registry
+        .variable("outer", Some("{{inner}}".to_owned()))
+        .variable("inner", Some("surprise".to_owned()))
+        .section(SectionSpec::new("a", 100, "<{{outer}}>"));
+
+    assert_eq!(registry.render().unwrap(), "<{{inner}}>");
+}
+
+#[test]
+fn a_lone_open_brace_with_no_later_close_is_literal_prose() {
+    // Otherwise prose about templating could not be written.
+    let mut registry = Registry::new();
+    registry.section(SectionSpec::new("a", 100, "write {{ to open a group"));
+
+    assert_eq!(registry.render().unwrap(), "write {{ to open a group");
+}
+
+#[test]
+fn a_malformed_reference_with_a_later_close_is_refused() {
+    // Almost always a misspelled reference rather than deliberate prose.
+    let mut registry = Registry::new();
+    registry.section(SectionSpec::new("a", 100, "{{ not a name }} here"));
+
+    let error = registry.render().expect_err("malformed");
+    assert!(
+        matches!(error, PromptError::MalformedReference { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_unknown_variable_names_the_registered_ones() {
+    let mut registry = Registry::new();
+    registry
+        .variable("agent", Some("Girder".to_owned()))
+        .section(SectionSpec::new("a", 100, "{{nope}}"));
+
+    let error = registry.render().expect_err("unknown");
+    let PromptError::UnknownVariable { name, known, .. } = &error else {
+        panic!("expected UnknownVariable, got {error:?}");
+    };
+    assert_eq!(name, "nope");
+    assert_eq!(known, "agent");
+}
+
+#[test]
+fn a_literal_section_keeps_its_braces() {
+    let mut registry = Registry::new();
+    registry.section(SectionSpec::new("a", 100, "{{nope}}").literal());
+
+    assert_eq!(registry.render().unwrap(), "{{nope}}");
+}
+
+// ---- the runtime-context snapshot -----------------------------------------------------------------
+
+#[test]
+fn a_snapshot_carries_the_supersession_header() {
+    // The header is contract, not decoration: without it a model reads two snapshots cumulatively
+    // and treats a directory it already left as still current.
+    let mut registry = Registry::new();
+    registry
+        .context(ContextSpec::new(
+            "cwd",
+            context_order::WORKING_DIRECTORY,
+            "Current working directory: \"/srv\".",
+        ))
+        .unwrap();
+
+    assert_eq!(
+        registry.context_snapshot().unwrap(),
+        format!("{CONTEXT_SNAPSHOT_HEADER}\n\nCurrent working directory: \"/srv\".")
+    );
+}
+
+#[test]
+fn no_active_context_produces_no_snapshot_rather_than_a_bare_header() {
+    let registry = Registry::new();
+    assert_eq!(registry.context_snapshot().unwrap(), "");
+    assert_eq!(join_context_sections(&[]), "");
+}
+
+#[test]
+fn a_duplicate_context_name_is_refused() {
+    // Two owners writing one fact means the model is told whichever registered last.
+    let mut registry = Registry::new();
+    registry
+        .context(ContextSpec::new("cwd", context_order::WORKING_DIRECTORY, "a"))
+        .unwrap();
+
+    let error = registry
+        .context(ContextSpec::new("cwd", context_order::WORKING_DIRECTORY, "b"))
+        .expect_err("duplicate");
+    assert!(
+        matches!(error, PromptError::DuplicateContext { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn suppressing_optional_context_keeps_only_the_required_ones() {
+    let mut registry = Registry::new();
+    registry
+        .context(ContextSpec::new(
+            "sandbox",
+            context_order::SANDBOX_POLICY,
+            "sandboxed",
+        ))
+        .unwrap()
+        .context(
+            ContextSpec::new("cwd", context_order::WORKING_DIRECTORY, "in /srv").required(),
+        )
+        .unwrap()
+        .suppress_optional_context();
+
+    let sections = registry.context_sections().unwrap();
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].name, "cwd");
+}
+
+#[test]
+fn contexts_and_sections_are_separate_namespaces() {
+    // A context must not leak into the cached system prompt: that is the whole reason upstream
+    // keeps process-specific facts in the snapshot.
+    let mut registry = Registry::new();
+    registry
+        .section(SectionSpec::new("a", 100, "section text"))
+        .context(ContextSpec::new("b", 100, "context text"))
+        .unwrap();
+
+    assert_eq!(registry.render().unwrap(), "section text");
+    assert!(!registry.context_snapshot().unwrap().contains("section text"));
+}
+
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {
     pub use super::system_prompt as system_prompt;

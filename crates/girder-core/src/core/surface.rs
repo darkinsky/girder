@@ -952,56 +952,136 @@ impl ToolCallRecovery {
 /// the turn they close rather than to a turn zero that never existed.
 #[must_use]
 pub fn open_turn_closers(log: &[SurfaceEnvelope], cause: OpenTurnCloseCause) -> Vec<SessionEvent> {
-    let mut recovery = ToolCallRecovery::new(cause);
-    let mut open_turn: Option<u64> = None;
-    let mut open_step: Option<u64> = None;
+    let scan = scan_open_tail(log.iter().map(|envelope| &envelope.event), cause);
+    scan.turn_closers(cause)
+}
 
-    for envelope in log {
-        recovery.observe(&envelope.event);
-        match &envelope.event {
-            SessionEvent::TurnStart { turn } => {
-                open_turn = Some(*turn);
-                open_step = None;
+/// [`open_turn_closers`] over a bare event log.
+///
+/// The decision reads only [`SurfaceEnvelope::event`], so a caller holding the log as plain events
+/// — which is what [`crate::Session::replay`] returns — does not have to fabricate `seq` values it
+/// does not have just to ask this question.
+#[must_use]
+pub fn open_turn_closers_over_events(
+    log: &[SessionEvent],
+    cause: OpenTurnCloseCause,
+) -> Vec<SessionEvent> {
+    scan_open_tail(log.iter(), cause).turn_closers(cause)
+}
+
+/// [`interrupted_turn_closers`] over a bare event log.
+#[must_use]
+pub fn interrupted_turn_closers_over_events(log: &[SessionEvent]) -> Vec<SessionEvent> {
+    open_turn_closers_over_events(log, OpenTurnCloseCause::Interrupted)
+}
+
+/// What an interrupted *step* owes its log: one error result per unanswered call, then `step/end`.
+///
+/// This is upstream's live-failure half, which is not the same decision as [`open_turn_closers`].
+/// `agent-loop/src/agent.ts` appends the pending tool results in the step's `catch` and the
+/// `step/end` in its `finally`, and leaves the turn's own closer to the turn logic — a step that
+/// failed ends its turn as `failed`, carrying the error's message and code, not as `aborted`.
+/// Emitting a `turn/end` here would overwrite that with a less specific reason.
+///
+/// The open turn is still read, because a `step/end` carries the turn it belongs to and there is no
+/// other place to learn it. A caller reaching here has not written its `turn/end` yet, so the turn
+/// is open by construction; an already-balanced log returns nothing, which is the right answer for a
+/// failure that happened outside any turn.
+#[must_use]
+pub fn open_step_closers(log: &[SessionEvent], cause: OpenTurnCloseCause) -> Vec<SessionEvent> {
+    let scan = scan_open_tail(log.iter(), cause);
+    let Some(turn) = scan.turn else {
+        return Vec::new();
+    };
+    let mut closers = scan.tool_results();
+    if let Some(step) = scan.step {
+        closers.push(SessionEvent::StepEnd { turn, step });
+    }
+    closers
+}
+
+/// The open tail of a log: what it still owes, and which turn and step are unclosed.
+struct OpenTail {
+    /// The pending calls, already resolved to synthetic results.
+    results: Vec<SyntheticToolResult>,
+    /// The turn with no `turn/end`, when there is one.
+    turn: Option<u64>,
+    /// The step with no `step/end`, when there is one.
+    step: Option<u64>,
+}
+
+impl OpenTail {
+    /// The synthetic results as `tool/result` events, in assistant order.
+    fn tool_results(&self) -> Vec<SessionEvent> {
+        self.results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, result)| {
+                // `None` is unreachable: `result.call_id` came from a branded id already, and the
+                // fallback is pure ASCII alphanumeric plus `-`. Skipping rather than panicking
+                // keeps this module panic-free even on a hand-corrupted log.
+                let id = brand_call_id(&result.call_id, index)?;
+                Some(SessionEvent::ToolResult {
+                    id,
+                    content: vec![ContentBlock::Text {
+                        text: result.text.clone(),
+                    }],
+                    is_error: true,
+                })
+            })
+            .collect()
+    }
+
+    /// Results, then `step/end` when a step was open, then the `turn/end` that names the cause.
+    fn turn_closers(&self, cause: OpenTurnCloseCause) -> Vec<SessionEvent> {
+        let Some(turn) = self.turn else {
+            return Vec::new();
+        };
+        let mut closers = self.tool_results();
+        if let Some(step) = self.step {
+            closers.push(SessionEvent::StepEnd { turn, step });
+        }
+        closers.push(SessionEvent::TurnEnd {
+            turn,
+            reason: TurnEndReason::Aborted {
+                cause: cause.reason_kind().to_owned(),
+            },
+        });
+        closers
+    }
+}
+
+/// Walks a log once, tracking unanswered calls and the unclosed turn and step.
+fn scan_open_tail<'a>(
+    log: impl Iterator<Item = &'a SessionEvent>,
+    cause: OpenTurnCloseCause,
+) -> OpenTail {
+    let mut recovery = ToolCallRecovery::new(cause);
+    let mut turn: Option<u64> = None;
+    let mut step: Option<u64> = None;
+
+    for event in log {
+        recovery.observe(event);
+        match event {
+            SessionEvent::TurnStart { turn: started } => {
+                turn = Some(*started);
+                step = None;
             }
             SessionEvent::TurnEnd { .. } => {
-                open_turn = None;
-                open_step = None;
+                turn = None;
+                step = None;
             }
-            SessionEvent::StepStart { step, .. } => open_step = Some(*step),
-            SessionEvent::StepEnd { .. } => open_step = None,
+            SessionEvent::StepStart { step: started, .. } => step = Some(*started),
+            SessionEvent::StepEnd { .. } => step = None,
             _ => {}
         }
     }
 
-    let Some(turn) = open_turn else {
-        return Vec::new();
-    };
-
-    let mut closers = Vec::new();
-    for (index, result) in recovery.results().into_iter().enumerate() {
-        let Some(id) = brand_call_id(&result.call_id, index) else {
-            // Unreachable: `result.call_id` came from a branded id already, and the fallback is
-            // pure ASCII alphanumeric plus `-`. Skipping rather than panicking keeps this module
-            // panic-free even on a hand-corrupted log.
-            continue;
-        };
-        closers.push(SessionEvent::ToolResult {
-            id,
-            content: vec![ContentBlock::Text { text: result.text }],
-            is_error: true,
-        });
-    }
-
-    if let Some(step) = open_step {
-        closers.push(SessionEvent::StepEnd { turn, step });
-    }
-    closers.push(SessionEvent::TurnEnd {
+    OpenTail {
+        results: recovery.results(),
         turn,
-        reason: TurnEndReason::Aborted {
-            cause: cause.reason_kind().to_owned(),
-        },
-    });
-    closers
+        step,
+    }
 }
 
 /// Brands a call id, falling back to a positional placeholder when the recorded value is not legal.

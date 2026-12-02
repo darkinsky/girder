@@ -7,10 +7,14 @@
 //! of that text — they ride the request as schemas, which is where this crate's
 //! [`LlmRequest::system_prompt`](crate::LlmRequest) finally puts them too.
 //!
-//! This module is the small, dependency-free core of that idea: a caller describes what it has,
-//! and gets back one string. It deliberately does not model the registry — plugins here do not
-//! hand each other ordered numbers yet — but it keeps the two rules that make the upstream output
-//! readable, because recreating them ad hoc at every call site is how prompts turn into soup.
+//! This module holds two things, and the split is deliberate:
+//!
+//! - [`Registry`] — the **ordered section registry**, which is upstream's shape. Sections carry the
+//!   centrally allocated positions in [`section_order`], contexts carry those in [`context_order`],
+//!   and [`Registry::render`] reproduces upstream's `renderPrompt` exactly.
+//! - [`Parts`] / [`assemble`] — a reduced convenience path for a caller that has a handful of
+//!   strings and no registry. It predates the registry and keeps its own tests; it shares the
+//!   separator rule through [`join_blocks`] so there is one definition of "how blocks are joined".
 //!
 //! # The format, taken from upstream
 //!
@@ -22,53 +26,44 @@
 //! separated by a blank line, no `#`/`---` decoration (decoration is tokens spent on nothing), and
 //! the `Label: value.` shape for the two scalars.
 //!
-//! The skills line is the one place this module is cheaper than upstream. Upstream renders a
-//! catalog entry as ``- `name`: description`` because the description is what the model needs to
-//! choose a skill, and that catalog is re-injected as a user message rather than kept in the
-//! system prompt. [`Parts::skills`] carries names only, so bullets would be per-entry overhead
-//! with nothing in them; the names are comma-separated on one line instead.
+//! # Why sections carry numbers instead of an array position
 //!
-//! # Why this order
+//! A number is what lets two independent registrations agree on an order *without knowing about
+//! each other*. The plan-mode section says "I belong at 500" and the team section says "I belong at
+//! 600"; neither has to be aware the other exists, and a third that arrives later slots in without
+//! editing either. An array position cannot express that: every insertion is a decision about
+//! everything already in the list.
 //!
-//! [`assemble`] emits, in this order, the parts that are present:
+//! The numbers are upstream's own, verbatim, because they are a *shared namespace* — a section
+//! ported later must land where upstream puts it, or the prompt the model reads has a different
+//! shape even when every piece of prose is identical.
 //!
-//! 1. `base` — what this agent is. It comes first because the model reads it first, and every
-//!    later sentence is interpreted against it: "the working directory" is the working directory
-//!    *of the agent just described*. A deployment's extra instructions must not be able to
-//!    reframe that identity by appearing above it.
-//! 2. `workspace`, then `skills`, then `today` — the environment. These are facts, and facts make
-//!    sense after the frame that says whose facts they are. Skills sit here rather than at the end
-//!    because a skill list is a capability declaration like the other facts: what tools and
-//!    instructions exist for this run, not an instruction about how to behave.
-//! 3. `extra` — deployment-specific notes. They come last because of recency: the tail of a
-//!    prompt is what a model weights most heavily, and these are the one-off qualifications
-//!    ("this deployment is air-gapped", "always answer in Chinese") that are meant to override the
-//!    general text above them. Putting them anywhere else would let the base text, read later,
-//!    dilute them.
+//! # What is deliberately not ported
 //!
-//! # Why empty parts vanish instead of rendering an empty label
+//! The upstream module is 864 lines, and most of what is missing here is Cordis:
 //!
-//! A prompt that says `Available skills:` and then nothing is not neutral — it asserts that some
-//! exist and the reader is missing them, and it spends tokens to say so. A deployment with no
-//! skills, no known workspace, or no date therefore contributes no block at all. This is the same
-//! rule as upstream's `filter(text => text.length > 0)`, and it is applied after trimming so that
-//! a whitespace-only value is also treated as absent: it would otherwise leave a stray blank line,
-//! which is a separator with nothing on either side.
+//! - **Scope resolution.** Upstream resolves a section through a scope chain (the nearest scope and
+//!   the latest registration in it win), because a per-agent `agent.ctx` may override a global
+//!   registration. There is no scope chain in this build, so [`Registry`] is one flat layer and a
+//!   same-name registration replaces the previous one — which is the single-layer case of the same
+//!   rule.
+//! - **Session admission.** `systemUpdates()` compares the captured sections against what the
+//!   session already committed and writes `system/message` events for the difference, with
+//!   supersession notices for a `complete` section entering or leaving. That needs the session
+//!   write path and the `system/message` event, and inventing a different admission protocol would
+//!   be worse than not having one: a client replaying the log would see writes no upstream client
+//!   understands.
+//! - **The cooperative waterfall** and its tool providers, which is how upstream lets a plugin
+//!   transform another plugin's contribution. It is a Cordis listener chain.
 //!
-//! When *every* part is empty the result is the empty string, not a placeholder. Upstream's
-//! `renderPrompt` returns `''` in that case, and the caller decides what an empty prompt means —
-//! here, [`LlmRequest::system_prompt`](crate::LlmRequest) is an `Option`, so the correct behaviour
-//! is to send no system field at all rather than a sentence claiming there is nothing to say.
+//! [`SectionSpec::complete`], [`SectionSpec::replacement`] and [`SectionSpec::retirement`] are
+//! carried but only `complete` and the retirement flag affect rendering here; the notices they
+//! produce belong to admission.
 //!
-//! # What is deliberately not here
-//!
-//! No tool descriptions: tool schemas travel in the request, and duplicating their prose in the
-//! prompt would let the two drift. No interpolation of `{{variables}}` (upstream's `renderPrompt`
-//! does that): nothing in this crate produces templates yet, and a template language with no
-//! templates is a parser to test for no output. Nothing here reads the clock or the filesystem —
-//! assembly is a pure function of [`Parts`], so a replayed session renders the same prompt.
+//! Nothing here reads the clock or the filesystem — assembly is a pure function of what was
+//! registered, so a replayed session renders the same prompt.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// The separator between assembled blocks.
@@ -77,11 +72,705 @@ use std::path::PathBuf;
 /// two tokens; a rule or a heading would cost more and add nothing the blank line does not.
 const BLOCK_SEPARATOR: &str = "\n\n";
 
+/// Joins rendered blocks, dropping the ones that are empty after trimming.
+///
+/// The one place the separator rule lives. A block that is empty contributes *nothing* — not an
+/// empty paragraph — because a prompt with a stray blank line has a separator with nothing on
+/// either side, and upstream's `.filter(text => text.length > 0)` says the same.
+fn join_blocks(blocks: impl IntoIterator<Item = String>) -> String {
+    blocks
+        .into_iter()
+        .map(|block| block.trim().to_owned())
+        .filter(|block| !block.is_empty())
+        .collect::<Vec<_>>()
+        .join(BLOCK_SEPARATOR)
+}
+
+// ============================================================================================
+// The centrally allocated positions
+// ============================================================================================
+
+/// Upstream `SECTION_ORDERS`: where each capability's prose belongs in the system prompt.
+///
+/// The numbers are upstream's, unchanged. They are sparse on purpose — the gaps are where a
+/// section that does not exist yet will land, and closing them would make every future addition a
+/// renumbering.
+///
+/// A constant per position rather than an enum: a section ported from a package this build does not
+/// have yet still needs *its* number, and an enum would have to grow a variant before the number
+/// could be written down.
+pub mod section_order {
+    /// What the harness is. First, because every later sentence is read against it.
+    pub const HARNESS_IDENTITY: i32 = -1000;
+    /// The deployment's own framing, ahead of the reusable instructions.
+    pub const DEPLOYMENT_PERSONA_PREFIX: i32 = 0;
+    /// How plan mode constrains the turn.
+    pub const PLAN_POLICY: i32 = 500;
+    /// How agent teams change delegation.
+    pub const TEAM_POLICY: i32 = 600;
+    /// The run-code-only restriction.
+    pub const PTC_ONLY: i32 = 800;
+    /// How a file is referred to in prose.
+    pub const FILE_REFERENCE: i32 = 900;
+    /// `bash` usage.
+    pub const TOOL_BASH: i32 = 1000;
+    /// `pwsh` usage.
+    pub const TOOL_PWSH: i32 = 1010;
+    /// `read` usage.
+    pub const TOOL_READ: i32 = 1100;
+    /// `write` usage.
+    pub const TOOL_WRITE: i32 = 1200;
+    /// `edit` usage.
+    pub const TOOL_EDIT: i32 = 1300;
+    /// `apply_patch` usage.
+    pub const TOOL_APPLY_PATCH: i32 = 1350;
+    /// `glob` usage.
+    pub const TOOL_GLOB: i32 = 1400;
+    /// `grep` usage.
+    pub const TOOL_GREP: i32 = 1500;
+    /// `jobs` usage.
+    pub const TOOL_JOBS: i32 = 1600;
+    /// `pty` usage.
+    pub const TOOL_PTY: i32 = 1700;
+    /// The pty panel.
+    pub const TOOL_PTY_PANEL: i32 = 1710;
+    /// `web_search` usage.
+    pub const TOOL_WEB_SEARCH: i32 = 2000;
+    /// `web_fetch` usage.
+    pub const TOOL_WEB_FETCH: i32 = 2100;
+    /// `lsp` usage.
+    pub const TOOL_LSP: i32 = 2200;
+    /// `session_query` usage.
+    pub const TOOL_SESSION_QUERY: i32 = 2300;
+    /// `goal` usage.
+    pub const TOOL_GOAL: i32 = 2400;
+    /// `schedule` usage.
+    pub const TOOL_SCHEDULE: i32 = 2500;
+    /// `workflow` usage.
+    pub const TOOL_WORKFLOW: i32 = 2600;
+    /// `ralph` usage.
+    pub const TOOL_RALPH: i32 = 2700;
+    /// `subagent` usage.
+    pub const TOOL_SUBAGENT: i32 = 2800;
+    /// `report` usage.
+    pub const TOOL_REPORT: i32 = 2900;
+    /// `computer_use` usage.
+    pub const TOOL_COMPUTER_USE: i32 = 3000;
+    /// The MCP servers this run can reach.
+    pub const MCP_SERVERS: i32 = 3100;
+    /// The generated PTC SDK.
+    pub const TOOLS_SDK: i32 = 5000;
+    /// How deliverable files are referenced.
+    pub const DELIVERABLE_FILE_REFERENCES: i32 = 9000;
+    /// The structured-output contract.
+    pub const STRUCTURED_OUTPUT: i32 = 9900;
+    /// Where this harness's own source lives. Local paths follow the reusable instructions.
+    pub const HARNESS_SOURCE: i32 = 10000;
+    /// The web surface's endpoints.
+    pub const WEB_SURFACE: i32 = 10100;
+    /// The deployment's closing framing. Last, because the tail is weighted most heavily.
+    pub const DEPLOYMENT_PERSONA_SUFFIX: i32 = 10200;
+
+    /// Every allocated position with its upstream name, in upstream's declaration order.
+    ///
+    /// Exposed so a check can assert the table is the upstream one rather than a transcription of
+    /// it: a wrong number is invisible in prose and changes where a section lands.
+    pub const ALL: &[(&str, i32)] = &[
+        ("HARNESS_IDENTITY", HARNESS_IDENTITY),
+        ("DEPLOYMENT_PERSONA_PREFIX", DEPLOYMENT_PERSONA_PREFIX),
+        ("PLAN_POLICY", PLAN_POLICY),
+        ("TEAM_POLICY", TEAM_POLICY),
+        ("PTC_ONLY", PTC_ONLY),
+        ("FILE_REFERENCE", FILE_REFERENCE),
+        ("TOOL_BASH", TOOL_BASH),
+        ("TOOL_PWSH", TOOL_PWSH),
+        ("TOOL_READ", TOOL_READ),
+        ("TOOL_WRITE", TOOL_WRITE),
+        ("TOOL_EDIT", TOOL_EDIT),
+        ("TOOL_APPLY_PATCH", TOOL_APPLY_PATCH),
+        ("TOOL_GLOB", TOOL_GLOB),
+        ("TOOL_GREP", TOOL_GREP),
+        ("TOOL_JOBS", TOOL_JOBS),
+        ("TOOL_PTY", TOOL_PTY),
+        ("TOOL_PTY_PANEL", TOOL_PTY_PANEL),
+        ("TOOL_WEB_SEARCH", TOOL_WEB_SEARCH),
+        ("TOOL_WEB_FETCH", TOOL_WEB_FETCH),
+        ("TOOL_LSP", TOOL_LSP),
+        ("TOOL_SESSION_QUERY", TOOL_SESSION_QUERY),
+        ("TOOL_GOAL", TOOL_GOAL),
+        ("TOOL_SCHEDULE", TOOL_SCHEDULE),
+        ("TOOL_WORKFLOW", TOOL_WORKFLOW),
+        ("TOOL_RALPH", TOOL_RALPH),
+        ("TOOL_SUBAGENT", TOOL_SUBAGENT),
+        ("TOOL_REPORT", TOOL_REPORT),
+        ("TOOL_COMPUTER_USE", TOOL_COMPUTER_USE),
+        ("MCP_SERVERS", MCP_SERVERS),
+        ("TOOLS_SDK", TOOLS_SDK),
+        ("DELIVERABLE_FILE_REFERENCES", DELIVERABLE_FILE_REFERENCES),
+        ("STRUCTURED_OUTPUT", STRUCTURED_OUTPUT),
+        ("HARNESS_SOURCE", HARNESS_SOURCE),
+        ("WEB_SURFACE", WEB_SURFACE),
+        ("DEPLOYMENT_PERSONA_SUFFIX", DEPLOYMENT_PERSONA_SUFFIX),
+    ];
+}
+
+/// Upstream `CONTEXT_ORDERS`: where each per-request fact belongs in the runtime-context snapshot.
+///
+/// A separate namespace from [`section_order`] because the two are rendered into different places:
+/// sections are the cached system prompt, contexts are a snapshot that supersedes its predecessor.
+/// Upstream's comment on the split — "process-specific paths and endpoints stay out of the cached
+/// system prompt" — is the reason `HARNESS_SOURCE` and `WEB_SURFACE` appear in *both* tables with
+/// different numbers.
+pub mod context_order {
+    /// The directory the agent is working in.
+    pub const WORKING_DIRECTORY: i32 = 100;
+    /// What the sandbox permits.
+    pub const SANDBOX_POLICY: i32 = 110;
+    /// What needs approval.
+    pub const APPROVAL_POLICY: i32 = 115;
+    /// What delegation is available.
+    pub const SUBAGENT_DELEGATION: i32 = 120;
+    /// Where this process's harness source is. Process-specific, so it is a context, not a section.
+    pub const HARNESS_SOURCE: i32 = 200;
+    /// This process's web endpoints.
+    pub const WEB_SURFACE: i32 = 210;
+    /// The plugin CLIs this process exposes.
+    pub const PLUGIN_CLIS: i32 = 220;
+
+    /// Every allocated position with its upstream name, in upstream's declaration order.
+    pub const ALL: &[(&str, i32)] = &[
+        ("WORKING_DIRECTORY", WORKING_DIRECTORY),
+        ("SANDBOX_POLICY", SANDBOX_POLICY),
+        ("APPROVAL_POLICY", APPROVAL_POLICY),
+        ("SUBAGENT_DELEGATION", SUBAGENT_DELEGATION),
+        ("HARNESS_SOURCE", HARNESS_SOURCE),
+        ("WEB_SURFACE", WEB_SURFACE),
+        ("PLUGIN_CLIS", PLUGIN_CLIS),
+    ];
+}
+
+/// The persona prefix section's name, as upstream spells it.
+pub const PERSONA_PREFIX_SECTION: &str = "deployment:persona-prefix";
+
+/// The persona suffix section's name, as upstream spells it.
+pub const PERSONA_SUFFIX_SECTION: &str = "deployment:persona-suffix";
+
+/// The header the runtime-context snapshot carries, verbatim from upstream `joinContextSections`.
+///
+/// It is part of the contract rather than decoration: it is what tells the model that this snapshot
+/// *replaces* the previous one instead of adding to it. A model that read two snapshots as
+/// cumulative would treat a directory it already left as still current.
+pub const CONTEXT_SNAPSHOT_HEADER: &str =
+    "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.";
+
+// ============================================================================================
+// What a caller registers
+// ============================================================================================
+
+/// One contributed section of the system prompt — upstream `PromptSection`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SectionSpec {
+    /// Logical source name. A later registration under the same name replaces this one.
+    pub name: String,
+    /// Where it belongs. Use a constant from [`section_order`].
+    pub order: i32,
+    /// The prose. May reference `{{variable}}`s unless [`SectionSpec::interpolate`] is false.
+    pub text: String,
+    /// Whether to interpolate prompt variables. Upstream defaults to true, so this does too.
+    pub interpolate: bool,
+    /// Treat this contribution as the *complete* system prompt.
+    ///
+    /// More than one effective complete section is an error, as upstream says: two sections each
+    /// claiming to be the whole prompt is a configuration mistake with no sensible resolution.
+    pub complete: bool,
+    /// A notice to place before changed text. Carried for admission; it does not affect rendering.
+    pub replacement: Option<String>,
+    /// A notice sent when no visible registration remains. Carried for admission.
+    pub retirement: Option<String>,
+}
+
+impl SectionSpec {
+    /// A plain static section at one of the allocated positions.
+    #[must_use]
+    pub fn new(name: impl Into<String>, order: i32, text: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            order,
+            text: text.into(),
+            // Upstream's `interpolate` defaults to true, and a section with no `{{` is unaffected
+            // by it, so the default costs nothing and surprises nobody.
+            interpolate: true,
+            complete: false,
+            replacement: None,
+            retirement: None,
+        }
+    }
+
+    /// Keeps the text literal: `{{` and `}}` are prose, not references.
+    #[must_use]
+    pub fn literal(mut self) -> Self {
+        self.interpolate = false;
+        self
+    }
+
+    /// Marks this section as the complete system prompt.
+    #[must_use]
+    pub fn complete(mut self) -> Self {
+        self.complete = true;
+        self
+    }
+}
+
+/// One dynamic runtime fact — upstream `PromptContext`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextSpec {
+    /// Unique name. A duplicate registration is refused, as upstream throws.
+    pub name: String,
+    /// Where it belongs in the snapshot. Use a constant from [`context_order`].
+    pub order: i32,
+    /// The fact. May reference `{{variable}}`s unless [`ContextSpec::interpolate`] is false.
+    pub text: String,
+    /// Whether to interpolate prompt variables.
+    pub interpolate: bool,
+    /// Keep this context even when optional runtime context is disabled.
+    pub required: bool,
+}
+
+impl ContextSpec {
+    /// A plain static context at one of the allocated positions.
+    #[must_use]
+    pub fn new(name: impl Into<String>, order: i32, text: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            order,
+            text: text.into(),
+            interpolate: true,
+            required: false,
+        }
+    }
+
+    /// Keeps the text literal.
+    #[must_use]
+    pub fn literal(mut self) -> Self {
+        self.interpolate = false;
+        self
+    }
+
+    /// Keeps this context when optional runtime context is suppressed.
+    #[must_use]
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+}
+
+/// One named contribution of a rendered snapshot — upstream `ContextSnapshotSection`.
+///
+/// A consumer that attributes each part of the snapshot to the subsystem that produced it reads
+/// these instead of re-splitting the joined prose, which is a parse that the joining already made
+/// unnecessary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextSnapshotSection {
+    /// The contributing context's name.
+    pub name: String,
+    /// Its rendered text.
+    pub text: String,
+}
+
+/// Why an assembly was refused.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PromptError {
+    /// A `{{...}}` reference is not a well-formed simple group.
+    #[error(
+        "malformed prompt variable reference \"{reference}\" in {kind} \"{owner}\" (variable names match ^[a-z][a-z0-9_]*$)"
+    )]
+    MalformedReference {
+        /// What was written.
+        reference: String,
+        /// `section` or `context`.
+        kind: &'static str,
+        /// The contribution that wrote it.
+        owner: String,
+    },
+
+    /// A reference names a variable nothing registered.
+    #[error("unknown prompt variable \"{{{{{name}}}}}\" in {kind} \"{owner}\"; registered variables: {known}")]
+    UnknownVariable {
+        /// The name between the braces.
+        name: String,
+        /// `section` or `context`.
+        kind: &'static str,
+        /// The contribution that wrote it.
+        owner: String,
+        /// The registered names, comma separated, or `(none)`.
+        known: String,
+    },
+
+    /// Two sections each claim to be the whole prompt.
+    #[error("two sections are marked complete: \"{first}\" and \"{second}\"")]
+    TwoCompleteSections {
+        /// The one found first in render order.
+        first: String,
+        /// The one that conflicts with it.
+        second: String,
+    },
+
+    /// A context name was registered twice.
+    #[error("prompt context \"{name}\" is already registered")]
+    DuplicateContext {
+        /// The name.
+        name: String,
+    },
+}
+
+// ============================================================================================
+// The registry
+// ============================================================================================
+
+/// The ordered section and context registry — upstream's `SystemPrompt` service, without Cordis.
+///
+/// One flat layer: there is no scope chain here, so "the nearest scope and the latest registration
+/// in it win" reduces to "the latest registration wins". Sections are keyed by name for exactly
+/// that reason; contexts are keyed by name to *refuse* a second registration, which is upstream's
+/// asymmetry and not an oversight — a section is a thing a deployment may want to override, and a
+/// context is a fact that two owners claiming would make ambiguous.
+#[derive(Clone, Debug, Default)]
+pub struct Registry {
+    sections: BTreeMap<String, SectionSpec>,
+    contexts: BTreeMap<String, ContextSpec>,
+    variables: BTreeMap<String, Option<String>>,
+    suppress_optional_context: bool,
+}
+
+impl Registry {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a section, replacing any previous one with the same name.
+    pub fn section(&mut self, section: SectionSpec) -> &mut Self {
+        self.sections.insert(section.name.clone(), section);
+        self
+    }
+
+    /// Registers a section only when `text` has something in it.
+    ///
+    /// The common shape at a call site: a capability contributes prose *when it is active*, and the
+    /// alternative is an `if` around every registration. An empty section would be dropped at
+    /// render time anyway; not storing it also keeps [`Registry::is_empty`] honest.
+    pub fn section_if_present(&mut self, section: SectionSpec) -> &mut Self {
+        if section.text.trim().is_empty() {
+            return self;
+        }
+        self.section(section)
+    }
+
+    /// Registers a runtime context.
+    ///
+    /// # Errors
+    ///
+    /// [`PromptError::DuplicateContext`] when the name is already taken. Upstream throws here, and
+    /// for the same reason: two owners writing one fact means the model is told whichever happened
+    /// to register last, which is a bug that reads as a mystery.
+    pub fn context(&mut self, context: ContextSpec) -> Result<&mut Self, PromptError> {
+        if self.contexts.contains_key(&context.name) {
+            return Err(PromptError::DuplicateContext {
+                name: context.name,
+            });
+        }
+        self.contexts.insert(context.name.clone(), context);
+        Ok(self)
+    }
+
+    /// Registers a context only when `text` has something in it, ignoring a duplicate name.
+    ///
+    /// For a call site that contributes a fact it may or may not have and has no way to react to a
+    /// duplicate — the duplicate is a programming error there, not a runtime condition.
+    pub fn context_if_present(&mut self, context: ContextSpec) -> &mut Self {
+        if context.text.trim().is_empty() {
+            return self;
+        }
+        let _ = self.context(context);
+        self
+    }
+
+    /// Registers a prompt variable. `None` means "known, but with no value for this assembly",
+    /// which upstream distinguishes from unknown: the first is a missing value and the second is a
+    /// typo, and they need different fixes.
+    pub fn variable(&mut self, name: impl Into<String>, value: Option<String>) -> &mut Self {
+        self.variables.insert(name.into(), value);
+        self
+    }
+
+    /// Suppresses every context that did not ask to be [`ContextSpec::required`].
+    pub fn suppress_optional_context(&mut self) -> &mut Self {
+        self.suppress_optional_context = true;
+        self
+    }
+
+    /// Whether nothing has been registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty() && self.contexts.is_empty()
+    }
+
+    /// The registered sections in render order: ascending `order`, then code-unit name order.
+    ///
+    /// Code-unit order rather than a locale comparison, as upstream's `compareNames` is: a locale
+    /// collation would put two sections in a different order on a different machine, and a prompt
+    /// that differs by machine cannot be cached or compared.
+    #[must_use]
+    pub fn ordered_sections(&self) -> Vec<&SectionSpec> {
+        let mut sections: Vec<&SectionSpec> = self.sections.values().collect();
+        sections.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        sections
+    }
+
+    /// The registered contexts in snapshot order.
+    #[must_use]
+    pub fn ordered_contexts(&self) -> Vec<&ContextSpec> {
+        let mut contexts: Vec<&ContextSpec> = self
+            .contexts
+            .values()
+            .filter(|context| !self.suppress_optional_context || context.required)
+            .collect();
+        contexts.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        contexts
+    }
+
+    /// Renders the system prompt — upstream `renderPrompt`.
+    ///
+    /// Sections are interpolated (unless literal), trimmed, dropped when empty, and joined with one
+    /// blank line. A section marked [`SectionSpec::complete`] becomes the *sole* prompt: upstream
+    /// restores it as the only section after the waterfall, and the single-layer equivalent is to
+    /// render it alone.
+    ///
+    /// # Errors
+    ///
+    /// [`PromptError::MalformedReference`], [`PromptError::UnknownVariable`], or
+    /// [`PromptError::TwoCompleteSections`].
+    pub fn render(&self) -> Result<String, PromptError> {
+        let ordered = self.ordered_sections();
+
+        let mut complete: Option<&SectionSpec> = None;
+        for section in &ordered {
+            if !section.complete {
+                continue;
+            }
+            if let Some(first) = complete {
+                return Err(PromptError::TwoCompleteSections {
+                    first: first.name.clone(),
+                    second: section.name.clone(),
+                });
+            }
+            complete = Some(section);
+        }
+
+        let selected: Vec<&SectionSpec> = match complete {
+            Some(section) => vec![section],
+            None => ordered,
+        };
+
+        let mut blocks = Vec::with_capacity(selected.len());
+        for section in selected {
+            blocks.push(self.resolve(&section.name, &section.text, section.interpolate, "section")?);
+        }
+        Ok(join_blocks(blocks))
+    }
+
+    /// Renders the runtime-context snapshot as its named contributions — upstream
+    /// `renderContextSections`.
+    ///
+    /// # Errors
+    ///
+    /// [`PromptError::MalformedReference`] or [`PromptError::UnknownVariable`].
+    pub fn context_sections(&self) -> Result<Vec<ContextSnapshotSection>, PromptError> {
+        let mut rendered = Vec::new();
+        for context in self.ordered_contexts() {
+            let text = self.resolve(&context.name, &context.text, context.interpolate, "context")?;
+            // Upstream filters on the resolved text's length *before* trimming, so a context whose
+            // provider returned only whitespace still contributes. Trimming here would differ, so
+            // the emptiness test is the same one upstream makes.
+            if text.is_empty() {
+                continue;
+            }
+            rendered.push(ContextSnapshotSection {
+                name: context.name.clone(),
+                text,
+            });
+        }
+        Ok(rendered)
+    }
+
+    /// Renders the whole snapshot — upstream `renderContextSnapshot`.
+    ///
+    /// Empty when no context is active: the header alone would assert that there is runtime context
+    /// to read and then show none.
+    ///
+    /// # Errors
+    ///
+    /// [`PromptError::MalformedReference`] or [`PromptError::UnknownVariable`].
+    pub fn context_snapshot(&self) -> Result<String, PromptError> {
+        Ok(join_context_sections(&self.context_sections()?))
+    }
+
+    /// Interpolates one contribution, or returns it as written when it is literal.
+    fn resolve(
+        &self,
+        owner: &str,
+        text: &str,
+        interpolate_variables: bool,
+        kind: &'static str,
+    ) -> Result<String, PromptError> {
+        if interpolate_variables {
+            interpolate(text, &self.variables, owner, kind)
+        } else {
+            Ok(text.to_owned())
+        }
+    }
+}
+
+/// Joins rendered context sections under the snapshot header — upstream `joinContextSections`.
+#[must_use]
+pub fn join_context_sections(sections: &[ContextSnapshotSection]) -> String {
+    let body = sections
+        .iter()
+        .map(|section| section.text.as_str())
+        .collect::<Vec<_>>()
+        .join(BLOCK_SEPARATOR);
+    if body.is_empty() {
+        return String::new();
+    }
+    format!("{CONTEXT_SNAPSHOT_HEADER}{BLOCK_SEPARATOR}{body}")
+}
+
+/// Whether `name` is a valid variable name — upstream `/^[a-z][a-z0-9_]*$/`.
+fn is_variable_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && characters.all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_')
+}
+
+/// Interpolates strict `{{variable}}` references — upstream `interpolate`.
+///
+/// Three rules are easy to get wrong and are therefore spelled out:
+///
+/// - A lone `{{` with **no later** `}}` anywhere is literal prose, not an error. Prose about
+///   templating would otherwise be unwritable.
+/// - A `{{` followed somewhere by `}}` that is not a simple group *is* an error, because it is
+///   almost always a reference the author misspelled rather than deliberate prose.
+/// - A substituted value is **not** scanned again. A value that happened to contain `{{x}}` would
+///   otherwise be interpolated, which turns data into a template and is how injection starts.
+fn interpolate(
+    text: &str,
+    variables: &BTreeMap<String, Option<String>>,
+    owner: &str,
+    kind: &'static str,
+) -> Result<String, PromptError> {
+    let bytes = text.as_bytes();
+    let mut result = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut search = 0;
+
+    while let Some(offset) = find_from(bytes, b"{{", search) {
+        let rest = &text[offset..];
+        let Some((name, length)) = simple_group(rest) else {
+            // A later closing brace makes this malformed; otherwise it is literal prose.
+            if find_from(bytes, b"}}", offset + 2).is_some() {
+                let end = text.len().min(offset + 16);
+                let cut = (offset..=end)
+                    .rev()
+                    .find(|index| text.is_char_boundary(*index))
+                    .unwrap_or(offset);
+                return Err(PromptError::MalformedReference {
+                    reference: format!("{}…", &text[offset..cut]),
+                    kind,
+                    owner: owner.to_owned(),
+                });
+            }
+            result.push_str(&text[last..offset + 2]);
+            last = offset + 2;
+            search = last;
+            continue;
+        };
+        if !is_variable_name(name) {
+            return Err(PromptError::MalformedReference {
+                reference: rest[..length].to_owned(),
+                kind,
+                owner: owner.to_owned(),
+            });
+        }
+        let Some(value) = variables.get(name) else {
+            let known = if variables.is_empty() {
+                "(none)".to_owned()
+            } else {
+                variables.keys().cloned().collect::<Vec<_>>().join(", ")
+            };
+            return Err(PromptError::UnknownVariable {
+                name: name.to_owned(),
+                kind,
+                owner: owner.to_owned(),
+                known,
+            });
+        };
+        let Some(value) = value else {
+            return Err(PromptError::UnknownVariable {
+                name: name.to_owned(),
+                kind,
+                owner: owner.to_owned(),
+                known: "(registered, but with no value for this assembly)".to_owned(),
+            });
+        };
+        result.push_str(&text[last..offset]);
+        result.push_str(value);
+        last = offset + length;
+        search = last;
+    }
+
+    result.push_str(&text[last..]);
+    Ok(result)
+}
+
+/// The byte offset of `needle` in `haystack` at or after `from`.
+fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| from + offset)
+}
+
+/// Matches `^\{\{([^{}]*)\}\}` at the start of `text`, returning the name and the group's length.
+fn simple_group(text: &str) -> Option<(&str, usize)> {
+    let rest = text.strip_prefix("{{")?;
+    let end = rest.find("}}")?;
+    let name = &rest[..end];
+    if name.contains('{') || name.contains('}') {
+        return None;
+    }
+    Some((name, 2 + end + 2))
+}
+
+// ============================================================================================
+// The reduced convenience path
+// ============================================================================================
+
 /// The system prompt's parts, before assembly.
 ///
 /// Fields are in assembly order, so the struct itself documents what [`assemble`] will emit and in
 /// what sequence. Every field is optional in effect: an empty `base`, an absent `workspace`, and an
 /// empty list all contribute nothing.
+///
+/// This is **not** upstream's shape — [`Registry`] is. It is the path for a caller that has a few
+/// strings and no capabilities registering against each other, and it exists because forcing such a
+/// caller to allocate order numbers would be ceremony with no reader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Parts {
     /// The base description: what this agent is.
@@ -153,12 +842,9 @@ impl Parts {
 #[must_use]
 pub fn assemble(parts: &Parts) -> String {
     // Sized for the common case so a deployment with notes does not reallocate per block.
-    let mut blocks: Vec<String> = Vec::with_capacity(3 + parts.extra.len());
+    let mut blocks: Vec<String> = Vec::with_capacity(4 + parts.extra.len());
 
-    let base = parts.base.trim();
-    if !base.is_empty() {
-        blocks.push(base.to_owned());
-    }
+    blocks.push(parts.base.clone());
 
     if let Some(workspace) = &parts.workspace {
         // `display` rather than an owned conversion: a path that is not valid UTF-8 still has a
@@ -179,14 +865,9 @@ pub fn assemble(parts: &Parts) -> String {
     }
 
     // Each note is its own block: they come from independent sources and are not a list to browse.
-    blocks.extend(
-        parts
-            .extra
-            .iter()
-            .filter_map(|note| non_empty(Some(note.as_str())).map(str::to_owned)),
-    );
+    blocks.extend(parts.extra.iter().cloned());
 
-    blocks.join(BLOCK_SEPARATOR)
+    join_blocks(blocks)
 }
 
 /// Returns `value` when it holds something other than whitespace.
