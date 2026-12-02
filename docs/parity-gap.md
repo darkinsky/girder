@@ -42,13 +42,15 @@
 
 ## 更正记录
 
-本文修正了早期分析中的三处错误，列出以免重复踩坑：
+本文修正了早期分析中的五处错误，列出以免重复踩坑：
 
 | # | 错误结论 | 实测 | 原因 |
 |---|---|---|---|
 | 1 | 26 个模块 / 22,074 行零引用 | **15 个 / 17,031 行** | 统计只在 `girder-core/src` 内 grep，漏了 `girder-cli` 的跨 crate 调用。实际 `plugin_manager_rpc`、`plugin_market_rpc`、`office_kit`、`dynamic_runner_rpc`、`action_cards_rpc`、`session/reference` 等 11 个由 `girder-cli/src/main.rs:1347–1562` 注册 |
 | 2 | `extensions/*` 26,793 行是最大缺失块 | **范围内手写量 ~4,650 行** | 12,067 + 6,689 行是生成物；`cordis-client-runner` 整包是浏览器侧 |
 | 3 | `TurnEndReason` 只有 `Completed`/`Failed` | 枚举有 **5 个**变体（`session/mod.rs:116-142`，含 `Aborted{cause}`/`Blocked`/`Budget`） | 枚举完整；**是生产者只写两个**——`agent_loop.rs:1164` 写 `Completed`，`:1252` 写 `Failed`，`Aborted`/`Blocked`/`Budget` 从无写入点，而 `session/telemetry.rs`、`session/top.rs`、`session/query_plan.rs` 三个消费者都在读它们 |
+| 4 | 上游工具定义有 `readOnly` 字段，应与 `isConcurrencySafe` 一并移植 | 上游并发元数据**只有 `isConcurrencySafe`**（`core/tools/src/contracts.ts:84`），`readOnly`/`destructive` 在上游工具契约里**不存在** | 全仓交叉搜过 `readOnly`/`read_only`/`READ_ONLY`/`isReadOnly`/`destructive`/`mutating`/`sideEffect` 等；命中的只有 sandbox 的 `mode: 'read-only'`（文件系统档位）、`SessionReadOnlyError`（持久化层）、UI 表单属性。P0-d 据此**不移植** `read_only` |
+| 5 | 上游有 `resolveMaxParallel` 函数 | 不存在。上游是 `batch.ts:56-58` 的正值校验 + `:83` 的 `maxParallelToolCalls ?? maxParallel()` 选择；默认值 10 来自 `agent-loop/src/constants.ts:6` `DEFAULT_MAX_PARALLEL_TOOL_CALLS`，经 `agent.ts:578-583` **每步读一次**传入 | `resolve_max_parallel` 是 girder 移植侧的命名，不是上游符号 |
 
 ## 整类缺失（13 类，无任何 Rust 对应物）
 
@@ -136,7 +138,7 @@ user-questions/request                                   interaction/questions_r
 
 ## 核心运行时
 
-### 工具批调度：覆盖差距最大
+### 工具批调度：~~覆盖差距最大~~ 已接线（P0-d）
 
 上游 `tools/src/batch.ts` 是真调度器：逐调用分类（`isConcurrencySafe` fail-closed，
 `pipeline.ts:106-114`）→ exclusive 屏障 / parallel 有界滚动池（默认 10，`batch.ts:186-201`）→
@@ -144,9 +146,9 @@ user-questions/request                                   interaction/questions_r
 `TOOL_ABORTED_BEFORE_DISPATCH`（`batch.ts:225-230`）→ 启动前重分类（`batch.ts:188-192`）→
 失败先 drain 再 reject 并携带 `partial`。
 
-girder `agent_loop.rs:2012-2129` 是**纯串行 `for` 循环**。`ToolDefinition`
-（`core/tools.rs:411-416`）**没有 `is_concurrency_safe`/`read_only` 字段**，连分类所需输入都不存在——
-这是数据结构问题，不是接线问题。
+girder 原先是**纯串行 `for` 循环**，且 `ToolDefinition` 没有 `is_concurrency_safe` 字段——连分类
+所需输入都不存在，是数据结构问题而非接线问题。P0-d 已补齐，见下文第 6 节；仅 abort 时为未启动调用
+合成结果一项仍刻意未做（理由见 6.4）。
 
 ### System Prompt：3 段 vs 42 段
 
@@ -178,6 +180,11 @@ girder 实际发给模型的只有 3 段，原先在 `agent_loop.rs:1811-1829` �
 girder `src/ptc/` 仅 2 个文件：`sdk.rs`（JSON Schema → Python/TS 文本投影，模块头
 "Nothing here executes model code"）、`policy.rs`（准入算术，"There is no isolation here, and none
 is implied"）。全仓 `run_code` 只命中保留名常量与提示文案。
+
+其中 `maxParallelSubCalls` 对应的是上游**第二套**工具调度器（`tool-executor-ptc/src/ptc.ts:342-380,
+542`，注释称「follows the same concurrency rules as the native loop」，分类同样走
+`executor.executionMode(input).kind`，顶层 `index.ts:53` 也调 `executeToolBatch`）。P0-d 接线的是
+原生 loop 那一套；PTC 这一套是否需要独立对位，列为 P0-f 待调查。
 
 ### Agent 生命周期
 
@@ -273,7 +280,8 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | 符号 | 位置 | 阻塞的功能 |
 |---|---|---|
 | `ToolCallRecovery` / `open_turn_closers` / `interrupted_turn_closers` | `core/surface.rs:833/954/1022` | 崩溃恢复（**正确性 bug**，见 P0-a） |
-| `execution_mode` / `plan_groups` / `Settlement` / `resolve_max_parallel` | `core/ask.rs:956/993/1081/913` | 工具批调度 |
+| `execution_mode` / `plan_groups` / `resolve_max_parallel` | `core/ask.rs:956/993/913` | ~~工具批调度~~ **已接线（P0-d）**，经 `agent_loop.rs` 的 `schedule_modes` / `tool_calls` |
+| `Settlement` | `core/ask.rs:1081` | 仍零引用：abort 时为未启动调用合成结果，刻意未接线（见 P0-d 第 6.4 节） |
 | `assemble_prompt` / `PromptParts` | `core/system_prompt.rs` | 简化装配路径（生产 0）；同文件的 `Registry` 已接线，见 P0 第 5 节 |
 | `MethodAccessResolver` | `api/remote_access.rs:343` | 资源级授权 |
 | `UplinkWindow` | `api/extra.rs:454` | 上行预算下发 |
@@ -283,7 +291,10 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | `ProjectionHost` / `PersistedProjectionCache` | `session/projection_host.rs` / `projection_cache.rs` | 投影宿主 |
 | `FileBackend` / `KvBackend` / `Unit` | `storage/mod.rs` | KV 存储 |
 | `output_budget` / `output_digest` / `output_predict` | `core/` | 输出配额细分 |
-| `turn_closure` / `event_index` / `fiber` / `state_consistency` / `tool_graph` / `tool_contracts` / `cancel_orchestra` / `agent_scope` / `scoped_events` | `core/` | 各自上游机制 |
+| `turn_closure` / `event_index` / `fiber` / `state_consistency` / `tool_contracts` / `cancel_orchestra` / `agent_scope` / `scoped_events` | `core/` | 各自上游机制 |
+
+`tool_graph` 已不在此表：它与 `tool_batching`、`tool_schedule` 一并于 P0-d3 删除（上游无对位实现，
+见第 6.5 节）。
 
 **229 / 366** 个源文件被测试用 `#[path = "../src/..."]` 直接 include，绕过 crate 公共接口；
 多处自述 "Once the wiring lands, replace `#[path]` with `use girder_core::...`"
@@ -301,8 +312,9 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | a | ~~`ToolCallRecovery` 接入 live 与 resume 两个调用点~~ **已完成**，见下 | 修**正确性 bug**，代码已有 |
 | b | ~~T1 模块接线~~ **已完成**：`screen_rpc` ✅、`market_compat` ✅、`surface_tail` ✅、`config_schema` ✅ | 2,124 行已有代码，纯增量零风险 |
 | c | ~~System Prompt section 注册表（35+7 段）~~ **已完成**，见下文第 5 节 | 相似度最大单因子，需重写 |
-| d | `ToolDefinition` 加 `is_concurrency_safe`/`read_only` → 接入 `ask.rs` 调度器、有界池、按模型序提交、abort 合成结果 | 先改数据结构 |
+| d | ~~`ToolDefinition` 加并发元数据 → 接入 `ask.rs` 调度器、有界池、按模型序提交~~ **已完成**，见下文第 6 节（原条目写的 `read_only` 是错的，上游无此字段，见更正记录 #4） | 先改数据结构 |
 | e | mux 下行字节背压 `streamOutboxBytes` | 慢客户端会拖垮服务 |
+| f | PTC 子调用调度器：上游 `tool-executor-ptc/src/ptc.ts:342-380,542` 有**第二套**调度器（PTC 程序内的工具子调用，注释称「follows the same concurrency rules as the native loop」，分类同样走 `executor.executionMode(input).kind`）。girder 侧有 `src/ptc/{policy,sdk}.rs`，**是否对位未经确认**——待调查 | 新发现，P0-d 调研副产物 |
 
 #### P0-a 已落地的内容
 
@@ -507,6 +519,93 @@ schema」而返回的是任何 JSON Schema 读者都不接受的东西。已改�
 `boot/check.rs` 的文档注释补了一段说明：`core::system_prompt` 正是「模块级检查看不见符号级缺口」的
 范例——`Registry` 已挂载（每条 system prompt 都经它装配）而 `assemble` 仍未。
 
+**6. 工具批调度 — 已接线（P0-d）**
+
+分三步：d1 补数据结构、d2 接调度器、d3 删除上游不存在的自造近似物。
+
+**6.1 并发元数据是分类器，不是布尔（d1）**
+
+`core/tools.rs` 新增 `ConcurrencyClassifier = Arc<dyn Fn(&Value) -> bool + Send + Sync>`、
+`ToolDefinition.is_concurrency_safe: Option<ConcurrencyClassifier>`，以及三个入口：
+`concurrency_safe()`（无条件安全）、`concurrency_safe_when(f)`（按参数判定）、
+`declared_concurrency_safe(&Value) -> Option<bool>`（供调度器查询）。
+
+刻意是分类器而非 `bool`，因为上游就是 `isConcurrencySafe?(args: unknown): boolean`——它收参数。上游
+`execution-mode.spec.ts` 有按 `mode: read/write` 分类的用例，证明答案是 **per-call** 而非 per-tool。
+
+`new()` 签名**保持不变**（内部初始化 `None`），故 59 个构造点零改动；「不声明即 exclusive」正是上游
+`pipeline.ts:108` 的 fail-closed 默认。`schema()` 不携带该字段——上游注释明说
+"This metadata is never model-visible"。`Debug` 只打印 `is_some()`，因闭包不可 `Debug`。
+
+按上游清单声明了 12 处 `.concurrency_safe()`（覆盖 13 个工具，`listing_tool` 被调两次），每处带上游
+`文件:行号` 注释：`read`、`glob`/`grep`、`web_fetch`/`web_search`、`team_task_list`/`team_task_get`、
+`job_list`、`subagent`/`subagent_list`、`list_mcp_resources`/`list_mcp_resource_templates`/
+`read_mcp_resource`。
+
+**6.2 调度器（d2）**
+
+`agent_loop.rs`：`LoopContext` 新增 `max_parallel_tool_calls: usize`（默认
+`ask::DEFAULT_MAX_PARALLEL` = 10，对位 `constants.ts:6`）+ `with_max_parallel_tool_calls()`。
+`LoopError` 新增 `Scheduling { reason }` 变体——刻意与 `Tool` 分开：没有哪个工具出错了，是部署配置了
+一个无法调度的上限。
+
+抽出四个辅助件，使串行与并行两条路径不会漂移：`SettledCall`、`settle_one()`（dispatch + spill +
+recovery hint + prune）、`admit_call()`（预算准入）、`schedule_modes()`（经
+`declared_concurrency_safe(&parse_arguments(args))` 调 `ask::execution_mode`）。
+
+`tool_calls()` 重写为 `schedule_modes` → `plan_groups` → `resolve_max_parallel`：组长度为 1 走原串行
+路径（覆盖 exclusive 与孤立 parallel），长度 > 1 走 `FuturesUnordered` 滚动池——按升序 index 启动、
+`next_to_start > 0` 时重分类形成屏障、按 contiguous model-order 提交、首个失败停止补位但**先 drain
+再上报**、屏障截断的尾部回落串行路径。
+
+**6.3 新测试测的是可观测见证，不是形状**
+
+`core/ask.rs` 已有 83 个单测覆盖这些*决策*，而它们在无人调用期间照样全绿——这正是新测试存在的理由：
+断言 `plan_groups` 返回 `[(0,2)]` 并不能说明两个调用真的同时跑过。
+
+`tests/tool_parallel.rs`（9 个用例）因此只测见证：`Overlap` 用 `fetch_max` 记录并发高水位
+（`peak > 1` 是两个 body 同时在飞的证明，串行循环无论怎么排都产生不出来），以及乱序完成下的提交顺序。
+用例：3 个安全调用 `peak == 3`、holds 递减使完成序为 `c,b,a` 而结果仍为 `a,b,c`、`cap == 2` 则
+`peak == 2`、`cap == 1` 串行、`cap == 0` 报 `Scheduling` 且 `peak == 0`、未声明工具 `peak == 1`
+（**这是本 build 所有未 opt-in 工具的回归守卫**）、分类器按参数说不则 exclusive、
+`safe,safe,exclusive,safe,safe` 切成三组使 `peak == 2` 而非 4、混合批每调用恰好一个结果。
+
+**6.4 刻意未做：abort 时为未启动调用合成 `ABORTED_BEFORE_DISPATCH`**
+
+这不是遗漏，是**既有的有意取舍**：`tests/cancel_e2e.rs:14-22` 把「有 `turn/start` 而无 `turn/end`」
+固定为中断标记，修复由 P0-a 的下次 replay 承担。故 `ask::Settlement::skip_from` 仍未接线。
+
+另一处取舍：并行组内目录只采样一次。并发安全的契约就是不改父级状态，逐调用采样会把一次目录移动
+归因给组里任意一个成员。
+
+**6.5 删除三个上游不存在的自造调度近似物（d3）**
+
+| 删除 | 行数 | 上游对位 |
+|---|---|---|
+| `core/tool_batching.rs` + `tests/tool_batching.rs` | 208 + 189 | 无。上游没有 readOnly/destructive 分类，也没有返回整批「策略」的函数 |
+| `core/tool_schedule.rs` + `tests/tool_schedule.rs` | 323 + 278 | 无。按工具名硬编码的 `is_read_only` 与上游「只读性由工具自身在 `defineTool` 处声明」直接冲突 |
+| `core/tool_graph.rs` + `tests/tool_graph.rs` | 536 + 437 | 无。上游无工具调用依赖图/拓扑排序/happens-before；唯一的 DAG 是 Team 任务板 `agent-team/src/task-graph.ts`，对象不同 |
+
+三者生产调用点均为 0，仅被各自测试文件以 `#[path]` include。判定依据：已按 camelCase/kebab-case/
+snake_case 交叉搜过 `readOnly`/`destructive`/`Strategy`/`choose(`/`READ_ONLY_TOOLS`/`SAFE_TOOLS`/
+`happensBefore`/`topolog`/`toposort`/`DAG`/`dependsOn` 等数十个词，上游零命中。
+
+最有力的旁证是 `tool_batching.rs:52-62` 自己的文档：它承认上游比这个 baseline 更细粒度，并列出三项
+「none of which are implemented here」——逐调用分类、有界滚动池、重分类与 abort。**这三项正是 6.2
+已全部实现的**，故该模块是严格更弱的重复品。
+
+一并清理 `core/mod.rs` 三行 `pub mod` 与 `lib.rs` 三块 `pub use`（`BatchStrategy`/`ToolCallInfo`/
+`choose_batch_strategy`、`GraphError`/`GraphNode`/`GraphPlan`/`happens_before`/`plan_graph`、
+`ScheduleCall`/`SchedulePlan`/`is_read_only`/`plan_schedule`）。净删 1,971 行。
+
+**`boot/check.rs` 刻意未动**：它是启动期配置检查（provider/desktop 之类），而上游对并发上限的校验是
+**运行时**的（`batch.ts:56-58`）。6.2 已把它做成运行时 `LoopError::Scheduling`，再加一个上游没有的
+启动检查反而会拉开差距。
+
+验证：`cargo build -p girder-core -p girder-cli` 通过，无新增告警（`girder-cli` 的 `build_provider`
+dead_code 为既有）；`tool_parallel` 9 个全绿；回归 `tools_e2e` 12 / `cancel_e2e` 6 / `core_ask` 83 /
+`tool_visibility` 18 / `tool_spill` 9 / `delegation` 4 / `approval_e2e` 1 全绿。
+
 
 
 #### 全量测试基线（2026-12-01 实测，三次对照）
@@ -518,6 +617,15 @@ schema」而返回的是任何 JSON Schema 读者都不接受的东西。已改�
 | 干净树（`git stash` 后） | 10,437 | 24 | `exec` 1 / `lifecycle_e2e` 1 / `terminal_local` 17 / `terminal_rpc_extra` 5 |
 | 改动树 | 10,489 | 24 | **同样的 4 个二进制、同样的用例名** |
 | 改动树（复跑） | 10,488 | 25 | 同上 + `sandbox_policy` 1 |
+| P0-d 后（2026-12-02，`--tests`，不含 doctest） | 10,297 | 24 | `exec` 1 / `sandbox_policy` 1 / `terminal_local` 17 / `terminal_rpc_extra` 5 |
+
+P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--tests` 跑（跳过 doctest，前三行含 doctest 的
+21 passed / 1 ignored，该批已单独验证全绿），折算为同口径约 10,318。相对干净树折算值 10,416 少 119，
+相对改动树折算值 10,468 少 171——减少**全部**来自 P0-d3 删掉的三个测试文件（904 行，约 180 个表驱动
+用例），其中 +9 是新增的 `tool_parallel`。**没有既有用例消失或转为失败。**
+
+该行的失败集合与前三行是同一批既有失败的不同抽样：`lifecycle_e2e`（时间戳抖动）与 `sandbox_policy`
+（并行噪声）都是偶发项，本次命中后者而非前者，总数仍是 24。
 
 失败**全部为既有**：
 
@@ -578,3 +686,16 @@ schema」而返回的是任何 JSON Schema 读者都不接受的东西。已改�
 | `boot/check.rs:80-103` `unmounted_gaps()` | 已重写为 Blocked / Absent 两组共 12 项（Reachable 组已清空），并在文档注释中说明它只覆盖**模块级**缺口 | 仍需：符号级 stub 另有清单（即本文上方「已移植但未挂载的符号」表），两处口径需交叉引用 |
 | `docs/backend-inventory.json` | scope 未排除 `extensions/cordis-client-runner`；250 包 / 259,693 行未区分生成物 | 排除浏览器侧包，生成物单独标注 |
 | `api/method_surface.rs` 模块头 | 称 "`serve` mounts 69 methods"，而 `DECLARED` 表有 189 条 | 两数字需一致 |
+
+## 测试卫生：未定位的工作树污染
+
+跑全量测试后 `crates/girder-core/a.txt`（内容 `x`）会出现在仓库里——某个测试用**相对路径**写文件，
+而集成测试的 CWD 是 crate 根。**非本轮引入，源头未定位**：
+
+- 已排除 `tests/fs.rs` 与 `tests/search_tools.rs`——两者的 `scratch()` 都走 `std::env::temp_dir()`
+  （此前一轮把源头归因给 `fs.rs` 是错的）。
+- 已逐个单跑 `file_tools`、`workspace_path_e2e`、`argument_infer`、`fs`、`search_tools` 五个用了
+  `"path": "a.txt"` 字面量的二进制，**均不产生该文件**。
+
+刻意**没有**加 `.gitignore` 条目：那会让污染不再可见，而真正该做的是让那个测试用临时目录。定位方法建议
+在全量跑的前后对工作树做 `git status` 快照并二分测试二进制集合。

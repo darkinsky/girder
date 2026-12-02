@@ -55,6 +55,10 @@ pub fn read_tool(workspace: PathBuf) -> ToolDefinition {
             Box::pin(async move { read(&args, &workspace, &ctx).await })
         }),
     )
+    // Upstream `fs/tool-fs/src/read.ts:137`. A read takes no lock and leaves nothing behind, so two
+    // of them overlapping observe whatever a concurrent writer did -- which is the same thing they
+    // would observe run back to back.
+    .concurrency_safe()
 }
 
 async fn read(

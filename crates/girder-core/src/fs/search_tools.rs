@@ -84,6 +84,8 @@ pub fn glob_tool(workspace: PathBuf) -> ToolDefinition {
             Box::pin(async move { Ok(glob(&args, &start, &workspace)) })
         }),
     )
+    // Upstream `fs/tool-fs-search/src/glob.ts:338`.
+    .concurrency_safe()
 }
 
 fn glob(args: &serde_json::Value, start: &Path, workspace: &Path) -> ToolResult {
@@ -295,6 +297,8 @@ pub fn grep_tool(workspace: PathBuf) -> ToolDefinition {
             Box::pin(async move { Ok(grep(&args, &base, &workspace)) })
         }),
     )
+    // Upstream `fs/tool-fs-search/src/grep.ts:298`.
+    .concurrency_safe()
 }
 
 fn grep(args: &serde_json::Value, base: &Path, workspace: &Path) -> ToolResult {

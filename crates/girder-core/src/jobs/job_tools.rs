@@ -147,6 +147,10 @@ pub fn job_list_tool(jobs: Arc<JobRegistry>) -> ToolDefinition {
             Box::pin(async move { Ok(list(&jobs)) })
         }),
     )
+    // Upstream `jobs/tool-jobs/src/index.ts:554`. Only the listing opts in: `job_start`,
+    // `job_output` and `job_kill` each move the registry or a ring cursor, and upstream leaves all
+    // three undeclared for that reason.
+    .concurrency_safe()
 }
 
 /// Builds the `job_output` tool.

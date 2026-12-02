@@ -797,6 +797,10 @@ fn tracked_child_tool(
             })
         }),
     )
+    // Upstream `subagent/tool-subagent/src/index.ts:270`. A delegation is the longest-running call
+    // a model can make, and the child owns its own session, so overlap is where the time is won.
+    // The pool bound (`subagent::pool`) is what keeps "may overlap" from meaning "unbounded".
+    .concurrency_safe()
 }
 
 /// Builds the `subagent_list` tool.
@@ -822,6 +826,9 @@ pub fn subagent_list_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
             })
         }),
     )
+    // Upstream `subagent/tool-subagent-control/src/list-agents.ts:59`. The other two control tools
+    // (`subagent_wait`, `subagent_send`) stay exclusive: upstream declares neither.
+    .concurrency_safe()
 }
 
 /// Builds the `subagent_wait` tool.

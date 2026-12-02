@@ -142,6 +142,17 @@ pub enum LoopError {
     /// A tool failed in a way that is not a model-facing result.
     #[error(transparent)]
     Tool(#[from] crate::core::tools::ToolError),
+
+    /// The step could not be scheduled.
+    ///
+    /// Distinct from [`Self::Tool`] because no tool is at fault: the deployment configured a bound
+    /// that cannot schedule anything, and reporting it as a tool failure would send a reader
+    /// looking at a tool that never ran. The only way to reach it today is a parallel cap of zero.
+    #[error("the step could not be scheduled: {reason}")]
+    Scheduling {
+        /// What was wrong with the configuration.
+        reason: String,
+    },
 }
 
 /// How long to wait for the next chunk before calling the stream stalled.
@@ -219,6 +230,17 @@ pub struct LoopContext {
     /// honest behaviour: truncating it would lose output the model could have read, and refusing to return anything
     /// would lose it entirely.
     pub spill: Option<Arc<dyn crate::spill::Store>>,
+    /// How many parallel-safe calls of one step may be in flight at once.
+    ///
+    /// Upstream's `maxParallelToolCalls` (`core/agent-loop/src/index.ts:251-257`, default
+    /// `DEFAULT_MAX_PARALLEL_TOOL_CALLS` = 10). `1` makes every step serial, which is what this
+    /// build did before any tool could declare itself safe to overlap, so a deployment that wants
+    /// the old behaviour back has one number to set rather than a rebuild.
+    ///
+    /// Read once per group rather than per call: a step must schedule against one bound, and a
+    /// value that changed mid-group would make the pool's own size the thing that decides what runs.
+    pub max_parallel_tool_calls: usize,
+
     /// How many bytes a tool result may carry before it is spilled.
     pub spill_limit: usize,
 
@@ -428,6 +450,17 @@ impl LoopContext {
         self
     }
 
+    /// Sets how many parallel-safe calls may be in flight at once.
+    ///
+    /// Zero is refused by [`crate::core::ask::resolve_max_parallel`] at scheduling time rather than
+    /// here, so one rule covers both this field and a per-step override: a cap of zero would start
+    /// nothing, and the model would get no results for calls it made.
+    #[must_use]
+    pub fn with_max_parallel_tool_calls(mut self, calls: usize) -> Self {
+        self.max_parallel_tool_calls = calls;
+        self
+    }
+
     /// Builds a context.
     #[must_use]
     pub fn new(
@@ -458,6 +491,7 @@ impl LoopContext {
             budget: crate::util::limits::Ceiling::Unlimited,
             spent: std::sync::atomic::AtomicU64::new(0),
             spill: None,
+            max_parallel_tool_calls: crate::core::ask::DEFAULT_MAX_PARALLEL,
             spill_limit: crate::spill::DEFAULT_SPILL_LIMIT,
             round_output_limit: None,
             round_output_spent: std::sync::atomic::AtomicUsize::new(0),
@@ -2099,7 +2133,142 @@ fn turn_stream<'a>(
     }
 }
 
+/// One call's body, settled and turned into the blocks the log and the model each get.
+///
+/// A struct rather than a tuple because the two block lists differ and confusing them is silent:
+/// `blocks` is the full result the log and the person keep, `shown` is the head-and-tail cut the
+/// model reads. A caller that passed the wrong one would change what the model sees without
+/// changing anything a test of the log would notice.
+struct SettledCall {
+    /// The full result, for the log.
+    blocks: Vec<ContentBlock>,
+    /// The pruned result, for the model.
+    shown: Vec<ContentBlock>,
+    /// The tool's own verdict.
+    is_error: bool,
+}
+
+/// Runs one call's body and applies every transformation that happens between the tool and the log.
+///
+/// Extracted from the step loop so the serial and overlapping paths cannot drift: a spill rule or a
+/// recovery hint that applied to one and not the other would make a tool's output depend on whether
+/// a sibling happened to be declared parallel-safe.
+async fn settle_one(
+    context: &Arc<LoopContext>,
+    id: &crate::util::brand::ToolCallId,
+    name: &str,
+    arguments: &str,
+    cancel: &CancellationToken,
+) -> Result<SettledCall, LoopError> {
+    let execution = ToolExecution {
+        call_id: id.clone(),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+        agent_id: context.agent_id.clone(),
+    };
+    let result = dispatch(context, execution, cancel.clone()).await?;
+    let is_error = result.is_error;
+
+    // An oversized result is saved and replaced by a locator. The decision is made here rather than inside
+    // each tool because every tool produces output and only this layer knows what the session can afford:
+    // a tool that spilled on its own would do it at a threshold of its own choosing.
+    // A tool that returned structured data says so with `value`, and nothing read that field: the text block was
+    // the only thing the model ever saw, so a table was however the tool happened to stringify it. Rendering here
+    // makes the canonical value the thing that reaches the model, and leaves a text-only result untouched.
+    let rendered = match &result.value {
+        Some(value) => value.to_content(),
+        None => result.content.clone(),
+    };
+    let blocks = spill_if_needed(context, rendered).await;
+    // A failed tool is where a model most often repeats itself: the error names what went wrong and not what to
+    // do instead, so "change what the call depends on" was advice without a next move. Appended rather than
+    // substituted, because the tool's own words are the evidence and the suggestion is a reading of them.
+    let blocks = if is_error {
+        with_recovery_hint(name, blocks)
+    } else {
+        blocks
+    };
+    // The log and the person keep the full result. The model sees the same head-and-tail
+    // cut a replay applies, so a later step and a later turn agree.
+    let shown = crate::core::tool_result_pruning::prune_blocks(&blocks);
+    Ok(SettledCall {
+        blocks,
+        shown,
+        is_error,
+    })
+}
+
+/// What the tool-call budget says about one call, before it is recorded as having happened.
+///
+/// `Some` is the refusal text the model reads instead of a result.
+fn admit_call(context: &Arc<LoopContext>, name: &str) -> Option<String> {
+    // Checked before the call is recorded, so a refused call does not appear in the log as one that happened.
+    // The count still rises: a model that asked fifty times should be visible as having asked fifty times, not
+    // as having asked five and been silently ignored.
+    refresh_tool_budget(context);
+    let tracker = context.tool_tracker.as_ref()?;
+    let verdict = tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(name, true);
+    match verdict {
+        // Admitted; the failure count is corrected below if the call fails.
+        crate::core::tool_limits::Verdict::Allow => None,
+        refused => Some(refused.explain()),
+    }
+}
+
+/// How each call of one step is scheduled, in model order.
+///
+/// Reads each tool's own classifier through [`crate::core::ask::execution_mode`], which fails
+/// closed: a name that does not resolve, a tool that declared nothing, and a classifier that said
+/// anything other than yes all come back [`Mode::Exclusive`]. That is why adding this could not
+/// change the behaviour of a build whose tools declare nothing — every call stays its own group.
+fn schedule_modes(
+    context: &Arc<LoopContext>,
+    calls: &[(crate::util::brand::ToolCallId, &str, &str)],
+) -> Vec<crate::core::ask::Mode> {
+    calls
+        .iter()
+        .map(|(_, name, arguments)| {
+            let Some(tool) = context.tools.get(name) else {
+                // Not a visible tool. `dispatch` will answer with the unknown-tool message, and an
+                // unknown name is in no case something to overlap with a sibling.
+                return crate::core::ask::execution_mode(false, false, None);
+            };
+            // Upstream classifies on *parsed* arguments and treats unparseable ones as exclusive
+            // (`core/tools/src/schema.ts:626-631` returns `false` when validation fails).
+            // `parse_arguments` keeps an unparseable payload as a string, which no classifier
+            // reading an object field will accept, so the same answer arrives by the same route.
+            let parsed = crate::core::ask::parse_arguments(arguments);
+            crate::core::ask::execution_mode(true, false, tool.declared_concurrency_safe(&parsed))
+        })
+        .collect()
+}
+
 /// Runs every tool call the model requested, appending results to `messages`.
+///
+/// # Scheduling
+///
+/// Upstream's `core/tools/src/batch.ts`, reduced to what this loop needs. Calls are classified
+/// ([`schedule_modes`]) and split into groups ([`crate::core::ask::plan_groups`]): an exclusive call
+/// is its own group and therefore an ordering barrier, and a run of parallel-safe calls is one group
+/// whose members overlap under a bound ([`crate::core::ask::resolve_max_parallel`]).
+///
+/// Three properties hold whichever path a group takes, and they are why the overlapping path could
+/// be added without changing what a transcript looks like:
+///
+/// - **`tool/call` follows start order and `tool/result` follows model order.** Inside a group the
+///   two coincide, because the pool starts calls by ascending index. Committing a result as soon as
+///   it settled would reorder the transcript, which the provider reads in model order.
+/// - **One result per call that was recorded.** The provider requires one `tool_result` per
+///   `tool_use`, so a group that returned early would leave a transcript the *next* request is
+///   rejected for.
+/// - **A refusal still occupies its position.** A call the budget refuses never starts, but it is
+///   answered where it was asked, so the model can see that it asked.
+///
+/// A build whose tools declare nothing is unaffected: [`schedule_modes`] fails closed, so every
+/// group has one member and the serial path below is the only one that runs.
 fn tool_calls<'a>(
     context: &'a Arc<LoopContext>,
     messages: &'a mut Vec<Message>,
@@ -2107,45 +2276,49 @@ fn tool_calls<'a>(
     cancel: &'a CancellationToken,
 ) -> impl Stream<Item = Result<LoopStep, LoopError>> + Send + 'a {
     async_stream::stream! {
+        let modes = schedule_modes(context, &calls);
+        let groups = crate::core::ask::plan_groups(&modes);
+        // Zero is refused rather than silently treated as one: a cap of zero would start nothing,
+        // and a batch that drained empty would answer none of the calls the model made. A
+        // misconfigured bound is reported as the configuration error it is.
+        let cap = match crate::core::ask::resolve_max_parallel(
+            None,
+            context.max_parallel_tool_calls,
+        ) {
+            Ok(cap) => cap,
+            Err(error) => {
+                yield Err(LoopError::Scheduling {
+                    reason: error.to_string(),
+                });
+                return;
+            }
+        };
+
         let mut reminders = Vec::new();
-        for (id, name, arguments) in calls {
+        for (start, len) in groups {
             if cancel.is_cancelled() {
                 yield Err(LoopError::Cancelled);
                 return;
             }
-            yield Ok(LoopStep::ToolStarted {
-                id: id.to_string(),
-                name: name.to_owned(),
-            });
+            // A group of one covers both an exclusive call and a lone parallel-safe one. It takes
+            // the serial path because overlapping one call with nothing is the same work through
+            // more machinery -- and because this is the path every call took before groups existed.
+            if len == 1 {
+                let (id, name, arguments) = &calls[start];
+                yield Ok(LoopStep::ToolStarted {
+                    id: id.to_string(),
+                    name: (*name).to_owned(),
+                });
+                let _ = context
+                    .session
+                    .append(SessionEvent::ToolCall {
+                        id: id.clone(),
+                        name: (*name).to_owned(),
+                        arguments: (*arguments).to_owned(),
+                    })
+                    .await;
 
-            let execution = ToolExecution {
-                call_id: id.clone(),
-                name: name.to_owned(),
-                arguments: arguments.to_owned(),
-                agent_id: context.agent_id.clone(),
-            };
-            let _ = context
-                .session
-                .append(SessionEvent::ToolCall {
-                    id: id.clone(),
-                    name: name.to_owned(),
-                    arguments: arguments.to_owned(),
-                })
-                .await;
-
-            // Checked before the call is recorded, so a refused call does not appear in the log as one that happened.
-            // The count still rises: a model that asked fifty times should be visible as having asked fifty times, not
-            // as having asked five and been silently ignored.
-            refresh_tool_budget(&context);
-            if let Some(tracker) = &context.tool_tracker {
-                let verdict = tracker
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record(name, true);
-                if let crate::core::tool_limits::Verdict::Allow = verdict {
-                    // Admitted; the failure count is corrected below if the call fails.
-                } else {
-                    let text = verdict.explain();
+                if let Some(text) = admit_call(context, name) {
                     let _ = context
                         .session
                         .append(SessionEvent::ToolResult {
@@ -2159,69 +2332,269 @@ fn tool_calls<'a>(
                         content: vec![ContentBlock::Text { text }],
                         is_error: true,
                     });
-                    if let Some(reminder) = note_repeat(&context, name, arguments) {
+                    if let Some(reminder) = note_repeat(context, name, arguments) {
                         reminders.push(reminder);
                     }
                     continue;
                 }
+
+                let directory_before = recorded_directory(context).await;
+                let settled = match settle_one(context, id, name, arguments, cancel).await {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                record_directory_move(context, directory_before.as_deref()).await;
+
+                let _ = context
+                    .session
+                    .append(SessionEvent::ToolResult {
+                        id: id.clone(),
+                        content: settled.blocks.clone(),
+                        is_error: settled.is_error,
+                    })
+                    .await;
+                yield Ok(LoopStep::ToolFinished {
+                    id: id.to_string(),
+                    is_error: settled.is_error,
+                    content: settled.blocks,
+                });
+
+                // A tool message records which call it answers. Without the call id the provider cannot
+                // emit a `tool_result` block, and the API rejects the following request: every
+                // `tool_use` must be answered by the very next message.
+                messages.push(Message::tool_result(id.clone(), settled.shown));
+                if let Some(reminder) = note_repeat(context, name, arguments) {
+                    reminders.push(reminder);
+                }
+                continue;
             }
 
+            // ---- the overlapping path ------------------------------------------------------
+            //
+            // A rolling pool rather than a batch barrier: upstream refills as each body settles
+            // (`batch.ts:186-218`), so with a cap of three and ten calls there are three in flight
+            // the whole way. Waiting for a full batch would make every wave as slow as its slowest
+            // member, which is the cost the bound exists to spread, not to impose.
+            //
+            // The directory is sampled once for the group rather than per call. The opt-in contract
+            // is that a parallel-safe body does not mutate parent-owned state, and the session
+            // directory is exactly that; per-call sampling under overlap would attribute whichever
+            // move did happen to an arbitrary member.
             let directory_before = recorded_directory(context).await;
-            let result = match dispatch(context, execution, cancel.clone()).await {
-                Ok(result) => result,
-                Err(error) => {
-                    yield Err(error);
-                    return;
+            let mut pool = futures::stream::FuturesUnordered::new();
+            let mut settled: std::collections::BTreeMap<usize, SettledCall> =
+                std::collections::BTreeMap::new();
+            let mut refused: std::collections::BTreeMap<usize, String> =
+                std::collections::BTreeMap::new();
+            let mut failure: Option<LoopError> = None;
+            let mut next_to_start = 0;
+            let mut committed = 0;
+
+            while committed < len {
+                while failure.is_none() && pool.len() < cap && next_to_start < len {
+                    let index = start + next_to_start;
+                    // Reclassified before it starts, because a group was classified once and a
+                    // registry may have changed since: upstream re-reads the mode of every call
+                    // after the first (`batch.ts:188-192`) so a tool that became exclusive forms a
+                    // barrier instead of joining the pool it was planned into.
+                    if next_to_start > 0 {
+                        let later = schedule_modes(context, &calls[index..=index]);
+                        if later.first() != Some(&crate::core::ask::Mode::Parallel) {
+                            break;
+                        }
+                    }
+                    let (id, name, arguments) = &calls[index];
+                    yield Ok(LoopStep::ToolStarted {
+                        id: id.to_string(),
+                        name: (*name).to_owned(),
+                    });
+                    let _ = context
+                        .session
+                        .append(SessionEvent::ToolCall {
+                            id: id.clone(),
+                            name: (*name).to_owned(),
+                            arguments: (*arguments).to_owned(),
+                        })
+                        .await;
+
+                    if let Some(text) = admit_call(context, name) {
+                        refused.insert(next_to_start, text);
+                        next_to_start += 1;
+                        continue;
+                    }
+
+                    // Owned clones rather than borrows: the future outlives this iteration, and a
+                    // borrow of `calls` held across the pool would pin the whole slice for as long
+                    // as any member was in flight.
+                    let owned = Arc::clone(context);
+                    let id = id.clone();
+                    let name = (*name).to_owned();
+                    let arguments = (*arguments).to_owned();
+                    let cancel = cancel.clone();
+                    let slot = next_to_start;
+                    pool.push(Box::pin(async move {
+                        let settled =
+                            settle_one(&owned, &id, &name, &arguments, &cancel).await;
+                        (slot, settled)
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = (usize, Result<SettledCall, LoopError>),
+                                    >
+                                    + Send,
+                            >,
+                        >);
+                    next_to_start += 1;
                 }
-            };
+
+                // Nothing in flight and nothing to commit at `committed` means the pool stopped
+                // short -- a reclassification barrier, or a failure that halted refills. Either way
+                // the rest of this group belongs to the next pass of the outer loop.
+                if pool.is_empty()
+                    && !settled.contains_key(&committed)
+                    && !refused.contains_key(&committed)
+                {
+                    break;
+                }
+
+                if let Some((slot, outcome)) = futures::StreamExt::next(&mut pool).await {
+                    match outcome {
+                        Ok(call) => {
+                            settled.insert(slot, call);
+                        }
+                        // The first failure stops refills but does not abandon what is already in
+                        // flight: upstream drains before rejecting (`batch.ts:219-223`), because a
+                        // body that is running will finish whether or not anyone is waiting, and a
+                        // caller that walked away would report a turn as failed while its side
+                        // effects were still landing.
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+
+                // Committed only across contiguous model-order slots, which is upstream's
+                // `commitReady` (`batch.ts:138-150`). A later call that settled first waits.
+                while committed < len {
+                    let index = start + committed;
+                    let (id, name, arguments) = &calls[index];
+                    if let Some(text) = refused.remove(&committed) {
+                        let _ = context
+                            .session
+                            .append(SessionEvent::ToolResult {
+                                id: id.clone(),
+                                content: vec![ContentBlock::Text { text: text.clone() }],
+                                is_error: true,
+                            })
+                            .await;
+                        yield Ok(LoopStep::ToolFinished {
+                            id: id.to_string(),
+                            content: vec![ContentBlock::Text { text }],
+                            is_error: true,
+                        });
+                        if let Some(reminder) = note_repeat(context, name, arguments) {
+                            reminders.push(reminder);
+                        }
+                        committed += 1;
+                        continue;
+                    }
+                    let Some(call) = settled.remove(&committed) else {
+                        break;
+                    };
+                    let _ = context
+                        .session
+                        .append(SessionEvent::ToolResult {
+                            id: id.clone(),
+                            content: call.blocks.clone(),
+                            is_error: call.is_error,
+                        })
+                        .await;
+                    yield Ok(LoopStep::ToolFinished {
+                        id: id.to_string(),
+                        is_error: call.is_error,
+                        content: call.blocks,
+                    });
+                    messages.push(Message::tool_result(id.clone(), call.shown));
+                    if let Some(reminder) = note_repeat(context, name, arguments) {
+                        reminders.push(reminder);
+                    }
+                    committed += 1;
+                }
+            }
             record_directory_move(context, directory_before.as_deref()).await;
-            let is_error = result.is_error;
 
-            // An oversized result is saved and replaced by a locator. The decision is made here rather than inside
-            // each tool because every tool produces output and only this layer knows what the session can afford:
-            // a tool that spilled on its own would do it at a threshold of its own choosing.
-            // A tool that returned structured data says so with `value`, and nothing read that field: the text block was
-            // the only thing the model ever saw, so a table was however the tool happened to stringify it. Rendering here
-            // makes the canonical value the thing that reaches the model, and leaves a text-only result untouched.
-            // `to_content` is the renderer the value already carries; the point is that it is now called. Before this,
-            // `ToolResult::json` set `value` and nothing read it, so the canonical value never reached the model.
-            let rendered = match &result.value {
-                Some(value) => value.to_content(),
-                None => result.content.clone(),
-            };
-            let blocks = spill_if_needed(context, rendered).await;
-            // A failed tool is where a model most often repeats itself: the error names what went wrong and not what to
-            // do instead, so "change what the call depends on" was advice without a next move. Appended rather than
-            // substituted, because the tool's own words are the evidence and the suggestion is a reading of them.
-            let blocks = if is_error {
-                with_recovery_hint(name, blocks)
-            } else {
-                blocks
-            };
-
-            // The log and the person keep the full result. The model sees the same head-and-tail
-            // cut a replay applies, so a later step and a later turn agree.
-            let shown = crate::core::tool_result_pruning::prune_blocks(&blocks);
-            let _ = context
-                .session
-                .append(SessionEvent::ToolResult {
-                    id: id.clone(),
-                    content: blocks.clone(),
-                    is_error,
-                })
-                .await;
-            yield Ok(LoopStep::ToolFinished {
-                id: id.to_string(),
-                is_error,
-                content: blocks,
-            });
-
-            // A tool message records which call it answers. Without the call id the provider cannot
-            // emit a `tool_result` block, and the API rejects the following request: every
-            // `tool_use` must be answered by the very next message.
-            messages.push(Message::tool_result(id.clone(), shown));
-            if let Some(reminder) = note_repeat(&context, name, arguments) {
-                reminders.push(reminder);
+            // Reported after the drain and after every settled result was committed, so the
+            // transcript keeps what did happen before the turn reports that something did not.
+            if let Some(error) = failure {
+                yield Err(error);
+                return;
+            }
+            // A barrier that cut the group short leaves its tail for the outer loop, but
+            // `plan_groups` already consumed those indices. Reclassification is the only way to get
+            // here, and the calls it deferred would otherwise go unanswered -- so they are run on
+            // the serial path by re-entering with what is left.
+            if committed < len {
+                for (id, name, arguments) in &calls[(start + committed)..(start + len)] {
+                    yield Ok(LoopStep::ToolStarted {
+                        id: id.to_string(),
+                        name: (*name).to_owned(),
+                    });
+                    let _ = context
+                        .session
+                        .append(SessionEvent::ToolCall {
+                            id: id.clone(),
+                            name: (*name).to_owned(),
+                            arguments: (*arguments).to_owned(),
+                        })
+                        .await;
+                    if let Some(text) = admit_call(context, name) {
+                        let _ = context
+                            .session
+                            .append(SessionEvent::ToolResult {
+                                id: id.clone(),
+                                content: vec![ContentBlock::Text { text: text.clone() }],
+                                is_error: true,
+                            })
+                            .await;
+                        yield Ok(LoopStep::ToolFinished {
+                            id: id.to_string(),
+                            content: vec![ContentBlock::Text { text }],
+                            is_error: true,
+                        });
+                        if let Some(reminder) = note_repeat(context, name, arguments) {
+                            reminders.push(reminder);
+                        }
+                        continue;
+                    }
+                    let before = recorded_directory(context).await;
+                    let call = match settle_one(context, id, name, arguments, cancel).await {
+                        Ok(call) => call,
+                        Err(error) => {
+                            yield Err(error);
+                            return;
+                        }
+                    };
+                    record_directory_move(context, before.as_deref()).await;
+                    let _ = context
+                        .session
+                        .append(SessionEvent::ToolResult {
+                            id: id.clone(),
+                            content: call.blocks.clone(),
+                            is_error: call.is_error,
+                        })
+                        .await;
+                    yield Ok(LoopStep::ToolFinished {
+                        id: id.to_string(),
+                        is_error: call.is_error,
+                        content: call.blocks,
+                    });
+                    messages.push(Message::tool_result(id.clone(), call.shown));
+                    if let Some(reminder) = note_repeat(context, name, arguments) {
+                        reminders.push(reminder);
+                    }
+                }
             }
         }
         if !reminders.is_empty() {

@@ -213,6 +213,8 @@ fn list_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
             })
         }),
     )
+    // Upstream `team/tool-agent-team/src/index.ts:161`.
+    .concurrency_safe()
 }
 
 fn get_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
@@ -244,6 +246,8 @@ fn get_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
             })
         }),
     )
+    // Upstream `team/tool-agent-team/src/index.ts:193`.
+    .concurrency_safe()
 }
 
 fn update_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {

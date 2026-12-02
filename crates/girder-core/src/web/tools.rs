@@ -50,6 +50,9 @@ pub fn fetch_tool(web: Arc<Web>) -> ToolDefinition {
             Box::pin(async move { fetch(&args, &web).await })
         }),
     )
+    // Upstream `web/tool-web/src/fetch.ts:501`. A fetch is the case overlap helps most: the wait is
+    // a remote server's, so two of them cost barely more wall-clock time than one.
+    .concurrency_safe()
 }
 
 async fn fetch(
@@ -114,6 +117,8 @@ pub fn search_tool(web: Arc<Web>) -> ToolDefinition {
             Box::pin(async move { search(&args, &web).await })
         }),
     )
+    // Upstream `web/tool-web/src/search.ts:406`.
+    .concurrency_safe()
 }
 
 async fn search(

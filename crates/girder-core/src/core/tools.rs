@@ -408,6 +408,17 @@ pub type ToolBody = Arc<
         + Sync,
 >;
 
+/// A tool's own answer to whether one pending call may overlap with its siblings.
+///
+/// A classifier rather than a flag, because upstream's is one
+/// (`core/tools/src/contracts.ts:84`, `isConcurrencySafe?(args: unknown): boolean`): whether a call
+/// is safe to overlap can depend on what it was asked to do, and the two tools upstream ships with
+/// an *explicit* `false` are the proof that the answer is per-call rather than per-tool.
+///
+/// Pure and synchronous by contract. It runs during scheduling, before the body is dispatched, so a
+/// classifier that awaited would serialize the very decision it is being asked to parallelize.
+pub type ConcurrencyClassifier = Arc<dyn Fn(&serde_json::Value) -> bool + Send + Sync>;
+
 /// One registered tool.
 #[derive(Clone)]
 pub struct ToolDefinition {
@@ -419,18 +430,37 @@ pub struct ToolDefinition {
     pub parameters: serde_json::Value,
     /// The implementation.
     pub execute: ToolBody,
+    /// Whether a call may join a parallel group, decided per call.
+    ///
+    /// `None` means "never", and that is the default every tool gets from [`Self::new`]. The
+    /// asymmetry is upstream's and it is deliberate: an over-conservative answer costs wall-clock
+    /// time, an over-permissive one loses a write. Opting in is therefore an act, not an omission.
+    ///
+    /// This is never shown to the model -- [`Self::schema`] does not carry it. It describes how the
+    /// harness schedules, which is not a fact the model can use or should be able to influence.
+    pub is_concurrency_safe: Option<ConcurrencyClassifier>,
 }
 
 impl std::fmt::Debug for ToolDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolDefinition")
             .field("name", &self.name)
+            // The classifier itself cannot be printed, but whether one exists is the part a reader
+            // of a scheduling bug needs: it separates "declared exclusive" from "declared, said no".
+            .field(
+                "is_concurrency_safe",
+                &self.is_concurrency_safe.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl ToolDefinition {
     /// Builds a tool definition.
+    ///
+    /// The result is exclusive: see [`Self::is_concurrency_safe`] for why opting in is a separate
+    /// call rather than a parameter here. Keeping it out of this signature is also what let the
+    /// field be added without touching the fifty-nine places that call this.
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -443,7 +473,42 @@ impl ToolDefinition {
             description: description.into(),
             parameters,
             execute,
+            is_concurrency_safe: None,
         }
+    }
+
+    /// Declares that every call of this tool may overlap with its siblings.
+    ///
+    /// Upstream's `isConcurrencySafe: () => true`, which is how all but two of its opted-in tools
+    /// spell it. Use [`Self::concurrency_safe_when`] when the answer depends on the arguments.
+    #[must_use]
+    pub fn concurrency_safe(mut self) -> Self {
+        self.is_concurrency_safe = Some(Arc::new(|_| true));
+        self
+    }
+
+    /// Declares that a call may overlap when `classify` says so.
+    #[must_use]
+    pub fn concurrency_safe_when(
+        mut self,
+        classify: impl Fn(&serde_json::Value) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.is_concurrency_safe = Some(Arc::new(classify));
+        self
+    }
+
+    /// What this tool declares about overlapping one call, for
+    /// [`execution_mode`](crate::core::ask::execution_mode).
+    ///
+    /// `None` when no classifier was declared, which that function reads as exclusive. The two
+    /// answers are kept distinct rather than collapsed to `false` because they are different
+    /// facts -- nobody decided, versus somebody decided no -- and only the second one means the
+    /// tool author looked at this call.
+    #[must_use]
+    pub fn declared_concurrency_safe(&self, arguments: &serde_json::Value) -> Option<bool> {
+        self.is_concurrency_safe
+            .as_ref()
+            .map(|classify| classify(arguments))
     }
 
     /// The schema the model sees.

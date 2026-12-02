@@ -113,6 +113,8 @@ fn resource_tool(
             })
         }),
     )
+    // Upstream `mcp/mcp-resources/src/tools.ts:39,49` -- both listings opt in.
+    .concurrency_safe()
 }
 
 fn read_resource_tool(mcp: &Arc<Registry>) -> ToolDefinition {
@@ -147,6 +149,10 @@ fn read_resource_tool(mcp: &Arc<Registry>) -> ToolDefinition {
             })
         }),
     )
+    // Upstream `mcp/mcp-resources/src/tools.ts:62`. The bridged server tools below stay exclusive:
+    // their bodies live on the other side of the protocol, so this side cannot know whether two of
+    // them overlapping is safe -- which is exactly the case the fail-closed default is for.
+    .concurrency_safe()
 }
 
 fn required_string(args: &serde_json::Value, key: &str) -> Option<String> {

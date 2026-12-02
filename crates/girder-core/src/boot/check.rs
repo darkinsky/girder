@@ -81,13 +81,23 @@ impl Finding {
 ///
 /// It is the *module-level* gaps: a file whose contents nothing outside its own tests reaches.
 /// It is deliberately not the whole parity gap, because the more consequential omissions are
-/// symbol-level — `core::ask`'s batch scheduler, `core::system_prompt::assemble`,
+/// symbol-level — `core::ask::Settlement`, `core::system_prompt::assemble`,
 /// `api::remote_access::MethodAccessResolver`, `host::webserver::WebRouter` all live in modules
 /// that *are* mounted for other reasons, so no module-granular check can see them.
 /// `docs/parity-gap.md` carries that list and the order it is being worked in; this function stays
 /// the narrow thing a startup check can assert cheaply.
 ///
-/// `core::system_prompt` is the example of why the distinction matters: its
+/// `core::ask` is the sharpest case of both halves of that distinction. Its batch scheduler —
+/// [`execution_mode`](crate::core::ask::execution_mode),
+/// [`plan_groups`](crate::core::ask::plan_groups),
+/// [`resolve_max_parallel`](crate::core::ask::resolve_max_parallel) — sat here as a symbol-level gap
+/// for as long as `core::agent_loop` ran tool calls in a serial loop, and is now the path every step
+/// takes; [`Settlement`](crate::core::ask::Settlement) beside it is still unmounted, because
+/// synthesizing results for calls that an abort never started is a decision this build makes
+/// differently on purpose (a turn with no `turn/end` is the interruption marker, and the next replay
+/// repairs it).
+///
+/// `core::system_prompt` is the same shape seen from the other side: its
 /// [`Registry`](crate::PromptRegistry) **is** mounted — `core::agent_loop` assembles every system
 /// prompt through it — while [`assemble`](crate::assemble_prompt) beside it still is not. A
 /// module-granular check sees a mounted module and says nothing about either.

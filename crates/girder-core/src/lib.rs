@@ -310,9 +310,6 @@ pub use core::system_prompt::{
 pub use core::table_tools::{
     FileRow, MatchRow, file_table, match_table, render_table as render_aligned_table,
 };
-pub use core::tool_batching::{
-    Strategy as BatchStrategy, ToolCallInfo, choose as choose_batch_strategy,
-};
 pub use core::tool_budget_config::{
     Budget as ToolBudget, DEFAULT_MAX_CALLS, MAX_CALLS_KEY, Warning as BudgetWarning,
     Watcher as ToolBudgetWatcher,
@@ -326,9 +323,6 @@ pub use core::tool_contracts::{
 };
 pub use core::tool_extract::{
     Extracted as ExtractedOutput, extract as extract_output, glob_paths, grep_paths,
-};
-pub use core::tool_graph::{
-    GraphError, Node as GraphNode, Plan as GraphPlan, happens_before, plan as plan_graph,
 };
 pub use core::tool_idempotency::{
     Decision as IdempotencyDecision, Executed, Idempotency, decide as decide_idempotent,
@@ -345,9 +339,6 @@ pub use core::tool_retry::{
 };
 pub use core::tool_retry_plan::{
     Failure as RetryFailure, Kind as RetryKind, Plan as RetryPlan, plan as plan_tool_retry,
-};
-pub use core::tool_schedule::{
-    Call as ScheduleCall, Plan as SchedulePlan, is_read_only, plan as plan_schedule,
 };
 pub use core::tool_schema_export::{same_tool_set, to_mcp, to_openai};
 pub use core::tool_trace::{
