@@ -683,12 +683,19 @@ async fn serve(
     });
     let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
+    let schedules: Arc<dyn girder_core::schedule::rpc::ScheduleStore> =
+        Arc::new(girder_core::MemoryScheduleStore::new());
     let tools = girder_core::ToolRegistry::new();
     tools.register(list_tool());
     // The same file, search, todo, and web tools a one-shot prompt registers. The server used to
     // stop at `list` and `bash`, so a client turn could not read or edit a file.
-    let (directory, plans, teams) =
-        register_tools_with_bus(&tools, &workspace, &cli.sandbox, Some(Arc::clone(&bus)))?;
+    let (directory, plans, teams) = register_tools_with_bus(
+        &tools,
+        &workspace,
+        &cli.sandbox,
+        Some(Arc::clone(&bus)),
+        Arc::clone(&schedules),
+    )?;
     // One registry for the process. `drive` publishes the turn that is calling, and the RPC methods
     // below share `children` so a prompt can reach a child that has not finished.
     let parents = std::sync::Arc::new(girder_core::LiveParents::new());
@@ -882,6 +889,7 @@ async fn serve(
         &bus,
         &archive,
         &attachments,
+        &schedules,
     );
     girder_core::register_session_queue_methods_with_uploads(
         &mut remote,
@@ -1081,7 +1089,13 @@ fn register_tools(
     Arc<girder_core::core::plan_mode::PlanSessions>,
     Arc<girder_core::team::tools::TeamSessions>,
 )> {
-    register_tools_with_bus(tools, workspace, sandbox, None)
+    register_tools_with_bus(
+        tools,
+        workspace,
+        sandbox,
+        None,
+        Arc::new(girder_core::MemoryScheduleStore::new()),
+    )
 }
 
 fn register_tools_with_bus(
@@ -1089,6 +1103,7 @@ fn register_tools_with_bus(
     workspace: &std::path::Path,
     sandbox: &str,
     bus: Option<Arc<girder_core::EventBus>>,
+    schedules: Arc<dyn girder_core::schedule::rpc::ScheduleStore>,
 ) -> Result<(
     Option<Arc<tokio::sync::Mutex<girder_core::shell::working_dir::WorkingDirectory>>>,
     Arc<girder_core::core::plan_mode::PlanSessions>,
@@ -1105,6 +1120,11 @@ fn register_tools_with_bus(
     girder_core::register_fs_tools(tools, workspace.to_path_buf());
     tools.register(girder_core::glob_tool(workspace.to_path_buf()));
     tools.register(girder_core::grep_tool(workspace.to_path_buf()));
+    girder_core::document::tools::register_office_tools(tools);
+    let image_store = Arc::new(girder_core::AttachmentFileStore::open(
+        girder_core::attachment::file::environment_root(),
+    )?);
+    girder_core::fs::model_tools::register_model_tools(tools, workspace.to_path_buf(), image_store);
 
     // The deliverable set is shared with the tool so a host can render what a run announced: a tool that kept it
     // privately would announce to nobody.
@@ -1114,9 +1134,9 @@ fn register_tools_with_bus(
         deliverables,
     ));
 
-    // Session search reads the logs directly rather than through the catalog, so a deployment with no catalog still
-    // has it.
-    tools.register(girder_core::session_search_tool(sessions_root()));
+    // `session_search` belongs to upstream's experimental session-query package. The stable tool
+    // table does not offer it; the search implementation remains available to tests and RPC.
+    girder_core::schedule::tools::register_schedule_tools(tools, schedules);
 
     // The todo list is a file in the session's workspace: a model that tracked its plan in memory would lose it the
     // moment the context was compacted.
@@ -1130,12 +1150,9 @@ fn register_tools_with_bus(
         tools.register(girder_core::fetch_tool(Arc::clone(&web)));
         tools.register(girder_core::search_tool(web));
     }
+    // The directory state stays mounted for the loop and for bash. The model-facing
+    // `working_directory` tool is upstream's retired package, so it is not on the default table.
     let directory = session_directory(workspace);
-    if let Some(state) = directory.clone() {
-        tools.register(girder_core::shell::working_dir::working_directory_tool(
-            state,
-        ));
-    }
     let plans = Arc::new(girder_core::core::plan_mode::PlanSessions::new());
     let plan_approver: Arc<dyn girder_core::Approver> = match &bus {
         Some(bus) => Arc::new(girder_core::EventBusApprover::new(Arc::clone(bus))),
@@ -1241,6 +1258,7 @@ fn register_lifecycle_surface(
     bus: &Arc<girder_core::EventBus>,
     archive: &Arc<dyn girder_core::ArchiveStore>,
     attachments: &Arc<girder_core::AttachmentFileStore>,
+    schedules: &Arc<dyn girder_core::schedule::rpc::ScheduleStore>,
 ) {
     // Resuming confirms a session can be reopened and reports where its log ends, so a client knows from which sequence
     // to continue rather than re-reading the whole conversation to find out.
@@ -1268,9 +1286,7 @@ fn register_lifecycle_surface(
     // Scheduled tasks are stored in memory: a restart forgets them, and the module says so rather than implying a
     // durability it does not have. Nothing triggers them yet -- the trigger needs a runtime loop, which is a separate
     // piece -- so a created task is recorded and inert.
-    let schedules: Arc<dyn girder_core::ScheduleStore> =
-        Arc::new(girder_core::MemoryScheduleStore::new());
-    girder_core::register_schedule_methods(remote, &schedules);
+    girder_core::register_schedule_methods(remote, schedules);
 
     girder_core::register_session_lifecycle_methods_with_archive_and_events(
         remote,
@@ -1507,10 +1523,7 @@ fn register_workspace_file_surface(
         entries.load_enablement(sessions_root().join("plugin-enablement.json"));
         Arc::new(entries)
     };
-    girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(
-        remote,
-        &plugin_entries,
-    );
+    girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(remote, &plugin_entries);
     girder_core::boot::plugin_manager_rpc::register_plugin_inventory_methods(remote, &{
         let mut entries = girder_core::boot::plugin_entries::Registry::new();
         entries.insert(girder_core::boot::plugin_entries::Entry {
@@ -1590,11 +1603,7 @@ fn register_workspace_file_surface(
     // listing is annotated with the running version and the profile's exemptions, which is why it
     // takes the same entry registry `pluginManager` answers from.
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
-    girder_core::boot::plugin_market_rpc::register_market_methods(
-        remote,
-        &market,
-        &plugin_entries,
-    );
+    girder_core::boot::plugin_market_rpc::register_market_methods(remote, &market, &plugin_entries);
     // `workspace.initializeDefault`: creates the first workspace, and only when there is none. The
     // directory is the deployment's, taken from the same sessions root the catalog reads -- a server
     // that picked one itself would be writing into a path nobody chose.
@@ -2719,11 +2728,8 @@ fn register_standalone_tools(tools: &girder_core::ToolRegistry, workspace: &std:
     // building a fake one to enumerate definitions would be a second construction path for something that already has
     // one. They are therefore absent from this document and named as absent.
     let _ = workspace;
-    girder_core::register_terminal_tools(
-        tools,
-        Arc::new(girder_core::TerminalRegistry::new()),
-        Arc::new(girder_core::LocalLauncher::new()),
-    );
+    // `terminal_start`, `terminal_send`, and `terminal_read` are experimental model tools. The
+    // stable terminal surface is the RPC controller, which is registered separately.
 }
 
 fn register_capability_tools(
@@ -2747,13 +2753,6 @@ fn register_capability_tools(
     tools.register(girder_core::lsp_tool(Arc::new(
         girder_core::LspRegistry::new(),
     )));
-
-    // Terminals need a shell implementation, which this build does not ship; the launcher names the missing step.
-    girder_core::register_terminal_tools(
-        tools,
-        Arc::new(girder_core::TerminalRegistry::new()),
-        Arc::new(girder_core::LocalLauncher::new()),
-    );
 
     // A workflow needs an engine. Without one the run tool reports that rather than accepting work it cannot do.
     girder_core::register_workflow_tools(tools, Arc::new(girder_core::WorkflowRegistry::new()));
@@ -3048,6 +3047,8 @@ fn offline_arguments(tool: &str) -> String {
         "web_fetch" => r#"{"url":"https://example.com"}"#,
         "web_search" => r#"{"query":"example","limit":3}"#,
         "present" => r#"{"path":"README.md","title":"The readme"}"#,
+        "office_render" => r#"{"input":"report.docx"}"#,
+        "office_convert" | "office_recalculate" => r#"{"input":"report.docx","format":"pdf"}"#,
         "job_start" => r#"{"command":"echo job"}"#,
         "job_list" | "workflow_status" | "subagent_list" | "instructions" | "skill" => "{}",
         // A distinct shape from `{}` even though both are short: clippy compares the arms structurally and calls these
@@ -3121,7 +3122,7 @@ impl girder_core::LlmProvider for OfflineProvider {
     fn stream(
         &self,
         request: girder_core::LlmRequest,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> girder_core::BoxFut<Result<girder_core::ChunkStream, girder_core::LlmError>> {
         let wants_delegation = request
             .messages
@@ -3179,6 +3180,58 @@ impl girder_core::LlmProvider for OfflineProvider {
                     _ => false,
                 })
             });
+
+        // A prompt that asks to hold stays on the wire until the caller cancels or about a minute
+        // passes. The offline answer otherwise finishes before a browser can show Stop generating.
+        let wants_hold = !already_ran
+            && request
+                .messages
+                .iter()
+                .filter(|message| message.role == girder_core::Role::User)
+                .any(|message| {
+                    message.content.iter().any(|block| match block {
+                        girder_core::ContentBlock::Text { text } => {
+                            let lowered = text.to_lowercase();
+                            lowered.contains("hold") || lowered.contains("暂停")
+                        }
+                        _ => false,
+                    })
+                });
+        if wants_hold {
+            return Box::pin(async move {
+                let stream = futures::stream::unfold((0u32, cancel), |(tick, cancel)| async move {
+                    if tick == u32::MAX {
+                        return None;
+                    }
+                    if cancel.is_cancelled() || tick >= 160 {
+                        return Some((
+                            girder_core::StreamChunk::Finish {
+                                reason: if cancel.is_cancelled() {
+                                    girder_core::FinishReason::Aborted
+                                } else {
+                                    girder_core::FinishReason::Stop
+                                },
+                            },
+                            (u32::MAX, cancel),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    let chunk = if tick == 0 {
+                        girder_core::StreamChunk::BlockStart {
+                            index: 0,
+                            block_type: "text".to_owned(),
+                        }
+                    } else {
+                        girder_core::StreamChunk::TextDelta {
+                            index: 0,
+                            text: format!("{tick} "),
+                        }
+                    };
+                    Some((chunk, (tick + 1, cancel)))
+                });
+                Ok(Box::pin(stream) as girder_core::ChunkStream)
+            });
+        }
 
         let wants_tool = (wants_delegation || wants_files || wants_question) && !already_ran;
         let chunks: Vec<girder_core::StreamChunk> = if wants_tool {

@@ -51,10 +51,16 @@ enum Outbound {
 /// (`api/gateway/src/stream-server.ts:354-366`).
 enum Wire {
     /// A text frame and its encoded length. Only these count against the bound.
-    Text { text: String, bytes: u64 },
+    Text {
+        text: String,
+        bytes: u64,
+    },
     Ping,
     Pong(Vec<u8>),
-    Close { code: u16, reason: &'static str },
+    Close {
+        code: u16,
+        reason: &'static str,
+    },
 }
 
 /// The downlink side of one connection: a frame queue plus the byte bound that pauses producers.
@@ -204,6 +210,24 @@ pub(crate) struct PendingEvent {
 
 pub(crate) type PendingEvents = Arc<Mutex<BTreeMap<String, PendingEvent>>>;
 
+/// Downlink slots for `$events` cancel frames, keyed by the generation that holds the waterfall.
+///
+/// A result can arrive on the HTTP RPC of a different connection from the socket that is streaming
+/// `$events`, so the slot lives with the pending table rather than inside one WebSocket task.
+pub(crate) type EventCancels =
+    Arc<Mutex<BTreeMap<String, mpsc::UnboundedSender<serde_json::Value>>>>;
+
+/// Pushes `{ type: "cancel", eventId }` to the generation that was holding the waterfall.
+pub(crate) fn publish_event_cancel(cancels: &EventCancels, client_id: &str, event_id: &str) {
+    let slots = cancels.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(slot) = slots.get(client_id) {
+        let _ = slot.send(serde_json::json!({
+            "type": "cancel",
+            "eventId": event_id,
+        }));
+    }
+}
+
 /// Serves one browser-compatible Remote stream connection.
 ///
 /// The registry currently exposes unary handlers, so an `open` dispatches one handler and maps its
@@ -216,6 +240,7 @@ pub async fn serve(
     remote: Option<Arc<RemoteRegistry>>,
     connection: Option<Connection>,
     pending: PendingEvents,
+    event_cancels: EventCancels,
     event_streams: Arc<EventStreams>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -310,6 +335,7 @@ pub async fn serve(
                             &bus,
                             &watch,
                             &pending,
+                            &event_cancels,
                             &event_streams,
                             directory.as_ref(),
                         )
@@ -419,6 +445,7 @@ async fn receive(
     bus: &Arc<EventBus>,
     watch: &[&'static str],
     pending: &PendingEvents,
+    event_cancels: &EventCancels,
     event_streams: &Arc<EventStreams>,
     directory: Option<&PeerDirectory>,
 ) -> bool {
@@ -444,7 +471,7 @@ async fn receive(
                 send_failure(
                     out_tx,
                     &stream_id,
-                    "REFUSED",
+                    "gateway/interactions-forbidden",
                     "Remote event interactions are unavailable",
                     "$events",
                 )
@@ -456,7 +483,7 @@ async fn receive(
                 send_failure(
                     out_tx,
                     &stream_id,
-                    "INVALID_ARGUMENTS",
+                    "gateway/arguments-invalid",
                     "Remote event stream expects args: {}",
                     "$events",
                 )
@@ -496,9 +523,19 @@ async fn receive(
             let out_tx = out_tx.with_cancel(cancel.clone());
             let done_tx = done_tx.clone();
             let pending = Arc::clone(pending);
+            let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
+            event_cancels
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(client_id.clone(), cancel_tx);
+            let event_cancels = Arc::clone(event_cancels);
             let task = tokio::spawn(async move {
                 let _detach = DetachClient {
                     pending: Arc::clone(&pending),
+                    client_id: client_id.clone(),
+                };
+                let _release_cancel = ReleaseCancel {
+                    cancels: event_cancels,
                     client_id: client_id.clone(),
                 };
                 let ready = serde_json::json!({
@@ -533,27 +570,50 @@ async fn receive(
                     }
                 }
                 let mut sequence = 0_u64;
-                while let Some(event) = observed.recv().await {
-                    let Some(value) = forward_event(
-                        &pending,
-                        &client_id,
-                        &mut sequence,
-                        &event,
-                        owner,
-                        peer_for_task.as_ref(),
-                        directory_for_task.as_ref(),
-                    ) else {
-                        continue;
-                    };
-                    if out_tx
-                        .send(Outbound::Frame(ServerMessage::Item {
-                            stream_id: wire_stream_id.clone(),
-                            value: Some(value),
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                let mut cancels_open = true;
+                loop {
+                    tokio::select! {
+                        frame = cancel_rx.recv(), if cancels_open => {
+                            match frame {
+                                Some(value) => {
+                                    if out_tx
+                                        .send(Outbound::Frame(ServerMessage::Item {
+                                            stream_id: wire_stream_id.clone(),
+                                            value: Some(value),
+                                        }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                None => cancels_open = false,
+                            }
+                        }
+                        event = observed.recv() => {
+                            let Some(event) = event else { break };
+                            let Some(value) = forward_event(
+                                &pending,
+                                &client_id,
+                                &mut sequence,
+                                &event,
+                                owner,
+                                peer_for_task.as_ref(),
+                                directory_for_task.as_ref(),
+                            ) else {
+                                continue;
+                            };
+                            if out_tx
+                                .send(Outbound::Frame(ServerMessage::Item {
+                                    stream_id: wire_stream_id.clone(),
+                                    value: Some(value),
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
                 event_streams_for_task.close(&client_id);
@@ -584,7 +644,10 @@ async fn receive(
                 }
             }
             match settle_result(pending, &payload) {
-                Ok(()) => {
+                Ok(cancel) => {
+                    if let Some((client_id, event_id)) = cancel {
+                        publish_event_cancel(event_cancels, &client_id, &event_id);
+                    }
                     let _ = out_tx
                         .send(Outbound::Frame(ServerMessage::Item {
                             stream_id: stream_id.clone(),
@@ -615,7 +678,7 @@ async fn receive(
             send_failure(
                 out_tx,
                 &stream_id,
-                "NOT_IMPLEMENTED",
+                "gateway/service-unavailable",
                 "Remote registry is unavailable",
                 &endpoint,
             )
@@ -627,7 +690,7 @@ async fn receive(
             send_failure(
                 out_tx,
                 &stream_id,
-                "INVALID_ARGUMENTS",
+                "gateway/ambiguous-endpoint",
                 "Remote endpoint must be namespace/method",
                 &endpoint,
             )
@@ -643,7 +706,14 @@ async fn receive(
         let args = match strict_business_args(&payload) {
             Ok(args) => args,
             Err(message) => {
-                send_failure(&out_tx, &stream_id, "INVALID_ARGUMENTS", message, &endpoint).await;
+                send_failure(
+                    &out_tx,
+                    &stream_id,
+                    "gateway/arguments-invalid",
+                    message,
+                    &endpoint,
+                )
+                .await;
                 let _ = table.finish(&stream_id, false);
                 return true;
             }
@@ -676,7 +746,7 @@ async fn receive(
                 send_failure(
                     &out_tx,
                     &stream_id,
-                    "NOT_IMPLEMENTED",
+                    "gateway/method-unavailable",
                     "Remote stream inbox is unavailable",
                     &endpoint,
                 )
@@ -693,8 +763,12 @@ async fn receive(
                     // (`stream-server.ts:339-352`).
                     let out_tx = out_tx.with_cancel(cancel.clone());
                     tokio::spawn(async move {
+                        let window = girder_core::api::extra::UplinkWindow::for_stream(
+                            &stream_id_for_task,
+                            uplink.max_bytes(),
+                        );
                         let (open, mut items) =
-                            StreamOpen::pair(call, uplink, cancel_for_open.clone());
+                            StreamOpen::with_window(call, uplink, cancel_for_open.clone(), window);
                         let producer = handler(open);
                         tokio::pin!(producer);
                         loop {
@@ -933,7 +1007,7 @@ fn forward_event(
 pub(crate) fn settle_result(
     pending: &PendingEvents,
     payload: &serde_json::Value,
-) -> Result<(), String> {
+) -> Result<Option<(String, String)>, String> {
     let args = payload
         .get("args")
         .ok_or_else(|| "Remote event result requires args".to_owned())?;
@@ -959,12 +1033,12 @@ pub(crate) fn settle_result(
     let Some(record) = pending.get(event_id) else {
         // Settlement and reconnect can race. A result for an event that already
         // finished is an idempotent success.
-        return Ok(());
+        return Ok(None);
     };
     if record.client_id.as_deref() != Some(client_id) {
         // The frame now belongs to a newer generation. The old result must not
         // remove it or fail the call.
-        return Ok(());
+        return Ok(None);
     }
     let frame = pending.remove(event_id).map(|record| record.frame);
     if let Some(call_id) = frame
@@ -1007,7 +1081,21 @@ pub(crate) fn settle_result(
             let _ = girder_core::complete_approval(call_id, outcome);
         }
     }
-    Ok(())
+    Ok(Some((client_id.to_owned(), event_id.to_owned())))
+}
+
+struct ReleaseCancel {
+    cancels: EventCancels,
+    client_id: String,
+}
+
+impl Drop for ReleaseCancel {
+    fn drop(&mut self) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.client_id);
+    }
 }
 
 fn peer_gone(peer: Option<&Peer>) -> bool {
@@ -1087,13 +1175,7 @@ fn message_to_value(message: &ClientMessage) -> serde_json::Value {
     }
 }
 
-async fn send_failure(
-    out_tx: &Outbox,
-    stream_id: &str,
-    code: &str,
-    message: &str,
-    endpoint: &str,
-) {
+async fn send_failure(out_tx: &Outbox, stream_id: &str, code: &str, message: &str, endpoint: &str) {
     let mut details = serde_json::Map::new();
     details.insert(
         "endpoint".to_owned(),
@@ -1170,10 +1252,7 @@ mod tests {
 
     /// Starts a send on its own task, because a send that is over the bound does not return until
     /// something drains -- awaiting it inline would hang the test rather than observe the pause.
-    fn send_on_task(
-        outbox: &Outbox,
-        message: Outbound,
-    ) -> tokio::task::JoinHandle<Result<(), ()>> {
+    fn send_on_task(outbox: &Outbox, message: Outbound) -> tokio::task::JoinHandle<Result<(), ()>> {
         let outbox = outbox.clone();
         tokio::spawn(async move { outbox.send(message).await })
     }
@@ -1407,7 +1486,8 @@ mod tests {
                 }
             }),
         )
-        .expect("the new generation answers the replayed waterfall");
+        .expect("the new generation answers the replayed waterfall")
+        .expect("settling the current generation cancels that waterfall");
         let remaining = pending.lock().expect("pending lock");
         assert!(!remaining.contains_key("events-1-1"));
         assert!(remaining.contains_key("events-2-1"));

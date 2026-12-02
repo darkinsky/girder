@@ -447,10 +447,7 @@ impl std::fmt::Debug for ToolDefinition {
             .field("name", &self.name)
             // The classifier itself cannot be printed, but whether one exists is the part a reader
             // of a scheduling bug needs: it separates "declared exclusive" from "declared, said no".
-            .field(
-                "is_concurrency_safe",
-                &self.is_concurrency_safe.is_some(),
-            )
+            .field("is_concurrency_safe", &self.is_concurrency_safe.is_some())
             .finish_non_exhaustive()
     }
 }

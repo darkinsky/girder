@@ -40,6 +40,7 @@
 pub mod reminder;
 pub mod rpc;
 pub mod runner;
+pub mod tools;
 
 use std::sync::Arc;
 use std::time::Duration;

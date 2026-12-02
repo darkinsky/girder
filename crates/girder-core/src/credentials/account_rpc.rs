@@ -20,8 +20,11 @@
 //!   signed out -- would tell a client "you are not signed in" when the truth is "this deployment
 //!   cannot ask".
 //! - **A sign-in flow** (`startSignIn`) needs the PKCE exchange upstream performs against the Platform
-//!   origin. This build has the *shape* of an attempt but no origin to exchange with, so it answers
-//!   `no_platform` rather than starting a flow that cannot complete.
+//!   origin. This build has the *shape* of an attempt but no origin to exchange with. The official
+//!   sign-in dialog only paints a failure when the RPC rejects, so this method returns
+//!   [`RemoteError::Failed`] whose message names `no_platform`. A successful body would be read as an
+//!   attempt and the dialog would return to "Get started" with no error. The other nine methods still
+//!   answer the structured `no_platform` body.
 //!
 //! The distinction matters because the two are indistinguishable to a client that only sees `null`:
 //! one means "ask the user to sign in", the other means "signing in here will not help".
@@ -30,7 +33,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::api::remote::{RemoteCall, RemoteRegistry};
+use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
 use crate::credentials::account::CredentialSource;
 
 /// The namespace these methods register under, as upstream spells it.
@@ -146,6 +149,13 @@ pub fn register_account_methods(
                         "code": "not_implemented",
                         "message": format!("`account.{method}` is not implemented in this build"),
                     }));
+                }
+                if method == "startSignIn" {
+                    // The official dialog treats a resolved RPC as an attempt. Rejecting here is what
+                    // makes it show "Could not sign in" instead of returning to the start screen.
+                    return Err(RemoteError::Failed(format!(
+                        "no_platform: `account.{method}` needs a Platform endpoint; this deployment has none configured"
+                    )));
                 }
                 Ok(no_platform(&method))
             })
@@ -441,6 +451,41 @@ mod tests {
 
         cancel.cancel();
         let _ = running.await;
+    }
+
+    #[tokio::test]
+    async fn start_sign_in_rejects_so_the_dialog_can_show_a_failure() {
+        use std::sync::Arc;
+
+        let store = Arc::new(MemoryCredentialSource::new());
+        let source: Arc<dyn CredentialSource> = store;
+        let mut registry = RemoteRegistry::new();
+        register_account_methods(&mut registry, &source, false);
+        let call = RemoteCall {
+            args: serde_json::json!({}),
+            peer: "browser".to_owned(),
+        };
+        let error = registry
+            .dispatch(NAMESPACE, "startSignIn", call)
+            .await
+            .expect_err("startSignIn must reject");
+        let RemoteError::Failed(message) = error else {
+            panic!("expected Failed, got {error:?}");
+        };
+        assert!(message.contains("no_platform"), "{message}");
+
+        let profile = registry
+            .dispatch(
+                NAMESPACE,
+                "getProfile",
+                RemoteCall {
+                    args: serde_json::json!({}),
+                    peer: "browser".to_owned(),
+                },
+            )
+            .await
+            .expect("profile stays a body");
+        assert_eq!(profile["code"], "no_platform");
     }
 
     #[test]

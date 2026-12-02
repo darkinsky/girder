@@ -1560,8 +1560,13 @@ async fn state(
     // definitions; its stored map is whatever the last caller wrote, which is another session when
     // two are open. The sequence matches `last_seq`: one-based, empty is 0.
     let times = catalog.read_times(session_id).await;
-    let projected = girder_core::session::projection_setup::project_with_times(
+    // The catalog header has no inherited cut, so the cache identity uses 0. A cache that
+    // disagrees with the host fold is ignored; the overlays below still run on the served value.
+    let facts = girder_core::api::remote::session_projection_facts(catalog.as_ref(), session_id);
+    let projected = girder_core::session::projection_setup::project_with_times_cached(
         projections,
+        &facts,
+        0,
         &record.events,
         &times,
     )

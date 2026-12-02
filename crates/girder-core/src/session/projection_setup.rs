@@ -15,7 +15,8 @@
 //! A projection registry is a set, and a set assembled in three places is three sets. One function
 //! means `serve` and a test cannot disagree about what a session's state contains.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 
@@ -48,6 +49,114 @@ pub fn project_with_times(
     let mut projected = registry.project(events);
     apply_timed_overrides(&mut projected, events, times, false);
     projected
+}
+
+/// Folds one session the way [`project_with_times`] does, and refreshes the persisted cache when
+/// that cache agrees.
+///
+/// The served value is the host fold. The persisted cache is adopted only when its wired snapshot
+/// has the same watermark and the same values; a refusal, a gap, or a disagreement leaves the host
+/// fold in place and does not write the disagreeing rows back. Timestamp overrides still run after
+/// that choice, so a cache row never replaces `sessionStats` or `sessionListMetadata` on its own.
+///
+/// `inherited_event_count` is the parent's cut. This build's catalog does not store one, so callers
+/// pass `0`. An unseeded header with a non-zero cut is refused by the cache and the host fold is
+/// served instead.
+#[must_use]
+pub fn project_with_times_cached(
+    registry: &ProjectionRegistry,
+    facts: &crate::session::session_final::HeaderFacts,
+    inherited_event_count: u64,
+    events: &[SessionEvent],
+    times: &[Option<u64>],
+) -> crate::session::projection::Projected {
+    let hosted = registry.project(events);
+    let mut projected =
+        agree_with_persisted_cache(registry, facts, inherited_event_count, events, &hosted)
+            .unwrap_or(hosted);
+    apply_timed_overrides(&mut projected, events, times, false);
+    projected
+}
+
+fn deployment_projection_cache()
+-> &'static crate::session::projection_cache::PersistedProjectionCache<
+    crate::session::projection_cache::MemoryStore,
+> {
+    static CACHE: OnceLock<
+        crate::session::projection_cache::PersistedProjectionCache<
+            crate::session::projection_cache::MemoryStore,
+        >,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::session::projection_cache::PersistedProjectionCache::new(
+            crate::session::projection_cache::MemoryStore::session_projcache(),
+            crate::session::projection_cache::WritePolicy::validated(64, 1_000)
+                .expect("projection cache write policy"),
+        )
+    })
+}
+
+/// Returns the cache's wired snapshot when it matches `hosted`.
+///
+/// A match also checkpoints the restored cells. A mismatch does not write: storing the cache's
+/// own rows after it disagreed would make the next read disagree again.
+fn agree_with_persisted_cache(
+    registry: &ProjectionRegistry,
+    facts: &crate::session::session_final::HeaderFacts,
+    inherited_event_count: u64,
+    events: &[SessionEvent],
+    hosted: &crate::session::projection::Projected,
+) -> Option<crate::session::projection::Projected> {
+    let versioned: Vec<Arc<dyn crate::session::projection_extra::VersionedProjection>> = registry
+        .definitions()
+        .iter()
+        .map(|definition| {
+            Arc::new(crate::session::projection_extra::Versioned::new(
+                Arc::clone(definition),
+                crate::session::projection::PROJECTION_CACHE_VERSION,
+            )) as Arc<dyn crate::session::projection_extra::VersionedProjection>
+        })
+        .collect();
+    let fold = crate::session::projection_extra::ProjectionCache::new(versioned).ok()?;
+    let numbered: Vec<(Seq, SessionEvent)> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            (
+                u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1),
+                event.clone(),
+            )
+        })
+        .collect();
+    let snapshot = deployment_projection_cache()
+        .hydrate_prepared(facts, inherited_event_count, &numbered, &fold)
+        .ok()?;
+    let wired = wire_snapshot(registry, &snapshot.values)?;
+    if snapshot.as_of != hosted.as_of || wired != hosted.values {
+        return None;
+    }
+    let _ =
+        deployment_projection_cache().checkpoint_now(facts, inherited_event_count, &fold, || {});
+    Some(crate::session::projection::Projected {
+        as_of: snapshot.as_of,
+        values: wired,
+    })
+}
+
+fn wire_snapshot(
+    registry: &ProjectionRegistry,
+    raw: &BTreeMap<String, Value>,
+) -> Option<BTreeMap<String, Value>> {
+    let definitions = registry.definitions();
+    if definitions.len() != raw.len() {
+        return None;
+    }
+    let mut values = BTreeMap::new();
+    for definition in definitions {
+        let state = raw.get(definition.key())?;
+        values.insert(definition.key().to_owned(), definition.wire(state));
+    }
+    Some(values)
 }
 
 /// Folds the summary projections for `events` using the recorded event timestamps when available.
@@ -758,6 +867,51 @@ mod tests {
         assert_eq!(
             assemble().expect("first").keys(),
             assemble().expect("second").keys()
+        );
+    }
+
+    #[test]
+    fn a_cached_read_matches_the_host_fold_twice() {
+        let registry = assemble().expect("assembled");
+        let events = vec![
+            SessionEvent::user_text("u1", "hi"),
+            SessionEvent::TurnStart { turn: 1 },
+            SessionEvent::SessionTitle {
+                title: "Hello".to_owned(),
+                message_seqs: vec![1],
+                source: "user".to_owned(),
+            },
+        ];
+        let times = vec![
+            Some(1_700_000_000_000),
+            Some(1_700_000_000_050),
+            Some(1_700_000_000_100),
+        ];
+        let direct = project_with_times(&registry, &events, &times);
+        let facts = crate::session::session_final::HeaderFacts::new(
+            crate::FormatVersion::CURRENT.as_number(),
+            format!("projection-cache-{}", std::process::id()),
+            42,
+        );
+        let first = project_with_times_cached(&registry, &facts, 0, &events, &times);
+        let second = project_with_times_cached(&registry, &facts, 0, &events, &times);
+        assert_eq!(first, direct);
+        assert_eq!(second, direct);
+        assert_eq!(first.values["title"], json!("Hello"));
+        assert_eq!(
+            first.values["sessionListMetadata"]["lastPromptAt"],
+            json!(1_700_000_000_000_u64)
+        );
+
+        let empty_direct = project_with_times(&registry, &[], &[]);
+        let empty_facts = crate::session::session_final::HeaderFacts::new(
+            crate::FormatVersion::CURRENT.as_number(),
+            format!("projection-cache-empty-{}", std::process::id()),
+            7,
+        );
+        assert_eq!(
+            project_with_times_cached(&registry, &empty_facts, 0, &[], &[]),
+            empty_direct
         );
     }
 }

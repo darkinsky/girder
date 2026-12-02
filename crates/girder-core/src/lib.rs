@@ -236,7 +236,11 @@ pub use core::agent::{
     ModelSelectionView, SelectionError, SelectionSource, inbox_changes,
     validate as validate_model_selection,
 };
-pub use core::agent_loop::{LiveParents, LoopContext, LoopError, LoopStep, dispatch, run};
+pub use core::agent_loop::{
+    AgentErrorNotice, AgentErrorPayload, AgentPreStep, AgentPreStepArgs, AgentRequest,
+    AgentRequestArgs, AgentRequestConfig, AgentRunStatus, AgentStatusNotice, AgentStatusPayload,
+    LiveParents, LoopContext, LoopError, LoopStep, PreStepDecision, dispatch, run,
+};
 pub use core::agent_scope::{
     Binding as ScopeBinding, ConsumedWork, EndedTurn, Event as ConsumedWorkEvent, ScopeError,
     ScopeGraph, ScopeKey as ScopeGraphKey, SpliceOutcome, accounts_for_claim, fold_consumed_work,

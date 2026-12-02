@@ -23,9 +23,11 @@
 //! `compatibility.json` beside that record, and `listVersionExemptions` reads it back. This build
 //! cannot reload a plugin in place, so a change that was saved answers `restart-required`.
 //! `setBundleEnabled` answers `not-bundle`: there is no bundle catalogue to select. The install
-//! mutations refuse with `no_installer`, and `waitForInstall` with `no_install`. Installing a
-//! package means running a package manager, and this build has none. Answering `ok` would report a
-//! change that never happened.
+//! mutations refuse with `no_installer`, and `waitForInstall` with `no_install`. Install, update,
+//! and remove answer a failed change whose diagnostic contains `code=no_installer`, because the
+//! Plugins page treats a missing `application` as a completed install. `cancelInstall` keeps the
+//! bare refusal: no run is ever on the wire. Installing a package means running a package manager,
+//! and this build has none.
 //!
 //! # Why one registry rather than a tree
 //!
@@ -269,6 +271,26 @@ fn no_installer(method: &str) -> Value {
     })
 }
 
+/// The change the Plugins page already knows how to show as a failed install.
+///
+/// A bare `{ok:false, code}` is a successful RPC whose `application` is missing, and the page reads
+/// a missing application as "installed". The diagnostic keeps `code=no_installer` in the sentence
+/// the failed screen prints for an `operation-error`.
+fn no_installer_change(method: &str, stage: &str) -> Value {
+    json!({
+        "changed": false,
+        "application": "failed",
+        "stage": stage,
+        "target": method,
+        "error": {
+            "code": "operation-error",
+            "diagnostic": format!(
+                "code=no_installer; `pluginManager.{method}` needs a package installer; this build mounts plugins at compile time"
+            ),
+        },
+    })
+}
+
 /// Registers the fifteen `pluginManager` methods.
 pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &Arc<Registry>) {
     let listing = Arc::clone(entries);
@@ -388,7 +410,19 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
         let wire = method.clone();
         registry.register(NAMESPACE, &wire, move |_call: RemoteCall| {
             let method = method.clone();
-            Box::pin(async move { Ok(no_installer(&method)) })
+            Box::pin(async move {
+                // `cancelInstall` is not a change result. The page only calls it while a run is
+                // on the wire, and this build never starts one.
+                if method == "cancelInstall" {
+                    return Ok(no_installer(&method));
+                }
+                let stage = if method == "removeBundle" {
+                    "remove"
+                } else {
+                    "install"
+                };
+                Ok(no_installer_change(&method, stage))
+            })
         });
     }
 
@@ -495,6 +529,16 @@ mod tests {
                 .unwrap_or_default()
                 .contains("installBundle")
         );
+    }
+
+    #[test]
+    fn an_install_refusal_is_a_failed_change_the_plugins_page_can_show() {
+        let refusal = no_installer_change("installBundle", "install");
+        assert_eq!(refusal["application"], "failed");
+        assert_eq!(refusal["error"]["code"], "operation-error");
+        let diagnostic = refusal["error"]["diagnostic"].as_str().unwrap_or_default();
+        assert!(diagnostic.contains("code=no_installer"));
+        assert!(diagnostic.contains("installBundle"));
     }
 
     #[test]

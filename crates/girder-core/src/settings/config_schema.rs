@@ -689,10 +689,14 @@ pub fn read_serialized(document: &Value) -> Result<Schema, SchemaReadError> {
         return Err(SchemaReadError::malformed("the document is not an object"));
     };
     let Some(refs) = object.get("refs").and_then(Value::as_object) else {
-        return Err(SchemaReadError::malformed("`refs` is missing or not an object"));
+        return Err(SchemaReadError::malformed(
+            "`refs` is missing or not an object",
+        ));
     };
     let Some(uid) = object.get("uid").and_then(Value::as_u64) else {
-        return Err(SchemaReadError::malformed("`uid` is missing or not a number"));
+        return Err(SchemaReadError::malformed(
+            "`uid` is missing or not a number",
+        ));
     };
     expand(uid, refs, &mut Vec::new())
 }

@@ -379,6 +379,12 @@ pub struct StreamOpen {
     pub uplink: Arc<crate::api::extra::UplinkInbox>,
     /// Set when the client sends `cancel` or the socket closes.
     pub cancel: tokio_util::sync::CancellationToken,
+    /// The uplink frame budget this stream was opened with.
+    ///
+    /// Upstream hands the same pair to the method as `invocation.uplinkWindow`. The mux measures
+    /// it from the stream id; [`StreamOpen::pair`] measures it from the inbox endpoint when a
+    /// caller has no stream id.
+    pub window: crate::api::extra::UplinkWindow,
     yield_to: StreamYield,
 }
 
@@ -393,12 +399,29 @@ impl StreamOpen {
         Self,
         tokio::sync::mpsc::UnboundedReceiver<Result<Value, RemoteError>>,
     ) {
+        let window =
+            crate::api::extra::UplinkWindow::for_stream(uplink.endpoint(), uplink.max_bytes());
+        Self::with_window(call, uplink, cancel, window)
+    }
+
+    /// [`StreamOpen::pair`] with the window the mux measured for this stream id.
+    #[must_use]
+    pub fn with_window(
+        call: RemoteCall,
+        uplink: Arc<crate::api::extra::UplinkInbox>,
+        cancel: tokio_util::sync::CancellationToken,
+        window: crate::api::extra::UplinkWindow,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<Result<Value, RemoteError>>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Self {
                 call,
                 uplink,
                 cancel,
+                window,
                 yield_to: StreamYield { tx },
             },
             rx,
@@ -420,7 +443,6 @@ impl StreamOpen {
 pub type RemoteStreamMethod = Arc<dyn Fn(StreamOpen) -> BoxFut<()> + Send + Sync>;
 
 /// The method registry.
-#[derive(Default)]
 pub struct RemoteRegistry {
     methods: BTreeMap<(String, String), RemoteMethod>,
     binary_methods: BTreeMap<(String, String), BinaryRemoteMethod>,
@@ -441,6 +463,42 @@ pub struct RemoteRegistry {
     /// `None` means none was configured, which is different from a policy that allows: the latter would hide the fact
     /// that nothing was set up.
     policy: Option<std::sync::Arc<dyn crate::guard::access::Policy>>,
+    /// Declarations [`MethodAccessResolver`] reads while a call is admitted.
+    ///
+    /// Seeded with `session` and `workspace` so a call that names `sessionId` or `workspaceId`
+    /// resolves to that identity. An empty registry would answer `global` for every call.
+    typert: crate::typert::registry::TypertRegistry,
+    /// Whether a failed resolution refuses the call.
+    ///
+    /// Off by default. The resolver still runs, so the admission path owns it, but its answer does
+    /// not replace the resources the mounted policy already sees. A deployment turns this on when
+    /// it wants `resource-invalid` to refuse a call that cannot name its resources.
+    enforce_resolved_resources: bool,
+}
+
+impl Default for RemoteRegistry {
+    fn default() -> Self {
+        let mut typert = crate::typert::registry::TypertRegistry::new();
+        let _ = typert.register_resource(
+            "session",
+            crate::typert::registry::ResourceDeclaration::field("sessionId"),
+        );
+        let _ = typert.register_resource(
+            "workspace",
+            crate::typert::registry::ResourceDeclaration::field("workspaceId"),
+        );
+        Self {
+            methods: BTreeMap::new(),
+            binary_methods: BTreeMap::new(),
+            optional_methods: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            known_unimplemented: Vec::new(),
+            declarations: BTreeMap::new(),
+            policy: None,
+            typert,
+            enforce_resolved_resources: false,
+        }
+    }
 }
 
 impl RemoteRegistry {
@@ -463,6 +521,22 @@ impl RemoteRegistry {
     /// Replaces the mounted access policy.
     pub fn set_policy(&mut self, policy: std::sync::Arc<dyn crate::guard::access::Policy>) {
         self.policy = Some(policy);
+    }
+
+    /// Turns resource-resolution refusals on or off.
+    ///
+    /// The resolver runs either way. Only `true` makes an unresolvable call fail before the
+    /// handler, and makes a mounted policy see the resolved identities instead of the declaration's
+    /// wildcard.
+    pub fn set_enforce_resolved_resources(&mut self, enabled: bool) {
+        self.enforce_resolved_resources = enabled;
+    }
+
+    /// [`RemoteRegistry::set_enforce_resolved_resources`] in the builder shape.
+    #[must_use]
+    pub fn with_enforced_resources(mut self) -> Self {
+        self.set_enforce_resolved_resources(true);
+        self
     }
 
     /// Declares what one method does, for the policy.
@@ -488,6 +562,14 @@ impl RemoteRegistry {
         method: &str,
         call: &RemoteCall,
     ) -> Result<(), RemoteError> {
+        let resolved = self.resolved_call_resources(namespace, method, call);
+        if self.enforce_resolved_resources && !resolved.is_resolved() {
+            return Err(RemoteError::Refused {
+                namespace: namespace.to_owned(),
+                method: method.to_owned(),
+                reason: crate::api::remote_access::RESOURCE_INVALID.to_owned(),
+            });
+        }
         let Some(policy) = &self.policy else {
             return Ok(());
         };
@@ -497,11 +579,24 @@ impl RemoteRegistry {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| crate::guard::access::Declaration::read(namespace.to_owned()));
+        let resources = if self.enforce_resolved_resources {
+            resolved
+                .resources()
+                .map(|resources| {
+                    resources
+                        .iter()
+                        .map(crate::api::remote_access::ResolvedResource::to_access_resource)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            concrete_resources(declaration.resources, &call.args)
+        };
         let request = crate::guard::access::Request {
             peer: call.peer.clone(),
             method: format!("{namespace}.{method}"),
             access: declaration.access,
-            resources: concrete_resources(declaration.resources, &call.args),
+            resources,
         };
         match policy.decide(&request) {
             crate::guard::access::Decision::Allow => Ok(()),
@@ -511,6 +606,37 @@ impl RemoteRegistry {
                 reason,
             }),
         }
+    }
+
+    /// Resolves the call through [`MethodAccessResolver`].
+    ///
+    /// Always called from [`Self::authorise`]. The result changes the decision only when
+    /// [`Self::set_enforce_resolved_resources`] is on.
+    fn resolved_call_resources(
+        &self,
+        namespace: &str,
+        method: &str,
+        call: &RemoteCall,
+    ) -> crate::api::remote_access::Resolved {
+        let args = access_args(&call.args);
+        let descriptor = crate::typert::registry::InvocationDescriptor::new(
+            format!("{namespace}/{method}"),
+            namespace,
+            namespace,
+            method,
+        )
+        .with_parameter(crate::typert::registry::InvocationParameter::json(
+            "sessionId",
+        ))
+        .with_parameter(crate::typert::registry::InvocationParameter::json(
+            "workspaceId",
+        ));
+        crate::api::remote_access::MethodAccessResolver::new(&self.typert).resolve_call(
+            &descriptor,
+            &std::collections::BTreeMap::new(),
+            &args,
+            None,
+        )
     }
 
     /// Registers a method.
@@ -785,6 +911,29 @@ impl std::fmt::Debug for RemoteRegistry {
             .field("methods", &self.names())
             .finish_non_exhaustive()
     }
+}
+
+/// The argument map the resource resolver reads.
+///
+/// A nested `address.sessionId` is copied to `sessionId` when the top-level field is absent. The
+/// history methods name the session that way, and the resolver only reads a declared parameter.
+fn access_args(args: &Value) -> std::collections::BTreeMap<String, Value> {
+    let mut map = match args.as_object() {
+        Some(object) => object
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        None => std::collections::BTreeMap::new(),
+    };
+    if !map.contains_key("sessionId")
+        && let Some(id) = args
+            .get("address")
+            .and_then(|address| address.get("sessionId"))
+            .filter(|id| id.is_string())
+    {
+        map.insert("sessionId".to_owned(), id.clone());
+    }
+    map
 }
 
 /// Fills declared resource ids from the call arguments.
@@ -2294,6 +2443,7 @@ fn register_history_with_attachments(
                 let times = catalog.read_times(&request.address.session_id).await;
                 let fallback_time = (record.updated_at > 0).then_some(record.updated_at);
                 Ok(history_value_with_attachments(
+                    &request.address.session_id,
                     &record.events,
                     &times,
                     fallback_time,
@@ -2460,27 +2610,30 @@ fn register_follow_with_attachments(
                             .checked_sub(1)
                             .and_then(|index| u64::try_from(index).ok())
                             .map_or(-1_i64, |seq| i64::try_from(seq).unwrap_or(i64::MAX));
-                        let records = page
-                            .events
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, _event)| {
-                                let seq = page.start.saturating_add(index as u64);
+                        let records = ordered_page_seqs(&session_id, &page)
+                            .into_iter()
+                            .filter_map(|seq| {
                                 let mut wire =
                                     session_wire_record_at_time(&record.events, &times, seq)?;
                                 hydrate_wire_record(&mut wire, attachments.as_deref());
                                 Some(wire)
                             })
                             .collect::<Vec<_>>();
-                        let mut projected = crate::session::projection_setup::project_with_times(
-                            &projections,
-                            &record.events,
-                            &times,
-                        )
-                        .with_header_directory(catalog.working_directory(&session_id).as_deref())
-                        .with_header_preset(catalog.agent_preset(&session_id).as_deref())
-                        .with_selected_preset(&session_id)
-                        .with_live_goal(&session_id);
+                        let facts = session_projection_facts(catalog.as_ref(), &session_id);
+                        let mut projected =
+                            crate::session::projection_setup::project_with_times_cached(
+                                &projections,
+                                &facts,
+                                0,
+                                &record.events,
+                                &times,
+                            )
+                            .with_header_directory(
+                                catalog.working_directory(&session_id).as_deref(),
+                            )
+                            .with_header_preset(catalog.agent_preset(&session_id).as_deref())
+                            .with_selected_preset(&session_id)
+                            .with_live_goal(&session_id);
                         if let Some(ending) =
                             crate::session::top::continuable_failure_seq(&record.events)
                         {
@@ -4188,19 +4341,78 @@ fn history_slice(
     })
 }
 
+/// Header facts the persisted projection cache binds a checkpoint to.
+///
+/// The catalog does not store an inherited cut. Callers pass `0` for that count; an unseeded
+/// session with a non-zero cut is refused by the cache, and the host fold is what gets served.
+pub fn session_projection_facts(
+    catalog: &dyn SessionCatalog,
+    session_id: &str,
+) -> crate::session::session_final::HeaderFacts {
+    let header = catalog.session_header(session_id);
+    let mut facts = crate::session::session_final::HeaderFacts::new(
+        crate::FormatVersion::CURRENT.as_number(),
+        session_id,
+        header.as_ref().map(|header| header.created_at).unwrap_or(0),
+    );
+    if let Some(header) = header {
+        facts.cwd = header.cwd.filter(|cwd| !cwd.is_empty());
+        facts.parent_session = header.parent_session;
+        facts.is_seeded = header.is_seeded;
+        facts.origin = header.origin;
+        facts.delegation_depth = header.delegation_depth;
+        facts.agent_preset = header.agent_preset.filter(|preset| !preset.is_empty());
+    }
+    facts
+}
+
+/// The page's durable positions, in the order [`crate::session::window::EventWindow`] keeps.
+///
+/// The window is the source when its seqs and `has_more` match the page. A window that drops or
+/// reorders a row is not served: the page's own positions are, so `session.page` keeps the records
+/// it already returned.
+fn ordered_page_seqs(session_id: &str, page: &HistorySlice) -> Vec<u64> {
+    let expected: Vec<u64> = (0..page.events.len())
+        .map(|index| {
+            page.start
+                .saturating_add(u64::try_from(index).unwrap_or(u64::MAX))
+        })
+        .collect();
+    let Ok(session) = crate::SessionId::new(session_id) else {
+        return expected;
+    };
+    let window = crate::session::window::EventWindow::new();
+    let entries = page
+        .events
+        .iter()
+        .zip(expected.iter().copied())
+        .map(|(event, seq)| {
+            crate::session::window::SessionEntry::event(
+                session.clone(),
+                crate::session::window::DurableEntry::new(seq, event.type_name()),
+            )
+        })
+        .collect();
+    window.replace(entries, page.has_more);
+    let ordered = window.durable_seqs();
+    if ordered == expected && window.has_more() == page.has_more {
+        ordered
+    } else {
+        expected
+    }
+}
+
 fn history_value_with_attachments(
+    session_id: &str,
     all_events: &[SessionEvent],
     times: &[Option<u64>],
     fallback_time: Option<u64>,
     page: &HistorySlice,
     attachments: Option<&crate::attachment::FileStore>,
 ) -> Value {
-    let records = page
-        .events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, _event)| {
-            let seq = page.start.saturating_add(index as u64);
+    let records = ordered_page_seqs(session_id, page)
+        .into_iter()
+        .filter_map(|seq| {
             let idx = usize::try_from(seq).ok()?;
             let time_ms = times.get(idx).copied().flatten().or(fallback_time);
             let mut wire = session_wire_record_at_index_time(all_events, idx, seq, time_ms)?;
@@ -5246,4 +5458,74 @@ pub fn register_extension_methods(
             Ok(serde_json::json!({ "approved": true }))
         })
     });
+}
+
+#[cfg(test)]
+mod resource_admission_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{RemoteCall, RemoteError, RemoteRegistry};
+    use crate::guard::access::{Decision, Policy, Request, Resource};
+
+    struct Recording {
+        seen: Mutex<Vec<Vec<Resource>>>,
+    }
+
+    impl Policy for Recording {
+        fn decide(&self, request: &Request) -> Decision {
+            self.seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(request.resources.clone());
+            Decision::Allow
+        }
+    }
+
+    fn call(session_id: &str) -> RemoteCall {
+        RemoteCall {
+            args: serde_json::json!({ "sessionId": session_id }),
+            peer: "peer-1".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_resolver_does_not_refuse_until_enforcement_is_on() {
+        let policy = Arc::new(Recording {
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut registry = RemoteRegistry::new();
+        registry.register("session", "delete", |_call| {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        });
+        registry.set_policy(policy.clone());
+
+        registry
+            .dispatch("session", "delete", call(""))
+            .await
+            .expect("an empty id is still admitted while enforcement is off");
+        assert_eq!(
+            policy.seen.lock().expect("seen").last().map(Vec::as_slice),
+            Some([Resource::any_of("session")].as_slice())
+        );
+
+        registry.set_enforce_resolved_resources(true);
+        let refused = registry
+            .dispatch("session", "delete", call(""))
+            .await
+            .expect_err("an empty id is resource-invalid once enforcement is on");
+        assert!(matches!(
+            refused,
+            RemoteError::Refused { reason, .. } if reason == "resource-invalid"
+        ));
+        assert_eq!(policy.seen.lock().expect("seen").len(), 1);
+
+        registry
+            .dispatch("session", "delete", call("session-a"))
+            .await
+            .expect("a named session is admitted");
+        assert_eq!(
+            policy.seen.lock().expect("seen").last().map(Vec::as_slice),
+            Some([Resource::new("session", "session-a")].as_slice())
+        );
+    }
 }

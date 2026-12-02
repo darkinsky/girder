@@ -105,18 +105,34 @@ pub const EVENTS_RESULT_ENDPOINT: &str = "$events/result";
 /// transport, and silently ignoring the field is how a caller ends up believing it worked.
 pub const RESERVED_IDENTITY_FIELDS: [&str; 2] = ["peer", "principal"];
 
-/// Every failure code this module can produce.
+/// The upstream gateway failure vocabulary, plus `remote-access/denied`.
 ///
-/// The strings are upstream's, not paraphrases: a Client branches on them, so a local spelling of a
-/// remote one is a bug a Client cannot detect.
-pub const ERROR_CODES: [&str; 8] = [
+/// The strings are upstream's `remote-error-codes.ts` entries, not paraphrases: a Client branches
+/// on them, so a local spelling of a remote one is a bug a Client cannot detect. This module's
+/// [`GatewayError`] constructs a subset; the rest are the same vocabulary the stream mux uses when
+/// it refuses a frame.
+pub const ERROR_CODES: [&str; 22] = [
     "gateway/ambiguous-endpoint",
     "gateway/arguments-invalid",
+    "gateway/binding-invalid",
+    "gateway/context-failed",
+    "gateway/context-not-found",
+    "gateway/context-unavailable",
+    "gateway/definition-unavailable",
     "gateway/input-invalid",
     "gateway/interactions-forbidden",
     "gateway/invocation-unavailable",
+    "gateway/lookup-failed",
+    "gateway/lookup-not-found",
+    "gateway/lookup-unavailable",
+    "gateway/method-unavailable",
     "gateway/peer-disposed",
     "gateway/protocol",
+    "gateway/provider-mismatch",
+    "gateway/result-invalid",
+    "gateway/service-unavailable",
+    "gateway/signature-invalid",
+    "gateway/uplink-overflow",
     "remote-access/denied",
 ];
 

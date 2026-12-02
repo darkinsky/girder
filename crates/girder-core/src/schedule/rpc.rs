@@ -649,6 +649,11 @@ fn create(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteE
     }))
 }
 
+/// Runs `schedule.create` for the model-facing tool adapter.
+pub fn tool_create(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteError> {
+    create(args, store)
+}
+
 /// Runs one `schedule.list`.
 fn list(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteError> {
     let request: ListRequest = parse_request(args, LIST_METHOD)?;
@@ -695,6 +700,11 @@ fn list(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
     }))
 }
 
+/// Runs `schedule.list` for the model-facing tool adapter.
+pub fn tool_list(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteError> {
+    list(args, store)
+}
+
 /// Runs one `schedule.view` (and its `get` spelling).
 fn view(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteError> {
     let request: IdRequest = parse_request(args, VIEW_METHOD)?;
@@ -705,6 +715,11 @@ fn view(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
         return Err(no_schedule(VIEW_METHOD, &id));
     };
     Ok(entry(&schedule, now_millis()))
+}
+
+/// Runs `schedule.view` for the model-facing tool adapter.
+pub fn tool_view(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteError> {
+    view(args, store)
 }
 
 /// Runs one `schedule.delete`.
@@ -1053,6 +1068,11 @@ fn edit(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
             format!("`action` must be `update` or `delete`, got `{other}`"),
         )),
     }
+}
+
+/// Runs `schedule.edit` for the model-facing tool adapter.
+pub fn tool_edit(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteError> {
+    edit(args, store)
 }
 
 /// Registers `schedule.history`.

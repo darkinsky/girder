@@ -32,6 +32,12 @@ use std::sync::Arc;
 /// detect a gap.
 pub type Seq = u64;
 
+/// State version written into a checkpoint row for a definition that does not declare its own.
+///
+/// Every definition folded through the host uses this adapter version. Bump it when a fold's
+/// stored meaning changes; rows written under another version are refolded rather than served.
+pub(crate) const PROJECTION_CACHE_VERSION: u64 = 1;
+
 /// A fold from events to state.
 ///
 /// Implementors are cheap value types: a projection holds no I/O handles, no locks, and no clock. A
@@ -147,6 +153,12 @@ impl ProjectionRegistry {
         Ok(())
     }
 
+    /// The registered definitions, in registration order.
+    #[must_use]
+    pub(crate) fn definitions(&self) -> &[Arc<dyn Projection>] {
+        &self.definitions
+    }
+
     /// The registered keys, sorted.
     ///
     /// Sorted because a view is rendered from them, and an order that changes between runs makes the
@@ -256,6 +268,11 @@ impl ProjectionRegistry {
     /// answer each other's state, and a poll of session A would erase the fold session B just
     /// published. The sequence is the log position: the event at index `i` is sequence `i + 1`,
     /// and an empty log is sequence 0.
+    ///
+    /// The fold goes through [`super::projection_host::ProjectionHost`], then each definition's
+    /// [`Projection::wire`]. A host that cannot be built or that refuses the log falls back to the
+    /// direct replay, so a cache refusal cannot change or drop the value `session.state` already
+    /// returns.
     #[must_use]
     pub fn project(&self, events: &[crate::session::SessionEvent]) -> Projected {
         self.project_with(events, false)
@@ -268,6 +285,55 @@ impl ProjectionRegistry {
     }
 
     fn project_with(
+        &self,
+        events: &[crate::session::SessionEvent],
+        summary_only: bool,
+    ) -> Projected {
+        self.project_through_host(events, summary_only)
+            .unwrap_or_else(|| self.project_through_replay(events, summary_only))
+    }
+
+    /// Folds through the host, then publishes `wire`.
+    ///
+    /// `None` means the host refused the definitions or the log. The caller replays directly.
+    /// The host's cells are the fold state; `wire` runs on the original definition, because the
+    /// version adapter does not carry a definition's published view.
+    fn project_through_host(
+        &self,
+        events: &[crate::session::SessionEvent],
+        summary_only: bool,
+    ) -> Option<Projected> {
+        let selected: Vec<Arc<dyn Projection>> = self
+            .definitions
+            .iter()
+            .filter(|definition| !summary_only || definition.in_summary())
+            .cloned()
+            .collect();
+        let versioned: Vec<Arc<dyn super::projection_extra::VersionedProjection>> = selected
+            .iter()
+            .map(|definition| {
+                Arc::new(super::projection_extra::Versioned::new(
+                    Arc::clone(definition),
+                    PROJECTION_CACHE_VERSION,
+                )) as Arc<dyn super::projection_extra::VersionedProjection>
+            })
+            .collect();
+        let mut host = super::projection_host::ProjectionHost::new(versioned).ok()?;
+        host.observe(events).ok()?;
+        let view = host.view();
+        let mut values = BTreeMap::new();
+        for definition in &selected {
+            let state = view.get(definition.key())?;
+            values.insert(definition.key().to_owned(), definition.wire(state));
+        }
+        Some(Projected {
+            as_of: host.cursor(),
+            values,
+        })
+    }
+
+    /// The direct replay [`Self::project_through_host`] falls back to.
+    fn project_through_replay(
         &self,
         events: &[crate::session::SessionEvent],
         summary_only: bool,
@@ -701,6 +767,84 @@ impl std::fmt::Debug for ProjectedSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Counting {
+        key: &'static str,
+        summary: bool,
+    }
+
+    impl Projection for Counting {
+        fn key(&self) -> &'static str {
+            self.key
+        }
+
+        fn init(&self) -> serde_json::Value {
+            serde_json::json!(0)
+        }
+
+        fn apply(
+            &self,
+            state: serde_json::Value,
+            _event: &crate::session::SessionEvent,
+            _seq: Seq,
+        ) -> serde_json::Value {
+            serde_json::json!(state.as_u64().unwrap_or(0).saturating_add(1))
+        }
+
+        fn in_summary(&self) -> bool {
+            self.summary
+        }
+
+        fn wire(&self, state: &serde_json::Value) -> serde_json::Value {
+            serde_json::json!(format!("n={}", state.as_u64().unwrap_or(0)))
+        }
+    }
+
+    #[test]
+    fn the_host_fold_matches_the_direct_replay() {
+        let mut registry = ProjectionRegistry::new();
+        registry
+            .register(Arc::new(Counting {
+                key: "counted",
+                summary: true,
+            }))
+            .expect("counted");
+        registry
+            .register(Arc::new(Counting {
+                key: "hidden",
+                summary: false,
+            }))
+            .expect("hidden");
+        registry.register(Arc::new(TitleProjection)).expect("title");
+
+        let empty: &[crate::session::SessionEvent] = &[];
+        assert_eq!(
+            registry.project(empty),
+            registry.project_through_replay(empty, false)
+        );
+        assert_eq!(
+            registry.project_summary(empty),
+            registry.project_through_replay(empty, true)
+        );
+
+        let events = [
+            crate::session::SessionEvent::TurnStart { turn: 1 },
+            crate::session::SessionEvent::SessionTitle {
+                title: "Hello".to_owned(),
+                message_seqs: vec![1],
+                source: "user".to_owned(),
+            },
+        ];
+        let folded = registry.project(&events);
+        assert_eq!(folded, registry.project_through_replay(&events, false));
+        assert_eq!(folded.as_of, 2);
+        assert_eq!(folded.values["counted"], "n=2");
+        assert_eq!(folded.values["title"], "Hello");
+        let summary = registry.project_summary(&events);
+        assert_eq!(summary, registry.project_through_replay(&events, true));
+        assert!(!summary.values.contains_key("hidden"));
+        assert_eq!(summary.values["counted"], "n=2");
+    }
 
     #[test]
     fn projecting_one_log_leaves_the_registry_and_the_other_log_alone() {

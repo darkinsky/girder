@@ -48,7 +48,7 @@
 |---|---|---|---|
 | 1 | 26 个模块 / 22,074 行零引用 | **15 个 / 17,031 行** | 统计只在 `girder-core/src` 内 grep，漏了 `girder-cli` 的跨 crate 调用。实际 `plugin_manager_rpc`、`plugin_market_rpc`、`office_kit`、`dynamic_runner_rpc`、`action_cards_rpc`、`session/reference` 等 11 个由 `girder-cli/src/main.rs:1347–1562` 注册 |
 | 2 | `extensions/*` 26,793 行是最大缺失块 | **范围内手写量 ~4,650 行** | 12,067 + 6,689 行是生成物；`cordis-client-runner` 整包是浏览器侧 |
-| 3 | `TurnEndReason` 只有 `Completed`/`Failed` | 枚举有 **5 个**变体（`session/mod.rs:116-142`，含 `Aborted{cause}`/`Blocked`/`Budget`） | 枚举完整；**是生产者只写两个**——`agent_loop.rs:1164` 写 `Completed`，`:1252` 写 `Failed`，`Aborted`/`Blocked`/`Budget` 从无写入点，而 `session/telemetry.rs`、`session/top.rs`、`session/query_plan.rs` 三个消费者都在读它们 |
+| 3 | `TurnEndReason` 只有 `Completed`/`Failed` | 枚举有 **5 个**变体（`session/mod.rs`，含 `Aborted{cause}`/`Blocked`/`Budget`） | **2026-12-02 已写入**：提供方 `FinishReason::Aborted` → `Aborted { cause: provider }`；`agent/pre-step` 拒绝 → `Blocked`；token 预算耗尽 → 闭合的 `Budget` 回合。输出上限仍是 `Failed { code: MAX_TOKENS }`，且在同一回合内粘滞。调用方取消仍不写 `turn/end` |
 | 4 | 上游工具定义有 `readOnly` 字段，应与 `isConcurrencySafe` 一并移植 | 上游并发元数据**只有 `isConcurrencySafe`**（`core/tools/src/contracts.ts:84`），`readOnly`/`destructive` 在上游工具契约里**不存在** | 全仓交叉搜过 `readOnly`/`read_only`/`READ_ONLY`/`isReadOnly`/`destructive`/`mutating`/`sideEffect` 等；命中的只有 sandbox 的 `mode: 'read-only'`（文件系统档位）、`SessionReadOnlyError`（持久化层）、UI 表单属性。P0-d 据此**不移植** `read_only` |
 | 5 | 上游有 `resolveMaxParallel` 函数 | 不存在。上游是 `batch.ts:56-58` 的正值校验 + `:83` 的 `maxParallelToolCalls ?? maxParallel()` 选择；默认值 10 来自 `agent-loop/src/constants.ts:6` `DEFAULT_MAX_PARALLEL_TOOL_CALLS`，经 `agent.ts:578-583` **每步读一次**传入 | `resolve_max_parallel` 是 girder 移植侧的命名，不是上游符号 |
 
@@ -70,26 +70,25 @@
 | `host/{authentication-token,directory-picker-native,frontend-static}` | ~1,900 | `authentication_token`/`frontend_static` 命中 0 |
 | `ptc-runtime/ptc-runtime-node` | 4,129 | 见「PTC」节 |
 
-## 工具层：上游 54，girder 46
+## 工具层：上游 54，girder 55（当前 schema 实测 37）
 
 `packages/experimental/` 独占 14 个工具名，稳定区**无任何定义**（`terminal/tool-terminal`、
 `session-query/tool-session-query`、`workflow/tool-ralph` 只剩 `lib/` 无 `src/`，是构建残留），
 已按口径排除：`ralph`、`session_search`、`session_trace`、`session_event_{read,search,trace}`、
 `terminal_{open,close,list,read,send,signal}`、`user_terminal_{list,read}`。
 
-### 真实缺口（19）
+### 真实缺口（10）
 
 ```
-pwsh  run_code  str_replace_editor  read_image
-office_convert  office_recalculate  office_render
-schedule_create  schedule_edit  schedule_list  schedule_view
+pwsh  run_code
 plugin_manager  plugin_market  cordis_inspect
 list_session  list_workspace  session_send_message
 list_subagent_models  load_workspace_dependencies
 ```
 
 `schedule`×4 与 `office`×3 的底层模块 girder 已有（`schedule/` 2,530 行、`document/` 467 行），
-只差工具封装。
+现在已经挂到模型工具表。schedule 仍只有内存存储和 RPC 适配，没有真正定时投递；office 工具会在
+缺少 Office Kit 转换引擎时明确返回 `no_renderer`，不会伪造空文件或图片。
 
 ### 重命名（非缺口）
 
@@ -99,13 +98,15 @@ list_subagent_models  load_workspace_dependencies
 | `create_goal`+`get_goal`+`update_goal` | `goal`（单工具 + action） |
 | `workflow` | `workflow_run`+`workflow_status` |
 
-### 范围外工具（建议下线，5 个）
+### 范围外工具（已移出默认模型工具表，5 个）
 
 | girder 工具 | 上游出处 |
 |---|---|
 | `session_search` | `experimental/tool-session-query` |
 | `terminal_read`/`terminal_send`/`terminal_start` | `experimental/tool-terminal` |
 | `working_directory` | `session/tool-working-directory` 只剩 `lib/`，稳定区 0 命中（已退役） |
+
+这五个名字已从默认模型工具表移除。实现、单测和终端 RPC 仍在。
 
 注意区分：girder 的 `terminal/` 模块本身（7,885 行）对应稳定区
 `terminal/{terminal,terminal-bash}` + `api/terminal-controller`，**在范围内**；
@@ -115,22 +116,26 @@ list_subagent_models  load_workspace_dependencies
 
 `ask_user`、`instructions`、`job_start`、`move_path`、`copy_path`、`delete_path`、`make_dir`。
 
-## 事件层：96 / 37 → 生产代码 11
+## 事件层：96 / 37 → 生产代码 15
 
 上游分层实测：host 侧 96 events / 37 domains；experimental 另加 4/3；client 侧另加 15/7。
 按本文口径基线为 **96 / 37**。
 
-girder 生产代码注册的 11 个：
+girder 生产代码注册的 15 个：
 
 ```
-tools/pre-execute, tools/execute, tools/post-execute     core/tools.rs:594-615
-agent/turn                                               core/runtime.rs:99   ← 上游名为 agent/turn-stopping
-api-session/{status,activity,error,added,removed}        core/runtime.rs:110-147
-approval/request                                         interaction/approval.rs:418
-user-questions/request                                   interaction/questions_rpc.rs:1024
+tools/pre-execute, tools/execute, tools/post-execute     core/tools.rs
+agent/turn                                               core/runtime.rs   ← 名字保持，不是上游的 agent/turn-stopping
+agent/pre-step, agent/request                           core/agent_loop.rs
+agent/status, agent/error                               core/agent_loop.rs（status 由 runtime 在驱动起停时发出）
+api-session/{status,activity,error,added,removed}        core/runtime.rs
+approval/request                                         interaction/approval.rs
+user-questions/request                                   interaction/questions_rpc.rs
 ```
 
-全部未实现的 domain：`agent/*`(12)、`session/*`(4)、`fs/*`(4)、`llm*`(4)、`workflow/*`(6)、
+`agent/pre-step` 与 `agent/request` 已进入每次模型步骤。`agent/request-error` 和其余 `agent/*` 钩子仍未派发。
+
+全部未实现的 domain：`agent/*` 其余钩子、`session/*`(4)、`fs/*`(4)、`llm*`(4)、`workflow/*`(6)、
 `subagent/*`(4)、`cordis/*`(6)、`plugin-manager/*`(5)、`webserver/*`(5)、`slash/*`(4)、
 `system-prompt/*`(2)。
 
@@ -169,6 +174,11 @@ girder 实际发给模型的只有 3 段，原先在 `agent_loop.rs:1811-1829` �
 > 已补齐并接线，那 3 段现在经 `Registry` 装配——见下文 P0 第 5 节。**但段的内容仍是那 3 段**：
 > 序数表齐了不等于每段的正文齐了，`HARNESS_IDENTITY`、各 `TOOL_*` 使用说明等仍需逐段撰写，
 > 这一条因此仍是最大单因子。
+>
+> **2026-12-02 更新**：身份段和本构建已挂载工具的上游指引已进入每次模型请求
+> （`system_prompt::contribute_mounted`）。上下文快照（工作目录 / 沙箱 / 审批）也已接入
+> `agent_loop` 的请求组装；名字对不上的 `goal` 段仍未写。执行顺序见
+> `docs/completion-plan.md`。
 
 ### PTC：本质缺席
 
@@ -192,7 +202,7 @@ is implied"）。全仓 `run_code` 只命中保留名常量与提示文案。
 | 机制 | girder |
 |---|---|
 | 相位状态机 `idle/maintenance/running`、`runMaintenance`、`wakeRequested`、`whenIdle` | 缺失 |
-| `turn/end` 的 `Aborted`/`Blocked`/`Budget` 写入 | 枚举有，**生产者从不写**；取消时连 `turn/end` 都不写（`agent_loop.rs:1238-1240`） |
+| `turn/end` 的 `Aborted`/`Blocked`/`Budget` 写入 | **已写入**（2026-12-02）。取消时仍不写 `turn/end` |
 | max-tokens 黏性（`agent.ts:369`） | 缺失 |
 | step 级停止钩子 `agent/pre-step`、`agent/turn-stopping` | 缺失；`run_steps`（`agent_loop.rs:1355-1413`）是无界 `loop`，唯一出口是「这一步没有工具调用」 |
 | `agent/request`、`agent/request-error`(retry)、`agent/status`、`agent/error`、`agent/assistant-stream` | 缺失 |
@@ -215,11 +225,11 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | 差异 | 说明 |
 |---|---|
 | `streamOutboxBytes` 下行字节背压 | ~~**完全缺失**~~ **已实现连接级字节上限 + drained 唤醒**（`mux.rs` 的 `Outbox`，1 MiB，对位 `api/gateway/src/index.ts:150`），语义贴 `stream-server.ts:291-352,354-399`。余项：`StreamYield::push` 仍是同步 `unbounded_channel`（推送式 sink vs 上游拉取式 source），见第 7.3 节 |
-| `RemoteUplinkWindow` 下发 | `api/extra.rs:454-496` 已实现，零调用点；`StreamOpen`（`api/remote.rs:375-383`）无 `window` 字段 |
-| `$events` 的 `cancel{eventId}` | 标准路径从不发送（`mux.rs:731-762` 只有两分支），只存在于 legacy |
-| `rejected` 错误还原 | `name/code/details` 被坍缩成字符串（`mux.rs:809-840`） |
-| 错误码词表 | 上游 21 个 `gateway/*` 码；girder 混用自造 `REFUSED`/`NOT_IMPLEMENTED` |
-| 资源级授权 `callResources` | `api/remote_access.rs:343-474` 完整移植，不在准入路径上 |
+| `RemoteUplinkWindow` 下发 | **已接入**（2026-12-02）：mux 用流 id 和 inbox 上限测量窗口，交给 `StreamOpen.window` |
+| `$events` 的 `cancel{eventId}` | **已接入**（2026-12-02）：瀑布结算后向持有该代的 `$events` 流发送 `{type: cancel, eventId}`。HTTP `$events/result` 和流内结算走同一张表 |
+| `rejected` 错误还原 | `name/code/details` 被坍缩成字符串（`mux.rs` 的 approval 结算） |
+| 错误码词表 | **mux 网关失败已对齐** 上游 21 个 `gateway/*` 码（另保留 `remote-access/denied`）。业务方法的 `RemoteError` 仍用 `NOT_IMPLEMENTED` / `INVALID_ARGUMENTS` / `REFUSED` |
+| 资源级授权 `callResources` | **已接入** `RemoteRegistry::authorise`（2026-12-02）。默认关闭，打开后才按解析结果拒绝 |
 | 可配置性 | `streamInboxBytes` 上游 256KB 可配，girder 硬编码 4MiB（`mux.rs:24`）；四项传输参数全为 `const` |
 | permessage-deflate | 无 |
 
@@ -230,7 +240,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 - v0→v4 迁移链：v1→v2、v2→v3 标记 `Unsupported`（`migration.rs:27-28`），v3→v4 "minus its
   insertions"；整条链在生产读路径上**从不被调用**（唯一调用者 `tests/session_migration.rs`）
 - `format_catalog.rs`（40KB）：未在 `lib.rs` re-export
-- `projection_cache.rs`（60KB）、`projection_host.rs`：仅测试引用
+- `projection_cache.rs`、`projection_host.rs`：**已接入** `session.state` / `session.follow`（2026-12-02）。缓存只在与 host 折叠一致时写回
 
 ### webserver
 
@@ -258,8 +268,8 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | `settings/config_schema.rs` | 570 | ~~**从 T1 下调**~~ **已接线**（2026-12-01，见下文第 3 节）。原判断「仓内不存在任何描述 girder 设置的 `Schema` 值」只对了一半：`settings/rpc.rs:1039-1279` 本来就在产出**序列化形态**的 schemastery schema（`{uid, refs}` 图式）交给 `settings.describe`，缺的是把它**读回来**用于校验。已补 `read_serialized` + `Kind::Record`，`set` 与 `store_section` 两个写入汇合点落门。`settings/config.rs:901` 的 `ConfigSchema` 经复核**不是重复移植**——它是 YAML 配置层的平铺字段校验器（按插件名+字段名），与命名空间递归 schema 不同域，保留 |
 | `core/presentation.rs` | 1,001 | 需 `ToolDefinition` 增 presentation 字段 + 透出通道 |
 | `llm/retry_event.rs` | 1,283 | 需 `agent/request-error` 事件 + `sessionProjections` 投影器 |
-| `session/window.rs` | 1,534 | 需 `ProjectionHost`——而它自己也是 stub |
-| `session/projection_cache.rs` | ~1,600 | 同上，依赖同一 stub |
+| `session/window.rs` | 1,534 | **已接入历史读路径**（2026-12-02）：`session.page` / `session.events` / `session.follow` 开场页用 `EventWindow` 排记录序；窗口序与原页不一致时仍返回原页 |
+| `session/projection_cache.rs` | ~1,600 | **已接入** `session.state` / `session.follow`（2026-12-02）：`hydrate_prepared` 的线值与 host 折叠一致才 `checkpoint_now`；不一致不写回。目录没有继承切点，缓存身份里的 cut 记 0 |
 | `shell/subprocess_deep.rs` | 1,424 | 需特权 runner / 进程表宿主 |
 
 **T3 — 消费者不存在，接线无意义（~7,500 行）**
@@ -276,7 +286,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 
 ### 符号级 stub：藏在「有引用」的文件内部，功能上更关键
 
-已复核：下列全部只有定义 + `lib.rs` re-export + 自身 `#[cfg(test)]`，零真实调用点。
+已复核：除表里划掉的行以外，下列只有定义 + `lib.rs` re-export + 自身 `#[cfg(test)]`，零真实调用点。
 
 | 符号 | 位置 | 阻塞的功能 |
 |---|---|---|
@@ -284,12 +294,12 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | `execution_mode` / `plan_groups` / `resolve_max_parallel` | `core/ask.rs:956/993/913` | ~~工具批调度~~ **已接线（P0-d）**，经 `agent_loop.rs` 的 `schedule_modes` / `tool_calls` |
 | `Settlement` | `core/ask.rs:1081` | 仍零引用：abort 时为未启动调用合成结果，刻意未接线（见 P0-d 第 6.4 节） |
 | `assemble_prompt` / `PromptParts` | `core/system_prompt.rs` | 简化装配路径（生产 0）；同文件的 `Registry` 已接线，见 P0 第 5 节 |
-| `MethodAccessResolver` | `api/remote_access.rs:343` | 资源级授权 |
+| ~~`MethodAccessResolver`~~ | `api/remote_access.rs` | **已在 `dispatch` 准入路径上**（2026-12-02）。默认不拒绝；`set_enforce_resolved_resources(true)` 后解析失败才返回 `resource-invalid` |
 | `UplinkWindow` | `api/extra.rs:454` | 上行预算下发 |
 | `WebRouter` | `host/webserver.rs:1250` | 路由表 |
 | `FormatCatalog` | `session/format_catalog.rs` | 会话格式装配 |
 | `Migrator` / `detect_format` | `session/migration.rs` | 格式迁移 |
-| `ProjectionHost` / `PersistedProjectionCache` | `session/projection_host.rs` / `projection_cache.rs` | 投影宿主 |
+| ~~`ProjectionHost` / `PersistedProjectionCache`~~ | `session/projection_host.rs` / `projection_cache.rs` | **已接入会话读路径**（2026-12-02，见 T2 的 window / projection_cache 行） |
 | `FileBackend` / `KvBackend` / `Unit` | `storage/mod.rs` | KV 存储 |
 | `turn_closure` / `fiber` / `tool_contracts` / `agent_scope` / `scoped_events` | `core/` | 各自上游机制 |
 
@@ -747,11 +757,11 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 | # | 任务 |
 |---|---|
 | a | 事件层补齐，优先 `agent/*` 的 12 个扩展钩子（解锁 T2 的 `retry_event`） |
-| b | `ProjectionHost` 接线 → 解锁 `window` + `projection_cache`（~3,100 行） |
+| b | ~~`ProjectionHost` 接线 → 解锁 `window` + `projection_cache`~~ **已接入**（2026-12-02）：host 折叠 + 一致才写回的缓存 + 历史页窗口。线值不变 |
 | c | 19 个缺失工具（`schedule`×4、`office`×3 底层已有，成本低） |
 | d | SQLite 全栈 + 迁移链 v1→v2 / v2→v3，并接入生产读路径 |
-| e | `uplinkWindow` 下发、资源级授权接线、`$events` cancel 帧、错误码词表对齐 |
-| f | `turn/end` 写入 `Aborted`/`Blocked`/`Budget`；max-tokens 黏性 |
+| e | ~~`uplinkWindow` / `$events` cancel / mux 网关错误码 / `MethodAccessResolver`~~ **已接入**（2026-12-02）。资源解析默认不改变现有准入结果 |
+| f | ~~`turn/end` 写入 `Aborted`/`Blocked`/`Budget`；max-tokens 黏性~~ **已写入**（2026-12-02）。取消仍无 `turn/end`。输出上限记为 `Failed/MAX_TOKENS` 并在回合内粘滞 |
 
 ### P2
 

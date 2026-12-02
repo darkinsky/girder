@@ -576,7 +576,7 @@ async fn apply(
 /// is caught only by asking the filesystem where it goes. Both checks are needed because each misses what the other sees --
 /// a purely lexical check reports an escaping symlink as inside, and canonicalising alone cannot describe a file that does
 /// not exist yet.
-fn resolve(
+pub(crate) fn resolve(
     args: &serde_json::Value,
     workspace: &Path,
     base: &Path,

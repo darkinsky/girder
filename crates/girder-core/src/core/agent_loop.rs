@@ -153,6 +153,155 @@ pub enum LoopError {
         /// What was wrong with the configuration.
         reason: String,
     },
+
+    /// A `agent/pre-step` listener refused the step before it ran.
+    ///
+    /// Not a failure of the model or a tool: the turn closes as [`crate::session::TurnEndReason::Blocked`]
+    /// and the loop does not call the provider.
+    #[error("the step was blocked before it ran")]
+    Blocked,
+}
+
+/// Whether a proposed step may run.
+///
+/// Upstream's `PreStepDecision`, reduced to the two outcomes this loop acts on. Replacing the
+/// admitted messages is left to the inbox; a listener that wants to stop the step returns
+/// [`Self::Reject`] and does not call `next`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreStepDecision {
+    /// Run the step.
+    Enter,
+    /// Close the turn as blocked. No model call is made for this step.
+    Reject,
+}
+
+/// Arguments for `agent/pre-step`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AgentPreStepArgs {
+    /// Agent the step belongs to.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Turn that would own the step.
+    pub turn: u64,
+    /// Step the loop is about to open.
+    pub step: u64,
+    /// Provider selected for the step.
+    pub provider: String,
+    /// Model selected for the step.
+    pub model: String,
+}
+
+/// Waterfall that can refuse a step before it starts.
+pub struct AgentPreStep;
+
+impl crate::Waterfall for AgentPreStep {
+    const NAME: &'static str = "agent/pre-step";
+    type Args = AgentPreStepArgs;
+    type Out = PreStepDecision;
+}
+
+/// Arguments for `agent/request`.
+///
+/// The prepared call. A listener may adjust `max_tokens` and `reasoning_effort`. A replacement
+/// that changes `provider` or `model` is ignored: those were fixed when the step was admitted,
+/// and retargeting them here would send the call somewhere the log does not name.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AgentRequestArgs {
+    /// Agent making the call.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Open turn.
+    pub turn: u64,
+    /// Open step.
+    pub step: u64,
+    /// Provider the step was admitted with.
+    pub provider: String,
+    /// Model the step was admitted with.
+    pub model: String,
+    /// Output cap the loop would send.
+    #[serde(rename = "maxTokens")]
+    pub max_tokens: Option<u32>,
+    /// Reasoning effort the loop would send.
+    #[serde(rename = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// The call controls `agent/request` settled on.
+#[derive(Clone, Debug)]
+pub struct AgentRequestConfig {
+    /// Provider. Must match the admitted selection to be applied.
+    pub provider: String,
+    /// Model. Must match the admitted selection to be applied.
+    pub model: String,
+    /// Output cap.
+    pub max_tokens: Option<u32>,
+    /// Reasoning effort.
+    pub reasoning_effort: Option<String>,
+}
+
+/// Waterfall around the model call's controls.
+pub struct AgentRequest;
+
+impl crate::Waterfall for AgentRequest {
+    const NAME: &'static str = "agent/request";
+    type Args = AgentRequestArgs;
+    type Out = AgentRequestConfig;
+}
+
+/// `idle` or `running`, the only statuses upstream publishes on `agent/status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentRunStatus {
+    /// No driver is active.
+    Idle,
+    /// A turn is in flight.
+    Running,
+}
+
+/// Payload for `agent/status`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentStatusPayload {
+    /// Session whose driver changed.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent whose driver changed.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Status just entered.
+    pub status: AgentRunStatus,
+}
+
+/// Notified when an agent's driver becomes running or idle.
+pub struct AgentStatusNotice;
+
+impl crate::Event for AgentStatusNotice {
+    const NAME: &'static str = "agent/status";
+    type Args = AgentStatusPayload;
+}
+
+/// Payload for `agent/error`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentErrorPayload {
+    /// Session the failure belongs to.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent the failure belongs to.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Turn in which it surfaced.
+    pub turn: u64,
+    /// Step in which it surfaced. Zero when the failure is before any step.
+    pub step: u64,
+    /// Caller-visible description.
+    pub message: String,
+}
+
+/// Notified when a turn fails. Cancellation and a blocked step are not failures.
+pub struct AgentErrorNotice;
+
+impl crate::Event for AgentErrorNotice {
+    const NAME: &'static str = "agent/error";
+    type Args = AgentErrorPayload;
 }
 
 /// How long to wait for the next chunk before calling the stream stalled.
@@ -223,6 +372,13 @@ pub struct LoopContext {
     /// A counter rather than a `Budget`, because a turn is the unit a ceiling applies to: a budget that outlived
     /// one turn would refuse a prompt because a previous prompt was expensive.
     pub spent: std::sync::atomic::AtomicU64,
+    /// Finish that decides this turn's durable `turn/end`.
+    ///
+    /// `Length` sticks: a later step that stops normally must not downgrade a turn that already
+    /// hit the output ceiling. Cleared at the start of each turn.
+    turn_finish: std::sync::Mutex<Option<FinishReason>>,
+    /// Step the loop has proposed, so `agent/error` can name where a failure surfaced.
+    current_step: std::sync::atomic::AtomicU64,
 
     /// Where an oversized tool result is saved.
     ///
@@ -490,6 +646,8 @@ impl LoopContext {
             first_turn: 1,
             budget: crate::util::limits::Ceiling::Unlimited,
             spent: std::sync::atomic::AtomicU64::new(0),
+            turn_finish: std::sync::Mutex::new(None),
+            current_step: std::sync::atomic::AtomicU64::new(0),
             spill: None,
             max_parallel_tool_calls: crate::core::ask::DEFAULT_MAX_PARALLEL,
             spill_limit: crate::spill::DEFAULT_SPILL_LIMIT,
@@ -1107,9 +1265,24 @@ pub fn run_blocks(
             }
 
             // The budget gates the next turn, not the one that already ran: a spend cannot be undone, so the
-            // useful moment to refuse is before more is spent. Refusing mid-turn would leave the log with a
-            // `turn/start` and no `turn/end`.
+            // useful moment to refuse is before more is spent. The refusal is its own closed turn. Leaving
+            // it unwritten made "the budget ran out" indistinguishable from a crash that stopped between
+            // `turn/start` and `turn/end`.
             if !context.has_budget() {
+                let _ = context.session.append(SessionEvent::TurnStart { turn }).await;
+                if prompt_pending {
+                    if let Err(error) = admit_opening_prompt(&context, &messages).await {
+                        yield Err(error);
+                        return;
+                    }
+                }
+                let _ = context
+                    .session
+                    .append(SessionEvent::TurnEnd {
+                        turn,
+                        reason: crate::session::TurnEndReason::Budget,
+                    })
+                    .await;
                 yield Ok(LoopStep::BudgetExhausted {
                     spent: context
                         .spent
@@ -1117,6 +1290,7 @@ pub fn run_blocks(
                 });
                 return;
             }
+            context.clear_turn_finish();
 
             // Record the selection this turn actually uses, so "last used" reflects reality rather
             // than the last thing a caller asked for.
@@ -1135,35 +1309,9 @@ pub fn run_blocks(
             // before spawning, so a prompt is durable even if the model never answers.
             if prompt_pending {
                 prompt_pending = false;
-                let prompt = crate::session::message::Message::new(
-                    context.next_message_id(),
-                    crate::session::message::Role::User,
-                    crate::session::message::MessageSource::User { form: None, rpc_id: None, client_time_zone: None },
-                    messages
-                        .last()
-                        .map(|message| message.content.clone())
-                        .unwrap_or_default(),
-                );
-                if let Err(error) = context
-                    .session
-                    .append(SessionEvent::UserMessage { message: prompt })
-                    .await
-                {
-                    yield Err(LoopError::Session(error));
+                if let Err(error) = admit_opening_prompt(&context, &messages).await {
+                    yield Err(error);
                     return;
-                }
-                if let Err(error) =
-                    girder_core::session::title::record_opening_title(context.session.as_ref()).await
-                {
-                    yield Err(LoopError::Session(error));
-                    return;
-                }
-                if context.refine_titles {
-                    crate::session::title_dispatch::spawn_provider_title(
-                        std::sync::Arc::clone(&context.provider),
-                        context.model.clone(),
-                        std::sync::Arc::clone(&context.session),
-                    );
                 }
             }
 
@@ -1193,7 +1341,9 @@ pub fn run_blocks(
                                 None => match producer.await {
                                     Ok(()) => break,
                                     Err(error) => {
-                                        record_turn_failure(&context, turn, &error).await;
+                                        if settle_step_error(&context, turn, &error).await {
+                                            return;
+                                        }
                                         yield Err(error);
                                         return;
                                     }
@@ -1207,7 +1357,9 @@ pub fn run_blocks(
                             match result {
                                 Ok(()) => break,
                                 Err(error) => {
-                                    record_turn_failure(&context, turn, &error).await;
+                                    if settle_step_error(&context, turn, &error).await {
+                                        return;
+                                    }
                                     yield Err(error);
                                     return;
                                 }
@@ -1217,13 +1369,18 @@ pub fn run_blocks(
                 }
             }
             // The turn is over: every step finished. Written here rather than inside the step, which
-            // is the only place that knows whether another step follows.
+            // is the only place that knows whether another step follows. The reason is the one the
+            // steps actually reported. `Length` stays sticky across those steps; a provider abort is
+            // not a caller cancellation, so it is recorded. A caller cancellation never reaches here.
+            let reason = context.durable_turn_reason();
+            if let crate::session::TurnEndReason::Failed { message, code } = &reason
+                && code != "MAX_TOKENS"
+            {
+                publish_agent_error(&context, turn, message);
+            }
             let _ = context
                 .session
-                .append(SessionEvent::TurnEnd {
-                    turn,
-                    reason: crate::session::TurnEndReason::Completed,
-                })
+                .append(SessionEvent::TurnEnd { turn, reason })
                 .await;
 
             // Input queued for the next turn continues the conversation even when this turn ended
@@ -1291,10 +1448,61 @@ pub fn run_blocks(
     }
 }
 
-/// Merges two cancellation sources into one token.
+/// Writes the opening user message and the title that follows it.
+async fn admit_opening_prompt(
+    context: &LoopContext,
+    messages: &[Message],
+) -> Result<(), LoopError> {
+    let prompt = crate::session::message::Message::new(
+        context.next_message_id(),
+        crate::session::message::Role::User,
+        crate::session::message::MessageSource::User {
+            form: None,
+            rpc_id: None,
+            client_time_zone: None,
+        },
+        messages
+            .last()
+            .map(|message| message.content.clone())
+            .unwrap_or_default(),
+    );
+    context
+        .session
+        .append(SessionEvent::UserMessage { message: prompt })
+        .await?;
+    girder_core::session::title::record_opening_title(context.session.as_ref()).await?;
+    if context.refine_titles {
+        crate::session::title_dispatch::spawn_provider_title(
+            std::sync::Arc::clone(&context.provider),
+            context.model.clone(),
+            std::sync::Arc::clone(&context.session),
+        );
+    }
+    Ok(())
+}
+
+/// Closes a turn whose step was refused, or records a real failure.
 ///
-/// A child token that fires when either input fires. Needed because a turn has two cancellation
-/// sources -- the caller's and the agent's -- and a provider only accepts one token.
+/// Returns whether the error was a block. A block is an outcome, so the caller ends the stream
+/// instead of reporting a provider error. Every other error is written and then re-raised.
+async fn settle_step_error(context: &LoopContext, turn: u64, error: &LoopError) -> bool {
+    if matches!(error, LoopError::Blocked) {
+        let _ = context
+            .session
+            .append(SessionEvent::TurnEnd {
+                turn,
+                reason: crate::session::TurnEndReason::Blocked,
+            })
+            .await;
+        return true;
+    }
+    record_turn_failure(context, turn, error).await;
+    false
+}
+
+/// Writes `turn/end` for a turn that failed, and publishes `agent/error`.
+///
+/// A cancellation writes nothing: `turn/start` with no `turn/end` is the interrupted-turn marker.
 async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError) {
     if matches!(error, LoopError::Cancelled) {
         // A cancelled turn deliberately writes no closer: the `turn/start` with no `turn/end` is the
@@ -1327,16 +1535,28 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
         }
         _ => "UNKNOWN".to_owned(),
     };
+    let message = error.to_string();
+    publish_agent_error(context, turn, &message);
     let _ = context
         .session
         .append(SessionEvent::TurnEnd {
             turn,
-            reason: crate::session::TurnEndReason::Failed {
-                message: error.to_string(),
-                code,
-            },
+            reason: crate::session::TurnEndReason::Failed { message, code },
         })
         .await;
+}
+
+fn publish_agent_error(context: &LoopContext, turn: u64, message: &str) {
+    let id = context.agent_id.as_str().to_owned();
+    context.bus.emit::<AgentErrorNotice>(AgentErrorPayload {
+        session_id: id.clone(),
+        agent_id: id,
+        turn,
+        step: context
+            .current_step
+            .load(std::sync::atomic::Ordering::Relaxed),
+        message: message.to_owned(),
+    });
 }
 
 fn classify_provider_error(message: &str) -> Option<String> {
@@ -1460,6 +1680,26 @@ async fn run_steps(
     let mut step_index = 0u64;
     loop {
         step_index += 1;
+        context
+            .current_step
+            .store(step_index, std::sync::atomic::Ordering::Relaxed);
+        let selection = active_selection(context);
+        let decision = context
+            .bus
+            .waterfall::<AgentPreStep, _>(
+                AgentPreStepArgs {
+                    agent_id: context.agent_id.as_str().to_owned(),
+                    turn,
+                    step: step_index,
+                    provider: selection.provider.clone(),
+                    model: selection.model.clone(),
+                },
+                |_args| Box::pin(async { PreStepDecision::Enter }),
+            )
+            .await;
+        if decision == PreStepDecision::Reject {
+            return Err(LoopError::Blocked);
+        }
         let _ = context
             .session
             .append(SessionEvent::StepStart {
@@ -1512,8 +1752,9 @@ async fn run_steps(
             })
             .await;
 
-        if !finished || !ran_tools {
-            // No terminal step, or a step with no tools: the turn is over either way.
+        // A provider abort or a finished error ends the turn after this step's tools are recorded.
+        // `Length` does not: a later step may still run, and the ceiling stays the turn's reason.
+        if context.halt_after_step() || !finished || !ran_tools {
             return Ok(());
         }
     }
@@ -1919,6 +2160,76 @@ fn turn_stream<'a>(
             // wherever the next `push_str` happens to go. Registration order is irrelevant — the
             // numbers decide — which is the property the ad-hoc concatenation did not have.
             let mut prompt = crate::core::system_prompt::Registry::new();
+            let mounted_tools: Vec<String> = tool_schemas.iter().map(|schema| schema.name.clone()).collect();
+            crate::core::system_prompt::contribute_mounted(&mut prompt, &mounted_tools);
+            // These facts change with the session and must stay out of the reusable prompt
+            // sections. Upstream renders them as a replacing snapshot so a changed directory or
+            // policy does not leave the model with two contradictory instructions.
+            let working_directory = if let Some(state) = &context.working_directory {
+                Some(state.lock().await.current().to_owned())
+            } else {
+                None
+            };
+            if let Some(cwd) = working_directory.as_deref() {
+                prompt
+                    .context(crate::core::system_prompt::ContextSpec::new(
+                        crate::shell::working_dir::CONTEXT_NAME,
+                        crate::core::system_prompt::context_order::WORKING_DIRECTORY,
+                        crate::shell::working_dir::context_text(cwd),
+                    )
+                    .literal()
+                    .required())
+                    .expect("working-directory context name is unique");
+            }
+            let sandbox = context
+                .session_sandbox
+                .or_else(|| context.permissions.as_ref().map(|state| state.knobs().sandbox));
+            if let Some(mode) = sandbox {
+                let text = match mode {
+                    crate::shell::SandboxMode::ReadOnly => {
+                        "Current DSH file policy: read-only. Any available operation enforced by the DSH file sandbox cannot modify files in the standing mode. Do not refuse a required modification from this policy alone: try an available tool normally and follow any denial and escalation guidance it returns.".to_owned()
+                    }
+                    crate::shell::SandboxMode::WorkspaceWrite => {
+                        let root = working_directory.as_deref().unwrap_or(".");
+                        format!(
+                            "Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files under the session workspace: {}. Some platform temporary areas may also be writable.",
+                            serde_json::to_string(root).expect("a string is always JSON-serializable"),
+                        )
+                    }
+                    crate::shell::SandboxMode::Full => {
+                        "Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.".to_owned()
+                    }
+                };
+                prompt
+                    .context(crate::core::system_prompt::ContextSpec::new(
+                        "sandbox:policy",
+                        crate::core::system_prompt::context_order::SANDBOX_POLICY,
+                        text,
+                    )
+                    .literal())
+                    .expect("sandbox context name is unique");
+            }
+            if let Some(approval) = context
+                .permissions
+                .as_ref()
+                .map(|state| state.knobs().approval)
+            {
+                let text = if approval
+                    == crate::credentials::permissions::Approval::Never
+                {
+                    "Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
+                } else {
+                    "Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed."
+                };
+                prompt
+                    .context(crate::core::system_prompt::ContextSpec::new(
+                        "approval:policy",
+                        crate::core::system_prompt::context_order::APPROVAL_POLICY,
+                        text,
+                    )
+                    .literal())
+                    .expect("approval context name is unique");
+            }
             if planning {
                 prompt.section(
                     crate::core::system_prompt::SectionSpec::new(
@@ -1955,8 +2266,45 @@ fn turn_stream<'a>(
             // only thing `render` refuses for — cannot run. An empty prompt stays empty, which is
             // what leaves `system_prompt` unset rather than sending a blank system field.
             let guidance = prompt.render().unwrap_or_default();
-            if !guidance.is_empty() {
-                request = request.with_system_prompt(guidance.clone());
+            let context_snapshot = prompt.context_snapshot().unwrap_or_default();
+            let system_prompt = match (guidance.is_empty(), context_snapshot.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(guidance.clone()),
+                (true, false) => Some(context_snapshot),
+                (false, false) => Some(format!("{guidance}\n\n{context_snapshot}")),
+            };
+            if let Some(system_prompt) = system_prompt {
+                request = request.with_system_prompt(system_prompt);
+            }
+            let proposed = context
+                .bus
+                .waterfall::<AgentRequest, _>(
+                    AgentRequestArgs {
+                        agent_id: context.agent_id.as_str().to_owned(),
+                        turn,
+                        step: step_index,
+                        provider: selection.provider.clone(),
+                        model: request.model.clone(),
+                        max_tokens: request.max_tokens,
+                        reasoning_effort: request.reasoning_effort.clone(),
+                    },
+                    |args| {
+                        Box::pin(async move {
+                            AgentRequestConfig {
+                                provider: args.provider,
+                                model: args.model,
+                                max_tokens: args.max_tokens,
+                                reasoning_effort: args.reasoning_effort,
+                            }
+                        })
+                    },
+                )
+                .await;
+            // Provider and model were fixed at admission. Only the controls travel back onto the
+            // request, and only when the listener kept that identity.
+            if proposed.provider == selection.provider && proposed.model == selection.model {
+                request.max_tokens = proposed.max_tokens;
+                request.reasoning_effort = proposed.reasoning_effort;
             }
             // The logged prefix has to be durable before the provider is asked. A failed flush stops
             // the request: continuing would spend a model call the log cannot explain after a crash.
@@ -2102,6 +2450,7 @@ fn turn_stream<'a>(
             context.record_spend(input.saturating_add(output));
         }
         yield Ok(LoopStep::AssistantMessage(assistant.clone()));
+        context.note_turn_finish(assistant.finish.clone().unwrap_or(FinishReason::Stop));
 
         let calls = assistant.tool_calls();
         if calls.is_empty() {
@@ -3228,6 +3577,55 @@ impl LoopContext {
     pub fn has_budget(&self) -> bool {
         let spent = self.spent.load(std::sync::atomic::Ordering::Relaxed);
         self.budget.allows(spent, 1)
+    }
+
+    fn clear_turn_finish(&self) {
+        *self
+            .turn_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn note_turn_finish(&self, reason: FinishReason) {
+        let mut slot = self
+            .turn_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*slot, Some(FinishReason::Length)) {
+            return;
+        }
+        *slot = Some(reason);
+    }
+
+    fn halt_after_step(&self) -> bool {
+        matches!(
+            *self
+                .turn_finish
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(FinishReason::Aborted | FinishReason::Error { .. })
+        )
+    }
+
+    fn durable_turn_reason(&self) -> crate::session::TurnEndReason {
+        match self
+            .turn_finish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            Some(FinishReason::Length) => crate::session::TurnEndReason::from(FinishReason::Length),
+            Some(FinishReason::Aborted) => crate::session::TurnEndReason::Aborted {
+                cause: "provider".to_owned(),
+            },
+            Some(FinishReason::Error { message }) => crate::session::TurnEndReason::Failed {
+                message,
+                code: "UNKNOWN".to_owned(),
+            },
+            Some(FinishReason::Stop | FinishReason::ToolCalls) | None => {
+                crate::session::TurnEndReason::Completed
+            }
+        }
     }
 
     /// Mints a message id for this session.

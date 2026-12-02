@@ -260,6 +260,8 @@ pub struct RpcServer {
     browser_auth: Option<Arc<crate::BrowserAuth>>,
     /// Waterfall results shared by the WebSocket event stream and `/api` RPC.
     event_pending: crate::mux::PendingEvents,
+    /// `$events` generations that can receive a `cancel` frame for a settled waterfall.
+    event_cancels: crate::mux::EventCancels,
     /// Active `$events` generations, bound to their admitted Peer.
     event_streams: Arc<EventStreams>,
     /// Cancels active WebSocket connections during server shutdown.
@@ -300,6 +302,7 @@ impl RpcServer {
             client_boot: None,
             browser_auth: None,
             event_pending: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            event_cancels: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             event_streams: Arc::new(EventStreams::new()),
             shutdown: CancellationToken::new(),
             gzip: None,
@@ -672,7 +675,12 @@ async fn rpc_call(
             }
         }
         return match crate::mux::settle_result(&server.event_pending, &payload) {
-            Ok(()) => rpc_success_response(rpc_id, serde_json::Value::Null),
+            Ok(cancel) => {
+                if let Some((client_id, event_id)) = cancel {
+                    crate::mux::publish_event_cancel(&server.event_cancels, &client_id, &event_id);
+                }
+                rpc_success_response(rpc_id, serde_json::Value::Null)
+            }
             Err(error) => rpc_error_response(rpc_id, "gateway/protocol", &error),
         };
     }
@@ -1873,6 +1881,7 @@ async fn upgrade(
                     server.remote.clone(),
                     connection,
                     Arc::clone(&server.event_pending),
+                    Arc::clone(&server.event_cancels),
                     Arc::clone(&server.event_streams),
                     server.shutdown.clone(),
                 )

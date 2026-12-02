@@ -93,6 +93,10 @@ pub enum AgentEvent {
 ///
 /// A separate event rather than a field on a generic "step" event, because a client subscribes to
 /// exactly this to paint streaming output.
+///
+/// The name stays `agent/turn`. Upstream's stop hook is `agent/turn-stopping`. This event is the
+/// step stream already published here; renaming it would silently drop every subscriber of
+/// `agent/turn`.
 pub struct AgentTurn;
 
 impl Event for AgentTurn {
@@ -1186,6 +1190,21 @@ impl AgentRuntime {
         self.config
             .bus
             .emit::<SessionStatus>((session_id.to_owned(), running));
+        // The browser list reads `api-session/status`. `agent/status` is the upstream driver
+        // transition, with the same session id this runtime uses as the agent id.
+        self.config
+            .bus
+            .emit::<crate::core::agent_loop::AgentStatusNotice>(
+                crate::core::agent_loop::AgentStatusPayload {
+                    session_id: session_id.to_owned(),
+                    agent_id: session_id.to_owned(),
+                    status: if running {
+                        crate::core::agent_loop::AgentRunStatus::Running
+                    } else {
+                        crate::core::agent_loop::AgentRunStatus::Idle
+                    },
+                },
+            );
     }
 
     fn publish_activity(&self, session_id: &str) {

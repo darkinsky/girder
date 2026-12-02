@@ -943,8 +943,12 @@ pub fn tool_output_schema() -> Value {
             }
         }
     });
-    crate::core::surface_tail::compile_value_schema(&spec)
-        .unwrap_or_else(|error| panic!("the working_directory output schema is unusable: {}", error.message()))
+    crate::core::surface_tail::compile_value_schema(&spec).unwrap_or_else(|error| {
+        panic!(
+            "the working_directory output schema is unusable: {}",
+            error.message()
+        )
+    })
 }
 
 /// Parsed `working_directory` arguments.

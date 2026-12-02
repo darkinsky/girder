@@ -1,12 +1,11 @@
 //! A session host that keeps a [`ProjectionCache`] in step with a session log.
 //!
-//! Two fold implementations already exist and one of them has no caller. [`ProjectionRegistry`]
-//! holds state for the life of a process and is what `session.state` reads today; it is built by
-//! replaying the whole log on attach. [`ProjectionCache`] is the half that can be persisted — it
-//! writes checkpoint rows, refuses to skip a sequence number, and can be seeded from a row instead
-//! of from `init` — and until this module it was reachable only from its own tests. This module is
-//! the caller: one host per session owns one cache, numbers the events it is handed, and answers
-//! reads from the folded state, so a read costs a clone of the view rather than a replay of history.
+//! Two fold implementations exist. [`ProjectionRegistry::project`] reads through this host: one
+//! host per fold owns one cache, numbers the events from 1, and the registry then publishes each
+//! definition's `wire`. A host that refuses the log falls back to the direct replay, so `session.state`
+//! does not change when the cache cannot continue. [`ProjectionCache`] is the half that can be
+//! persisted — it writes checkpoint rows, refuses to skip a sequence number, and can be seeded from
+//! a row instead of from `init`.
 //!
 //! # Why the host, and not the registry, is the thing to wire up
 //!

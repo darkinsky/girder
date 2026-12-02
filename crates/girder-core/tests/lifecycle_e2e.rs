@@ -322,6 +322,7 @@ async fn a_full_lifecycle_produces_the_same_conversation_in_every_view() {
             "session/title",
             "turn/start",
             "step/start",
+            "system/message",
             "assistant/message",
             "model/usage",
             "step/end",
@@ -346,10 +347,10 @@ async fn a_full_lifecycle_produces_the_same_conversation_in_every_view() {
         .await
         .expect("state reads a known session");
 
-    assert_eq!(state["events"], 8, "eight durable events");
+    assert_eq!(state["events"], 9, "nine durable events, including the logged system prompt");
     assert_eq!(
-        state["lastSeq"], 8,
-        "sequence numbers are one-based positions, so the last of eight events is 8 -- the number a \
+        state["lastSeq"], 9,
+        "sequence numbers are one-based positions, so the last of nine events is 9 -- the number a \
          client hands back to `follow`"
     );
     assert_eq!(state["interrupted"], false, "the turn closed");
@@ -417,11 +418,11 @@ async fn a_full_lifecycle_produces_the_same_conversation_in_every_view() {
         .expect("a page reads a known session");
     assert_eq!(
         page["records"].as_array().expect("records").len(),
-        8,
+        9,
         "the whole log fits in one page"
     );
     assert_eq!(
-        page["cursor"], 7,
+        page["cursor"], 8,
         "the cursor is the zero-based log end follow already uses"
     );
     assert_eq!(page["hasMore"], false, "nothing remains before this page");
@@ -445,9 +446,9 @@ async fn a_full_lifecycle_produces_the_same_conversation_in_every_view() {
         .expect("a window reads");
     assert_eq!(window["records"].as_array().expect("records").len(), 4);
     assert_eq!(window["records"][0]["event"]["type"], "assistant/message");
-    assert_eq!(window["records"][0]["event"]["seq"], 4);
+    assert_eq!(window["records"][0]["event"]["seq"], 5);
     assert_eq!(
-        window["cursor"], 7,
+        window["cursor"], 8,
         "the window still ends at the log's end"
     );
     assert_eq!(
@@ -570,8 +571,8 @@ async fn a_full_lifecycle_produces_the_same_conversation_in_every_view() {
     );
     assert_eq!(
         harness.events("s1").len(),
-        8,
-        "the source still holds its own eight events"
+        9,
+        "the source still holds its own nine events"
     );
 }
 
@@ -1223,7 +1224,7 @@ async fn a_session_with_messages_is_listed_as_not_blank() {
         .read("talked")
         .await
         .expect("the session reads");
-    assert_eq!(read.events.len(), 8);
+    assert_eq!(read.events.len(), 9);
     assert!(
         !read.blank,
         "read() decides `blank` from the events it decoded"

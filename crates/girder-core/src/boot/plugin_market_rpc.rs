@@ -38,8 +38,8 @@ use crate::boot::market_compat::{
 };
 use crate::boot::plugin_entries::Registry;
 use crate::boot::plugin_market::{
-    LocalizedText, MarketIndex, MarketInstallTarget, MarketPlugin, MarketQuery, MarketSort,
-    MarketRepository, MarketSource, MarketVersion, QueryError, SearchIndex, validate_page,
+    LocalizedText, MarketIndex, MarketInstallTarget, MarketPlugin, MarketQuery, MarketRepository,
+    MarketSort, MarketSource, MarketVersion, QueryError, SearchIndex, validate_page,
 };
 use crate::core::scope::BoxFut;
 
@@ -662,7 +662,10 @@ mod tests {
             "an empty bundle list must not invent an installed version"
         );
         let versions = entry["versions"].as_array().expect("versions");
-        assert_eq!(versions[1]["install"]["spec"], json!("@scope/dsh-foo@1.0.0"));
+        assert_eq!(
+            versions[1]["install"]["spec"],
+            json!("@scope/dsh-foo@1.0.0")
+        );
         assert_eq!(versions[1]["update"], json!(false));
         // The index header travels with the page, as upstream's `search` returns it.
         assert_eq!(answer["url"], json!("https://market.example/i.json"));
