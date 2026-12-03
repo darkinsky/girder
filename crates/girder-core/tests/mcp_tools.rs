@@ -103,7 +103,7 @@ async fn a_server_tool_becomes_a_harness_tool() {
     assert_eq!(count, 1);
     let names = registry.names();
     assert!(
-        names.iter().any(|name| name == "fs__read"),
+        names.iter().any(|name| name == "mcp__fs__read"),
         "the qualified name is what a model calls: {names:?}"
     );
 }
@@ -112,7 +112,7 @@ async fn a_server_tool_becomes_a_harness_tool() {
 async fn calling_the_bridged_tool_reaches_the_server() {
     let (_mcp, registry, _count) = bridged(&[("read", "reads a file")]).await;
 
-    let definition = registry.get("fs__read").expect("registered");
+    let definition = registry.get("mcp__fs__read").expect("registered");
 
     let result = (definition.execute)(serde_json::json!({}), ToolRunContext::default())
         .await
@@ -143,8 +143,8 @@ async fn two_servers_offering_one_name_stay_distinct() {
 
     assert_eq!(count, 2);
     let names = registry.names();
-    assert!(names.contains(&"a__search".to_owned()));
-    assert!(names.contains(&"b__search".to_owned()));
+    assert!(names.contains(&"mcp__a__search".to_owned()));
+    assert!(names.contains(&"mcp__b__search".to_owned()));
 }
 
 #[tokio::test]
@@ -176,7 +176,7 @@ async fn a_stopped_server_publishes_nothing() {
 async fn the_description_and_schema_come_from_the_server() {
     let (_mcp, registry, _count) = bridged(&[("read", "the server's own words")]).await;
 
-    let definition = registry.get("fs__read").expect("registered");
+    let definition = registry.get("mcp__fs__read").expect("registered");
 
     // A bridge that rewrote the description would be describing the tool rather than relaying its author.
     assert_eq!(definition.description, "the server's own words");
@@ -223,7 +223,7 @@ async fn a_non_text_content_block_is_described_rather_than_dropped() {
     let registry = ToolRegistry::new();
     girder_core::register_mcp_tools(&registry, &mcp);
 
-    let definition = registry.get("shot__shot").expect("registered");
+    let definition = registry.get("mcp__shot__shot").expect("registered");
     let result = (definition.execute)(serde_json::json!({}), ToolRunContext::default())
         .await
         .expect("called");
@@ -255,7 +255,7 @@ async fn load_tools_registers_only_a_complete_requested_batch() {
     .expect("called");
     assert!(refused.is_error, "{}", text_of(&refused));
     assert!(
-        registry.get("fs__read").is_none(),
+        registry.get("mcp__fs__read").is_none(),
         "a missing name refuses the whole batch"
     );
 
@@ -266,9 +266,13 @@ async fn load_tools_registers_only_a_complete_requested_batch() {
     .await
     .expect("called");
     assert!(!loaded.is_error, "{}", text_of(&loaded));
-    let tool = registry.get("fs__read").expect("loaded");
+    let tool = registry.get("mcp__fs__read").expect("loaded");
     let result = (tool.execute)(serde_json::json!({}), ToolRunContext::default())
         .await
         .expect("called");
-    assert!(text_of(&result).contains("ran read"), "{}", text_of(&result));
+    assert!(
+        text_of(&result).contains("ran read"),
+        "{}",
+        text_of(&result)
+    );
 }

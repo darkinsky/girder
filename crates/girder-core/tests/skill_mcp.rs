@@ -253,7 +253,7 @@ async fn a_started_server_offers_its_tools() {
     let tools = registry.tools();
 
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].0, "fs__read", "the server qualifies the name");
+    assert_eq!(tools[0].0, "mcp__fs__read", "the server qualifies the name");
 }
 
 #[test]
@@ -304,7 +304,7 @@ async fn calling_a_tool_reaches_its_server() {
     registry.start("fs").await.expect("started");
 
     let result = registry
-        .call("fs__read", serde_json::json!({}))
+        .call("mcp__fs__read", serde_json::json!({}))
         .await
         .expect("called");
 
@@ -319,7 +319,7 @@ async fn calling_a_tool_on_a_stopped_server_reports_not_ready() {
         .expect("added");
 
     let error = registry
-        .call("fs__read", serde_json::json!({}))
+        .call("mcp__fs__read", serde_json::json!({}))
         .await
         .expect_err("not ready");
 
@@ -351,7 +351,7 @@ async fn a_server_reported_failure_becomes_an_error() {
     registry.start("fs").await.expect("started");
 
     let error = registry
-        .call("fs__read", serde_json::json!({}))
+        .call("mcp__fs__read", serde_json::json!({}))
         .await
         .expect_err("failed");
 

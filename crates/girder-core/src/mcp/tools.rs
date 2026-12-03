@@ -52,10 +52,7 @@ pub fn register_mcp_tools(tools: &crate::core::tools::ToolRegistry, mcp: &Arc<Re
 /// Calling it copies the named server tools into the model registry. A name the server does not
 /// offer refuses the whole batch, so a typo cannot load a partial set and leave the model calling
 /// a tool that was never published.
-pub fn register_mcp_load_tools(
-    tools: &Arc<crate::core::tools::ToolRegistry>,
-    mcp: &Arc<Registry>,
-) {
+pub fn register_mcp_load_tools(tools: &Arc<crate::core::tools::ToolRegistry>, mcp: &Arc<Registry>) {
     for server in mcp.names() {
         let registry = Arc::clone(mcp);
         let tool_registry = Arc::clone(tools);
@@ -95,7 +92,10 @@ pub fn register_mcp_load_tools(
                     if names.len() != requested.len() {
                         return Ok(ToolResult::error("every tool name must be a string"));
                     }
-                    if !registry.status(&server_name).is_some_and(|status| status.is_ready()) {
+                    if !registry
+                        .status(&server_name)
+                        .is_some_and(|status| status.is_ready())
+                    {
                         return Ok(ToolResult::error(format!(
                             "MCP server `{server_name}` is not ready"
                         )));

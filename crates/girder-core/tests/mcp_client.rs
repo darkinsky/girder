@@ -439,7 +439,7 @@ fn a_tool_listing_is_parsed_into_tools() {
             assert_eq!(tools[1].description, "");
             assert_eq!(
                 tools[1].qualified("fs"),
-                format!("fs{NAMESPACE_SEPARATOR}list")
+                format!("mcp{NAMESPACE_SEPARATOR}fs{NAMESPACE_SEPARATOR}list")
             );
         }
         Err(error) => panic!("a well-formed listing should parse: {error}"),
@@ -525,8 +525,8 @@ fn two_servers_offering_the_same_tool_get_distinct_names() {
     let first = qualified_name("server_a", "read");
     let second = qualified_name("server_b", "read");
 
-    assert_eq!(first, "server_a__read");
-    assert_eq!(second, "server_b__read");
+    assert_eq!(first, "mcp__server_a__read");
+    assert_eq!(second, "mcp__server_b__read");
     assert_ne!(first, second);
     assert_ne!(first, "read", "the bare name must not survive as the key");
     assert_ne!(second, "read");
@@ -616,7 +616,7 @@ fn a_server_configuration_round_trips_through_its_constructor() {
     assert_eq!(config.validate(), Ok(()));
     assert_eq!(
         qualified_name(&config.name, "read"),
-        "fs__read",
+        "mcp__fs__read",
         "the configured name is exactly the namespace tools get"
     );
 }
@@ -648,7 +648,6 @@ fn a_configuration_without_a_program_or_namespace_is_refused_at_construction() {
         Err(McpError::InvalidServerName { .. })
     ));
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod mcp {

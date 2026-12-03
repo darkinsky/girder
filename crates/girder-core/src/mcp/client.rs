@@ -422,7 +422,7 @@ pub fn validate_server_name(name: &str) -> Result<(), McpError> {
 /// stops a server named `a__b` from publishing tools into server `a`'s namespace.
 #[must_use]
 pub fn qualified_name(server: &str, tool: &str) -> String {
-    format!("{server}{NAMESPACE_SEPARATOR}{tool}")
+    format!("mcp{NAMESPACE_SEPARATOR}{server}{NAMESPACE_SEPARATOR}{tool}")
 }
 
 /// Splits a qualified name back into its server and tool halves.
@@ -436,7 +436,8 @@ pub fn qualified_name(server: &str, tool: &str) -> String {
 /// routed to whichever server happened to be looked up first.
 pub fn split_qualified_name(qualified: &str) -> Result<(&str, &str), McpError> {
     qualified
-        .split_once(NAMESPACE_SEPARATOR)
+        .strip_prefix(&format!("mcp{NAMESPACE_SEPARATOR}"))
+        .and_then(|qualified| qualified.split_once(NAMESPACE_SEPARATOR))
         .ok_or_else(|| McpError::UnqualifiedToolName {
             name: qualified.to_owned(),
         })

@@ -1943,12 +1943,9 @@ async fn mount_mcp(
             Err(error) => eprintln!("[mcp] {}: failed ({error})", server.name),
         }
     }
-    let registered = girder_core::register_mcp_tools(&tools, &registry);
     girder_core::register_mcp_resource_tools(&tools, &registry);
     girder_core::register_mcp_load_tools(&tools, &registry);
-    if registered > 0 {
-        eprintln!("[mcp] registered {registered} tool(s)");
-    }
+    eprintln!("[mcp] tools are available through per-server on-demand loaders");
     (Arc::new(configs), registry)
 }
 

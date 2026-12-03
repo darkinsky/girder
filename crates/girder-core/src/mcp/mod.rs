@@ -85,7 +85,7 @@ impl Tool {
     /// — leaving the model calling a tool that does not do what its description said.
     #[must_use]
     pub fn qualified_name(server: &str, tool: &str) -> String {
-        format!("{server}__{tool}")
+        format!("mcp__{server}__{tool}")
     }
 
     /// This tool's qualified name.
@@ -511,12 +511,12 @@ impl Registry {
         qualified: &str,
         arguments: serde_json::Value,
     ) -> Result<CallResult, McpError> {
-        let (server_name, tool_name) =
-            qualified
-                .split_once("__")
-                .ok_or_else(|| McpError::UnknownTool {
-                    name: qualified.to_owned(),
-                })?;
+        let (server_name, tool_name) = qualified
+            .strip_prefix("mcp__")
+            .and_then(|qualified| qualified.split_once("__"))
+            .ok_or_else(|| McpError::UnknownTool {
+                name: qualified.to_owned(),
+            })?;
 
         let (transport, status) = {
             let servers = self.lock();
