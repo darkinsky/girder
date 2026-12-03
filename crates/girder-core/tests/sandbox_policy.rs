@@ -1511,24 +1511,33 @@ fn confine_propagates_an_unenforceable_root() {
 }
 
 #[test]
-fn confine_refuses_backends_whose_invocation_it_cannot_spell() {
-    // Emitting a guessed profile would either fail every run or — if the launcher parsed it as a different
-    // grant — confine the wrong tree, so the refusal is the honest answer.
-    for (runner, chain) in [
-        (Runner::Landlock, vec![Runner::Landlock]),
-        (Runner::WindowsAcl, vec![Runner::WindowsAcl]),
-    ] {
-        let root = temp_dir("confine-unsupported");
-        let argv = vec!["bash".to_owned()];
-        let error = confine(&argv, &workspace_policy(&root), &chain, |_| {
-            Some(SandboxEnforcement::Full)
-        })
-        .expect_err("an unspellable invocation is refused");
-        assert!(
-            matches!(error, ConfineError::Unsupported { runner: refused, .. } if refused == runner)
-        );
-        assert_eq!(error.code(), "SANDBOX_PREPARATION_FAILED");
-    }
+fn confine_spells_landlock_grants_and_refuses_windows_acl() {
+    let root = temp_dir("confine-landlock");
+    let argv = vec!["bash".to_owned()];
+    let confined = confine(&argv, &workspace_policy(&root), &[Runner::Landlock], |_| {
+        Some(SandboxEnforcement::Full)
+    })
+    .expect("landlock grants have a known flag spelling");
+    assert!(confined.argv.iter().any(|arg| arg == "--ro"));
+    assert!(confined.argv.iter().any(|arg| arg == "--rw"));
+    assert!(confined.argv.windows(2).any(|pair| pair == ["--", "bash"]));
+
+    // The ACL runner's argv carries SIDs this build does not materialize.
+    let error = confine(
+        &argv,
+        &workspace_policy(&root),
+        &[Runner::WindowsAcl],
+        |_| Some(SandboxEnforcement::Full),
+    )
+    .expect_err("an unspellable invocation is refused");
+    assert!(matches!(
+        error,
+        ConfineError::Unsupported {
+            runner: Runner::WindowsAcl,
+            ..
+        }
+    ));
+    assert_eq!(error.code(), "SANDBOX_PREPARATION_FAILED");
 }
 
 #[test]

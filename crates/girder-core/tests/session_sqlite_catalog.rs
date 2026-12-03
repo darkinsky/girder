@@ -95,7 +95,7 @@ async fn sqlite_catalog_keeps_header_title_fork_and_delete() {
 }
 
 #[tokio::test]
-async fn sqlite_imports_current_directory_logs_and_refuses_old_versions() {
+async fn sqlite_imports_current_and_migrated_logs_and_refuses_newer_ones() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -131,24 +131,38 @@ async fn sqlite_imports_current_directory_logs_and_refuses_old_versions() {
     }))
     .expect("old header");
 
+    let future_path = root.join("future.jsonl.zst");
+    let future = SessionStore::new(&future_path);
+    future
+        .touch_with_header(&serde_json::json!({
+            "type": "session",
+            "version": 5,
+            "id": "future",
+            "createdAt": 10,
+            "isSeeded": false,
+            "delegationDepth": 0
+        }))
+        .expect("future header");
+
     let db = root.join("sessions.db");
     let catalog = SqliteSessionCatalog::open(&db).expect("catalog");
     let report = catalog.import_directory(&root).expect("import");
-    assert_eq!(report.imported, 1);
+    assert_eq!(report.imported, 2);
     assert_eq!(report.skipped_existing, 0);
     assert_eq!(report.refused.len(), 1);
-    assert_eq!(report.refused[0].id, "old");
-    assert!(report.refused[0].reason.contains("migration chain"));
+    assert_eq!(report.refused[0].id, "future");
+    assert!(report.refused[0].reason.contains("format v5"));
     assert_eq!(
         catalog.read("current").await.expect("current").events,
         vec![SessionEvent::TurnStart { turn: 1 }]
     );
+    assert!(catalog.read("old").await.expect("migrated").events.is_empty());
     assert_eq!(
         catalog
             .import_directory(&root)
             .expect("repeat")
             .skipped_existing,
-        1
+        2
     );
     let _ = std::fs::remove_dir_all(root);
 }

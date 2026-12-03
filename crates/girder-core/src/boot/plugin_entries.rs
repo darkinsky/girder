@@ -134,6 +134,33 @@ pub const PROTECTED: &[&str] = &[
     "@deepseek-ai/dsh-session-controller",
 ];
 
+/// One package this profile installed from a local directory.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct BundleRecord {
+    /// Package name from `package.json`.
+    name: String,
+    /// Manifest version. Empty when the manifest names none.
+    version: String,
+    /// The spec the operator installed.
+    spec: String,
+    /// The package directory. A copied profile package, or the source when nothing was copied.
+    directory: String,
+    /// Whether `directory` is a copy this profile owns and may delete.
+    copied: bool,
+    /// The entry id `listPlugins` uses.
+    entry_id: String,
+}
+
+/// Installed entries, the profile rows that address them, and the bundles the installer recorded.
+#[derive(Default)]
+struct Inventory {
+    entries: BTreeMap<String, Entry>,
+    rows: Vec<ProfileRow>,
+    bundles: Vec<BundleRecord>,
+    /// The profile directory, when enablement was loaded from one.
+    profile: Option<std::path::PathBuf>,
+}
+
 /// Desired enablement, and the file it is read back from after a restart.
 struct Enablement {
     /// Explicit choices. An entry that is absent is enabled, which is how a compile-time plugin starts.
@@ -161,9 +188,8 @@ impl Default for Enablement {
 /// The entry registry.
 #[derive(Default)]
 pub struct Registry {
-    entries: BTreeMap<String, Entry>,
-    rows: Vec<ProfileRow>,
-    owner: Option<String>,
+    inventory: std::sync::Mutex<Inventory>,
+    owner: std::sync::Mutex<Option<String>>,
     enabled: std::sync::Mutex<Enablement>,
 }
 
@@ -176,18 +202,27 @@ impl Registry {
 
     /// Adds one installed plugin.
     pub fn insert(&mut self, entry: Entry) {
-        self.entries.insert(entry.entry_id.clone(), entry);
+        self.inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .insert(entry.entry_id.clone(), entry);
     }
 
     /// Adds one profile row.
     pub fn push_row(&mut self, row: ProfileRow) {
-        self.rows.push(row);
+        self.inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rows
+            .push(row);
     }
 
     /// Loads enablement from `path` and writes later changes back there.
     ///
     /// A missing file is the first run. A file that is not the map this method writes is ignored,
-    /// so a damaged record cannot turn every plugin off.
+    /// so a damaged record cannot turn every plugin off. `bundles.json` beside it is the installer's
+    /// record; a damaged one is ignored rather than dropping plugins that were mounted in code.
     pub fn load_enablement(&mut self, path: impl Into<std::path::PathBuf>) {
         let path = path.into();
         let mut state = self
@@ -199,7 +234,20 @@ impl Registry {
                 state.values = values;
             }
         }
-        state.store = Some(path);
+        state.store = Some(path.clone());
+        drop(state);
+        let mut inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inventory.profile = path.parent().map(std::path::Path::to_path_buf);
+        if let Some(dir) = &inventory.profile {
+            if let Ok(bytes) = std::fs::read(dir.join("bundles.json")) {
+                if let Ok(bundles) = serde_json::from_slice::<Vec<BundleRecord>>(&bytes) {
+                    restore_bundles(&mut inventory, bundles);
+                }
+            }
+        }
     }
 
     /// Records whether `id` should run, and reports the outcome `setPluginEnabled` returns.
@@ -208,10 +256,17 @@ impl Registry {
     /// plugin stays mounted until the next start, and [`Self::list`] already reports the saved choice.
     #[must_use]
     pub fn set_plugin_enabled(&self, id: &str, enabled: bool) -> serde_json::Value {
-        let Some(entry) = self.entries.get(id).cloned() else {
-            return failed_enable(id, enabled, "unknown-plugin");
+        let (entry, rows) = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = inventory.entries.get(id).cloned() else {
+                return failed_enable(id, enabled, "unknown-plugin");
+            };
+            (entry, inventory.rows.clone())
         };
-        if let Err(reason) = self.patch_id(&entry) {
+        if let Err(reason) = self.patch_id_with(&entry, &rows) {
             return failed_enable(id, enabled, reason.as_str());
         }
         let mut state = self
@@ -331,13 +386,22 @@ impl Registry {
     /// Upstream reads `ctx.fiber.entry?.id`: the plugin manager cannot manage the entry it belongs
     /// to, because doing so would unload itself mid-call.
     pub fn set_owner(&mut self, entry_id: impl Into<String>) {
-        self.owner = Some(entry_id.into());
+        *self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry_id.into());
     }
 
     /// Every entry, in id order so two runs agree.
     #[must_use]
-    pub fn entries(&self) -> Vec<&Entry> {
-        self.entries.values().collect()
+    pub fn entries(&self) -> Vec<Entry> {
+        self.inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// The row a patch may address, when the entry is manageable.
@@ -349,36 +413,63 @@ impl Registry {
     /// # Errors
     ///
     /// [`ReadOnly`] naming why.
-    pub fn patch_id(&self, entry: &Entry) -> Result<&str, ReadOnly> {
+    fn patch_id_with<'a>(&self, entry: &Entry, rows: &'a [ProfileRow]) -> Result<&'a str, ReadOnly> {
+        let owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if PROTECTED.contains(&entry.module_name.as_str())
-            || self.owner.as_deref() == Some(entry.entry_id.as_str())
+            || owner.as_deref() == Some(entry.entry_id.as_str())
         {
             return Err(ReadOnly::ManagementRequired);
         }
-        address(entry, &self.rows).ok_or(ReadOnly::Unaddressable)
+        address(entry, rows).ok_or(ReadOnly::Unaddressable)
     }
 
     /// Renders every entry the way `listPlugins` answers.
     #[must_use]
     pub fn list(&self) -> Vec<serde_json::Value> {
-        self.entries()
-            .into_iter()
+        let owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (entries, rows) = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                inventory.entries.values().cloned().collect::<Vec<_>>(),
+                inventory.rows.clone(),
+            )
+        };
+        let enabled = self
+            .enabled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values
+            .clone();
+        entries
+            .iter()
             .map(|entry| {
-                let enabled = self
-                    .enabled
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .values
-                    .get(&entry.entry_id)
-                    .copied()
-                    .unwrap_or(true);
+                let on = enabled.get(&entry.entry_id).copied().unwrap_or(true);
                 let mut row = serde_json::json!({
                     "entryId": entry.entry_id,
                     "moduleName": entry.module_name,
-                    "enabled": enabled,
+                    "enabled": on,
                     "fiberPhase": serde_json::Value::Null,
                 });
-                match self.patch_id(entry) {
+                let manageable = if PROTECTED.contains(&entry.module_name.as_str())
+                    || owner.as_deref() == Some(entry.entry_id.as_str())
+                {
+                    Err(ReadOnly::ManagementRequired)
+                } else {
+                    address(entry, &rows)
+                        .map(str::to_owned)
+                        .ok_or(ReadOnly::Unaddressable)
+                };
+                match manageable {
                     Ok(patch_id) => row["patchId"] = serde_json::json!(patch_id),
                     Err(reason) => row["readOnlyReason"] = serde_json::json!(reason.as_str()),
                 }
@@ -386,6 +477,418 @@ impl Registry {
             })
             .collect()
     }
+
+    /// The bundles this profile installed, in name order.
+    #[must_use]
+    pub fn list_bundles(&self) -> Vec<serde_json::Value> {
+        let inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let enabled = self
+            .enabled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bundles = inventory.bundles.clone();
+        bundles.sort_by(|left, right| left.name.cmp(&right.name));
+        bundles
+            .into_iter()
+            .map(|bundle| {
+                serde_json::json!({
+                    "name": bundle.name,
+                    "version": bundle.version,
+                    "installed": true,
+                    "enabled": enabled.values.get(&bundle.entry_id).copied().unwrap_or(true),
+                    "source": bundle.spec,
+                    "availability": "profile",
+                })
+            })
+            .collect()
+    }
+
+    /// The same bundles as the facts a market listing compares against.
+    #[must_use]
+    pub fn bundle_facts(&self) -> Vec<crate::boot::market_compat::BundleFacts> {
+        self.inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bundles
+            .iter()
+            .map(|bundle| crate::boot::market_compat::BundleFacts {
+                name: bundle.name.clone(),
+                installed: true,
+                availability: crate::boot::market_compat::BundleAvailability::Profile,
+                version: (!bundle.version.is_empty()).then(|| bundle.version.clone()),
+                update: None,
+                source: Some(bundle.spec.clone()),
+            })
+            .collect()
+    }
+
+    /// Copies a local package directory into the profile and records it.
+    ///
+    /// A registry, git, or tarball spec is refused: this installer does not download. A package
+    /// without `dsh.bundle` is not a bundle. The change takes effect at the next start.
+    #[must_use]
+    pub fn install_bundle(&self, spec: &str) -> serde_json::Value {
+        let parsed = match crate::boot::install::parse_install_spec(spec) {
+            Ok(parsed) => parsed,
+            Err(error) => return failed_install(spec, &error.reason),
+        };
+        let crate::boot::install::ParsedSpec::Path { path, .. } = parsed else {
+            return failed_install(
+                spec,
+                "code=registry_fetch; this installer copies a local package directory and does not download from a registry or git host",
+            );
+        };
+        let manifest = match read_bundle_manifest(std::path::Path::new(&path)) {
+            Ok(manifest) => manifest,
+            Err(error) => return failed_install(spec, &error),
+        };
+        let mut inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inventory
+            .bundles
+            .iter()
+            .any(|bundle| bundle.name == manifest.name)
+            || inventory
+                .entries
+                .values()
+                .any(|entry| entry.module_name == manifest.name)
+        {
+            return failed_install(spec, &format!("{} is already installed", manifest.name));
+        }
+        let (directory, copied) = match inventory.profile.clone() {
+            Some(profile) => {
+                let destination = profile.join("plugins").join(sanitize_name(&manifest.name));
+                if destination.exists() {
+                    return failed_install(
+                        spec,
+                        &format!("the profile already has a directory for {}", manifest.name),
+                    );
+                }
+                if let Err(error) = copy_package(std::path::Path::new(&path), &destination) {
+                    let _ = std::fs::remove_dir_all(&destination);
+                    return failed_install(spec, &error);
+                }
+                (destination.display().to_string(), true)
+            }
+            None => (path.clone(), false),
+        };
+        let entry_id = manifest.name.clone();
+        inventory.bundles.push(BundleRecord {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            spec: spec.to_owned(),
+            directory,
+            copied,
+            entry_id: entry_id.clone(),
+        });
+        inventory.entries.insert(
+            entry_id.clone(),
+            Entry {
+                entry_id: entry_id.clone(),
+                module_name: manifest.name.clone(),
+                options_id: entry_id.clone(),
+            },
+        );
+        inventory.rows.push(ProfileRow {
+            id: entry_id.clone(),
+            name: manifest.name.clone(),
+            parent: INCLUDE_ROOT.to_owned(),
+        });
+        if let Err(error) = persist_bundles(&inventory) {
+            inventory.bundles.pop();
+            inventory.entries.remove(&entry_id);
+            inventory.rows.pop();
+            return failed_install(spec, &error);
+        }
+        installed_change("install", &manifest.name)
+    }
+
+    /// Replaces one installed bundle with another local package of the same name.
+    #[must_use]
+    pub fn update_bundle(&self, name: &str, spec: Option<&str>) -> serde_json::Value {
+        let Some(spec) = spec.filter(|spec| !spec.trim().is_empty()) else {
+            return failed_change(
+                "install",
+                name,
+                "code=registry_fetch; an update needs a local package directory, because this installer does not query a registry",
+            );
+        };
+        let present = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bundles
+            .iter()
+            .any(|bundle| bundle.name == name);
+        if !present {
+            return failed_change(
+                "install",
+                name,
+                "code=not-installed; the profile has no such bundle",
+            );
+        }
+        let parsed = match crate::boot::install::parse_install_spec(spec) {
+            Ok(crate::boot::install::ParsedSpec::Path { path, .. }) => path,
+            Ok(_) => {
+                return failed_change(
+                    "install",
+                    name,
+                    "code=registry_fetch; an update needs a local package directory, because this installer does not query a registry",
+                );
+            }
+            Err(error) => return failed_change("install", name, &error.reason),
+        };
+        let manifest = match read_bundle_manifest(std::path::Path::new(&parsed)) {
+            Ok(manifest) => manifest,
+            Err(error) => return failed_change("install", name, &error),
+        };
+        if manifest.name != name {
+            return failed_change(
+                "install",
+                name,
+                "code=wrong-package; the package directory names a different bundle",
+            );
+        }
+        let removed = self.remove_bundle(name);
+        if removed["application"] != "restart-required" {
+            return removed;
+        }
+        let installed = self.install_bundle(spec);
+        if installed["application"] != "restart-required" {
+            return installed;
+        }
+        installed_change("install", name)
+    }
+
+    /// Removes a bundle this profile installed. A compile-time entry is not one of those.
+    #[must_use]
+    pub fn remove_bundle(&self, name: &str) -> serde_json::Value {
+        let mut inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = inventory
+            .bundles
+            .iter()
+            .position(|bundle| bundle.name == name)
+        else {
+            return failed_change(
+                "remove",
+                name,
+                "code=not-installed; the profile has no such bundle",
+            );
+        };
+        let bundle = inventory.bundles.remove(index);
+        inventory.entries.remove(&bundle.entry_id);
+        inventory
+            .rows
+            .retain(|row| !(row.id == bundle.entry_id && row.name == bundle.name));
+        if bundle.copied {
+            let directory = std::path::PathBuf::from(&bundle.directory);
+            if let Some(profile) = &inventory.profile {
+                if directory.starts_with(profile.join("plugins")) {
+                    let _ = std::fs::remove_dir_all(directory);
+                }
+            }
+        }
+        if let Err(error) = persist_bundles(&inventory) {
+            return failed_change("remove", name, &error);
+        }
+        installed_change("remove", name)
+    }
+
+    /// Enables or disables one installed bundle. A name that is not a bundle stays `not-bundle`.
+    #[must_use]
+    pub fn set_bundle_enabled(&self, name: &str, enabled: bool) -> serde_json::Value {
+        let entry_id = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inventory
+                .bundles
+                .iter()
+                .find(|bundle| bundle.name == name)
+                .map(|bundle| bundle.entry_id.clone())
+        };
+        let Some(entry_id) = entry_id else {
+            return serde_json::json!({
+                "changed": false,
+                "application": "failed",
+                "stage": "enable",
+                "target": name,
+                "enabled": enabled,
+                "error": { "code": "not-bundle" },
+            });
+        };
+        self.set_plugin_enabled(&entry_id, enabled)
+    }
+
+    /// The manifest of one installed bundle, for `readBundleDetail`.
+    #[must_use]
+    pub fn bundle_detail(&self, name: &str) -> Option<serde_json::Value> {
+        let inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bundle = inventory.bundles.iter().find(|bundle| bundle.name == name)?;
+        let text = std::fs::read_to_string(std::path::Path::new(&bundle.directory).join("package.json")).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        Some(serde_json::json!({
+            "name": bundle.name,
+            "version": bundle.version,
+            "description": value.get("description").and_then(serde_json::Value::as_str).unwrap_or(""),
+            "source": bundle.spec,
+        }))
+    }
+}
+
+struct BundleManifest {
+    name: String,
+    version: String,
+}
+
+fn restore_bundles(inventory: &mut Inventory, bundles: Vec<BundleRecord>) {
+    for bundle in bundles {
+        inventory.entries.insert(
+            bundle.entry_id.clone(),
+            Entry {
+                entry_id: bundle.entry_id.clone(),
+                module_name: bundle.name.clone(),
+                options_id: bundle.entry_id.clone(),
+            },
+        );
+        inventory.rows.push(ProfileRow {
+            id: bundle.entry_id.clone(),
+            name: bundle.name.clone(),
+            parent: INCLUDE_ROOT.to_owned(),
+        });
+        inventory.bundles.push(bundle);
+    }
+}
+
+fn read_bundle_manifest(directory: &std::path::Path) -> Result<BundleManifest, String> {
+    if !directory.is_dir() {
+        return Err("the path is not a package directory".to_owned());
+    }
+    let manifest = directory.join("package.json");
+    let text = std::fs::read_to_string(&manifest)
+        .map_err(|error| format!("no readable package.json at the path: {error}"))?;
+    if text.len() > 1_048_576 {
+        return Err("the manifest is larger than 1MiB".to_owned());
+    }
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("no readable package.json at the path: {error}"))?;
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "the package.json names no package".to_owned())?;
+    if PROTECTED.contains(&name) {
+        return Err(format!("{name} is managed by the harness"));
+    }
+    let bundle = value
+        .get("dsh")
+        .and_then(|dsh| dsh.get("bundle"))
+        .and_then(serde_json::Value::as_object)
+        .is_some();
+    if !bundle {
+        return Err(format!("{name} declares no dsh.bundle"));
+    }
+    Ok(BundleManifest {
+        name: name.to_owned(),
+        version: value
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    })
+}
+
+fn copy_package(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|error| error.to_string())?;
+    let mut copied = 0_usize;
+    copy_tree(from, to, &mut copied)
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path, copied: &mut usize) -> Result<(), String> {
+    for entry in std::fs::read_dir(from).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let label = name.to_string_lossy();
+        if label == "node_modules" || label == ".git" {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if kind.is_symlink() {
+            continue;
+        }
+        *copied += 1;
+        if *copied > 128 {
+            return Err("the package has more than 128 files".to_owned());
+        }
+        let target = to.join(&name);
+        if kind.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+            copy_tree(&entry.path(), &target, copied)?;
+        } else {
+            let metadata = entry.metadata().map_err(|error| error.to_string())?;
+            if metadata.len() > 1_048_576 {
+                return Err(format!("{label} is larger than 1MiB"));
+            }
+            std::fs::copy(entry.path(), &target).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn persist_bundles(inventory: &Inventory) -> Result<(), String> {
+    let Some(dir) = &inventory.profile else {
+        return Ok(());
+    };
+    let body = serde_json::to_vec_pretty(&inventory.bundles).map_err(|error| error.to_string())?;
+    write_private(&dir.join("bundles.json"), &body)
+}
+
+fn sanitize_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn installed_change(stage: &str, target: &str) -> serde_json::Value {
+    serde_json::json!({
+        "changed": true,
+        "application": "restart-required",
+        "restartReason": "no-hmr",
+        "stage": stage,
+        "target": target,
+    })
+}
+
+fn failed_install(target: &str, diagnostic: &str) -> serde_json::Value {
+    failed_change("install", target, diagnostic)
+}
+
+fn failed_change(stage: &str, target: &str, diagnostic: &str) -> serde_json::Value {
+    serde_json::json!({
+        "changed": false,
+        "application": "failed",
+        "stage": stage,
+        "target": target,
+        "error": { "code": "operation-error", "diagnostic": diagnostic },
+    })
 }
 
 fn compatibility_of(state: &Enablement) -> crate::boot::install::CompatibilityFile {
@@ -578,10 +1081,10 @@ mod tests {
         let mut registry = Registry::new();
         registry.insert(entry("b", "b"));
         registry.insert(entry("a", "a"));
-        let ids: Vec<&str> = registry
+        let ids: Vec<String> = registry
             .entries()
-            .iter()
-            .map(|e| e.entry_id.as_str())
+            .into_iter()
+            .map(|entry| entry.entry_id)
             .collect();
         assert_eq!(ids, vec!["a", "b"]);
     }
@@ -718,6 +1221,54 @@ mod tests {
                 .as_array()
                 .expect("warnings")
                 .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_bundle_is_installed_reloaded_and_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "girder-plugin-install-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = dir.join("source");
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"local-plugin","version":"1.2.3","dsh":{"bundle":{}}}"#,
+        )
+        .expect("manifest");
+        let mut registry = Registry::new();
+        registry.load_enablement(dir.join("plugin-enablement.json"));
+        let spec = package.display().to_string();
+        let installed = registry.install_bundle(&spec);
+        assert_eq!(installed["application"], "restart-required", "{installed}");
+        assert_eq!(registry.list_bundles()[0]["name"], "local-plugin");
+        assert_eq!(registry.list_bundles()[0]["version"], "1.2.3");
+        assert_eq!(registry.bundle_facts()[0].installed, true);
+
+        let mut restored = Registry::new();
+        restored.load_enablement(dir.join("plugin-enablement.json"));
+        assert_eq!(restored.list_bundles().len(), 1);
+        assert!(
+            restored
+                .list()
+                .iter()
+                .any(|entry| entry["moduleName"] == "local-plugin")
+        );
+
+        let removed = restored.remove_bundle("local-plugin");
+        assert_eq!(removed["application"], "restart-required", "{removed}");
+        assert!(restored.list_bundles().is_empty());
+        let refused = registry.install_bundle("local-plugin@1");
+        assert!(
+            refused["error"]["diagnostic"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("code=registry_fetch"),
+            "{refused}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

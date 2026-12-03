@@ -419,6 +419,47 @@ pub async fn run_bash(
     run_shell_program(program, script, options, cancel).await
 }
 
+/// Runs `program` with `args` under the same policy and confinement as [`run_bash`].
+pub(crate) async fn run_program(
+    program: &str,
+    args: &[String],
+    options: &ExecOptions,
+    cancel: &CancellationToken,
+) -> Result<ExecOutput, ExecError> {
+    if let Some(policy) = &options.policy {
+        for path in &options.declared_writes {
+            policy.check_write(path)?;
+        }
+    }
+    let (program, args) = launch_argv(program, args, options)?;
+    let mut spawn =
+        crate::shell::subprocess::SpawnOptions::new(program, args).with_timeout(options.timeout);
+    if let Some(cwd) = &options.cwd {
+        spawn = spawn.with_cwd(cwd.clone());
+    }
+    if options.clear_environment {
+        spawn = spawn.with_cleared_environment();
+    }
+    for (name, value) in &options.environment {
+        spawn = spawn.with_env(name.clone(), value.clone());
+    }
+    match crate::shell::subprocess::run(spawn, cancel.clone()).await {
+        Ok(outcome) => Ok(ExecOutput {
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            code: outcome.code,
+        }),
+        Err(crate::shell::subprocess::ProcessError::Timeout { seconds }) => {
+            Err(ExecError::Timeout { seconds })
+        }
+        Err(crate::shell::subprocess::ProcessError::Cancelled) => Err(ExecError::Cancelled),
+        Err(crate::shell::subprocess::ProcessError::Spawn { program, source }) => {
+            Err(ExecError::Spawn { program, source })
+        }
+        Err(crate::shell::subprocess::ProcessError::Io(error)) => Err(ExecError::Io(error)),
+    }
+}
+
 /// The platform name `platform_chain` expects.
 fn host_os() -> &'static str {
     if cfg!(target_os = "linux") {
@@ -442,7 +483,19 @@ fn confined_argv(
     script: &str,
     options: &ExecOptions,
 ) -> Result<(String, Vec<String>), ExecError> {
-    let direct = (program.to_owned(), vec!["-c".to_owned(), script.to_owned()]);
+    launch_argv(program, &["-c".to_owned(), script.to_owned()], options)
+}
+
+/// The argv that starts `program` under the same confinement as a shell command.
+///
+/// `None` and `danger-full-access` return the program unchanged. Every other mode is wrapped by
+/// bubblewrap or the Landlock launcher, and a host with neither usable backend refuses.
+pub(crate) fn launch_argv(
+    program: &str,
+    args: &[String],
+    options: &ExecOptions,
+) -> Result<(String, Vec<String>), ExecError> {
+    let direct = (program.to_owned(), args.to_vec());
     let Some(mode) = options.confine else {
         return Ok(direct);
     };
@@ -461,21 +514,23 @@ fn confined_argv(
         additional_writable_roots: None,
         session_id: None,
     };
-    let argv = vec![program.to_owned(), "-c".to_owned(), script.to_owned()];
+    let mut argv = vec![program.to_owned()];
+    argv.extend(args.iter().cloned());
     let confined = crate::sandbox::policy::confine(
         &argv,
         &policy,
         crate::sandbox::policy::platform_chain(host_os()),
-        |runner| {
-            runner.program().and_then(|name| {
-                if has_program(name)
-                    && (runner != crate::sandbox::policy::Runner::Bwrap || bwrap_usable())
-                {
-                    Some(crate::sandbox::policy::static_enforcement(runner))
-                } else {
-                    None
-                }
-            })
+        |runner| match runner {
+            crate::sandbox::policy::Runner::Bwrap if bwrap_usable() => {
+                Some(crate::sandbox::policy::static_enforcement(runner))
+            }
+            crate::sandbox::policy::Runner::Landlock => crate::sandbox::landlock::probe(),
+            crate::sandbox::policy::Runner::Seatbelt
+                if runner.program().is_some_and(has_program) =>
+            {
+                Some(crate::sandbox::policy::static_enforcement(runner))
+            }
+            _ => None,
         },
     )
     .map_err(|error| ExecError::SandboxUnavailable {
@@ -675,11 +730,30 @@ fn shell_quote(value: &str) -> String {
 #[must_use]
 pub fn sandbox_host_line() -> String {
     if bwrap_usable() {
-        "sandbox: workspace-write is enforced with bubblewrap; the landlock launcher is not built"
-            .to_owned()
-    } else {
-        "sandbox: workspace-write is unavailable (bubblewrap probe failed, landlock launcher is not built); confined commands will be refused"
-            .to_owned()
+        return "sandbox: workspace-write is enforced with bubblewrap".to_owned();
+    }
+    match crate::sandbox::landlock::probe() {
+        Some(crate::shell::render::SandboxEnforcement::Full) => {
+            "sandbox: workspace-write is enforced with landlock".to_owned()
+        }
+        Some(crate::shell::render::SandboxEnforcement::Partial) => {
+            "sandbox: workspace-write is enforced with landlock (older ABI, partial)".to_owned()
+        }
+        None => {
+            let bwrap = if has_program("bwrap") {
+                "bubblewrap is installed but its confinement probe failed"
+            } else {
+                "bubblewrap is not installed"
+            };
+            let landlock = if landlock_abi().is_some() {
+                "Landlock is present but the launcher probe failed"
+            } else {
+                "this kernel has no Landlock"
+            };
+            format!(
+                "sandbox: workspace-write is unavailable ({bwrap}; {landlock}); confined commands will be refused"
+            )
+        }
     }
 }
 
@@ -838,7 +912,47 @@ pub fn bash_tool(policy: PathPolicy) -> crate::core::tools::ToolDefinition {
                     } else if let Some(cwd) = base_dir {
                         options = options.with_cwd(cwd);
                     }
-                    match run_bash(&command, &options, &ctx.cancel).await {
+                    let outcome = if ctx.session.is_some() {
+                        let mode = options
+                            .confine
+                            .unwrap_or(crate::shell::SandboxMode::WorkspaceWrite);
+                        let workspace = options
+                            .workspace
+                            .clone()
+                            .or_else(|| options.cwd.clone())
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let key = format!(
+                            "{}|{}|{}",
+                            ctx.execution.agent_id.as_str(),
+                            mode.as_str(),
+                            workspace.display()
+                        );
+                        let mut config = crate::shell::persistent_shell::Config::new(&workspace)
+                            .with_shell(if has_program("bash") { "bash" } else { "sh" })
+                            .with_timeout(options.timeout);
+                        if mode != crate::shell::SandboxMode::Full {
+                            config = config.confined(mode, workspace);
+                        }
+                        crate::shell::persistent_shell::run_keyed(&key, config, &command)
+                            .await
+                            .map(|output| ExecOutput {
+                                stdout: output.stdout().to_owned(),
+                                stderr: output.stderr().to_owned(),
+                                code: Some(output.code()),
+                            })
+                            .map_err(|error| match error {
+                                crate::shell::persistent_shell::ShellError::Sandbox(message) => {
+                                    ExecError::SandboxUnavailable { message }
+                                }
+                                crate::shell::persistent_shell::ShellError::Timeout { seconds } => {
+                                    ExecError::Timeout { seconds }
+                                }
+                                other => ExecError::Io(std::io::Error::other(other.to_string())),
+                            })
+                    } else {
+                        run_bash(&command, &options, &ctx.cancel).await
+                    };
+                    match outcome {
                         Ok(output) => Ok(with_invalidation_notice(
                             crate::core::tools::ToolResult {
                                 content: vec![crate::llm::ContentBlock::Text {
@@ -957,18 +1071,12 @@ pub async fn read_file(path: &Path, policy: &PathPolicy) -> Result<String, ExecE
 
 // ---- what this module does not do ----------------------------------------------------------------
 //
-// The plan (§2.8) asks for seccomp/landlock on Linux and seatbelt on macOS. Neither is here, and
-// the gap is deliberate rather than forgotten:
+// Declared-path checks are not kernel confinement. Linux confinement is the bwrap or landlock
+// wrap in `confined_argv`; a host with neither refuses the command. What remains advisory:
 //
-// - A path policy checks *declared* writes. A command that writes somewhere it did not declare is
-//   not stopped, because the check happens before the process exists.
-// - Consequently `cargo run -p girder-cli` with the bash tool is NOT sandboxed against a
-//   misbehaving model. It is a development harness, and the module's job is to make the *interface*
-//   right — `PathPolicy` is the seam a kernel implementation slots into.
-//
-// The right shape for phase 6+ is a `Sandbox` trait whose `spawn` applies landlock before `exec`,
-// with this `PathPolicy` as its configuration. Writing the trait now, with one implementation that
-// only checks declared paths, keeps the call sites honest about what is enforced.
+// - A path policy checks *declared* writes before the process exists. `confined_argv` additionally
+//   wraps the process in bubblewrap or Landlock when this host can enforce one, and refuses the
+//   spawn when it cannot.
 
 // ---- the sandbox interface ----------------------------------------------------------------------
 
@@ -1108,36 +1216,5 @@ impl Sandbox for AdvisorySandbox {
 /// confined.
 #[must_use]
 pub fn landlock_abi() -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        // `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns the ABI
-        // version. It is the documented way to probe support without creating anything.
-        const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
-        const SYS_LANDLOCK_CREATE_RULESET: i64 = 444;
-
-        // SAFETY: the version probe passes a null ruleset pointer and zero size, which the kernel
-        // documents as a pure query. No memory is read or written.
-        #[allow(
-            unsafe_code,
-            reason = "the Landlock version probe is a documented raw syscall"
-        )]
-        let result = unsafe {
-            libc::syscall(
-                SYS_LANDLOCK_CREATE_RULESET,
-                std::ptr::null::<u8>(),
-                0usize,
-                LANDLOCK_CREATE_RULESET_VERSION,
-            )
-        };
-
-        if result < 0 {
-            None
-        } else {
-            u32::try_from(result).ok()
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    crate::sandbox::landlock::abi()
 }

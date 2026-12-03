@@ -72,12 +72,11 @@
 //!
 //! # Deliberately absent
 //!
-//! The Windows ACL grant materialization (`AclWriteGrant`, SID derivation, private temp directories),
-//! the Landlock launcher's flag spelling (owned by the native addon, not by `profiles.ts`), the
-//! functional probes themselves, and the session-lifetime registration bookkeeping (a `WeakMap` of
-//! disposers upstream, which belongs to whichever local registry owns session state). Each is a
-//! separate concern with its own host dependency; [`Runner::WindowsAcl`] and [`Runner::Landlock`]
-//! therefore report their facts but refuse to produce an invocation they cannot spell correctly.
+//! The Windows ACL grant materialization (`AclWriteGrant`, SID derivation, private temp directories)
+//! and the session-lifetime registration bookkeeping (a `WeakMap` of disposers upstream, which
+//! belongs to whichever local registry owns session state). [`Runner::WindowsAcl`] reports its facts
+//! but refuses to produce an invocation this build cannot prepare. Landlock's `--ro` / `--rw`
+//! spelling is [`landlock_profile_args`]; the launcher itself lives in `sandbox::landlock`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -1493,14 +1492,55 @@ pub fn bwrap_profile_args(policy: &ExecutionPolicy) -> Result<Vec<String>, Sandb
 /// Upstream: `landlockProfileArgs` in `packages/sandbox/sandbox-local/src/profiles.ts`, which delegates the
 /// flag spelling to `grantArgs` in the native `landlock-run` addon. This type is that call's *input*: the
 /// read-only and read-write lists, canonical and deduplicated, which is the part the policy owns and the
-/// part a test can pin. The argv spelling stays behind [`confine`]'s refusal, because a launcher flag
-/// guessed here would either fail every run or — worse — be parsed as a different grant.
+/// part a test can pin. [`landlock_profile_args`] turns the same lists into the launcher's `--ro` and
+/// `--rw` flags.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LandlockGrants {
     /// Paths mounted read-only. Always the whole filesystem: the mode is expressed as an exception.
     pub read_only: Vec<String>,
     /// Paths whose writes are permitted.
     pub read_write: Vec<String>,
+}
+
+/// The `landlock-run` arguments for one policy: `--ro` roots, then `--rw` roots.
+///
+/// Upstream spells these flags in `grantArgs`. The order is part of the launcher contract.
+///
+/// # Errors
+///
+/// Returns [`SandboxRootError`] from [`landlock_grants`].
+pub fn landlock_profile_args(policy: &ExecutionPolicy) -> Result<Vec<String>, SandboxRootError> {
+    let grants = landlock_grants(policy)?;
+    let mut args = Vec::new();
+    for path in grants.read_only {
+        args.push("--ro".to_owned());
+        args.push(path);
+    }
+    for path in grants.read_write {
+        args.push("--rw".to_owned());
+        args.push(path);
+    }
+    Ok(args)
+}
+
+/// The executable prefix that reaches this build's Landlock launcher.
+///
+/// `girder landlock-run` is the entry the CLI installs. A binary already named `landlock-run`
+/// is invoked directly. When the current executable cannot be resolved, the bare name is left
+/// for `PATH`.
+fn landlock_launcher_prefix() -> Vec<String> {
+    match std::env::current_exe() {
+        Ok(path) => {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let program = path.to_string_lossy().into_owned();
+            if name == "landlock-run" {
+                vec![program]
+            } else {
+                vec![program, "landlock-run".to_owned()]
+            }
+        }
+        Err(_) => vec!["landlock-run".to_owned()],
+    }
 }
 
 /// The Landlock grants for one policy.
@@ -1715,9 +1755,8 @@ pub fn unavailable_message(mode: SandboxMode) -> String {
 /// # Errors
 ///
 /// Returns [`ConfineError::Unavailable`] when this host has no usable rung,
-/// [`ConfineError::Roots`] when a granted root cannot be enforced, and [`ConfineError::Unsupported`] for a
-/// backend whose invocation this module will not guess (see [`Runner::Landlock`] and
-/// [`Runner::WindowsAcl`]).
+/// [`ConfineError::Roots`] when a granted root cannot be enforced, and [`ConfineError::Unsupported`]
+/// for [`Runner::WindowsAcl`], whose token preparation this build does not perform.
 pub fn confine<F>(
     argv: &[String],
     policy: &ExecutionPolicy,
@@ -1762,16 +1801,11 @@ fn runner_prefix(
             argv.extend(seatbelt_profile_args(policy)?);
             Ok((argv, SandboxEnforcement::Full))
         }
-        // Both refusals are honest rather than lazy. The Landlock launcher's grant flags belong to the
-        // native addon (`grantArgs`), and the ACL runner's argv carries SIDs materialized by a
-        // preparation step this module does not own. Emitting a guess would either fail every run or, if
-        // the launcher parsed it as a different grant, confine the wrong tree — so the caller is told to
-        // use a backend whose spelling is known.
-        Runner::Landlock => Err(ConfineError::Unsupported {
-            runner: Runner::Landlock,
-            detail: "the launcher's grant flags are owned by the native landlock-run addon; \
-                     use bwrap, or pass the grants from `landlock_grants` to the launcher directly",
-        }),
+        Runner::Landlock => {
+            let mut argv = landlock_launcher_prefix();
+            argv.extend(landlock_profile_args(policy)?);
+            Ok((argv, selected.enforcement))
+        }
         Runner::WindowsAcl => Err(ConfineError::Unsupported {
             runner: Runner::WindowsAcl,
             detail: "the restricted-token runner needs workspace and private-temp SIDs materialized \

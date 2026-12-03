@@ -23,7 +23,7 @@ async fn missing_backends_are_named() {
     let entries = Arc::new(girder_core::boot::plugin_entries::Registry::new());
     girder_core::boot::stable_tools::register_plugin_manager_tool(&tools, Arc::clone(&entries));
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
-    girder_core::boot::stable_tools::register_plugin_market_tool(&tools, market);
+    girder_core::boot::stable_tools::register_plugin_market_tool(&tools, market, Arc::clone(&entries));
     girder_core::register_pwsh_tool(&tools);
 
     let runtime = tools
@@ -56,7 +56,7 @@ async fn missing_backends_are_named() {
     )
     .await
     .expect("call");
-    assert!(text_of(&install).contains("code=no_installer"));
+    assert!(text_of(&install).contains("code=registry_fetch"));
 
     let indexes = tools.get("plugin_market").expect("tool").execute.clone();
     let listed = indexes(

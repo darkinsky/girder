@@ -1532,6 +1532,12 @@ impl SessionCatalog for DirectoryCatalog {
 
     fn session_header(&self, id: &str) -> Option<SessionHeaderMeta> {
         let log = log_path(&self.root, id).ok()?;
+        if log.is_file()
+            && std::fs::metadata(&log).is_ok_and(|metadata| metadata.len() > 0)
+            && let Ok(restored) = crate::session::migration_chain::read_session_artifact(&log)
+        {
+            return Some(restored.header);
+        }
         if let Ok(Some(value)) = crate::session::read_session_header(&log) {
             if let Ok(header) = serde_json::from_value(value) {
                 return Some(header);

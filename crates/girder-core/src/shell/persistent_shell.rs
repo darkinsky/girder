@@ -62,6 +62,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -123,6 +124,10 @@ pub struct Config {
     timeout: Duration,
     /// The bound applied to each output stream of each command.
     max_output_bytes: usize,
+    /// Sandbox mode for the long-lived process. `None` starts the shell directly.
+    confine: Option<crate::shell::SandboxMode>,
+    /// Workspace the sandbox grants when [`Self::confine`] is set.
+    workspace: Option<PathBuf>,
 }
 
 impl Config {
@@ -147,6 +152,8 @@ impl Config {
             environment,
             timeout: DEFAULT_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            confine: None,
+            workspace: None,
         }
     }
 
@@ -175,6 +182,21 @@ impl Config {
     #[must_use]
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes;
+        self
+    }
+
+    /// Starts the shell inside the same runner a one-shot command uses.
+    ///
+    /// `danger-full-access` stays a direct process. Every narrower mode is refused when this host
+    /// cannot enforce it, rather than starting an unconfined shell that only looks confined.
+    #[must_use]
+    pub fn confined(
+        mut self,
+        mode: crate::shell::SandboxMode,
+        workspace: impl Into<PathBuf>,
+    ) -> Self {
+        self.confine = Some(mode);
+        self.workspace = Some(workspace.into());
         self
     }
 
@@ -301,6 +323,9 @@ pub enum ShellError {
     /// The shell had already been closed, or was terminated by an earlier failure.
     #[error("the shell is not running; start a new one")]
     NotRunning,
+    /// The requested sandbox cannot be enforced, so the shell was not started.
+    #[error("{0}")]
+    Sandbox(String),
     /// Talking to the shell failed.
     #[error("failed to talk to the shell: {0}")]
     Io(#[from] std::io::Error),
@@ -356,13 +381,27 @@ impl PersistentShell {
             environment,
             timeout,
             max_output_bytes,
+            confine,
+            workspace,
         } = config;
 
-        let mut command = Command::new(&shell);
+        let (program, args) = match confine {
+            Some(mode) if mode != crate::shell::SandboxMode::Full => {
+                let mut options = crate::shell::exec::ExecOptions::default();
+                options.cwd = Some(cwd.clone());
+                options.workspace = workspace.or_else(|| Some(cwd.clone()));
+                options.confine = Some(mode);
+                crate::shell::exec::launch_argv(&shell, &["-s".to_owned()], &options).map_err(
+                    |error| ShellError::Sandbox(error.to_string()),
+                )?
+            }
+            _ => (shell.clone(), vec!["-s".to_owned()]),
+        };
+
+        let mut command = Command::new(&program);
         command
-            // `-s` reads the program from stdin, which is the whole point: the process stays alive
-            // between commands, so its state does.
-            .arg("-s")
+            // `-s` is already in `args`. The process stays alive between commands, so its state does.
+            .args(&args)
             .current_dir(&cwd)
             // Cleared before adding: a shell that inherited the harness's environment would hand
             // every command whatever credentials the harness was started with.
@@ -933,6 +972,43 @@ async fn drain(
             }
         }
     }
+}
+
+/// Runs `command` in the shell kept for `key`, starting it from `config` on the first use.
+///
+/// A shell that has exited is replaced once. Two calls with the same key share the directory and
+/// variables of that process, and they wait for each other rather than interleaving commands.
+pub async fn run_keyed(key: &str, config: Config, command: &str) -> Result<Output, ShellError> {
+    let shell = {
+        let mut table = session_shells().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = table.get(key) {
+            Arc::clone(existing)
+        } else {
+            let started = PersistentShell::start(config.clone())?;
+            let handle = Arc::new(tokio::sync::Mutex::new(started));
+            table.insert(key.to_owned(), Arc::clone(&handle));
+            handle
+        }
+    };
+    let mut guard = shell.lock().await;
+    match guard.run(command).await {
+        Err(ShellError::NotRunning) | Err(ShellError::Exited { .. }) => {
+            *guard = PersistentShell::start(config)?;
+            guard.run(command).await
+        }
+        other => other,
+    }
+}
+
+fn session_shells() -> &'static std::sync::Mutex<
+    std::collections::BTreeMap<String, Arc<tokio::sync::Mutex<PersistentShell>>>,
+> {
+    static SHELLS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::BTreeMap<String, Arc<tokio::sync::Mutex<PersistentShell>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    SHELLS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 /// Makes the shell lead its own process group.

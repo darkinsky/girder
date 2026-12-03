@@ -218,7 +218,7 @@ impl SqliteSessionCatalog {
     fn import_one_sync(
         &self,
         id: &str,
-        events: &[SessionEvent],
+        events: &[(SessionEvent, Option<u64>)],
         header: SessionHeaderMeta,
         updated_at: u64,
     ) -> Result<bool, RemoteError> {
@@ -245,13 +245,13 @@ impl SqliteSessionCatalog {
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
             return Ok(false);
         }
-        for event in events {
+        for (event, event_time) in events {
             let raw = serde_json::to_string(event)
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
             tx.execute(
                 "INSERT INTO session_events(session_id, event, event_time)
                  VALUES (?1, ?2, ?3)",
-                params![id, raw, millis_sql(updated_at)],
+                params![id, raw, millis_sql(event_time.unwrap_or(updated_at))],
             )
             .map_err(|error| RemoteError::Failed(error.to_string()))?;
         }
@@ -309,8 +309,8 @@ impl SqliteSessionCatalog {
                 .map_or(0, |elapsed| {
                     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
                 });
-            let header_value = match crate::session::read_session_header(&path) {
-                Ok(value) => value,
+            let restored = match crate::session::migration_chain::read_session_artifact(&path) {
+                Ok(restored) => restored,
                 Err(error) => {
                     report.refused.push(SessionImportFailure {
                         id: id.to_owned(),
@@ -319,51 +319,15 @@ impl SqliteSessionCatalog {
                     continue;
                 }
             };
-            if let Some(value) = &header_value
-                && value.get("version").and_then(serde_json::Value::as_u64) != Some(4)
-            {
-                let version = value
-                    .get("version")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or_else(|| "unknown".to_owned(), |version| version.to_string());
-                report.refused.push(SessionImportFailure {
-                    id: id.to_owned(),
-                    reason: format!(
-                        "session format v{version} requires the migration chain; SQLite import only accepts current v4 logs"
-                    ),
-                });
-                continue;
-            }
-            let header =
-                match header_value {
-                    Some(value) => serde_json::from_value::<SessionHeaderMeta>(value)
-                        .unwrap_or_else(|_| SessionHeaderMeta {
-                            created_at: updated_at,
-                            ..SessionHeaderMeta::default()
-                        }),
-                    None => SessionHeaderMeta {
-                        created_at: updated_at,
-                        ..SessionHeaderMeta::default()
-                    },
-                };
-            let header = if header.created_at == 0 {
+            let header = if restored.header.created_at == 0 {
                 SessionHeaderMeta {
                     created_at: updated_at,
-                    ..header
+                    ..restored.header
                 }
             } else {
-                header
+                restored.header
             };
-            let events = match crate::session::read_session_file(&path) {
-                Ok(events) => events,
-                Err(error) => {
-                    report.refused.push(SessionImportFailure {
-                        id: id.to_owned(),
-                        reason: error.to_string(),
-                    });
-                    continue;
-                }
-            };
+            let events = restored.events;
             if self.import_one_sync(id, &events, header, updated_at)? {
                 report.imported += 1;
                 self.poke();

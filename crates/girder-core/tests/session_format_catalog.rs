@@ -14,9 +14,8 @@
 //!   that starts at v2. The tests check the slice boundaries directly, including the empty plan for
 //!   a log that is already current.
 //! - **`migration-required` is a promise.** Upstream reports it only when every edge to current
-//!   exists. This build cannot keep that promise for v1 — `v1 → v2` has no implementation — so a v1
-//!   header must report `unsupported` with a reason naming the edge, not a route that fails one
-//!   step later.
+//!   exists. The released chain is complete, so a v1 header reports `migration-required`; a catalog
+//!   that puts `v1 → v2` back to [`EdgeKind::Missing`] must report `unsupported` instead.
 //! - **unsupported and malformed are different answers.** A newer harness wrote the first; a
 //!   corrupt file produced the second. Collapsing them turns "upgrade the harness" into "the file
 //!   is broken", or the reverse.
@@ -304,21 +303,20 @@ fn a_plan_above_the_writer_is_refused() {
 }
 
 #[test]
-fn a_route_reports_where_this_build_stops() {
+fn a_route_from_v1_reaches_current() {
     let catalog = FormatCatalog::released().unwrap();
     let route = catalog.route(1).unwrap();
     assert_eq!(route.source(), 1);
     assert_eq!(route.target(), 4);
     assert_eq!(route.edges().len(), 3);
-    assert!(!route.is_complete());
-    // `v1 -> v2` is the unimplemented edge, and it is the *first* edge from v1.
-    assert_eq!(route.blocked_at(), Some(0));
+    assert!(route.is_complete());
+    assert_eq!(route.blocked_at(), None);
+    assert_eq!(route.reachable_version(), 4);
     assert_eq!(
-        route.blocked_edge().unwrap().name,
-        "@deepseek-ai/dsh-session-format-v1-to-v2",
-        "the blocked edge must be the unimplemented v1 -> v2 package"
+        route.edges()[0].name,
+        "@deepseek-ai/dsh-session-format-v1-to-v2"
     );
-    assert_eq!(route.reachable_version(), 1);
+    assert_eq!(route.edges()[0].kind, EdgeKind::Artifact);
 }
 
 #[test]
@@ -380,31 +378,34 @@ fn a_restorable_older_header_reports_migration_required_with_its_route() {
 }
 
 #[test]
-fn a_header_behind_the_unimplemented_edge_is_refused_with_the_edge_named() {
+fn a_v1_header_reports_migration_required() {
     let catalog = FormatCatalog::released().unwrap();
     let read = catalog.read_header(&header(1));
-    assert!(read.is_refused());
-    let reason = read.reason().unwrap();
-    assert!(
-        reason.contains("v1->v2"),
-        "the reason must name the missing edge, got {reason:?}"
-    );
-    assert!(
-        reason.contains("@deepseek-ai/dsh-session-format-v1-to-v2"),
-        "the reason must name the edge's package, got {reason:?}"
-    );
-    assert!(
-        !read.is_migration_required(),
-        "claiming migration-required would start a loop that fails one edge later"
-    );
-    assert_eq!(
-        read,
-        HeaderRead::Unsupported {
-            stored: Some(1),
-            target: 4,
-            reason: reason.to_owned(),
-        }
-    );
+    let HeaderRead::MigrationRequired {
+        stored,
+        target,
+        route,
+    } = read
+    else {
+        panic!("v1 must classify as migration-required, got {read:?}");
+    };
+    assert_eq!((stored, target), (1, 4));
+    assert!(route.is_complete());
+    assert_eq!(route.edges().len(), 3);
+}
+
+#[test]
+fn a_physical_v0_header_uses_seed_length() {
+    let catalog = FormatCatalog::released().unwrap();
+    let value = json!({
+        "type": "session",
+        "version": 0,
+        "id": "legacy",
+        "createdAt": 1,
+        "delegationDepth": 0,
+        "seedLength": 2
+    });
+    assert!(catalog.read_header(&value).is_migration_required());
 }
 
 #[test]

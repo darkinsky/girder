@@ -20,7 +20,7 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
     });
     tools.register(ToolDefinition::new(
         "plugin_manager",
-        "List plugins in the current profile, enable or disable one, or install and remove a bundle. Install and remove need a package installer; this build mounts plugins at compile time and refuses those actions.",
+        "List plugins in the current profile, enable or disable one, or install and remove a local bundle. A registry or git spec is refused because this installer copies a package directory and does not download.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -39,14 +39,19 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
 }
 
 /// Registers `plugin_market` against the in-process index catalogue.
-pub fn register_plugin_market_tool(tools: &ToolRegistry, market: Arc<MarketCatalog>) {
+pub fn register_plugin_market_tool(
+    tools: &ToolRegistry,
+    market: Arc<MarketCatalog>,
+    entries: Arc<Registry>,
+) {
     let execute: ToolBody = Arc::new(move |args: Value, _ctx| {
         let market = Arc::clone(&market);
-        Box::pin(async move { Ok(plugin_market(&market, &args)) })
+        let entries = Arc::clone(&entries);
+        Box::pin(async move { Ok(plugin_market(&market, &entries, &args)) })
     });
     tools.register(ToolDefinition::new(
         "plugin_market",
-        "List configured plugin market indexes. Bundle pages require an index document already loaded into this process.",
+        "List configured plugin market indexes and page the plugins in a loaded index. Installation state comes from the profile.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -113,7 +118,7 @@ fn plugin_manager(entries: &Registry, args: &Value) -> ToolResult {
     };
     match action {
         "list_plugins" => ToolResult::json(json!({ "plugins": entries.list() })),
-        "list_bundles" => ToolResult::json(json!({ "bundles": [] })),
+        "list_bundles" => ToolResult::json(json!({ "bundles": entries.list_bundles() })),
         "list_version_exemptions" => ToolResult::json(entries.version_exemptions()),
         "set_plugin" => {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
@@ -124,20 +129,23 @@ fn plugin_manager(entries: &Registry, args: &Value) -> ToolResult {
             };
             ToolResult::json(entries.set_plugin_enabled(target, enabled))
         }
-        "install_bundle" | "remove_bundle" => ToolResult::json(json!({
-            "changed": false,
-            "application": "failed",
-            "stage": if action == "remove_bundle" { "remove" } else { "install" },
-            "error": {
-                "code": "operation-error",
-                "diagnostic": "code=no_installer; plugin_manager needs a package installer; this build mounts plugins at compile time"
-            }
-        })),
+        "install_bundle" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ToolResult::error("target is required");
+            };
+            ToolResult::json(entries.install_bundle(target))
+        }
+        "remove_bundle" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ToolResult::error("target is required");
+            };
+            ToolResult::json(entries.remove_bundle(target))
+        }
         _ => ToolResult::error(format!("unsupported plugin_manager action `{action}`")),
     }
 }
 
-fn plugin_market(market: &MarketCatalog, args: &Value) -> ToolResult {
+fn plugin_market(market: &MarketCatalog, entries: &Registry, args: &Value) -> ToolResult {
     let Some(action) = args.get("action").and_then(Value::as_str) else {
         return ToolResult::error("action is required");
     };
@@ -147,14 +155,43 @@ fn plugin_market(market: &MarketCatalog, args: &Value) -> ToolResult {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return ToolResult::error("target is required");
             };
-            if !market.summaries().iter().any(|row| row.get("url").and_then(Value::as_str) == Some(target)) {
+            let Some(document) = market.document(target) else {
                 return ToolResult::error(format!(
                     "code=no_market_index; no loaded plugin market index `{target}`"
                 ));
-            }
-            ToolResult::error(
-                "code=no_market_page; this build can list a loaded index but does not page its bundles without the market search service",
-            )
+            };
+            let mut query = crate::boot::plugin_market::MarketQuery::default();
+            query.text = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            query.limit = 20;
+            let page = match crate::boot::plugin_market::SearchIndex::new(&document).select(&query)
+            {
+                Ok(page) => page,
+                Err(error) => return ToolResult::error(error.to_string()),
+            };
+            let bundles = entries.bundle_facts();
+            let exemptions = entries.version_exemption_table();
+            let plugins: Vec<Value> = page
+                .positions
+                .iter()
+                .filter_map(|position| document.plugins.get(*position))
+                .map(|plugin| {
+                    let listing = crate::boot::market_compat::listing_of(
+                        plugin,
+                        &bundles,
+                        &exemptions,
+                        crate::boot::plugin_market_rpc::RUNTIME_VERSION,
+                    );
+                    json!({
+                        "name": plugin.name,
+                        "installation": listing.installation.status.as_str(),
+                        "installedVersion": listing.installation.installed_version,
+                    })
+                })
+                .collect();
+            ToolResult::json(json!({ "total": page.total, "plugins": plugins }))
         }
         _ => ToolResult::error(format!("unsupported plugin_market action `{action}`")),
     }

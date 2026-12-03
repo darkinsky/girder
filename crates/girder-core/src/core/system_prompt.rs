@@ -782,10 +782,11 @@ fn simple_group(text: &str) -> Option<(&str, usize)> {
 /// reads the agent as that harness; renaming it here would be a behavior change with no upstream
 /// counterpart.
 ///
-/// Guidance whose upstream tool names do not exist here is left out on purpose. `create_goal` is
-/// that case: this build's `goal` tool is one action. Office tools need a separate skill in the
-/// upstream runtime, while this build registers their schemas unconditionally and reports the
-/// missing renderer at execution time, so no skill-loading paragraph is copied here.
+/// Guidance whose upstream tool names do not exist here is left out on purpose. This build's
+/// `goal` tool is one action, so the section names that action instead of `create_goal`. Office
+/// tools need a separate skill in the upstream runtime, while this build registers their schemas
+/// unconditionally and reports the missing renderer at execution time, so no skill-loading
+/// paragraph is copied here.
 pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
     let has = |name: &str| tool_names.iter().any(|mounted| mounted == name);
     let mut mount = |name: &str, order: i32, text: String| {
@@ -798,6 +799,13 @@ pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
         "You are an AI agent powered by DeepSeek Harness.".to_owned(),
     );
 
+    if has("pwsh") {
+        mount(
+            "tool:pwsh",
+            section_order::TOOL_PWSH,
+            "Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.".to_owned(),
+        );
+    }
     if has("bash") {
         mount(
             "tool:bash",
@@ -888,6 +896,13 @@ pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
             "tool:workflow_run",
             section_order::TOOL_WORKFLOW,
             "Use the workflow_run tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls.".to_owned(),
+        );
+    }
+    if has("goal") {
+        mount(
+            "tool:goal",
+            section_order::TOOL_GOAL,
+            "Use goal action create to record a concrete objective inferred from a direct human request. After a restart an active goal is disarmed: when a human asks to continue or resume, use goal action resume. Mark complete only when the objective is actually achieved. Use action block only for a concrete blocking condition, and put that condition in reason; difficulty, uncertainty, or useful remaining work is not blocked.".to_owned(),
         );
     }
     if has("schedule_create") || has("schedule_edit") {

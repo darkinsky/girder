@@ -402,3 +402,25 @@ async fn a_shell_started_in_a_missing_directory_reports_why() {
         Ok(_) => panic!("a shell started in a directory that does not exist"),
     }
 }
+
+#[tokio::test]
+async fn a_confined_shell_uses_the_sandbox_or_refuses_to_start() {
+    let dir = scratch("confined");
+    let outcome = PersistentShell::start(
+        Config::new(&dir).confined(girder_core::SandboxMode::WorkspaceWrite, &dir),
+    );
+    match outcome {
+        Ok(mut shell) => {
+            let output = shell.run("echo confined").await.expect("the command runs");
+            assert_eq!(output.code(), 0);
+            assert!(output.stdout().contains("confined"));
+        }
+        Err(ShellError::Sandbox(message)) => {
+            assert!(
+                message.contains("sandbox") || message.contains("bubblewrap") || message.contains("Landlock"),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected a sandbox refusal or a confined shell, got {other:?}"),
+    }
+}

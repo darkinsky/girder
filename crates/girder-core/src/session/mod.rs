@@ -47,8 +47,9 @@ pub mod log_integrity;
 pub mod message;
 pub mod metrics;
 pub mod migration;
-pub mod model_tools;
+pub mod migration_chain;
 pub mod migration_steps;
+pub mod model_tools;
 pub mod observe;
 pub mod persistence;
 pub mod portable;
@@ -95,7 +96,7 @@ pub mod window;
 pub mod workspace;
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -661,6 +662,14 @@ pub enum SessionError {
         current: u64,
     },
 
+    /// The log is in a known generation, but its contents cannot be migrated.
+    #[error("session migration refused the log: {0}")]
+    MigrationInvalid(String),
+
+    /// The log needs a migration this build does not know how to perform.
+    #[error("session migration is not supported: {0}")]
+    MigrationUnsupported(String),
+
     /// A zstd frame could not be decoded.
     #[error("session compression: {0}")]
     Compression(String),
@@ -990,43 +999,13 @@ impl SessionStore {
             }
         }
 
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+        let events = match migration_chain::read_session_artifact(&self.path) {
+            Ok(restored) => restored.events,
+            Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
         };
-
-        if file.metadata()?.len() == 0 {
-            return Ok(Vec::new());
-        }
-
-        let decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
-            .map_err(|error| SessionError::Compression(error.to_string()))?;
-        let reader = BufReader::new(decoder);
-
-        let mut events = Vec::new();
-        for (index, line) in reader.lines().enumerate() {
-            let line = line.map_err(SessionError::Io)?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let value = serde_json::from_str::<serde_json::Value>(&line).map_err(|source| {
-                SessionError::Corrupt {
-                    line: index + 1,
-                    source,
-                }
-            })?;
-            if value.get("type").and_then(serde_json::Value::as_str) == Some("session") {
-                continue;
-            }
-            let time = value.get("time").and_then(serde_json::Value::as_u64);
-            let event: SessionEvent =
-                serde_json::from_value(value).map_err(|source| SessionError::Corrupt {
-                    line: index + 1,
-                    source,
-                })?;
-            events.push((event, time));
-        }
 
         // Stored as a chunked list so a later append shares every chunk it can rather than copying the vector:
         // the cached value is read far more often than it is written.
@@ -1053,39 +1032,18 @@ impl SessionStore {
     /// The scan stops at the first user message, and a session with no messages is most often a
     /// short one, so the common cases are cheap.
     pub fn has_user_message(&self) -> Result<bool, SessionError> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        if file.metadata()?.len() == 0 {
-            return Ok(false);
-        }
-
-        let decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
-            .map_err(|error| SessionError::Compression(error.to_string()))?;
-        for line in BufReader::new(decoder).lines() {
-            let line = line.map_err(SessionError::Io)?;
-            if line.trim().is_empty() {
-                continue;
+        match migration_chain::read_session_artifact(&self.path) {
+            Ok(restored) => Ok(restored.events.iter().any(|(event, _)| {
+                matches!(event, SessionEvent::UserMessage { .. })
+            })),
+            Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(false)
             }
             // A line that will not parse still counts as content: the session is not blank, and
             // hiding a corrupt log behind "blank" would be worse than showing it.
-            let value = match serde_json::from_str::<serde_json::Value>(&line) {
-                Ok(value) => value,
-                // A line that will not parse still counts as content: the session is not blank,
-                // and hiding a corrupt log behind "blank" would be worse than showing it.
-                Err(_) => return Ok(true),
-            };
-            if value.get("type").and_then(serde_json::Value::as_str) == Some("session") {
-                continue;
-            }
-            match serde_json::from_value::<SessionEvent>(value) {
-                Ok(SessionEvent::UserMessage { .. }) | Err(_) => return Ok(true),
-                Ok(_) => {}
-            }
+            Err(SessionError::Corrupt { .. }) => Ok(true),
+            Err(error) => Err(error),
         }
-        Ok(false)
     }
 
     /// Flushes the log to durable storage.
@@ -1463,95 +1421,12 @@ impl crate::ServiceKey for SessionKey {
 ///
 /// Kept as a free function so a tool or a CLI subcommand can inspect a log without constructing a
 /// store.
-/// The `version` a session header declares, when the line is one.
-///
-/// A header is a line whose `type` is `session`. Anything else is an event, and an event has no
-/// version of its own -- a log is one format, stated once.
-fn header_version(value: &serde_json::Value) -> Option<u64> {
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("session") {
-        return None;
-    }
-    value.get("version").and_then(serde_json::Value::as_u64)
-}
-
 pub fn read_session_file(path: impl AsRef<Path>) -> Result<Vec<SessionEvent>, SessionError> {
-    let mut bytes = Vec::new();
-    File::open(path.as_ref())?.read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let decoded = zstd::decode_all(&bytes[..])
-        .map_err(|error| SessionError::Compression(error.to_string()))?;
-    let text = String::from_utf8(decoded)
-        .map_err(|error| SessionError::Compression(format!("session log is not UTF-8: {error}")))?;
-
-    // The first line may be a session header carrying `version`. Classifying it before anything is
-    // parsed is what turns "a field is missing somewhere" into "this log is from a newer build":
-    // without it a v9 log parsed by a v4 reader fails on whichever field the reader needed first,
-    // and that message names a field rather than the difference that produced it.
-    if let Some(version) = text
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .as_ref()
-        .and_then(header_version)
-    {
-        if let Ok(catalog) = crate::session::format_catalog::FormatCatalog::released() {
-            match catalog.classify(version) {
-                crate::session::format_catalog::VersionClass::Current => {}
-                crate::session::format_catalog::VersionClass::NewerThanBuild {
-                    stored,
-                    current,
-                } => {
-                    return Err(SessionError::FormatTooNew { stored, current });
-                }
-                crate::session::format_catalog::VersionClass::MigrationRequired => {
-                    // The route is what says whether a migration exists, not the version number: a
-                    // stored version below current with no traversable edge is unsupported too, and
-                    // reporting it as "migration required" would start a loop that fails one edge
-                    // later.
-                    // `blocked_edge` is what says whether the path is walkable: a version below
-                    // current with no traversable edge is unsupported too, and reporting it as
-                    // "migration required" would start a loop that fails one edge later.
-                    let walkable = catalog
-                        .route(version)
-                        .is_ok_and(|route| route.blocked_edge().is_none());
-                    if !walkable {
-                        return Err(SessionError::FormatUnsupported {
-                            stored: version,
-                            current: *catalog.readable_versions().end(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let mut events = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        // A header is metadata, not an event. It is skipped rather than parsed as one: this build's
-        // own logs begin with an event, and a log from a build that writes a header would otherwise
-        // fail on its first line with "unknown variant `session`" -- a message about the reader's
-        // vocabulary when the actual fact is that a header is there.
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            return Err(SessionError::Corrupt {
-                line: index + 1,
-                source: serde_json::from_str::<SessionEvent>(line).expect_err("already failed"),
-            });
-        };
-        if header_version(&value).is_some() {
-            continue;
-        }
-        let event = serde_json::from_value(value).map_err(|source| SessionError::Corrupt {
-            line: index + 1,
-            source,
-        })?;
-        events.push(event);
-    }
-    Ok(events)
+    Ok(migration_chain::read_session_artifact(path.as_ref())?
+        .events
+        .into_iter()
+        .map(|(event, _)| event)
+        .collect())
 }
 
 fn session_header_line(line: &str) -> bool {

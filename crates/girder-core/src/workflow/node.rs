@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::scope::BoxFut;
-use crate::shell::exec::{ExecOptions, PathPolicy, run_bash};
+use crate::shell::exec::{ExecOptions, PathPolicy, run_program};
 use crate::workflow::{Engine, Event, StartRequest};
 
 /// Executes workflow scripts with `node -e` under the workspace sandbox.
@@ -19,7 +19,6 @@ use crate::workflow::{Engine, Event, StartRequest};
 pub struct NodeScriptEngine {
     workspace: PathBuf,
 }
-
 impl NodeScriptEngine {
     /// Runs scripts inside `workspace`.
     #[must_use]
@@ -29,7 +28,6 @@ impl NodeScriptEngine {
         }
     }
 }
-
 impl Engine for NodeScriptEngine {
     fn run(
         &self,
@@ -50,10 +48,14 @@ impl Engine for NodeScriptEngine {
                 PathPolicy::new(&workspace).confined(crate::shell::SandboxMode::WorkspaceWrite),
             );
             options.confine = Some(crate::shell::SandboxMode::WorkspaceWrite);
-            let command = format!("node -e {}", shell_quote(&request.script));
-            let output = run_bash(&command, &options, &CancellationToken::new())
-                .await
-                .map_err(|error| error.to_string())?;
+            let output = run_program(
+                "node",
+                &["-e".to_owned(), request.script.clone()],
+                &options,
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             report(Event::PhaseEnded {
                 name: "script".to_owned(),
                 at: crate::now_millis(),
@@ -72,8 +74,4 @@ impl Engine for NodeScriptEngine {
             }))
         })
     }
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }

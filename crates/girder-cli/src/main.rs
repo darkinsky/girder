@@ -160,6 +160,7 @@ enum Mode {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    enter_landlock_launcher();
     let mut cli = Cli::parse();
     // **Validated here rather than where the routes are used.** `run_prompt` sets them on the loop
     // context, but `serve` never builds one -- so a bad route would start a server that silently
@@ -264,6 +265,24 @@ async fn main() -> Result<()> {
 /// Serves the RPC endpoint with the Remote methods this build implements.
 /// Says where this server listens, and what it forwards.
 ///
+/// `girder landlock-run` replaces this process with a Landlock-confined command.
+///
+/// The check happens before clap so the wrapped argv is not parsed as girder flags.
+fn enter_landlock_launcher() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv0_is_launcher = args
+        .first()
+        .and_then(|arg| std::path::Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+        == Some("landlock-run");
+    if argv0_is_launcher {
+        std::process::exit(girder_core::sandbox::landlock::landlock_run(&args[1..]));
+    }
+    if args.get(1).and_then(|arg| arg.to_str()) == Some("landlock-run") {
+        std::process::exit(girder_core::sandbox::landlock::landlock_run(&args[2..]));
+    }
+}
+
 /// One function because the two facts belong in one line: a client reading the banner needs both the
 /// URL to dial and whether the events it wants will arrive.
 fn print_banner(address: std::net::SocketAddr, selected: &[&str], tls: bool) {
@@ -1545,7 +1564,8 @@ fn register_workspace_file_surface(
     );
     // `pluginManager.*`: the reads answer from an explicit entry registry. `setPluginEnabled` and
     // `setVersionExemption` record the choice beside the sessions and report that it takes effect
-    // at the next start. Install, update, and remove still refuse with `no_installer`.
+    // at the next start. `installBundle` copies a local package into that profile; a registry or
+    // git spec is refused because this installer does not download.
     //
     // One instance, because `pluginMarket.search` annotates its listings with the exemptions this
     // registry holds. Two registries would let a person grant an exemption through
@@ -1647,7 +1667,11 @@ fn register_workspace_file_surface(
     // takes the same entry registry `pluginManager` answers from.
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
     girder_core::boot::plugin_market_rpc::register_market_methods(remote, &market, &plugin_entries);
-    girder_core::boot::stable_tools::register_plugin_market_tool(&tools, Arc::clone(&market));
+    girder_core::boot::stable_tools::register_plugin_market_tool(
+        &tools,
+        Arc::clone(&market),
+        Arc::clone(&plugin_entries),
+    );
     // `workspace.initializeDefault`: creates the first workspace, and only when there is none. The
     // directory is the deployment's, taken from the same sessions root the catalog reads -- a server
     // that picked one itself would be writing into a path nobody chose.
@@ -1789,7 +1813,7 @@ fn print_schema(format: Option<&str>) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&catalogue.to_json())?);
         }
         Some("tools-mcp" | "tools-openai") => {
-            let tools = girder_core::ToolRegistry::new();
+            let tools = std::sync::Arc::new(girder_core::ToolRegistry::new());
             let workspace = std::env::current_dir()?;
             register_tools(&tools, &workspace, "workspace-write")?;
             // The capability tools are the other half of the tool list: a document that showed fourteen of
@@ -2484,7 +2508,7 @@ fn boot_env_report(layers: &EnvLayers) -> Option<String> {
 /// The registries behind the tools are throwaway: a `JobRegistry` and a `GoalState` that nobody reads.
 /// Nothing is executed, so an empty one costs nothing and reports the same names a live one would.
 fn probe_tool_names() -> Vec<String> {
-    let tools = girder_core::ToolRegistry::new();
+    let tools = std::sync::Arc::new(girder_core::ToolRegistry::new());
     let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     // `serve` registers `list` and `bash` before the shared set, and `list` is only there: a run that
     // audited `register_tools` alone would report the server's own extra tool as absent.
@@ -2771,7 +2795,7 @@ fn register_standalone_tools(tools: &girder_core::ToolRegistry, workspace: &std:
 }
 
 fn register_capability_tools(
-    tools: &girder_core::ToolRegistry,
+    tools: &std::sync::Arc<girder_core::ToolRegistry>,
     workspace: &std::path::Path,
     goals: &std::sync::Arc<std::sync::Mutex<girder_core::GoalState>>,
 ) {
@@ -2784,7 +2808,7 @@ fn register_capability_tools(
 }
 
 fn register_capability_tools_with(
-    tools: &girder_core::ToolRegistry,
+    tools: &std::sync::Arc<girder_core::ToolRegistry>,
     workspace: &std::path::Path,
     goals: &std::sync::Arc<std::sync::Mutex<girder_core::GoalState>>,
     workflows: Arc<girder_core::WorkflowRegistry>,
@@ -2803,7 +2827,7 @@ fn register_capability_tools_with(
         workspace,
     ))));
     tools.register(girder_core::lsp_tool(Arc::new(
-        girder_core::LspRegistry::new(),
+        girder_core::discover_lsp_registry(workspace),
     )));
     girder_core::register_run_code_tool(tools);
 
@@ -2907,7 +2931,7 @@ fn open_session_catalog() -> Arc<dyn girder_core::SessionCatalog> {
                     Ok(report) => {
                         if report.imported > 0 {
                             eprintln!(
-                                "[session] sqlite: imported {} current-format directory log(s)",
+                                "[session] sqlite: imported {} directory log(s)",
                                 report.imported
                             );
                         }

@@ -2,10 +2,10 @@
 //!
 //! Upstream ships a real execution seam (`packages/ptc-runtime`) whose Node backend runs
 //! model-written TypeScript in a managed child process under a resolved sandbox policy, with an
-//! elapsed deadline, an output budget and a V8 heap limit. Nothing in Girder executes model-written
-//! code yet, and this module does not change that. What it adds is the part worth having without a
-//! sandbox: the arithmetic that decides whether a request is admissible at all, and the limits an
-//! execution layer would have to honour if one existed.
+//! elapsed deadline, an output budget and a V8 heap limit. Girder's executor is [`super::worker`]:
+//! it consults this policy and only then starts Node. This module itself still does not spawn, read
+//! a file, or confine anything. It decides whether a request is admissible, and the limits the
+//! executor has to honour.
 //!
 //! # What this is not
 //!

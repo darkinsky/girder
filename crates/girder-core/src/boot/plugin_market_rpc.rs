@@ -60,17 +60,6 @@ pub const MAX_LIMIT: usize = 100;
 /// grant for any other runtime.
 pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The bundles the profile holds, for the installation half of a listing.
-///
-/// **Empty, and not a placeholder.** Upstream reads `pluginManager.listBundles()`, which answers
-/// from a package manager that installed plugins into a profile directory. This build mounts every
-/// plugin at compile time and `pluginManager.listBundles` answers `[]` for that reason, so the
-/// truthful input here is the same empty list: nothing was installed by a package manager, and
-/// every listed version is therefore `not-installed`. A deployment that grows an installer replaces
-/// this with its own bundle facts, and [`listing_of`] then reports `installed`,
-/// `update-available`, or `different-version` without any other change here.
-const INSTALLED_BUNDLES: &[crate::boot::market_compat::BundleFacts] = &[];
-
 /// The indices a deployment configured, keyed by url.
 ///
 /// A `Mutex` rather than a channel because every operation is a short read or a whole-map replace:
@@ -116,7 +105,8 @@ impl MarketCatalog {
     }
 
     /// One parsed index.
-    fn document(&self, url: &str) -> Option<MarketIndex> {
+    #[must_use]
+    pub fn document(&self, url: &str) -> Option<MarketIndex> {
         self.documents
             .lock()
             .ok()
@@ -327,6 +317,7 @@ pub fn register_market_methods(
             // Upstream's `annotator()`: the profile's facts as they are *now*, read once per page
             // rather than per entry, so every row on one page is measured against one profile.
             let exemptions = entries.version_exemption_table();
+            let bundles = entries.bundle_facts();
             let rows: Vec<Value> = page
                 .positions
                 .iter()
@@ -334,7 +325,7 @@ pub fn register_market_methods(
                 .map(|plugin| {
                     listing_json(&listing_of(
                         plugin,
-                        INSTALLED_BUNDLES,
+                        &bundles,
                         &exemptions,
                         RUNTIME_VERSION,
                     ))

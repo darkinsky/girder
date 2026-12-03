@@ -515,6 +515,7 @@ pub use llm::{
     AssembleError, AssistantMessage, ChunkStream, ContentBlock, FinishReason, LlmError, LlmKey,
     LlmProvider, LlmRequest, Message, Role, StreamChunk, TokenUsage, ToolSchema,
 };
+pub use lsp::stdio::{commands_present as lsp_commands_present, discover_registry as discover_lsp_registry};
 pub use lsp::tool::{character_to_utf16_column, lsp_tool, utf16_column_to_character};
 pub use lsp::{
     Answer as LspAnswer, Location as LspLocation, LspError, Operation as LspOperation,
@@ -741,6 +742,7 @@ pub use session::{
     MemorySession, Session, SessionError, SessionEvent, SessionKey, SessionStore, TurnEndReason,
     read_session_file, read_session_header,
 };
+pub use session::migration_chain::{RestoredSession, read_session_artifact};
 pub use settings::call_config::{CallConfig, ConfigError as CallConfigError, ConfigTable};
 pub use settings::config::{
     ConfigError, ConfigSchema, ConfigValue, Entry, EntryList, Environment, FieldError, FieldRule,

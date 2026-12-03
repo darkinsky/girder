@@ -22,12 +22,11 @@
 //! `setPluginEnabled` records the choice and `listPlugins` reports it. `setVersionExemption` writes
 //! `compatibility.json` beside that record, and `listVersionExemptions` reads it back. This build
 //! cannot reload a plugin in place, so a change that was saved answers `restart-required`.
-//! `setBundleEnabled` answers `not-bundle`: there is no bundle catalogue to select. The install
-//! mutations refuse with `no_installer`, and `waitForInstall` with `no_install`. Install, update,
-//! and remove answer a failed change whose diagnostic contains `code=no_installer`, because the
-//! Plugins page treats a missing `application` as a completed install. `cancelInstall` keeps the
-//! bare refusal: no run is ever on the wire. Installing a package means running a package manager,
-//! and this build has none.
+//! `installBundle` copies a local package directory into the profile. A registry, git, or tarball
+//! spec is refused with `code=registry_fetch` because this installer does not download.
+//! `removeBundle` deletes a bundle the profile installed. `setBundleEnabled` follows that record
+//! and answers `not-bundle` for anything else. Installs finish before the method returns, so
+//! `waitForInstall` and `cancelInstall` answer `no_install`.
 //!
 //! # Why one registry rather than a tree
 //!
@@ -57,7 +56,7 @@ pub const READS: &[&str] = &[
     "listVersionExemptions",
 ];
 
-/// The mutations, which need an installer this build does not have.
+/// The mutations. Package installs copy a local directory; they do not download.
 pub const MUTATIONS: &[&str] = &[
     "setPluginEnabled",
     "setBundleEnabled",
@@ -68,18 +67,6 @@ pub const MUTATIONS: &[&str] = &[
     "setVersionExemption",
 ];
 
-/// Package operations. Enablement is not one of them.
-const INSTALLS: &[&str] = &[
-    "installBundle",
-    "updateBundle",
-    "removeBundle",
-    "cancelInstall",
-];
-
-/// Renders the refusal a mutation answers.
-///
-/// A distinct code per group rather than one `unavailable`, because a client reacts differently:
-/// "no installer" is a deployment fact it cannot fix, and it should not retry.
 fn required_text<'a>(
     args: &'a Value,
     field: &str,
@@ -261,33 +248,13 @@ fn inspect_path(entries: &Registry, path: &str) -> Value {
     answer
 }
 
-fn no_installer(method: &str) -> Value {
+fn no_install(method: &str) -> Value {
     json!({
         "ok": false,
-        "code": "no_installer",
+        "code": "no_install",
         "message": format!(
-            "`pluginManager.{method}` needs a package installer; this build mounts plugins at compile time"
+            "`pluginManager.{method}` has no install in progress; a local install finishes before the call returns"
         ),
-    })
-}
-
-/// The change the Plugins page already knows how to show as a failed install.
-///
-/// A bare `{ok:false, code}` is a successful RPC whose `application` is missing, and the page reads
-/// a missing application as "installed". The diagnostic keeps `code=no_installer` in the sentence
-/// the failed screen prints for an `operation-error`.
-fn no_installer_change(method: &str, stage: &str) -> Value {
-    json!({
-        "changed": false,
-        "application": "failed",
-        "stage": stage,
-        "target": method,
-        "error": {
-            "code": "operation-error",
-            "diagnostic": format!(
-                "code=no_installer; `pluginManager.{method}` needs a package installer; this build mounts plugins at compile time"
-            ),
-        },
     })
 }
 
@@ -310,8 +277,10 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
     );
     // An empty array is the inventory a plugins page iterates. An object would make that page fail
     // while trying to read bundle names.
+    let bundles = Arc::clone(entries);
     registry.register(NAMESPACE, "listBundles", move |_call: RemoteCall| {
-        Box::pin(async move { Ok(json!([])) })
+        let entries = Arc::clone(&bundles);
+        Box::pin(async move { Ok(json!(entries.list_bundles())) })
     });
     // Nothing is configured, so the first registry is the one the package manager would name itself
     // and no fallback has been read.
@@ -324,24 +293,40 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
             }))
         })
     });
+    let versions = Arc::clone(entries);
     registry.register(NAMESPACE, "listVersions", move |call: RemoteCall| {
+        let entries = Arc::clone(&versions);
         Box::pin(async move {
             let name = required_text(&call.args, "name", "listVersions")?;
+            let installed = entries
+                .list_bundles()
+                .into_iter()
+                .find(|bundle| bundle.get("name").and_then(Value::as_str) == Some(name));
+            let Some(installed) = installed else {
+                return Ok(json!({
+                    "status": "refused",
+                    "problem": "not-updatable",
+                    "reason": format!("{name} is not a third-party package installed in this profile"),
+                    "attempts": [],
+                }));
+            };
             Ok(json!({
-                "status": "refused",
-                "problem": "not-updatable",
-                "reason": format!("{name} is not a third-party package installed in this profile"),
+                "status": "accepted",
+                "version": installed.get("version").cloned().unwrap_or(Value::Null),
+                "versions": [installed.get("version").cloned().unwrap_or(Value::Null)],
                 "attempts": [],
             }))
         })
     });
+    let details = Arc::clone(entries);
     registry.register(NAMESPACE, "readBundleDetail", move |call: RemoteCall| {
+        let entries = Arc::clone(&details);
         Box::pin(async move {
             let name = required_text(&call.args, "name", "readBundleDetail")?;
             let _language = required_text(&call.args, "language", "readBundleDetail")?;
-            Err(crate::api::remote::RemoteError::Failed(format!(
-                "No such bundle: {name}"
-            )))
+            entries.bundle_detail(name).ok_or_else(|| {
+                crate::api::remote::RemoteError::Failed(format!("No such bundle: {name}"))
+            })
         })
     });
     let inspecting = Arc::clone(entries);
@@ -390,50 +375,47 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
             ))
         })
     });
+    let bundle_toggle = Arc::clone(entries);
     registry.register(NAMESPACE, "setBundleEnabled", move |call: RemoteCall| {
+        let entries = Arc::clone(&bundle_toggle);
         Box::pin(async move {
             let name = required_text(&call.args, "name", "setBundleEnabled")?;
             let enabled = required_bool(&call.args, "enabled", "setBundleEnabled")?;
-            Ok(json!({
-                "changed": false,
-                "application": "failed",
-                "stage": "enable",
-                "target": name,
-                "enabled": enabled,
-                "error": { "code": "not-bundle" },
-            }))
+            Ok(entries.set_bundle_enabled(name, enabled))
         })
     });
 
-    for method in INSTALLS {
-        let method = (*method).to_owned();
-        let wire = method.clone();
-        registry.register(NAMESPACE, &wire, move |_call: RemoteCall| {
-            let method = method.clone();
-            Box::pin(async move {
-                // `cancelInstall` is not a change result. The page only calls it while a run is
-                // on the wire, and this build never starts one.
-                if method == "cancelInstall" {
-                    return Ok(no_installer(&method));
-                }
-                let stage = if method == "removeBundle" {
-                    "remove"
-                } else {
-                    "install"
-                };
-                Ok(no_installer_change(&method, stage))
-            })
-        });
-    }
+    let installing = Arc::clone(entries);
+    registry.register(NAMESPACE, "installBundle", move |call: RemoteCall| {
+        let entries = Arc::clone(&installing);
+        Box::pin(async move {
+            let spec = required_text(&call.args, "spec", "installBundle")?;
+            Ok(entries.install_bundle(spec))
+        })
+    });
+    let updating = Arc::clone(entries);
+    registry.register(NAMESPACE, "updateBundle", move |call: RemoteCall| {
+        let entries = Arc::clone(&updating);
+        Box::pin(async move {
+            let name = required_text(&call.args, "name", "updateBundle")?;
+            let spec = call.args.get("spec").and_then(Value::as_str);
+            Ok(entries.update_bundle(name, spec))
+        })
+    });
+    let removing = Arc::clone(entries);
+    registry.register(NAMESPACE, "removeBundle", move |call: RemoteCall| {
+        let entries = Arc::clone(&removing);
+        Box::pin(async move {
+            let name = required_text(&call.args, "name", "removeBundle")?;
+            Ok(entries.remove_bundle(name))
+        })
+    });
+    registry.register(NAMESPACE, "cancelInstall", move |_call: RemoteCall| {
+        Box::pin(async move { Ok(no_install("cancelInstall")) })
+    });
 
     registry.register(NAMESPACE, "waitForInstall", move |_call: RemoteCall| {
-        Box::pin(async move {
-            Ok(json!({
-                "ok": false,
-                "code": "no_install",
-                "message": "no install can be in progress in a build with no installer",
-            }))
-        })
+        Box::pin(async move { Ok(no_install("waitForInstall")) })
     });
 
     for method in READS {
@@ -518,27 +500,15 @@ mod tests {
     }
 
     #[test]
-    fn a_mutation_refusal_names_the_method_and_the_reason() {
-        // A client cannot fix "no installer", so the code must say what it is rather than invite a
-        // retry.
-        let refusal = no_installer("installBundle");
-        assert_eq!(refusal["code"], "no_installer");
+    fn a_cancel_names_that_nothing_is_in_progress() {
+        let refusal = no_install("cancelInstall");
+        assert_eq!(refusal["code"], "no_install");
         assert!(
             refusal["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("installBundle")
+                .contains("cancelInstall")
         );
-    }
-
-    #[test]
-    fn an_install_refusal_is_a_failed_change_the_plugins_page_can_show() {
-        let refusal = no_installer_change("installBundle", "install");
-        assert_eq!(refusal["application"], "failed");
-        assert_eq!(refusal["error"]["code"], "operation-error");
-        let diagnostic = refusal["error"]["diagnostic"].as_str().unwrap_or_default();
-        assert!(diagnostic.contains("code=no_installer"));
-        assert!(diagnostic.contains("installBundle"));
     }
 
     #[test]

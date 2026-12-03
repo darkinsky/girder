@@ -94,8 +94,9 @@
 //! and row transformation is the edge's, which is why [`HeaderRead`] reports the version and the
 //! plan rather than a header it would have to invent. The one thing it adds beyond upstream's
 //! private plan is [`Route`]: upstream's chain is complete by construction, so it never has to ask
-//! whether the path it planned can be walked. This build's is not — `v1 → v2` has no implementation
-//! — so a caller needs to know that *before* it starts a migration loop that will fail halfway.
+//! whether the path it planned can be walked. Every released edge is now traversable. `v1 → v2` and
+//! `v2 → v3` are artifact edges, so the row migrator still reports them unsupported while
+//! [`crate::session::migration_chain`] walks the whole log.
 //!
 //! [`FormatCatalog::released`] is the local inventory, built from [`FormatVersion`] and
 //! [`Migration::edges`] so that any disagreement between them becomes a [`CatalogError`] instead of
@@ -108,7 +109,7 @@
 //! version  codec                          edge into it                 kind
 //! v0       releasedV0SessionFormatCodec   —                            —
 //! v1       releasedV1SessionFormatCodec   v0->v1  session-format-v0-to-v1   row
-//! v2       releasedV2SessionFormatCodec   v1->v2  session-format-v1-to-v2   missing
+//! v2       releasedV2SessionFormatCodec   v1->v2  session-format-v1-to-v2   artifact
 //! v3       releasedV3SessionFormatCodec   v2->v3  session-format-v2-to-v3   artifact
 //! v4       releasedV4SessionFormatCodec   v3->v4  session-format-v3-to-v4   row
 //! ```
@@ -636,8 +637,8 @@ impl FormatCatalog {
     ///
     /// Derived from [`FormatVersion`] and [`Migration::edges`] rather than restated, so any drift
     /// between the two literals becomes an error here. The declared [`EdgeKind`] of each edge is
-    /// what this build actually implements: `v0 → v1` and `v3 → v4` row-at-a-time, `v2 → v3` across
-    /// the whole artifact, and `v1 → v2` nowhere.
+    /// what this build actually implements: `v0 → v1` and `v3 → v4` row-at-a-time, and `v1 → v2` and
+    /// `v2 → v3` across the whole artifact. The row migrator still refuses the artifact edges.
     ///
     /// # Errors
     ///
@@ -820,7 +821,7 @@ impl FormatCatalog {
                 ),
             };
         }
-        if let Some(reason) = header_shape_refusal(object) {
+        if let Some(reason) = header_shape_refusal(object, stored) {
             return HeaderRead::Malformed {
                 stored: Some(stored),
                 target: self.current,
@@ -929,7 +930,7 @@ fn released_codecs() -> Vec<CodecEntry> {
 fn released_edges() -> Vec<Edge> {
     vec![
         Edge::row(0, 1, "@deepseek-ai/dsh-session-format-v0-to-v1"),
-        Edge::missing(1, 2, "@deepseek-ai/dsh-session-format-v1-to-v2"),
+        Edge::artifact(1, 2, "@deepseek-ai/dsh-session-format-v1-to-v2"),
         Edge::artifact(2, 3, "@deepseek-ai/dsh-session-format-v2-to-v3"),
         Edge::row(3, 4, "@deepseek-ai/dsh-session-format-v3-to-v4"),
     ]
@@ -961,14 +962,29 @@ fn blocked_reason(route: &Route) -> String {
 }
 
 /// Validates the header fields upstream's `snapshotSessionFormatHeader` requires.
-fn header_shape_refusal(object: &Map<String, Value>) -> Option<String> {
+fn header_shape_refusal(object: &Map<String, Value>, stored: u64) -> Option<String> {
     if !object.get("id").is_some_and(Value::is_string) {
         return Some("Session header id must be a string".to_owned());
     }
     if object.get("createdAt").and_then(safe_integer).is_none() {
         return Some("Session header createdAt must be a non-negative safe integer".to_owned());
     }
-    if !object.get("isSeeded").is_some_and(Value::is_boolean) {
+    let physical_v0_v1 =
+        stored <= 1 && object.get("type").and_then(Value::as_str) == Some("session");
+    if physical_v0_v1 {
+        if let Some(seed_length) = object.get("seedLength") {
+            if safe_integer(seed_length).is_none() {
+                return Some(
+                    "Session header seedLength must be a non-negative safe integer".to_owned(),
+                );
+            }
+        }
+        if let Some(is_seeded) = object.get("isSeeded") {
+            if !is_seeded.is_boolean() {
+                return Some("Session header isSeeded must be a boolean".to_owned());
+            }
+        }
+    } else if !object.get("isSeeded").is_some_and(Value::is_boolean) {
         return Some("Session header isSeeded must be a boolean".to_owned());
     }
     if object

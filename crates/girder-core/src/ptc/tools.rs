@@ -1,72 +1,53 @@
-//! PTC model tools that execute through the normal shell policy.
+//! The model-facing `run_code` tool.
+//!
+//! The body asks the policy whether the program may run, then hands it to the Node worker. Nested
+//! `tools.name(args)` calls come back through the same registry, under a fixed quota.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::json;
 
-use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolRunContext, ToolResult};
-use crate::shell::exec::{ExecOptions, PathPolicy, run_bash};
+use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolResult};
+use crate::ptc::policy::ExecRequest;
 
 /// Registers the Node-backed `run_code` tool.
 ///
-/// The JavaScript program is passed to the already policy-aware shell executor. This keeps
-/// cancellation, timeout, environment filtering, and the selected confinement runner in one path;
-/// a missing Node runtime is reported as a capability error rather than silently falling back to
-/// an unconfined interpreter.
-pub fn register_run_code_tool(tools: &ToolRegistry) {
-    let execute: ToolBody = Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
+/// `tools` is shared with the worker so a program can call tools that are already registered. The
+/// worker refuses to call `run_code` itself.
+pub fn register_run_code_tool(tools: &Arc<ToolRegistry>) {
+    let registry = Arc::clone(tools);
+    let execute: ToolBody = Arc::new(move |args: serde_json::Value, ctx| {
+        let registry = Arc::clone(&registry);
         Box::pin(async move {
             let language = args
                 .get("language")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("javascript");
-            if !matches!(language, "javascript" | "js" | "node") {
-                return Ok(ToolResult::error(
-                    "run_code currently supports JavaScript through Node.js only",
-                ));
-            }
-            let Some(code) = args
-                .get("code")
-                .and_then(serde_json::Value::as_str)
-                .filter(|code| !code.trim().is_empty())
-            else {
+            let Some(code) = args.get("code").and_then(serde_json::Value::as_str) else {
                 return Ok(ToolResult::error("code is required"));
             };
-            if code.len() > 256 * 1024 {
-                return Ok(ToolResult::error("code exceeds the 256 KiB limit"));
+            if code.trim().is_empty() {
+                return Ok(ToolResult::error("code is required"));
             }
-            let workspace = ctx
-                .workspace
-                .clone()
-                .or_else(|| ctx.cwd.clone())
-                .or_else(|| std::env::current_dir().ok());
-            let Some(workspace) = workspace else {
+            let workspace = ctx.workspace.clone().or_else(|| ctx.cwd.clone());
+            if workspace
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+            {
                 return Ok(ToolResult::error("run_code requires a workspace"));
-            };
-            let mode = ctx
-                .session_sandbox
-                .unwrap_or(crate::shell::SandboxMode::WorkspaceWrite);
-            let timeout = args
+            }
+            let timeout_secs = args
                 .get("timeoutMs")
                 .and_then(serde_json::Value::as_u64)
-                .unwrap_or(120_000)
-                .clamp(100, 120_000);
-            let command = format!("node -e {}", shell_quote(code));
-            let mut options = ExecOptions::default().with_baseline_environment();
-            options.cwd = ctx.cwd.clone().or_else(|| Some(workspace.clone()));
-            options.workspace = Some(workspace.clone());
-            options.timeout = Duration::from_millis(timeout);
-            options.policy = Some(PathPolicy::new(&workspace).confined(mode));
-            options.confine = Some(mode);
-            match run_bash(&command, &options, &ctx.cancel).await {
-                Ok(output) => Ok(ToolResult::json(json!({
-                    "language": "javascript",
-                    "exitCode": output.code,
-                    "stdout": output.stdout,
-                    "stderr": output.stderr,
-                    "ok": output.success(),
-                }))),
+                .map(|millis| millis.div_ceil(1000).clamp(1, 120));
+            let request = ExecRequest {
+                code: code.to_owned(),
+                language: language.to_owned(),
+                memory_mb: None,
+                timeout_secs,
+            };
+            match crate::ptc::worker::run(&registry, &ctx, &request).await {
+                Ok(value) => Ok(ToolResult::json(value)),
                 Err(error) => Ok(ToolResult::error(error.to_string())),
             }
         })
@@ -74,7 +55,7 @@ pub fn register_run_code_tool(tools: &ToolRegistry) {
 
     tools.register(ToolDefinition::new(
         "run_code",
-        "Run JavaScript in the policy-aware Node.js worker.",
+        "Run JavaScript in the sandboxed Node worker. `tools.name(args)` calls a registered tool.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -82,13 +63,9 @@ pub fn register_run_code_tool(tools: &ToolRegistry) {
             "properties": {
                 "code": { "type": "string" },
                 "language": { "type": "string", "enum": ["javascript", "js", "node"] },
-                "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 120000 }
+                "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120_000 }
             }
         }),
         execute,
     ));
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
