@@ -25,6 +25,7 @@ pub mod deep;
 pub mod depth;
 pub mod extra;
 pub mod interrupt;
+pub mod model_tool;
 pub mod pool;
 pub mod providers;
 pub mod rpc;

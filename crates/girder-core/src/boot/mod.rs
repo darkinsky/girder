@@ -34,6 +34,7 @@ pub mod plugin_lifecycle;
 pub mod plugin_manager_rpc;
 pub mod plugin_market;
 pub mod plugin_market_rpc;
+pub mod stable_tools;
 pub mod stages;
 
 use std::collections::BTreeMap;

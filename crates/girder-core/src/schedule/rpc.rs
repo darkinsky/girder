@@ -102,8 +102,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use girder_core::{
-    CronExpression, Declaration, Offset, RemoteCall, RemoteError, RemoteRegistry, Rule, Schedule,
-    ScheduleId, create_schedule, next_fire, now_millis,
+    CronExpression, Declaration, DeliveryRecord, Offset, RemoteCall, RemoteError, RemoteRegistry,
+    Rule, Schedule, ScheduleId, ScheduleTarget, create_schedule, next_fire, now_millis,
 };
 
 // ---- surface constants ------------------------------------------------------------------------
@@ -218,6 +218,14 @@ pub enum ScheduleStoreError {
 /// to whoever owns a clock, and putting them here would suggest this module delivers something it
 /// does not (see the module documentation).
 pub trait ScheduleStore: Send + Sync {
+    /// Whether this store puts tasks that name a session onto a clock.
+    ///
+    /// The default is `false`: a stored task is a record. [`crate::schedule::live::LiveScheduleStore`]
+    /// is the store that arms one.
+    fn arms_timers(&self) -> bool {
+        false
+    }
+
     /// Stores a task.
     ///
     /// An `Err` means nothing was stored, so a caller must not report success.
@@ -245,6 +253,20 @@ pub trait ScheduleStore: Send + Sync {
     /// rather than echoing the request keeps the response honest about what a concurrently-edited
     /// record now says.
     fn set_active(&self, id: &str, active: bool) -> Result<Option<Schedule>, ScheduleStoreError>;
+
+    /// Appends a delivery receipt to a task.
+    fn record_delivery(
+        &self,
+        _id: &str,
+        _record: DeliveryRecord,
+    ) -> Result<Option<Schedule>, ScheduleStoreError> {
+        Ok(None)
+    }
+
+    /// Returns delivery receipts newest first.
+    fn history(&self, id: &str) -> Option<Vec<DeliveryRecord>> {
+        self.get(id).map(|schedule| schedule.delivery_history)
+    }
 }
 
 /// A store that keeps tasks in this process's memory.
@@ -314,6 +336,20 @@ impl ScheduleStore for MemoryScheduleStore {
             return Ok(None);
         };
         schedule.active = active;
+        schedule.updated_at = now_millis().max(schedule.updated_at.saturating_add(1));
+        Ok(Some(schedule.clone()))
+    }
+
+    fn record_delivery(
+        &self,
+        id: &str,
+        record: DeliveryRecord,
+    ) -> Result<Option<Schedule>, ScheduleStoreError> {
+        let mut tasks = self.lock();
+        let Some(schedule) = tasks.get_mut(id) else {
+            return Ok(None);
+        };
+        schedule.record_delivery(record);
         Ok(Some(schedule.clone()))
     }
 }
@@ -377,6 +413,14 @@ impl ScheduleStore for UnavailableScheduleStore {
     fn remove(&self, _id: &str) -> Result<bool, ScheduleStoreError> {
         // `Ok(false)` would say "there was nothing to remove", which is true and also useless: the
         // caller learns that this deployment has no storage at all from the refusal.
+        Err(ScheduleStoreError::Unavailable(self.reason.clone()))
+    }
+
+    fn record_delivery(
+        &self,
+        _id: &str,
+        _record: DeliveryRecord,
+    ) -> Result<Option<Schedule>, ScheduleStoreError> {
         Err(ScheduleStoreError::Unavailable(self.reason.clone()))
     }
 
@@ -535,6 +579,12 @@ struct CreateRequest {
     /// The zone for the `cron` shorthand. Unused when `timing` is given.
     #[serde(default = "default_time_zone")]
     time_zone: String,
+    /// Existing session that receives each firing. Absent means the task is stored and not armed.
+    #[serde(default, alias = "sessionId")]
+    session: Option<String>,
+    /// `this_session`, `new_once`, or `new`. Absent keeps the historical session field.
+    #[serde(default)]
+    target: Option<String>,
 }
 
 /// The timing kinds this build understands.
@@ -631,22 +681,34 @@ fn create(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteE
     // `create_schedule` owns title and prompt validation, so a blank title is refused with the same
     // message every other creation path produces rather than with a second, drifting copy of the
     // rule.
-    let schedule = create_schedule(id, &request.title, &request.prompt, rule)
+    let mut schedule = create_schedule(id, &request.title, &request.prompt, rule)
         .map_err(|error| invalid(CREATE_METHOD, error.to_string()))?;
+    schedule = apply_target(schedule, request.target.as_deref(), request.session.as_deref())
+        .map_err(|message| invalid(CREATE_METHOD, message))?;
 
     let id = schedule.id.as_str().to_owned();
+    let armed = armed_for(store.as_ref(), &schedule);
+    let target = target_label(&schedule);
+    let session = schedule.session.clone();
+    let updated_at = schedule.updated_at;
     store
         .insert(schedule)
         .map_err(|error| store_failure(CREATE_METHOD, &error))?;
 
-    Ok(json!({
+    let mut value = json!({
         "id": id,
         // The instant the rule would next fire. Reported because it is the one thing a caller cannot
-        // compute without duplicating the cron logic -- not because anything is armed.
+        // compute without duplicating the cron logic.
         "nextFireAt": first,
-        // Always false: stored, not scheduled. See the module documentation and `ARMS_TIMERS`.
-        "armed": ARMS_TIMERS,
-    }))
+        // True only when this store has a clock and the task names a session.
+        "armed": armed,
+        "target": target,
+        "updatedAt": updated_at,
+    });
+    if let Some(session) = session {
+        value["session"] = json!(session);
+    }
+    Ok(value)
 }
 
 /// Runs `schedule.create` for the model-facing tool adapter.
@@ -688,7 +750,7 @@ fn list(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
         .iter()
         .skip(offset as usize)
         .take(limit as usize)
-        .map(|schedule| entry(schedule, now))
+        .map(|schedule| entry(schedule, now, store.as_ref()))
         .collect();
 
     Ok(json!({
@@ -714,7 +776,7 @@ fn view(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
     let Some(schedule) = store.get(&id) else {
         return Err(no_schedule(VIEW_METHOD, &id));
     };
-    Ok(entry(&schedule, now_millis()))
+    Ok(entry(&schedule, now_millis(), store.as_ref()))
 }
 
 /// Runs `schedule.view` for the model-facing tool adapter.
@@ -772,7 +834,8 @@ fn set_active(
     Ok(json!({
         "id": schedule.id.as_str(),
         "status": status_of(&schedule),
-        "armed": ARMS_TIMERS,
+        "armed": armed_for(store.as_ref(), &schedule),
+        "updatedAt": schedule.updated_at,
     }))
 }
 
@@ -888,8 +951,46 @@ fn parse_time_zone(text: &str) -> Result<Offset, String> {
 // ---- response pieces --------------------------------------------------------------------------
 
 /// One task as a listing or a read reports it.
-fn entry(schedule: &Schedule, now: u64) -> Value {
-    json!({
+fn apply_target(
+    schedule: Schedule,
+    target: Option<&str>,
+    session: Option<&str>,
+) -> Result<Schedule, String> {
+    let session = session.map(str::trim).filter(|session| !session.is_empty());
+    match target {
+        None => Ok(match session {
+            Some(session) => schedule.targeting(session),
+            None => schedule,
+        }),
+        Some("this_session") => {
+            let Some(session) = session else {
+                return Err("`this_session` requires `session`".to_owned());
+            };
+            Ok(schedule.targeting(session))
+        }
+        Some("new_once") => Ok(schedule.new_once()),
+        Some("new") => Ok(schedule.fresh_session()),
+        Some(other) => Err(format!(
+            "`target` must be this_session, new_once, or new; got `{other}`"
+        )),
+    }
+}
+
+fn target_label(schedule: &Schedule) -> &'static str {
+    match &schedule.target {
+        ScheduleTarget::Unbound => "unbound",
+        ScheduleTarget::Session(_) => "this_session",
+        ScheduleTarget::NewOnce { .. } => "new_once",
+        ScheduleTarget::Fresh => "new",
+    }
+}
+
+fn armed_for(store: &dyn ScheduleStore, schedule: &Schedule) -> bool {
+    store.arms_timers() && schedule.delivers() && schedule.active
+}
+
+fn entry(schedule: &Schedule, now: u64, store: &dyn ScheduleStore) -> Value {
+    let mut value = json!({
         "id": schedule.id.as_str(),
         "title": schedule.title,
         "prompt": schedule.prompt,
@@ -900,10 +1001,15 @@ fn entry(schedule: &Schedule, now: u64) -> Value {
         // `null` when the rule has no next occurrence, which is what a paused or exhausted task
         // looks like. Present rather than omitted so a client can tell "never" from "not sent".
         "nextFireAt": next_fire(schedule, now),
-        // Stored, never armed. Repeated on every entry so no single view of a task can imply a
-        // timer that does not exist.
-        "armed": ARMS_TIMERS,
-    })
+        // True when this store's clock will deliver the task into its session.
+        "armed": armed_for(store, schedule),
+        "target": target_label(schedule),
+        "updatedAt": schedule.updated_at,
+    });
+    if let Some(session) = &schedule.session {
+        value["session"] = json!(session);
+    }
+    value
 }
 
 /// The cron expression a task was stored with, if its rule is a cron rule.
@@ -1006,20 +1112,6 @@ fn edit(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
         .and_then(Value::as_str)
         .ok_or_else(|| invalid(EDIT_METHOD, "`action` must be `update` or `delete`"))?;
 
-    // An optimistic-concurrency token this build cannot honour. Refused rather than ignored: the
-    // caller sent it to be protected from overwriting a concurrent change, and accepting the call
-    // would grant exactly the protection it asked for and then not provide it.
-    if args
-        .get("expectedUpdatedAt")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(invalid(
-            EDIT_METHOD,
-            "`expectedUpdatedAt` cannot be honoured: this build's schedule carries no revision, \
-             so a conflict check would always pass",
-        ));
-    }
-
     match action {
         "delete" => {
             if store.get(&id).is_none() {
@@ -1047,8 +1139,31 @@ fn edit(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
             let Some(mut schedule) = store.get(&id) else {
                 return Ok(json!({ "id": id, "code": "schedule_not_found" }));
             };
+            if let Some(expected) = args.get("expectedUpdatedAt").and_then(Value::as_u64)
+                && expected != schedule.updated_at
+            {
+                return Ok(json!({
+                    "id": id,
+                    "code": "schedule_conflict",
+                    "expectedUpdatedAt": expected,
+                    "updatedAt": schedule.updated_at,
+                }));
+            }
             if let Some(active) = patch.get("active").and_then(Value::as_bool) {
                 schedule.active = active;
+            }
+            if let Some(session) = patch.get("session").and_then(Value::as_str) {
+                let session = session.trim();
+                schedule = if session.is_empty() {
+                    schedule.targeting("")
+                } else {
+                    schedule.targeting(session)
+                };
+            }
+            if let Some(target) = patch.get("target").and_then(Value::as_str) {
+                let session = schedule.session.clone();
+                schedule = apply_target(schedule, Some(target), session.as_deref())
+                    .map_err(|message| invalid(EDIT_METHOD, message))?;
             }
             if let Some(title) = patch.get("title").and_then(Value::as_str) {
                 if title.trim().is_empty() || title.chars().count() > girder_core::MAX_TITLE_CHARS {
@@ -1056,12 +1171,19 @@ fn edit(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteErr
                 }
                 title.clone_into(&mut schedule.title);
             }
+            schedule.updated_at = now_millis().max(schedule.updated_at.saturating_add(1));
             // `insert` replaces by id, which is the store's own upsert: a second `put` for one id is
             // how an edit lands.
             store
                 .insert(schedule.clone())
                 .map_err(|error| store_failure(EDIT_METHOD, &error))?;
-            Ok(json!({ "id": id, "title": schedule.title, "active": schedule.active }))
+            Ok(json!({
+                "id": id,
+                "title": schedule.title,
+                "active": schedule.active,
+                "updatedAt": schedule.updated_at,
+                "armed": armed_for(store.as_ref(), &schedule),
+            }))
         }
         other => Err(invalid(
             EDIT_METHOD,
@@ -1110,12 +1232,23 @@ fn register_schedule_history(registry: &mut RemoteRegistry, store: &Arc<dyn Sche
         if store.get(id).is_none() {
             return Ok(json!({ "id": id, "code": "schedule_not_found" }));
         }
-        // No delivery loop means no records. Reported as an empty page with the retention
-        // bounds, not as an error: a task with no deliveries is a task that has not run, which
-        // a client renders as "nothing yet" rather than as a failure.
+        let records = store
+            .history(id)
+            .unwrap_or_default()
+            .into_iter()
+            .take(limit as usize)
+            .map(|record| {
+                json!({
+                    "due": record.due,
+                    "recordedAt": record.recorded_at,
+                    "delivered": record.delivered,
+                    "error": record.error,
+                })
+            })
+            .collect::<Vec<_>>();
         Ok(json!({
             "id": id,
-            "records": [],
+            "records": records,
             "earlierRecordsUnavailable": false,
             "earlierRecordsPruned": false,
             "retention": { "days": DEFAULT_DELIVERY_HISTORY_DAYS, "records": DEFAULT_DELIVERY_HISTORY_RECORDS },

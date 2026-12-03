@@ -142,6 +142,21 @@ impl MarketCatalog {
         all
     }
 
+    /// Index rows a model tool can list without fetching.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<Value> {
+        self.urls()
+            .into_iter()
+            .map(|url| {
+                if let Some(error) = self.error(&url) {
+                    json!({ "url": url, "error": error })
+                } else {
+                    json!({ "url": url })
+                }
+            })
+            .collect()
+    }
+
     /// The parse error for one url, when it failed.
     fn error(&self, url: &str) -> Option<String> {
         self.errors

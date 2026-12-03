@@ -32,6 +32,10 @@ fn every_minute(id: &str, title: &str) -> Schedule {
             offset: Offset::UTC,
         },
         active: true,
+        session: None,
+        target: girder_core::ScheduleTarget::Unbound,
+        updated_at: girder_core::now_millis(),
+        delivery_history: Vec::new(),
     }
 }
 

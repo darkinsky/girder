@@ -234,3 +234,41 @@ async fn a_non_text_content_block_is_described_rather_than_dropped() {
         text_of(&result)
     );
 }
+
+#[tokio::test]
+async fn load_tools_registers_only_a_complete_requested_batch() {
+    let mcp = Arc::new(McpRegistry::new());
+    mcp.add("fs", Fake::new(&[("read", "reads"), ("write", "writes")]))
+        .expect("added");
+    mcp.start("fs").await.expect("started");
+    let registry = Arc::new(ToolRegistry::new());
+    girder_core::register_mcp_load_tools(&registry, &mcp);
+
+    let loader = registry
+        .get("mcp__fs__load_tools")
+        .expect("loader is named with the mcp prefix");
+    let refused = (loader.execute)(
+        serde_json::json!({"tools": ["read", "missing"]}),
+        ToolRunContext::default(),
+    )
+    .await
+    .expect("called");
+    assert!(refused.is_error, "{}", text_of(&refused));
+    assert!(
+        registry.get("fs__read").is_none(),
+        "a missing name refuses the whole batch"
+    );
+
+    let loaded = (loader.execute)(
+        serde_json::json!({"tools": ["read"]}),
+        ToolRunContext::default(),
+    )
+    .await
+    .expect("called");
+    assert!(!loaded.is_error, "{}", text_of(&loaded));
+    let tool = registry.get("fs__read").expect("loaded");
+    let result = (tool.execute)(serde_json::json!({}), ToolRunContext::default())
+        .await
+        .expect("called");
+    assert!(text_of(&result).contains("ran read"), "{}", text_of(&result));
+}

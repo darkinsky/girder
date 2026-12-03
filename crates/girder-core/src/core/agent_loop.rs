@@ -242,6 +242,44 @@ pub struct AgentRequestConfig {
 /// Waterfall around the model call's controls.
 pub struct AgentRequest;
 
+/// Arguments for `agent/request-error`.
+///
+/// Dispatched after a model call fails and before the loop either retries it or surfaces it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AgentRequestErrorArgs {
+    /// Agent that made the call.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Open turn.
+    pub turn: u64,
+    /// Open step.
+    pub step: u64,
+    /// Provider the call used.
+    pub provider: String,
+    /// Retry code for the failure.
+    pub code: String,
+    /// Provider failure text.
+    pub message: String,
+}
+
+/// What `agent/request-error` settled on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestErrorAction {
+    /// Ask the provider for the same step again.
+    Retry,
+    /// Surface the provider error.
+    Surface,
+}
+
+/// Waterfall around a failed model call.
+pub struct AgentRequestError;
+
+impl crate::Waterfall for AgentRequestError {
+    const NAME: &'static str = "agent/request-error";
+    type Args = AgentRequestErrorArgs;
+    type Out = RequestErrorAction;
+}
+
 impl crate::Waterfall for AgentRequest {
     const NAME: &'static str = "agent/request";
     type Args = AgentRequestArgs;
@@ -348,6 +386,11 @@ pub struct LoopContext {
     pub session: Arc<dyn Session>,
     /// The event bus, for the three tool waterfalls.
     pub bus: Arc<EventBus>,
+    /// Policy that may retry a failed model call through `agent/request-error`.
+    ///
+    /// `None` keeps the historical one-attempt call. A deployment that sets it records each
+    /// scheduled retry with `llm/retry` before waiting.
+    pub request_retry: Option<crate::llm::retry::RetryPolicy>,
     /// Model id to request.
     ///
     /// Kept alongside the agent rather than read from it on each step: a step must use one selection,
@@ -632,6 +675,7 @@ impl LoopContext {
             tools,
             session,
             bus,
+            request_retry: None,
             model: model.into(),
             accepts_images: false,
             agent: None,
@@ -2072,6 +2116,176 @@ fn active_limits(
     )
 }
 
+/// Whether a failed model call is retried.
+enum RetryOutcome {
+    /// The same request should be sent again.
+    Again,
+    /// The caller cancelled during the backoff.
+    Cancelled,
+    /// The retry receipt could not be written.
+    Session(crate::session::SessionError),
+    /// The failure is final.
+    Surface,
+}
+
+/// Dispatches `agent/request-error` and records a retry when the configured policy allows one.
+///
+/// The terminal answer is the policy decision. A listener can replace it with [`RequestErrorAction::Surface`]
+/// and stop the retry. The durable `llm/retry` row is written only after that decision, so a veto does
+/// not leave a receipt for an attempt that never starts.
+async fn recover_failed_request(
+    context: &LoopContext,
+    provider: &str,
+    turn: u64,
+    step: u64,
+    error: &crate::llm::LlmError,
+    failures: u32,
+    draws: &mut u64,
+    cancel: &CancellationToken,
+) -> RetryOutcome {
+    let code = crate::llm::retrying_provider::retry_code(error);
+    let message = error.to_string();
+    let prepared = context.request_retry.as_ref().and_then(|policy| {
+        prepare_retry_event(
+            policy, provider, turn, step, failures, &code, &message, draws,
+        )
+    });
+    let proposed = if prepared.is_some() {
+        RequestErrorAction::Retry
+    } else {
+        RequestErrorAction::Surface
+    };
+    let action = context
+        .bus
+        .waterfall::<AgentRequestError, _>(
+            AgentRequestErrorArgs {
+                agent_id: context.agent_id.as_str().to_owned(),
+                turn,
+                step,
+                provider: provider.to_owned(),
+                code: code.clone(),
+                message: message.clone(),
+            },
+            move |_args| Box::pin(async move { proposed }),
+        )
+        .await;
+    let RequestErrorAction::Retry = action else {
+        return RetryOutcome::Surface;
+    };
+    let Some(event) = prepared else {
+        return RetryOutcome::Surface;
+    };
+    if event.to_value().is_err() {
+        return RetryOutcome::Surface;
+    }
+    let attempt = u32::try_from(event.retry).unwrap_or(u32::MAX);
+    let wait = std::time::Duration::from_secs_f64(event.delay_ms / 1_000.0);
+    if let Err(error) = context
+        .session
+        .append(SessionEvent::LlmRetry {
+            attempt,
+            reason: Some(format!("{code}: {message}")),
+        })
+        .await
+    {
+        return RetryOutcome::Session(error);
+    }
+    tokio::select! {
+        () = cancel.cancelled() => RetryOutcome::Cancelled,
+        () = tokio::time::sleep(wait) => RetryOutcome::Again,
+    }
+}
+
+/// Builds the upstream retry payload for the next attempt, when the policy still allows one.
+fn prepare_retry_event(
+    policy: &crate::llm::retry::RetryPolicy,
+    provider: &str,
+    turn: u64,
+    step: u64,
+    failures: u32,
+    code: &str,
+    message: &str,
+    draws: &mut u64,
+) -> Option<crate::llm::retry_event::RetryEvent> {
+    if !policy.should_retry(code, failures) {
+        return None;
+    }
+    let resolved = resolved_retry_policy(policy);
+    let policy_key = crate::llm::retry_event::policy_key(&resolved);
+    let retry = u64::from(failures).saturating_add(1);
+    *draws = draws.wrapping_add(1);
+    let draw =
+        f64::from(u16::try_from(draws.wrapping_mul(2_654_435_761) % 1000).unwrap_or(0)) / 1000.0;
+    let delay_ms = duration_millis(policy.wait_for(u32::try_from(retry).unwrap_or(u32::MAX), draw));
+    let failure = crate::llm::extra::ProviderError {
+        message: if message.is_empty() {
+            "provider request failed".to_owned()
+        } else {
+            message.to_owned()
+        },
+        code: code.to_owned(),
+        status: None,
+        provider_retry_after_ms: None,
+        request_id: None,
+        offload_images: None,
+    };
+    let chain = crate::llm::retry_event::ChainKey::new(turn, step, provider, policy_key);
+    let retry_id = crate::llm::retry_event::RetryId::new(format!("retry-{turn}-{step}-{retry}"));
+    let event = match resolved.mode {
+        crate::llm::retry_event::RetryMode::Always => {
+            crate::llm::retry_event::RetryEvent::always(retry_id, chain, retry, delay_ms, failure)
+        }
+        crate::llm::retry_event::RetryMode::Normal => crate::llm::retry_event::RetryEvent::normal(
+            retry_id,
+            chain,
+            retry,
+            policy.max_retries,
+            delay_ms,
+            failure,
+        ),
+    };
+    event.to_value().ok()?;
+    Some(event)
+}
+
+/// The payload view of the loop's retry policy.
+fn resolved_retry_policy(
+    policy: &crate::llm::retry::RetryPolicy,
+) -> crate::llm::retry_event::ResolvedPolicy {
+    match &policy.mode {
+        crate::llm::retry::RetryMode::Always => crate::llm::retry_event::ResolvedPolicy {
+            mode: crate::llm::retry_event::RetryMode::Always,
+            retryable_codes: Vec::new(),
+            max_retries: None,
+            initial_delay_ms: duration_millis(policy.backoff.initial),
+            max_delay_ms: duration_millis(policy.backoff.max),
+            jitter_ratio: policy.backoff.jitter_ratio,
+        },
+        crate::llm::retry::RetryMode::Normal { retryable } => {
+            crate::llm::retry_event::ResolvedPolicy {
+                mode: crate::llm::retry_event::RetryMode::Normal,
+                retryable_codes: retryable.clone(),
+                max_retries: Some(policy.max_retries),
+                initial_delay_ms: duration_millis(policy.backoff.initial),
+                max_delay_ms: duration_millis(policy.backoff.max),
+                jitter_ratio: policy.backoff.jitter_ratio,
+            }
+        }
+    }
+}
+
+/// A duration as milliseconds, clamped to a finite JSON number.
+fn duration_millis(duration: std::time::Duration) -> f64 {
+    let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "retry delays are bounded by the timer range, which f64 represents exactly"
+    )]
+    {
+        millis as f64
+    }
+}
+
 fn turn_stream<'a>(
     context: &'a Arc<LoopContext>,
     messages: &'a mut Vec<Message>,
@@ -2114,6 +2328,8 @@ fn turn_stream<'a>(
         // A recorded offload stays in force for every later request. A provider that answers
         // `IMAGE_OFFLOAD_REQUIRED` drops the oldest remaining images once and is asked again.
         let mut offload_attempted = false;
+        let mut request_failures = 0u32;
+        let mut retry_draws = 0u64;
         let (stream, request_guidance, request_events) = loop {
             let recorded = match context.session.replay().await {
                 Ok(events) => recorded_offloads(&events),
@@ -2327,32 +2543,61 @@ fn turn_stream<'a>(
                     }
                     break (stream, guidance, session_events);
                 }
-                Err(error) if !offload_attempted => {
-                    let Some(count) = image_offload_count(&error) else {
-                        yield Err(LoopError::Llm(error));
-                        return;
-                    };
-                    offload_attempted = true;
-                    let removed =
-                        crate::session::content_projection::offload_oldest_images(messages, count);
-                    if removed.is_empty() {
-                        yield Err(LoopError::Llm(error));
-                        return;
-                    }
-                    if let Err(error) = context
-                        .session
-                        .append(SessionEvent::ImageOffload {
-                            attachments: removed,
-                        })
-                        .await
-                    {
-                        yield Err(LoopError::Session(error));
-                        return;
-                    }
+                Err(crate::llm::LlmError::Cancelled) => {
+                    yield Err(LoopError::Cancelled);
+                    return;
                 }
                 Err(error) => {
-                    yield Err(LoopError::Llm(error));
-                    return;
+                    if !offload_attempted
+                        && let Some(count) = image_offload_count(&error)
+                    {
+                        offload_attempted = true;
+                        let removed = crate::session::content_projection::offload_oldest_images(
+                            messages, count,
+                        );
+                        if !removed.is_empty() {
+                            if let Err(error) = context
+                                .session
+                                .append(SessionEvent::ImageOffload {
+                                    attachments: removed,
+                                })
+                                .await
+                            {
+                                yield Err(LoopError::Session(error));
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    match recover_failed_request(
+                        context,
+                        &selection.provider,
+                        turn,
+                        step_index,
+                        &error,
+                        request_failures,
+                        &mut retry_draws,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        RetryOutcome::Again => {
+                            request_failures = request_failures.saturating_add(1);
+                            continue;
+                        }
+                        RetryOutcome::Cancelled => {
+                            yield Err(LoopError::Cancelled);
+                            return;
+                        }
+                        RetryOutcome::Session(error) => {
+                            yield Err(LoopError::Session(error));
+                            return;
+                        }
+                        RetryOutcome::Surface => {
+                            yield Err(LoopError::Llm(error));
+                            return;
+                        }
+                    }
                 }
             }
         };

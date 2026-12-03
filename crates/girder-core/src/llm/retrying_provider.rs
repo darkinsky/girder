@@ -108,6 +108,15 @@ impl LlmProvider for RetryingProvider {
     }
 }
 
+/// The retry code for one provider failure.
+///
+/// Public so the agent loop can ask the same question the provider wrapper asks: a second
+/// classifier would retry a failure this one refuses, or refuse one this one retries.
+#[must_use]
+pub fn retry_code(error: &LlmError) -> String {
+    classify(error)
+}
+
 /// The retry code for one failure.
 ///
 /// A cancellation gets a code the policy never retries, which is what makes "did the caller withdraw this" survive into

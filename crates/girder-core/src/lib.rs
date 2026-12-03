@@ -132,7 +132,8 @@ pub use api::remote::{
     BinaryRemoteMethod, BinaryRemoteResult, DirectoryCatalog, RemoteAttachment,
     RemoteAttachmentSegment, RemoteCall, RemoteError, RemoteMethod, RemoteRegistry,
     RemoteStreamMethod, SessionAddress, SessionCatalog, SessionCreateRequest, SessionCreateValue,
-    SessionEventsPage, SessionHistoryRecord, SessionListValue, SessionPageRequest,
+    SessionEventsPage, SessionHeaderMeta, SessionHistoryRecord, SessionListValue,
+    SessionPageRequest,
     SessionPromptRequest, SessionPromptValue, SessionRecord, SessionSummary, StreamOpen,
     StreamYield, bind_session_places, bind_session_places_with_bus,
     bind_session_places_with_bus_and_archive, declared_gaps, default_registry,
@@ -537,7 +538,8 @@ pub use mcp::process::{
 pub use mcp::stdio::{FrameBuffer, StdioConfig, decode_frames, encode_frame};
 pub use mcp::subprocess::Subprocess as McpSubprocess;
 pub use mcp::tools::{
-    MAX_BRIDGED_TOOLS, register_mcp_resource_tools, register_mcp_tools, render_resource,
+    MAX_BRIDGED_TOOLS, register_mcp_load_tools, register_mcp_resource_tools, register_mcp_tools,
+    render_resource,
 };
 pub use mcp::{
     CallResult as McpCallResult, Catalogue as McpCatalogue, McpError, Registry as McpRegistry,
@@ -564,6 +566,7 @@ pub use sandbox::policy::{
     validate_escalation_args, validate_runner_config, wider_modes, workspace_writable_roots,
     writable_roots,
 };
+pub use schedule::live::{AsyncDeliverer, LiveScheduleStore};
 pub use schedule::rpc::{
     MemoryScheduleStore, ScheduleStore, UnavailableScheduleStore, register_schedule_methods,
 };
@@ -572,9 +575,10 @@ pub use schedule::runner::{
     wait_for as schedule_wait_for,
 };
 pub use schedule::{
-    CreateError, CronExpression, Firing, Instant as ScheduleInstant, MAX_TITLE_CHARS, MIN_INTERVAL,
-    Offset, Rule, Schedule, ScheduleError, ScheduleId, Scheduler, Tick, TimeOfDay,
-    create as create_schedule, next_fire, now_millis, pause as pause_schedule,
+    CreateError, CronExpression, DeliveryRecord, Firing, Instant as ScheduleInstant,
+    ScheduleTarget,
+    MAX_TITLE_CHARS, MIN_INTERVAL, Offset, Rule, Schedule, ScheduleError, ScheduleId, Scheduler,
+    Tick, TimeOfDay, create as create_schedule, next_fire, now_millis, pause as pause_schedule,
     resume as resume_schedule, run_scheduler,
 };
 pub use session::archive::{
@@ -653,14 +657,15 @@ pub use session::projection_extra::{
 };
 pub use session::projection_host::{HostError, ProjectionHost, Registry as ProjectionHosts};
 pub use session::query::{
-    Candidate, Catalogue as SearchCatalogue, FileCatalogue, Hit, Kind as SearchKind,
+    Candidate, CatalogCatalogue, Catalogue as SearchCatalogue, FileCatalogue, Hit,
+    Kind as SearchKind,
     Query as SearchQuery, Results as SearchResults, excerpt as session_excerpt,
     matches as search_matches, query as search_sessions, run as run_query, search_files,
     searchable_text,
 };
 pub use session::query_rpc::{
     DEFAULT_LIMIT as SESSION_SEARCH_DEFAULT_LIMIT, MAX_TEXT_CHARS as SESSION_SEARCH_MAX_TEXT_CHARS,
-    register_session_query_methods,
+    register_session_query_catalog, register_session_query_methods,
 };
 pub use session::query_syntax::{
     Expr as QueryExpr, QueryError as QuerySyntaxError, matches as query_matches,
@@ -691,7 +696,15 @@ pub use session::search_persist::{
     VERSION as SEARCH_INDEX_VERSION, load as load_search_index, path_in as search_index_path,
     save as save_search_index,
 };
-pub use session::search_tool::{DEFAULT_HITS as SESSION_SEARCH_DEFAULT_HITS, session_search_tool};
+pub use session::search_tool::{
+    DEFAULT_HITS as SESSION_SEARCH_DEFAULT_HITS, session_search_catalog_tool, session_search_tool,
+};
+pub use session::sqlite_catalog::{
+    SessionImportFailure, SessionImportReport, SqliteSessionCatalog,
+};
+pub use session::model_tools::{
+    register_list_session_tool, register_session_send_message_tool,
+};
 pub use session::session_static::{
     Page as StaticPage, escape as escape_html, render as render_static_export,
 };
@@ -740,7 +753,8 @@ pub use settings::rpc::{
 };
 pub use shell::exec::{
     AdvisorySandbox, Enforcement, ExecError, ExecOptions, ExecOutput, PathPolicy, Sandbox,
-    bash_tool, has_program, landlock_abi, read_file, run_bash, run_shell,
+    bash_tool, bwrap_usable, has_program, landlock_abi, read_file, register_pwsh_tool, run_bash,
+    run_shell, sandbox_host_line,
 };
 pub use shell::process_group::{GroupError, GroupGuard, run_isolated};
 pub use shell::render::{
@@ -795,6 +809,8 @@ pub use storage::{
     FileBackend, KvBackend, Layout, Records, Snapshot, StorageError, Unit, UnitDescriptor,
     is_valid_record_key, is_valid_unit_name,
 };
+pub use storage::sqlite::SqliteBackend;
+pub use ptc::tools::register_run_code_tool;
 pub use subagent::depth::{
     Depth as SubagentDepth, DepthError as SubagentDepthError, Limit as SubagentDepthLimit,
 };
@@ -802,6 +818,7 @@ pub use subagent::interrupt::{
     Armed as InterruptArmed, Cancellers, InterruptOutcome, Interrupter, default_interrupter,
     subagent_interrupt_tool,
 };
+pub use subagent::model_tool::register_list_subagent_models_tool;
 pub use subagent::pool::{Pool as SubagentPool, Slot as SubagentSlot};
 pub use subagent::providers::{
     Capabilities as SubagentCapabilities, ChildHandle, ProviderHandle, ProviderRegistry,
@@ -924,10 +941,12 @@ pub use util::time::{
     parse_instant,
 };
 pub use web::tools::{DEFAULT_SOURCES as WEB_DEFAULT_SOURCES, fetch_tool, search_tool};
+pub use workspace::model_tools::register_list_workspace_tool;
 pub use web::{
     EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult, SearchProvider,
     SearchRequest, SearchResult, SearchSource, Web, WebError, build_web_from_env,
 };
+pub use workflow::node::NodeScriptEngine;
 pub use workflow::rpc::register_workflow_methods;
 pub use workflow::tool::{register_workflow_tools, workflow_run_tool, workflow_status_tool};
 pub use workflow::{

@@ -468,7 +468,9 @@ fn confined_argv(
         crate::sandbox::policy::platform_chain(host_os()),
         |runner| {
             runner.program().and_then(|name| {
-                if has_program(name) {
+                if has_program(name)
+                    && (runner != crate::sandbox::policy::Runner::Bwrap || bwrap_usable())
+                {
                     Some(crate::sandbox::policy::static_enforcement(runner))
                 } else {
                     None
@@ -558,6 +560,127 @@ async fn run_shell_program(
 pub fn has_program(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// Performs a functional bwrap probe instead of treating a binary on `PATH` as enforcement.
+///
+/// Distributions may ship bubblewrap while disabling unprivileged user namespaces; in that case
+/// merely discovering the executable would make a supposedly confined command run and fail later
+/// with a misleading shell error.
+#[must_use]
+pub fn bwrap_usable() -> bool {
+    has_program("bwrap")
+        && std::process::Command::new("bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "/bin/true",
+            ])
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+/// Registers `pwsh` on the same confinement path as `bash`.
+///
+/// A host without `pwsh` gets `code=no_pwsh`. A host that has it still refuses when the sandbox
+/// runner cannot be enforced.
+pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
+    use std::sync::Arc;
+
+    let execute: crate::core::tools::ToolBody =
+        Arc::new(|args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {
+            Box::pin(async move {
+                if !has_program("pwsh") {
+                    return Ok(crate::core::tools::ToolResult::error(
+                        "code=no_pwsh; PowerShell is not installed on this host",
+                    ));
+                }
+                let Some(command) = args
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|command| !command.trim().is_empty())
+                else {
+                    return Ok(crate::core::tools::ToolResult::error("command is required"));
+                };
+                if args
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|description| description.trim().is_empty())
+                {
+                    return Ok(crate::core::tools::ToolResult::error(
+                        "description is required",
+                    ));
+                }
+                let workspace = ctx
+                    .workspace
+                    .clone()
+                    .or_else(|| ctx.cwd.clone())
+                    .or_else(|| std::env::current_dir().ok());
+                let Some(workspace) = workspace else {
+                    return Ok(crate::core::tools::ToolResult::error(
+                        "pwsh requires a workspace",
+                    ));
+                };
+                let mode = ctx
+                    .session_sandbox
+                    .unwrap_or(crate::shell::SandboxMode::WorkspaceWrite);
+                let script = format!(
+                    "pwsh -NoLogo -NonInteractive -Command {}",
+                    shell_quote(command)
+                );
+                let mut options = ExecOptions::default().with_baseline_environment();
+                options.cwd = ctx.cwd.clone().or_else(|| Some(workspace.clone()));
+                options.workspace = Some(workspace.clone());
+                options.policy = Some(PathPolicy::new(&workspace).confined(mode));
+                options.confine = Some(mode);
+                match run_bash(&script, &options, &ctx.cancel).await {
+                    Ok(output) => Ok(crate::core::tools::ToolResult::json(serde_json::json!({
+                        "exitCode": output.code,
+                        "stdout": output.stdout,
+                        "stderr": output.stderr,
+                        "ok": output.success(),
+                    }))),
+                    Err(error) => Ok(crate::core::tools::ToolResult::error(error.to_string())),
+                }
+            })
+        });
+    tools.register(crate::core::tools::ToolDefinition::new(
+        "pwsh",
+        "Run a PowerShell command under the session sandbox. Refuses when pwsh or the sandbox runner is unavailable.",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "description"],
+            "properties": {
+                "command": { "type": "string" },
+                "description": { "type": "string" },
+                "timeoutMs": { "type": "integer" },
+                "workdir": { "type": "string" }
+            }
+        }),
+        execute,
+    ));
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// One startup line describing whether `workspace-write` can be enforced on this host.
+#[must_use]
+pub fn sandbox_host_line() -> String {
+    if bwrap_usable() {
+        "sandbox: workspace-write is enforced with bubblewrap; the landlock launcher is not built"
+            .to_owned()
+    } else {
+        "sandbox: workspace-write is unavailable (bubblewrap probe failed, landlock launcher is not built); confined commands will be refused"
+            .to_owned()
+    }
 }
 
 /// Asks before this command runs under a wider sandbox than the session has.

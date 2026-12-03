@@ -35,6 +35,7 @@ pub mod per_record;
 pub mod persistence_lease;
 pub mod persistence_win32;
 pub mod quota;
+pub mod sqlite;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -226,6 +227,15 @@ pub enum StorageError {
         path: String,
         /// The cause.
         source: std::io::Error,
+    },
+
+    /// SQLite rejected an operation.
+    #[error("storage sqlite on `{path}`: {message}")]
+    Sql {
+        /// Database path.
+        path: String,
+        /// Driver error.
+        message: String,
     },
 }
 

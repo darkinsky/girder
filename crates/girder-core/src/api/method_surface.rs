@@ -136,6 +136,11 @@ const DECLARED: &[Declared] = &[
         registration: "register_attachment_method",
         capability: Some("attachment store"),
     },
+    Declared {
+        method: "fileUploads.upload",
+        registration: "register_file_uploads_method",
+        capability: Some("attachment store + staged upload registry"),
+    },
     // No capability: `register_prompt` registers the same name without a runtime, and the handler
     // then acknowledges without running a turn. `serve` supplies a runtime, which is a better
     // build, not a different declaration.

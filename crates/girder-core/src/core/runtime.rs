@@ -287,6 +287,8 @@ pub struct AgentRuntime {
     tool_settings: Option<Arc<dyn crate::SettingsStore>>,
     /// Whether the opening message is sent to the model for a title.
     refine_titles: bool,
+    /// Retries a failed model call from the agent loop.
+    request_retry: Option<crate::llm::retry::RetryPolicy>,
     /// Where `exit_plan_mode` records the session it is reviewing.
     plan_sessions: Option<Arc<crate::core::plan_mode::PlanSessions>>,
     /// Where the team task tools record the session they are reviewing.
@@ -413,6 +415,7 @@ impl AgentRuntime {
             working_directory: None,
             tool_settings: None,
             refine_titles: false,
+            request_retry: None,
             plan_sessions: None,
             team_sessions: None,
             live_parents: None,
@@ -559,6 +562,13 @@ impl AgentRuntime {
     pub fn set_tool_settings(this: &mut Arc<Self>, store: Arc<dyn crate::SettingsStore>) {
         if let Some(inner) = Arc::get_mut(this) {
             inner.tool_settings = Some(store);
+        }
+    }
+
+    /// Retries failed model calls from the agent loop and records each scheduled attempt.
+    pub fn set_request_retry(this: &mut Arc<Self>, policy: crate::llm::retry::RetryPolicy) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.request_retry = Some(policy);
         }
     }
 
@@ -1003,6 +1013,7 @@ impl AgentRuntime {
             context = context.with_tool_budget(store);
         }
         context.refine_titles = self.refine_titles;
+        context.request_retry = self.request_retry.clone();
         context.plan_sessions = self.plan_sessions.clone();
         context.team_sessions = self.team_sessions.clone();
         context.live_parents = self.live_parents.clone();

@@ -26,8 +26,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::api::remote::SessionCatalog;
 use crate::core::tools::{ToolDefinition, ToolResult, ToolRunContext};
-use crate::session::query::{Kind, Query, Results};
+use crate::session::query::{CatalogCatalogue, Kind, Query, Results};
 
 /// How many hits one call returns before it stops and says so.
 pub const DEFAULT_HITS: usize = 50;
@@ -61,7 +62,42 @@ pub fn session_search_tool(root: PathBuf) -> ToolDefinition {
     )
 }
 
-fn search(args: &serde_json::Value, root: &std::path::Path) -> ToolResult {
+/// Builds `session_search` over the same catalog the Remote session methods use.
+///
+/// File search cannot see a SQLite catalog. This reads that catalog, including its stored working
+/// directory and parent session when a query filters on them.
+#[must_use]
+pub fn session_search_catalog_tool(catalog: Arc<dyn SessionCatalog>) -> ToolDefinition {
+    ToolDefinition::new(
+        "session_search",
+        "Searches earlier conversations for something that was said",
+        json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "Text to look for; omit to match everything" },
+                "session": { "type": "string", "description": "Restrict to one session id" },
+                "kind": {
+                    "type": "string",
+                    "enum": ["messages", "tools", "boundaries"],
+                    "description": "Restrict to one sort of event"
+                },
+                "limit": { "type": "number", "description": "Maximum hits to return" }
+            }
+        }),
+        Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
+            let catalog = Arc::clone(&catalog);
+            Box::pin(async move {
+                let (query, limit) = query_from_args(&args);
+                let catalogue: Arc<dyn crate::session::query::Catalogue> =
+                    Arc::new(CatalogCatalogue::new(catalog));
+                let results = crate::session::query::query(&catalogue, &query).await;
+                Ok(ToolResult::text(render(&results, limit)))
+            })
+        }),
+    )
+}
+
+fn query_from_args(args: &serde_json::Value) -> (Query, usize) {
     let limit = usize::try_from(
         args.get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -69,17 +105,12 @@ fn search(args: &serde_json::Value, root: &std::path::Path) -> ToolResult {
     )
     .unwrap_or(DEFAULT_HITS)
     .max(1);
-
-    // Parsed, so a model that writes `error -warning` gets the operator rather than a literal search for that string:
-    // the tool's description promises the operators, and a model that reads it will use them.
     let query = Query::parse(
         args.get("text")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default(),
     );
-    let mut query = Query {
-        // A model that sent an unknown spelling gets no filter rather than an error: it is reasoning about what it
-        // asked for, and a tool result it can read serves better than a refusal it has to decode.
+    let query = Query {
         kind: args
             .get("kind")
             .and_then(serde_json::Value::as_str)
@@ -92,9 +123,11 @@ fn search(args: &serde_json::Value, root: &std::path::Path) -> ToolResult {
         limit: Some(limit),
         ..query
     };
-    // A query with no text matches everything, which is what a caller asking "show me this session" means. Anything
-    // else would need a second tool for the same read.
-    query.limit = Some(limit);
+    (query, limit)
+}
+
+fn search(args: &serde_json::Value, root: &std::path::Path) -> ToolResult {
+    let (query, limit) = query_from_args(args);
 
     let results = crate::session::query::search_files(root, &query);
     ToolResult::text(render(&results, limit))

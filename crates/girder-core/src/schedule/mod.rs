@@ -37,6 +37,7 @@
 //! this instant", and a scheduler loop is the caller's business. That separation is what makes every
 //! rule testable without waiting or mocking a clock.
 
+pub mod live;
 pub mod reminder;
 pub mod rpc;
 pub mod runner;
@@ -666,6 +667,23 @@ fn next_cron(expression: &CronExpression, offset: Offset, after: Instant) -> Opt
     None
 }
 
+/// Where a firing is delivered.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ScheduleTarget {
+    /// Stored, and not armed.
+    #[default]
+    Unbound,
+    /// Deliver every firing to this existing session.
+    Session(String),
+    /// Create one session on the first firing and reuse it afterwards.
+    NewOnce {
+        /// The session created by the first firing, once it exists.
+        session: Option<String>,
+    },
+    /// Create a new session on every firing.
+    Fresh,
+}
+
 /// A durable schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
@@ -679,6 +697,28 @@ pub struct Schedule {
     pub rule: Rule,
     /// Whether it is still active.
     pub active: bool,
+    /// Existing session that receives each firing. `None` means the task is stored and not armed,
+    /// unless [`Schedule::target`] creates a session when the task fires.
+    pub session: Option<String>,
+    /// Where firings go. A restored file that only stored `session` is treated as [`ScheduleTarget::Session`].
+    pub target: ScheduleTarget,
+    /// Monotonic wall-clock revision used by optimistic schedule edits.
+    pub updated_at: Instant,
+    /// Delivery receipts, newest first and bounded by the store.
+    pub delivery_history: Vec<DeliveryRecord>,
+}
+
+/// One durable acknowledgement of a scheduled delivery attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryRecord {
+    /// When the occurrence was due.
+    pub due: Instant,
+    /// When the host accepted or rejected the prompt.
+    pub recorded_at: Instant,
+    /// Whether the prompt reached the session inbox.
+    pub delivered: bool,
+    /// Human-readable failure, when delivery was rejected.
+    pub error: Option<String>,
 }
 
 /// The longest a stored title may be.
@@ -727,7 +767,127 @@ pub fn create(
         prompt: prompt.to_owned(),
         rule,
         active: true,
+        session: None,
+        target: ScheduleTarget::Unbound,
+        updated_at: now_millis(),
+        delivery_history: Vec::new(),
     })
+}
+
+impl Schedule {
+    /// Names the existing session that should receive each firing.
+    #[must_use]
+    pub fn targeting(mut self, session: impl Into<String>) -> Self {
+        let session = session.into();
+        if session.is_empty() {
+            self.session = None;
+            self.target = ScheduleTarget::Unbound;
+        } else {
+            self.session = Some(session.clone());
+            self.target = ScheduleTarget::Session(session);
+        }
+        self
+    }
+
+    /// Delivers by creating a session on the first firing and reusing it.
+    #[must_use]
+    pub fn new_once(mut self) -> Self {
+        self.session = None;
+        self.target = ScheduleTarget::NewOnce { session: None };
+        self
+    }
+
+    /// Delivers by creating a session on every firing.
+    #[must_use]
+    pub fn fresh_session(mut self) -> Self {
+        self.session = None;
+        self.target = ScheduleTarget::Fresh;
+        self
+    }
+
+    /// Whether a live store should arm this task.
+    #[must_use]
+    pub fn delivers(&self) -> bool {
+        match &self.target {
+            ScheduleTarget::Unbound => false,
+            ScheduleTarget::Session(id) => !id.is_empty(),
+            ScheduleTarget::NewOnce { .. } | ScheduleTarget::Fresh => true,
+        }
+    }
+
+    /// Whether the next firing must create a session before prompting.
+    #[must_use]
+    pub fn needs_new_session(&self) -> bool {
+        matches!(
+            self.target,
+            ScheduleTarget::Fresh | ScheduleTarget::NewOnce { session: None }
+        )
+    }
+
+    /// The session id the next firing should use.
+    ///
+    /// A task that creates a session uses `{id}-{now}` so two firings in the same millisecond still
+    /// differ by the schedule id, and a later firing of `Fresh` does not reuse the previous id.
+    #[must_use]
+    pub fn next_session_id(&self, now: Instant) -> Option<String> {
+        match &self.target {
+            ScheduleTarget::Session(id) if !id.is_empty() => Some(id.clone()),
+            ScheduleTarget::NewOnce { session: Some(id) } => Some(id.clone()),
+            ScheduleTarget::NewOnce { session: None } | ScheduleTarget::Fresh => {
+                Some(format!("{}-{now}", session_token(self.id.as_str())))
+            }
+            ScheduleTarget::Session(_) | ScheduleTarget::Unbound => None,
+        }
+    }
+
+    /// Records a session created for this task.
+    ///
+    /// `Fresh` keeps creating a new session next time. `NewOnce` keeps the first id.
+    pub fn remember_session(&mut self, id: String) {
+        match &mut self.target {
+            ScheduleTarget::NewOnce { session } => {
+                *session = Some(id.clone());
+                self.session = Some(id);
+            }
+            ScheduleTarget::Fresh => {
+                self.session = Some(id);
+            }
+            ScheduleTarget::Session(_) | ScheduleTarget::Unbound => {
+                self.target = ScheduleTarget::Session(id.clone());
+                self.session = Some(id);
+            }
+        }
+    }
+
+    /// Records a delivery attempt and keeps the newest 100 receipts.
+    pub fn record_delivery(&mut self, record: DeliveryRecord) {
+        self.delivery_history.insert(0, record);
+        self.delivery_history.truncate(100);
+        self.updated_at = now_millis().max(self.updated_at.saturating_add(1));
+    }
+}
+
+/// Turns a schedule id into a session id the catalog can store as one file name.
+fn session_token(id: &str) -> String {
+    let mut token: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '/' || ch == '\\' {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    if token.is_empty() || token == "." || token == ".." {
+        token = "schedule".to_owned();
+    }
+    // A millisecond suffix is at most 20 digits. Stay under the session filename limit.
+    const MAX_TOKEN_BYTES: usize = 200;
+    if token.len() > MAX_TOKEN_BYTES {
+        token.truncate(MAX_TOKEN_BYTES);
+    }
+    token
 }
 
 /// The next time a schedule should fire, given the last time it fired.

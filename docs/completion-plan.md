@@ -1,4 +1,9 @@
+SQLite session persistence can be selected in production with `GIRDER_SESSION_SQLITE=/path/to/sessions.db`.
+It uses WAL, a single serialized writer, indexed session events, and preserves the existing directory
+catalog as the default/fallback.
 # Girder 完成计划
+
+本文件记录已经完成的第一阶段。全量对齐的后续顺序在 `docs/full-alignment-plan.md`。
 
 目标是让本仓库成为 DeepSeek Harness `0.2.3-alpha.2` 的可用后端：官方 Web UI 能连上，主 Agent 的工具、提示词和会话行为与上游稳定区一致。
 

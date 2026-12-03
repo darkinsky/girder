@@ -15,7 +15,7 @@ use crate::schedule::rpc::{ScheduleStore, tool_create, tool_edit, tool_list, too
 pub fn register_schedule_tools(tools: &ToolRegistry, store: Arc<dyn ScheduleStore>) {
     tools.register(schedule_tool(
         "schedule_create",
-        "Create a scheduled task. This build stores the task in memory; it does not deliver prompts after a timer fires.",
+        "Create a scheduled task. `target` is `this_session` for an existing session, `new_once` to create one session on the first firing, or `new` to create a session on every firing. A task with no destination is stored and not armed.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -23,6 +23,8 @@ pub fn register_schedule_tools(tools: &ToolRegistry, store: Arc<dyn ScheduleStor
             "properties": {
                 "title": {"type": "string", "description": "Task name, at most 120 characters."},
                 "prompt": {"type": "string", "description": "Instruction to deliver when the task fires."},
+                "session": {"type": "string", "description": "Existing session id. Required when target is this_session."},
+                "target": {"type": "string", "enum": ["this_session", "new_once", "new"], "description": "Where each firing is delivered."},
                 "timing": {
                     "type": "object",
                     "description": "Timing object: {kind: \"after\", after_seconds}, {kind: \"every\", every_seconds}, or {kind: \"cron\", cron: {expression, time_zone}}."

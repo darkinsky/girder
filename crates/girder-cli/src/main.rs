@@ -637,6 +637,7 @@ async fn serve(
         resolve_watched(&watch)
     };
 
+    eprintln!("{}", girder_core::sandbox_host_line());
     print_banner(address, &selected, tls.is_some());
     if let Some(auth) = browser_auth.as_ref() {
         let scheme = if tls.is_some() { "https" } else { "http" };
@@ -683,10 +684,19 @@ async fn serve(
     });
     let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
+    let live_schedules = Arc::new(
+        match std::env::var("GIRDER_SESSION_SQLITE") {
+            Ok(path) => girder_core::LiveScheduleStore::open_sqlite(path),
+            Err(_) => girder_core::LiveScheduleStore::open(sessions_root().join("schedules.json")),
+        }
+        .map_err(|error| anyhow::anyhow!("schedule store: {error}"))?,
+    );
     let schedules: Arc<dyn girder_core::schedule::rpc::ScheduleStore> =
-        Arc::new(girder_core::MemoryScheduleStore::new());
+        Arc::clone(&live_schedules) as _;
     let tools = girder_core::ToolRegistry::new();
     tools.register(list_tool());
+    girder_core::register_list_session_tool(&tools, Arc::clone(&catalog));
+    tools.register(girder_core::session_search_catalog_tool(session_catalog()));
     // The same file, search, todo, and web tools a one-shot prompt registers. The server used to
     // stop at `list` and `bash`, so a client turn could not read or edit a file.
     let (directory, plans, teams) = register_tools_with_bus(
@@ -725,6 +735,7 @@ async fn serve(
     // and a `set_goal` on a clone would wire only that clone while the server kept driving the original.
     // The route table the model picker reads. Populated from `/models` when available, else `cli.model`.
     let routes = build_routes_with_listing(&cli.model, discovered_listing.as_ref());
+    girder_core::register_list_subagent_models_tool(&tools, Arc::clone(&routes));
 
     let mut runtime = girder_core::AgentRuntime::assemble_with(
         girder_core::RuntimeConfig {
@@ -762,11 +773,18 @@ async fn serve(
             sessions_root().join("settings.json"),
         )),
     );
+    girder_core::AgentRuntime::set_request_retry(&mut runtime, call_retry_policy(&cli.model));
     girder_core::AgentRuntime::set_refine_titles(&mut runtime, true);
     girder_core::AgentRuntime::set_plan_sessions(&mut runtime, Arc::clone(&plans));
     girder_core::AgentRuntime::set_team_sessions(&mut runtime, teams);
     girder_core::AgentRuntime::set_live_parents(&mut runtime, parents);
     girder_core::AgentRuntime::set_max_depth(&mut runtime, cli.max_depth);
+    let session_factory_catalog = Arc::clone(&catalog);
+    girder_core::register_session_send_message_tool(
+        &tools,
+        Arc::clone(&runtime),
+        Arc::new(move |session_id| session_factory_catalog.open(session_id)),
+    );
 
     let attachments = Arc::new(girder_core::AttachmentFileStore::open(attachments_root())?);
     let staged_uploads = Arc::new(girder_core::StagedUploadRegistry::new());
@@ -778,6 +796,7 @@ async fn serve(
     // disappears when the process stops; replacing both methods points them at the same files.
     girder_core::register_attachment_upload_method(&mut remote, &attachments);
     girder_core::register_attachment_method(&mut remote, &attachments);
+    girder_core::register_file_uploads_method(&mut remote, &catalog, &attachments, &staged_uploads);
 
     // The projection bridge: a client reads folded session state without replaying the log itself.
     // Without this the browser would need its own copy of every projection's fold logic, and the two
@@ -812,10 +831,14 @@ async fn serve(
     girder_core::register_job_tools(&tools, Arc::clone(&jobs));
     // The capability tools, including `goal`, register against the state defined above: a second `GoalState` here
     // would be the exact defect being fixed, because the model would edit a copy the loop never reads.
-    register_capability_tools(&tools, &workspace, &goals);
+    // The workflow registry is the same one `workflow.*` uses, so a run a model starts is the run a client polls.
+    let workflows = Arc::new(girder_core::WorkflowRegistry::with_engine(Arc::new(
+        girder_core::NodeScriptEngine::new(workspace.clone()),
+    )));
+    register_capability_tools_with(&tools, &workspace, &goals, Arc::clone(&workflows));
     // The servers in settings, started once and held so a later restart stops the child that is
     // actually answering. An empty list is a deployment with no MCP, not a failure.
-    let (mcp_servers, mcp_live) = mount_mcp(&tools).await;
+    let (mcp_servers, mcp_live) = mount_mcp(Arc::clone(&tools)).await;
 
     // Workspace registrations: the directories a session may run in, persisted beside sessions.
     let workspaces = Arc::new(girder_core::api::config::WorkspaceRegistry::open(
@@ -824,6 +847,7 @@ async fn serve(
     workspaces
         .bootstrap_from_sessions(session_catalog().as_ref())
         .await;
+    girder_core::register_list_workspace_tool(&tools, Arc::clone(&workspaces));
     let file_preferences = Arc::new(
         girder_core::FilePreferences::open(sessions_root().join("workspace-preferences.json"))
             .with_notifier(workspaces.notifier()),
@@ -851,6 +875,8 @@ async fn serve(
         &children,
         &bus,
         local_credentials.clone(),
+        Arc::clone(&workflows),
+        &tools,
     );
     tools.register(girder_core::ask_user_question_tool_with_bus(
         Arc::clone(&questions),
@@ -869,7 +895,7 @@ async fn serve(
 
     // Searching across session logs. The root is the same one the catalog reads, so a search cannot report a session
     // the catalog does not show.
-    girder_core::register_session_query_methods(&mut remote, &sessions_root());
+    girder_core::register_session_query_catalog(&mut remote, session_catalog());
 
     // Host capabilities: handing a path to the desktop. The workspace is the boundary, so a client cannot ask the host
     // to open something the tools could not read.
@@ -957,6 +983,18 @@ async fn serve(
     );
 
     let cancel = CancellationToken::new();
+    {
+        let schedules = Arc::clone(&live_schedules);
+        let runtime = Arc::clone(&runtime);
+        let catalog = session_catalog();
+        let deliver: girder_core::AsyncDeliverer = Arc::new(move |firing| {
+            let schedules = Arc::clone(&schedules);
+            let runtime = Arc::clone(&runtime);
+            let catalog = Arc::clone(&catalog);
+            Box::pin(async move { deliver_schedule(schedules, runtime, catalog, firing).await })
+        });
+        tokio::spawn(Arc::clone(&live_schedules).run(deliver, cancel.clone()));
+    }
     let gzip = gzip.then_some((
         girder_core::host::webserver::DEFAULT_COMPRESSION_LEVEL,
         girder_core::host::webserver::DEFAULT_COMPRESSION_THRESHOLD_BYTES,
@@ -1283,9 +1321,8 @@ fn register_lifecycle_surface(
         queues,
         Some(attachments),
     );
-    // Scheduled tasks are stored in memory: a restart forgets them, and the module says so rather than implying a
-    // durability it does not have. Nothing triggers them yet -- the trigger needs a runtime loop, which is a separate
-    // piece -- so a created task is recorded and inert.
+    // Scheduled tasks live in process memory: a restart forgets them. Tasks that name an existing
+    // session are armed by the loop started below; a task without a session stays stored.
     girder_core::register_schedule_methods(remote, schedules);
 
     girder_core::register_session_lifecycle_methods_with_archive_and_events(
@@ -1371,12 +1408,14 @@ fn register_workspace_file_surface(
     children: &Arc<girder_core::subagent::rpc::RunningChildren>,
     bus: &Arc<EventBus>,
     local_credentials: Option<Arc<girder_core::LocalCredentialSource>>,
+    workflows: Arc<girder_core::WorkflowRegistry>,
+    tools: &girder_core::ToolRegistry,
 ) -> Arc<girder_core::QuestionQueue> {
     // Settings share this function rather than `serve` because they are the other half of what a client configures --
     // and because `serve` has been at the length limit three times now, which is the lint saying the same thing.
     register_settings_surface(remote);
     register_goal_surface(remote);
-    register_workflow_surface(remote);
+    register_workflow_surface(remote, workflows);
     let questions = register_question_surface(remote);
     // Task-graph validation, so a client can refuse a cyclic plan before submitting it: every
     // individual edit in such a graph is valid, and the plan then never starts.
@@ -1524,6 +1563,10 @@ fn register_workspace_file_surface(
         Arc::new(entries)
     };
     girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(remote, &plugin_entries);
+    girder_core::boot::stable_tools::register_plugin_manager_tool(
+        &tools,
+        Arc::clone(&plugin_entries),
+    );
     girder_core::boot::plugin_manager_rpc::register_plugin_inventory_methods(remote, &{
         let mut entries = girder_core::boot::plugin_entries::Registry::new();
         entries.insert(girder_core::boot::plugin_entries::Entry {
@@ -1604,6 +1647,7 @@ fn register_workspace_file_surface(
     // takes the same entry registry `pluginManager` answers from.
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
     girder_core::boot::plugin_market_rpc::register_market_methods(remote, &market, &plugin_entries);
+    girder_core::boot::stable_tools::register_plugin_market_tool(&tools, Arc::clone(&market));
     // `workspace.initializeDefault`: creates the first workspace, and only when there is none. The
     // directory is the deployment's, taken from the same sessions root the catalog reads -- a server
     // that picked one itself would be writing into a path nobody chose.
@@ -1876,7 +1920,7 @@ fn configured_mcp_servers() -> Vec<girder_core::mcp::config::ServerConfig> {
 
 /// Starts each enabled server and registers its tools on the same registry the model calls.
 async fn mount_mcp(
-    tools: &girder_core::ToolRegistry,
+    tools: Arc<girder_core::ToolRegistry>,
 ) -> (
     Arc<Vec<girder_core::mcp::config::ServerConfig>>,
     Arc<girder_core::McpRegistry>,
@@ -1899,8 +1943,9 @@ async fn mount_mcp(
             Err(error) => eprintln!("[mcp] {}: failed ({error})", server.name),
         }
     }
-    let registered = girder_core::register_mcp_tools(tools, &registry);
-    girder_core::register_mcp_resource_tools(tools, &registry);
+    let registered = girder_core::register_mcp_tools(&tools, &registry);
+    girder_core::register_mcp_resource_tools(&tools, &registry);
+    girder_core::register_mcp_load_tools(&tools, &registry);
     if registered > 0 {
         eprintln!("[mcp] registered {registered} tool(s)");
     }
@@ -2202,17 +2247,11 @@ fn build_provider_with_lookup(
         });
     };
     eprintln!("[provider] live: {}", cli.model);
-    // Wrapped so a transient failure is retried: a 429 or a dropped connection would otherwise end a turn that the next
-    // attempt would have completed.
-    let retrying: Arc<dyn girder_core::LlmProvider> = Arc::new(girder_core::RetryingProvider::new(
-        provider,
-        call_retry_policy(&cli.model),
-    ));
-    // Cached outside the retry: a hit should never reach the transport, and a retry that failed should be retried
-    // again. An unstated temperature is not cached -- the provider's default is invisible here, and caching a sampled
+    // Cached outside the agent loop's retry: a hit should never reach the transport. An unstated
+    // temperature is not cached -- the provider's default is invisible here, and caching a sampled
     // answer would make the second call return the first call's dice roll.
     Arc::new(girder_core::CachingProvider::new(
-        retrying,
+        provider,
         temperature_from_env(),
     ))
 }
@@ -2675,8 +2714,10 @@ fn register_goal_surface(remote: &mut girder_core::RemoteRegistry) {
 /// Upstream has no RPC surface for workflows -- it exposes a Cordis service, lifecycle events and a model tool -- so these
 /// four methods are shaped for a client rather than copied from one. `start` returns an id immediately instead of awaiting
 /// the run, because a caller that is not handed an id can neither poll nor cancel.
-fn register_workflow_surface(remote: &mut girder_core::RemoteRegistry) {
-    let workflows = Arc::new(girder_core::WorkflowRegistry::new());
+fn register_workflow_surface(
+    remote: &mut girder_core::RemoteRegistry,
+    workflows: Arc<girder_core::WorkflowRegistry>,
+) {
     girder_core::register_workflow_methods(remote, workflows);
 }
 
@@ -2737,6 +2778,20 @@ fn register_capability_tools(
     workspace: &std::path::Path,
     goals: &std::sync::Arc<std::sync::Mutex<girder_core::GoalState>>,
 ) {
+    register_capability_tools_with(
+        tools,
+        workspace,
+        goals,
+        Arc::new(girder_core::WorkflowRegistry::new()),
+    );
+}
+
+fn register_capability_tools_with(
+    tools: &girder_core::ToolRegistry,
+    workspace: &std::path::Path,
+    goals: &std::sync::Arc<std::sync::Mutex<girder_core::GoalState>>,
+    workflows: Arc<girder_core::WorkflowRegistry>,
+) {
     // The instruction files are the project's own rules; a model that cannot see them cannot follow them.
     tools.register(girder_core::instructions_tool(
         workspace.to_path_buf(),
@@ -2753,9 +2808,13 @@ fn register_capability_tools(
     tools.register(girder_core::lsp_tool(Arc::new(
         girder_core::LspRegistry::new(),
     )));
+    girder_core::register_run_code_tool(tools);
 
     // A workflow needs an engine. Without one the run tool reports that rather than accepting work it cannot do.
-    girder_core::register_workflow_tools(tools, Arc::new(girder_core::WorkflowRegistry::new()));
+    girder_core::register_workflow_tools(tools, workflows);
+    girder_core::register_pwsh_tool(tools);
+    girder_core::boot::stable_tools::register_load_workspace_dependencies_tool(tools);
+    girder_core::boot::stable_tools::register_cordis_inspect_tool(tools);
 }
 
 /// How the history is compacted.
@@ -2784,7 +2843,100 @@ fn compaction_policy() -> girder_core::CompactionPolicy {
     }
 }
 
+async fn deliver_schedule(
+    schedules: Arc<girder_core::LiveScheduleStore>,
+    runtime: Arc<girder_core::AgentRuntime>,
+    catalog: Arc<dyn girder_core::SessionCatalog>,
+    firing: girder_core::Firing,
+) -> girder_core::Delivery {
+    let Some(mut schedule) =
+        girder_core::ScheduleStore::get(schedules.as_ref(), firing.id.as_str())
+    else {
+        return girder_core::Delivery::Failed {
+            reason: format!("schedule `{}` disappeared before delivery", firing.id),
+        };
+    };
+    let Some(session_id) = schedule.next_session_id(girder_core::now_millis()) else {
+        return girder_core::Delivery::Failed {
+            reason: format!("schedule `{}` has no session", firing.id),
+        };
+    };
+    if schedule.needs_new_session() {
+        if let Err(error) = catalog.create(&session_id).await {
+            let reason = error.to_string();
+            eprintln!("[schedule] create `{session_id}`: {reason}");
+            return girder_core::Delivery::Failed { reason };
+        }
+        schedule.remember_session(session_id.clone());
+        if let Err(error) = girder_core::ScheduleStore::insert(schedules.as_ref(), schedule.clone())
+        {
+            let reason = error.to_string();
+            eprintln!("[schedule] remember `{session_id}`: {reason}");
+            return girder_core::Delivery::Failed { reason };
+        }
+    }
+    let Some(session) = catalog.open(&session_id) else {
+        let reason = format!("session `{session_id}` not found");
+        eprintln!("[schedule] {reason}");
+        return girder_core::Delivery::Failed { reason };
+    };
+    if let Some(turn) = runtime.enqueue(&session_id, &firing.prompt, false) {
+        return {
+            eprintln!("[schedule] queued `{session_id}` as turn {turn}");
+            girder_core::Delivery::Delivered
+        };
+    }
+    match girder_core::AgentRuntime::prompt(&runtime, &session_id, &firing.prompt, session).await {
+        Ok(_) => girder_core::Delivery::Delivered,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("[schedule] `{session_id}`: {reason}");
+            girder_core::Delivery::Failed { reason }
+        }
+    }
+}
+
 fn session_catalog() -> Arc<dyn girder_core::SessionCatalog> {
+    static SHARED: std::sync::OnceLock<Arc<dyn girder_core::SessionCatalog>> =
+        std::sync::OnceLock::new();
+    Arc::clone(SHARED.get_or_init(open_session_catalog))
+}
+
+fn open_session_catalog() -> Arc<dyn girder_core::SessionCatalog> {
+    if let Ok(path) = std::env::var("GIRDER_SESSION_SQLITE") {
+        match girder_core::SqliteSessionCatalog::open(&path) {
+            Ok(catalog) => {
+                match catalog.import_directory(sessions_root()) {
+                    Ok(report) => {
+                        if report.imported > 0 {
+                            eprintln!(
+                                "[session] sqlite: imported {} current-format directory log(s)",
+                                report.imported
+                            );
+                        }
+                        for refusal in report.refused {
+                            eprintln!(
+                                "[session] sqlite: refused legacy log `{}`: {}",
+                                refusal.id, refusal.reason
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[session] sqlite directory import unavailable: {error}");
+                    }
+                }
+                if std::env::var("GIRDER_BACKEND_REPORT").is_ok() {
+                    eprintln!("[session] sqlite: sessions persisted in {path}");
+                }
+                return Arc::new(catalog);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[session] sqlite backend unavailable ({error}); using directory backend"
+                );
+            }
+        }
+    }
     // Through `choose_session_backend`, not straight to a directory: the module exists so the choice is stated with a
     // reason, and so a test run cannot write into a real sessions directory. A missing directory lists as empty rather
     // than erroring, because a fresh install has no sessions.
@@ -2875,7 +3027,7 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     // The capability tools need a goal state; a prompt run gets its own, which is the same lifetime as the run.
     let goals = Arc::new(std::sync::Mutex::new(girder_core::GoalState::new()));
     register_capability_tools(&tools, &workspace, &goals);
-    let _mcp = mount_mcp(&tools).await;
+    let _mcp = mount_mcp(Arc::clone(&tools)).await;
 
     let local_creds = local_credentials().ok();
     let refresh_creds = local_creds.clone();
@@ -2900,6 +3052,7 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
         cli.model.clone(),
         AgentId::new("cli").expect("valid test id"),
     );
+    context.request_retry = Some(call_retry_policy(&cli.model));
     context.max_turns = cli.max_turns;
     context.max_depth = cli.max_depth;
     // workspace-write asks before a command or a file change. danger-full-access does not ask, and
@@ -2915,6 +3068,7 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     context.compaction = Some(compaction_policy());
     context.goal = Some(std::sync::Arc::clone(&goals));
     let routes = build_routes(&cli.model);
+    girder_core::register_list_subagent_models_tool(&tools, Arc::clone(&routes));
     if let Some(limits) = model_limits_for(&routes, &cli.model) {
         context.accepts_images = limits.images;
         context.context_window = limits.window;

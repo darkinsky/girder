@@ -47,6 +47,91 @@ pub fn register_mcp_tools(tools: &crate::core::tools::ToolRegistry, mcp: &Arc<Re
     registered
 }
 
+/// Registers `mcp__<server>__load_tools` for every configured server.
+///
+/// Calling it copies the named server tools into the model registry. A name the server does not
+/// offer refuses the whole batch, so a typo cannot load a partial set and leave the model calling
+/// a tool that was never published.
+pub fn register_mcp_load_tools(
+    tools: &Arc<crate::core::tools::ToolRegistry>,
+    mcp: &Arc<Registry>,
+) {
+    for server in mcp.names() {
+        let registry = Arc::clone(mcp);
+        let tool_registry = Arc::clone(tools);
+        let server_name = server.clone();
+        tools.register(ToolDefinition::new(
+            format!("mcp__{server}__load_tools"),
+            format!("Load selected tools from MCP server `{server}` into the model tool list."),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tools"],
+                "properties": {
+                    "tools": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" }
+                    }
+                }
+            }),
+            Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
+                let registry = Arc::clone(&registry);
+                let tool_registry = Arc::clone(&tool_registry);
+                let server_name = server_name.clone();
+                Box::pin(async move {
+                    let Some(requested) = args
+                        .get("tools")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|tools| !tools.is_empty())
+                    else {
+                        return Ok(ToolResult::error("tools must list at least one tool name"));
+                    };
+                    let names = requested
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    if names.len() != requested.len() {
+                        return Ok(ToolResult::error("every tool name must be a string"));
+                    }
+                    if !registry.status(&server_name).is_some_and(|status| status.is_ready()) {
+                        return Ok(ToolResult::error(format!(
+                            "MCP server `{server_name}` is not ready"
+                        )));
+                    }
+                    let Some(catalogue) = registry.catalogue(&server_name) else {
+                        return Ok(ToolResult::error(format!(
+                            "no MCP server named `{server_name}`"
+                        )));
+                    };
+                    let mut selected = Vec::new();
+                    let mut missing = Vec::new();
+                    for name in &names {
+                        match catalogue.tool(name) {
+                            Some(tool) => selected.push(tool.clone()),
+                            None => missing.push(name.clone()),
+                        }
+                    }
+                    if !missing.is_empty() {
+                        return Ok(ToolResult::error(format!(
+                            "unknown tools on `{server_name}`: {}",
+                            missing.join(", ")
+                        )));
+                    }
+                    let mut loaded = Vec::new();
+                    for tool in selected {
+                        let qualified = tool.qualified(&server_name);
+                        tool_registry.register(bridge(&registry, qualified.clone(), tool));
+                        loaded.push(qualified);
+                    }
+                    Ok(ToolResult::json(serde_json::json!({ "loaded": loaded })))
+                })
+            }),
+        ));
+    }
+}
+
 /// Registers `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`.
 ///
 /// The three tools are always present. A server name is an argument, so they can be registered

@@ -475,3 +475,81 @@ pub async fn query(catalogue: &Arc<dyn Catalogue>, query: &Query) -> Results {
     let candidates = catalogue.candidates(query).await;
     run(query, candidates)
 }
+
+/// Searches the sessions a [`crate::api::remote::SessionCatalog`] already stores.
+///
+/// Directory search only sees `*.jsonl.zst` files. A SQLite catalog has no such files, so the same
+/// query has to read the catalog. Session filters use the stored header: every row is persisted, and
+/// this catalogue does not know which sessions currently have a running turn, so a `live` availability
+/// filter matches none of them.
+pub struct CatalogCatalogue {
+    catalog: Arc<dyn crate::api::remote::SessionCatalog>,
+}
+
+impl CatalogCatalogue {
+    /// Searches `catalog`.
+    #[must_use]
+    pub fn new(catalog: Arc<dyn crate::api::remote::SessionCatalog>) -> Self {
+        Self { catalog }
+    }
+}
+
+impl Catalogue for CatalogCatalogue {
+    fn candidates(&self, query: &Query) -> BoxFut<Vec<Candidate>> {
+        let catalog = Arc::clone(&self.catalog);
+        let only = query.session.clone();
+        let filters = query.session_filters.clone();
+        Box::pin(async move {
+            let mut candidates = Vec::new();
+            for record in catalog.list().await {
+                if let Some(only) = &only
+                    && record.id != *only
+                {
+                    continue;
+                }
+                if !filters.is_empty() && !catalog_filters_accept(&catalog, &record.id, &filters) {
+                    continue;
+                }
+                let Some(full) = catalog.read(&record.id).await else {
+                    continue;
+                };
+                candidates.push(Candidate {
+                    id: record.id,
+                    events: full.events,
+                });
+            }
+            candidates.sort_by(|left, right| left.id.cmp(&right.id));
+            candidates
+        })
+    }
+}
+
+fn catalog_filters_accept(
+    catalog: &Arc<dyn crate::api::remote::SessionCatalog>,
+    id: &str,
+    filters: &[crate::session::query_plan::SessionFilter],
+) -> bool {
+    let meta = catalog.session_header(id);
+    let created_at = meta.as_ref().map(|header| header.created_at).unwrap_or(0);
+    let logical = crate::session::query_plan::LogicalSession {
+        header: crate::session::query_plan::LogicalSessionHeader {
+            id: id.to_owned(),
+            created_at: millis_as_f64(created_at),
+            cwd: catalog.working_directory(id),
+            parent_session: meta.and_then(|header| header.parent_session),
+        },
+        live: false,
+        persisted: true,
+    };
+    filters.iter().all(|filter| filter.accepts(&logical))
+}
+
+fn millis_as_f64(value: u64) -> f64 {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "session query ranges are f64 milliseconds; values past 2^53 are not exact"
+    )]
+    {
+        value as f64
+    }
+}

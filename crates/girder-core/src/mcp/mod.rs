@@ -349,6 +349,12 @@ impl Registry {
         self.lock().keys().cloned().collect()
     }
 
+    /// One server's catalogue, when the server is configured.
+    #[must_use]
+    pub fn catalogue(&self, name: &str) -> Option<Catalogue> {
+        self.lock().get(name).map(|server| server.catalogue.clone())
+    }
+
     /// One server's state.
     #[must_use]
     pub fn status(&self, name: &str) -> Option<Status> {

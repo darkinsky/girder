@@ -19,6 +19,7 @@
 //! method with a different cost.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -96,6 +97,27 @@ fn snippet(text: &str) -> String {
     crate::session::query::excerpt(text, MAX_TEXT_CHARS, false)
 }
 
+/// Registers `session.search` over a session catalog.
+///
+/// The catalog is the same one `session.read` uses. A directory of compressed logs cannot answer a
+/// deployment that stores sessions in SQLite, and filters on working directory, creation time, and
+/// parent session are read from the catalog header.
+pub fn register_session_query_catalog(
+    registry: &mut RemoteRegistry,
+    catalog: Arc<dyn crate::api::remote::SessionCatalog>,
+) {
+    registry.register(NAMESPACE, METHOD, move |call: RemoteCall| {
+        let catalog = Arc::clone(&catalog);
+        Box::pin(async move {
+            let query = search_query(&call.args)?;
+            let catalogue: Arc<dyn crate::session::query::Catalogue> =
+                Arc::new(crate::session::query::CatalogCatalogue::new(catalog));
+            let results = crate::session::query::query(&catalogue, &query).await;
+            Ok(search_response(&results))
+        })
+    });
+}
+
 /// Registers `session.search` over the session logs under `root`.
 ///
 /// A free function taking the registry, like the other `register_*` functions: the host decides
@@ -163,7 +185,33 @@ fn search(args: &Value, root: &Path) -> Result<Value, RemoteError> {
         }));
     }
     let results: Results = crate::session::query::search_files(root, &query);
+    Ok(search_response(&results))
+}
 
+fn search_query(args: &Value) -> Result<Query, RemoteError> {
+    let request: SearchRequest =
+        serde_json::from_value(args.clone()).map_err(|error| RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: METHOD.to_owned(),
+            message: error.to_string(),
+        })?;
+    let limit = request
+        .limit
+        .map_or(DEFAULT_LIMIT, |value| {
+            usize::try_from(value).unwrap_or(usize::MAX)
+        })
+        .max(1);
+    let query = Query::parse(request.text.unwrap_or_default());
+    Ok(Query {
+        kind: parse_kind(request.kind.as_deref())?,
+        session: request.session,
+        limit: Some(limit),
+        session_filters: parse_session_filters(args)?,
+        ..query
+    })
+}
+
+fn search_response(results: &Results) -> Value {
     let hits: Vec<Value> = results
         .hits
         .iter()
@@ -171,24 +219,16 @@ fn search(args: &Value, root: &Path) -> Result<Value, RemoteError> {
             json!({
                 "session": hit.session,
                 "seq": hit.seq,
-                // The event's own tag rather than the requested filter: a caller that asked for
-                // everything needs to know what it got, and one that filtered gets confirmation.
                 "kind": hit.kind,
                 "text": snippet(&crate::session::query::searchable_text(&hit.event)),
             })
         })
         .collect();
-
-    // No matches is a result, not a failure: an empty array with the scan count tells a caller
-    // whether nothing exists or nothing was examined, and an error would say neither.
-    Ok(json!({
+    json!({
         "hits": hits,
         "sessionsScanned": results.sessions_scanned,
-        // Reported, never inferred from `hits.len() == limit`: a caller that received exactly the
-        // limit cannot tell a complete answer from a cut-off one, and a tool that guessed would draw
-        // a conclusion the evidence does not support.
         "truncated": results.truncated,
-    }))
+    })
 }
 
 /// Reads the `sessionFilters` a caller sent.

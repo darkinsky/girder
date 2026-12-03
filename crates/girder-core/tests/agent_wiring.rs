@@ -97,6 +97,36 @@ fn context(
     })
 }
 
+/// A provider that fails once with a retryable status, then answers.
+struct Retryable {
+    calls: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl LlmProvider for Retryable {
+    fn stream(
+        &self,
+        _request: LlmRequest,
+        _cancel: CancellationToken,
+    ) -> girder_core::BoxFut<Result<girder_core::ChunkStream, LlmError>> {
+        let attempt = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if attempt == 0 {
+                return Err(LlmError::Provider("429 rate limit".to_owned()));
+            }
+            let chunks = vec![
+                StreamChunk::TextDelta {
+                    index: 0,
+                    text: "ok".to_owned(),
+                },
+                StreamChunk::Finish {
+                    reason: FinishReason::Stop,
+                },
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)) as girder_core::ChunkStream)
+        })
+    }
+}
+
 fn new_session(_name: &str) -> Arc<MemorySession> {
     Arc::new(MemorySession::new())
 }
@@ -314,4 +344,44 @@ async fn the_loop_carries_its_depth() {
 
     assert_eq!(base.depth.get(), 1);
     assert_eq!(base.max_depth, 3);
+}
+
+#[tokio::test]
+async fn a_retryable_provider_failure_is_recorded_and_retried() {
+    let session = new_session("wiring-retry");
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut base = LoopContext::new(
+        Arc::new(Retryable {
+            calls: Arc::clone(&calls),
+        }),
+        Arc::new(girder_core::ToolRegistry::default()) as Arc<dyn ToolRegistryView>,
+        Arc::clone(&session) as Arc<dyn Session>,
+        Arc::new(EventBus::new()),
+        "test-model",
+        AgentId::new("a1").expect("valid"),
+    );
+    base.request_retry = Some(girder_core::RetryPolicy {
+        max_retries: 1,
+        backoff: girder_core::Backoff {
+            initial: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+            jitter_ratio: 0.0,
+        },
+        ..girder_core::RetryPolicy::default()
+    });
+
+    let steps: Vec<_> = girder_core::run(Arc::new(base), "hello", CancellationToken::new())
+        .collect()
+        .await;
+
+    assert!(steps.iter().any(Result::is_ok));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let events = session.replay().await.expect("replay");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::LlmRetry {
+            attempt: 1,
+            reason: Some(reason),
+        } if reason.contains("RATE_LIMIT")
+    )));
 }
