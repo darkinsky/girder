@@ -1522,22 +1522,19 @@ fn confine_spells_landlock_grants_and_refuses_windows_acl() {
     assert!(confined.argv.iter().any(|arg| arg == "--rw"));
     assert!(confined.argv.windows(2).any(|pair| pair == ["--", "bash"]));
 
-    // The ACL runner's argv carries SIDs this build does not materialize.
-    let error = confine(
+    let confined = confine(
         &argv,
         &workspace_policy(&root),
         &[Runner::WindowsAcl],
         |_| Some(SandboxEnforcement::Full),
     )
-    .expect_err("an unspellable invocation is refused");
-    assert!(matches!(
-        error,
-        ConfineError::Unsupported {
-            runner: Runner::WindowsAcl,
-            ..
-        }
-    ));
-    assert_eq!(error.code(), "SANDBOX_PREPARATION_FAILED");
+    .expect("windows-acl has a runner invocation");
+    assert!(confined.argv.iter().any(|arg| arg == "windows-acl-run"));
+    assert!(confined.argv.iter().any(|arg| arg == "--mode"));
+    assert!(confined.argv.iter().any(|arg| arg == "workspace-write"));
+    assert!(confined.argv.windows(2).any(|pair| pair == ["--", "bash"]));
+    assert_eq!(confined.enforcement, SandboxEnforcement::Partial);
+    assert_ne!(confined.argv, argv);
 }
 
 #[test]

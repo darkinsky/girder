@@ -72,12 +72,10 @@
 //!
 //! # Deliberately absent
 //!
-//! The Windows ACL grant materialization (`AclWriteGrant`, private temp directories) and the
-//! session-lifetime registration bookkeeping (a `WeakMap` of disposers upstream, which belongs to
-//! whichever local registry owns session state) are still absent. The pure SID derivation lives in
-//! [`crate::sandbox::windows_acl`]. [`Runner::WindowsAcl`] reports its facts but refuses to produce
-//! an invocation this build cannot prepare. Landlock's `--ro` / `--rw`
-//! spelling is [`landlock_profile_args`]; the launcher itself lives in `sandbox::landlock`.
+//! Windows ACL confinement is [`crate::sandbox::windows_acl`]: `confine` spells `windows-acl-run`,
+//! and that runner creates the restricted token only on Windows. Elsewhere it exits 127 without
+//! starting the command. Landlock's `--ro` / `--rw` spelling is [`landlock_profile_args`]; the
+//! launcher itself lives in `sandbox::landlock`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -1524,6 +1522,42 @@ pub fn landlock_profile_args(policy: &ExecutionPolicy) -> Result<Vec<String>, Sa
     Ok(args)
 }
 
+/// The `windows-acl-run` prefix for one policy.
+///
+/// `danger-full-access` is not a file-effect mode this runner can express, so it is refused rather
+/// than silently downgraded. Workspace-write also refuses a temp root inside the workspace before
+/// any argv is returned.
+fn windows_acl_runner_prefix(
+    policy: &ExecutionPolicy,
+) -> Result<(Vec<String>, SandboxEnforcement), ConfineError> {
+    if policy.mode == SandboxMode::Full {
+        return Err(ConfineError::Unsupported {
+            runner: Runner::WindowsAcl,
+            detail: "windows-acl does not wrap danger-full-access; refusing to run it as a weaker mode",
+        });
+    }
+    let workspace = canonical_path(&policy.workspace_root);
+    if !workspace.is_absolute() || !workspace.is_dir() {
+        return Err(ConfineError::Roots(SandboxRootError::new(
+            workspace.to_string_lossy(),
+            "sandbox workspace root",
+            "expected an existing absolute directory",
+        )));
+    }
+    let temp = canonical_path(&std::env::temp_dir());
+    if policy.mode == SandboxMode::WorkspaceWrite {
+        assert_temp_root_outside_workspace(&workspace, &temp)?;
+    }
+    Ok((
+        girder_core::sandbox::windows_acl::invocation_args(
+            &workspace.display().to_string(),
+            &temp.display().to_string(),
+            policy.mode.as_str(),
+        ),
+        SandboxEnforcement::Partial,
+    ))
+}
+
 /// The executable prefix that reaches this build's Landlock launcher.
 ///
 /// `girder landlock-run` is the entry the CLI installs. A binary already named `landlock-run`
@@ -1760,7 +1794,7 @@ pub fn unavailable_message(mode: SandboxMode) -> String {
 ///
 /// Returns [`ConfineError::Unavailable`] when this host has no usable rung,
 /// [`ConfineError::Roots`] when a granted root cannot be enforced, and [`ConfineError::Unsupported`]
-/// for [`Runner::WindowsAcl`], whose token preparation this build does not perform.
+/// when `danger-full-access` is handed to the Windows ACL runner.
 pub fn confine<F>(
     argv: &[String],
     policy: &ExecutionPolicy,
@@ -1810,10 +1844,6 @@ fn runner_prefix(
             argv.extend(landlock_profile_args(policy)?);
             Ok((argv, selected.enforcement))
         }
-        Runner::WindowsAcl => Err(ConfineError::Unsupported {
-            runner: Runner::WindowsAcl,
-            detail: "the restricted-token runner needs workspace and private-temp SIDs materialized \
-                     before it can be spawned; use a backend whose preparation this build performs",
-        }),
+        Runner::WindowsAcl => windows_acl_runner_prefix(policy),
     }
 }

@@ -316,6 +316,21 @@ fn enter_landlock_launcher() {
     if args.get(1).and_then(|arg| arg.to_str()) == Some("landlock-run") {
         std::process::exit(girder_core::sandbox::landlock::landlock_run(&args[2..]));
     }
+    let argv0_is_acl = args
+        .first()
+        .and_then(|arg| std::path::Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+        == Some("windows-acl-run");
+    if argv0_is_acl {
+        std::process::exit(girder_core::sandbox::windows_acl::windows_acl_run(
+            &args[1..],
+        ));
+    }
+    if args.get(1).and_then(|arg| arg.to_str()) == Some("windows-acl-run") {
+        std::process::exit(girder_core::sandbox::windows_acl::windows_acl_run(
+            &args[2..],
+        ));
+    }
 }
 
 /// One function because the two facts belong in one line: a client reading the banner needs both the
