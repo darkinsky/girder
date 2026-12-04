@@ -1531,7 +1531,10 @@ pub fn landlock_profile_args(policy: &ExecutionPolicy) -> Result<Vec<String>, Sa
 fn landlock_launcher_prefix() -> Vec<String> {
     match std::env::current_exe() {
         Ok(path) => {
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
             let program = path.to_string_lossy().into_owned();
             if name == "landlock-run" {
                 vec![program]

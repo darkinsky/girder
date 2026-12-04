@@ -1,0 +1,11 @@
+//! ACP and SDK bridges.
+//!
+//! Both speak newline-delimited JSON-RPC 2.0. The Remote methods in [`rpc`] are the same handlers
+//! the stdio commands call, so a browser and a local process see one session table per process.
+
+mod acp;
+mod jsonrpc;
+mod rpc;
+mod sdk;
+
+pub use rpc::{register_bridge_methods, serve_acp_stdio, serve_sdk_stdio};

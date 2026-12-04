@@ -15,8 +15,8 @@
 //! # Where the table comes from
 //!
 //! Every entry names the `register_*` function that adds it, and the table was read off those
-//! functions rather than copied from a running server. `serve` mounts the 190 methods in
-//! [`DECLARED`] across the 68 distinct `register_*` functions they name; each entry's
+//! functions rather than copied from a running server. `serve` mounts the 210 methods in
+//! [`DECLARED`] across the 70 distinct `register_*` functions they name; each entry's
 //! `registration` field says which one.
 //!
 //! Both counts are mechanical rather than remembered — `DECLARED.len()`, and the number of distinct
@@ -392,6 +392,16 @@ const DECLARED: &[Declared] = &[
     },
     Declared {
         method: "pluginManager.waitForInstall",
+        registration: "register_plugin_manager_methods",
+        capability: Some("Registry"),
+    },
+    Declared {
+        method: "pluginManager.reload",
+        registration: "register_plugin_manager_methods",
+        capability: Some("Registry"),
+    },
+    Declared {
+        method: "pluginManager.poll",
         registration: "register_plugin_manager_methods",
         capability: Some("Registry"),
     },
@@ -1089,6 +1099,94 @@ const DECLARED: &[Declared] = &[
         method: "userQuestions.cancel",
         registration: "register_question_methods",
         capability: Some("QuestionQueue"),
+    },
+    // ---- acp -------------------------------------------------------------------------------
+    // The stdio command and these Remote methods share one handler. Nothing here starts a model turn.
+    Declared {
+        method: "acp.initialize",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.authenticate",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.newSession",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.listSessions",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.resumeSession",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.closeSession",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.setSessionConfigOption",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.prompt",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "acp.cancel",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    // ---- sdk -------------------------------------------------------------------------------
+    Declared {
+        method: "sdk.initialize",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.prompt",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.query",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.resume",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.wait",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.workingDirectoryGet",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.workingDirectorySet",
+        registration: "register_bridge_methods",
+        capability: None,
+    },
+    Declared {
+        method: "sdk.shutdown",
+        registration: "register_bridge_methods",
+        capability: None,
     },
 ];
 

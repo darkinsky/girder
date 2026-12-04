@@ -339,13 +339,15 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                                 "callId": call_id,
                             }
                         }]);
-                        bus.emit::<crate::interaction::questions_rpc::UserQuestionRequest>((
-                            crate::interaction::questions_rpc::UserQuestionRequestBody {
-                                agent: ctx.execution.agent_id.as_str().to_owned(),
+                        let agent = ctx.execution.agent_id.as_str().to_owned();
+                        bus.emit_scoped::<crate::interaction::questions_rpc::UserQuestionRequest>(
+                            crate::core::events::agent_scope(&agent),
+                            (crate::interaction::questions_rpc::UserQuestionRequestBody {
+                                agent,
                                 questions,
                                 wait: serde_json::json!({ "callId": call_id }),
-                            },
-                        ));
+                            },),
+                        );
                         let value = match tokio::time::timeout(
                             crate::interaction::questions::DEFAULT_TIMEOUT,
                             receiver,

@@ -357,6 +357,14 @@ pub trait CredentialSource: Send + Sync {
     fn expiry_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         None
     }
+
+    /// Reads one stored secret for a host-side exchange.
+    ///
+    /// The default is empty so a source that only describes itself cannot leak a value onto a
+    /// Remote reply. Callers that persist a grant must keep the returned string off the wire.
+    fn reveal(&self, _reference: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A source that keeps values in this process's memory.
@@ -472,6 +480,13 @@ impl CredentialSource for MemoryCredentialSource {
 
     fn expiry_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(Arc::clone(&self.expiry))
+    }
+
+    fn reveal(&self, reference: &str) -> Option<String> {
+        self.read()
+            .get(reference)
+            .map(|(value, _)| value.clone())
+            .filter(|value| !value.is_empty())
     }
 }
 

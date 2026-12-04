@@ -347,6 +347,8 @@ pub struct Agent {
     cancel: tokio_util::sync::CancellationToken,
     /// Wakes passive session observers after the inbox changes.
     activity: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// Receives inbox notices. Absent until the runtime binds the bus.
+    bus: std::sync::Mutex<Option<std::sync::Arc<crate::core::events::EventBus>>>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -367,6 +369,12 @@ pub fn inbox_changes() -> std::sync::Arc<tokio::sync::Notify> {
     std::sync::Arc::clone(CHANGES.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
 }
 
+enum InboxNotice {
+    Inserted,
+    Claimed,
+    Discarded,
+}
+
 impl Agent {
     /// Creates an agent.
     #[must_use]
@@ -378,7 +386,16 @@ impl Agent {
             inbox: std::sync::Mutex::new(crate::api::inbox::Inbox::new()),
             cancel: tokio_util::sync::CancellationToken::new(),
             activity: std::sync::Mutex::new(None),
+            bus: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Publishes inbox changes on `bus`, scoped to this agent.
+    pub fn bind_bus(&self, bus: std::sync::Arc<crate::core::events::EventBus>) {
+        *self
+            .bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bus);
     }
 
     /// Forwards inbox changes to `wake`.
@@ -389,6 +406,44 @@ impl Agent {
             .activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wake);
+    }
+
+    fn note_inbox(&self, notice: InboxNotice, target: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let Some(bus) = self
+            .bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let id = self.spec.session_id.as_str().to_owned();
+        let args = crate::core::agent_loop::AgentInboxArgs {
+            session_id: id.clone(),
+            agent_id: id.clone(),
+            target: target.to_owned(),
+            count: u64::try_from(count).unwrap_or(u64::MAX),
+        };
+        match notice {
+            InboxNotice::Inserted => {
+                crate::core::agent_loop::emit_agent::<crate::core::agent_loop::AgentInboxInserted>(
+                    &bus, &id, args,
+                );
+            }
+            InboxNotice::Claimed => {
+                crate::core::agent_loop::emit_agent::<crate::core::agent_loop::AgentInboxClaimed>(
+                    &bus, &id, args,
+                );
+            }
+            InboxNotice::Discarded => {
+                crate::core::agent_loop::emit_agent::<crate::core::agent_loop::AgentInboxDiscarded>(
+                    &bus, &id, args,
+                );
+            }
+        }
     }
 
     fn poke(&self) {
@@ -463,6 +518,20 @@ impl Agent {
         splice: &crate::api::inbox::Splice,
     ) -> Result<crate::api::inbox::Inbox, crate::api::inbox::InboxError> {
         let applied = self.lock_inbox().apply(splice)?;
+        if !splice.inserted.is_empty() {
+            self.note_inbox(
+                InboxNotice::Inserted,
+                splice.target.as_str(),
+                splice.inserted.len(),
+            );
+        }
+        if splice.removed > 0 {
+            self.note_inbox(
+                InboxNotice::Discarded,
+                splice.target.as_str(),
+                splice.removed,
+            );
+        }
         self.poke();
         Ok(applied)
     }
@@ -481,6 +550,7 @@ impl Agent {
     pub fn take_queued_turn(&self) -> Vec<crate::session::message::Message> {
         let taken = self.lock_inbox().take_turn();
         if !taken.is_empty() {
+            self.note_inbox(InboxNotice::Claimed, "next-turn", taken.len());
             self.poke();
         }
         taken
@@ -495,12 +565,15 @@ impl Agent {
     /// Returns the inbox length after the push, which is what a caller needs to render "3 queued".
     pub fn steer(&self, message: crate::session::message::Message) -> usize {
         let mut inbox = self.lock_inbox();
-        let _ = inbox.apply(&crate::api::inbox::Splice::append(
+        let applied = inbox.apply(&crate::api::inbox::Splice::append(
             crate::api::inbox::Target::NextStep,
             vec![message],
         ));
         let len = inbox.len();
         drop(inbox);
+        if applied.is_ok() {
+            self.note_inbox(InboxNotice::Inserted, "next-step", 1);
+        }
         self.poke();
         len
     }
@@ -512,12 +585,15 @@ impl Agent {
     /// because an instruction that arrives mid-tool-call can invalidate work already committed.
     pub fn followup(&self, message: crate::session::message::Message) -> usize {
         let mut inbox = self.lock_inbox();
-        let _ = inbox.apply(&crate::api::inbox::Splice::append(
+        let applied = inbox.apply(&crate::api::inbox::Splice::append(
             crate::api::inbox::Target::NextTurn,
             vec![message],
         ));
         let len = inbox.len();
         drop(inbox);
+        if applied.is_ok() {
+            self.note_inbox(InboxNotice::Inserted, "next-turn", 1);
+        }
         self.poke();
         len
     }
@@ -526,6 +602,7 @@ impl Agent {
     pub fn take_queued_step(&self) -> Vec<crate::session::message::Message> {
         let taken = self.lock_inbox().take_step();
         if !taken.is_empty() {
+            self.note_inbox(InboxNotice::Claimed, "next-step", taken.len());
             self.poke();
         }
         taken
@@ -539,9 +616,11 @@ impl Agent {
         self.cancel.cancel();
         if !keep_inbox {
             let mut inbox = self.lock_inbox();
-            let _ = inbox.take_turn();
-            let _ = inbox.take_step();
+            let turn = inbox.take_turn();
+            let step = inbox.take_step();
             drop(inbox);
+            self.note_inbox(InboxNotice::Discarded, "next-turn", turn.len());
+            self.note_inbox(InboxNotice::Discarded, "next-step", step.len());
             self.poke();
         }
     }
@@ -570,3 +649,72 @@ impl Agent {
 
 /// Shared agent handle.
 pub type AgentHandle = Arc<Agent>;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::{Agent, AgentOptions, AgentSpec};
+    use crate::core::agent_loop::AgentInboxInserted;
+    use crate::core::events::{EventBus, Order, agent_scope};
+    use crate::session::message::Message;
+    use crate::util::brand::{MessageId, SessionId};
+
+    #[test]
+    fn an_inbox_edit_reaches_only_that_agents_scope() {
+        let bus = Arc::new(EventBus::new());
+        let own = Arc::new(AtomicU32::new(0));
+        let sibling = Arc::new(AtomicU32::new(0));
+        let own_hits = Arc::clone(&own);
+        bus.on_scoped::<AgentInboxInserted, _>(
+            "test",
+            Order::Append,
+            agent_scope("session-a"),
+            move |_| {
+                own_hits.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let sibling_hits = Arc::clone(&sibling);
+        bus.on_scoped::<AgentInboxInserted, _>(
+            "test",
+            Order::Append,
+            agent_scope("session-b"),
+            move |_| {
+                sibling_hits.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let mut seen = bus.observe(Some(vec![
+            "agent/inbox/inserted",
+            "agent/inbox/claimed",
+            "agent/inbox/discarded",
+        ]));
+        let agent = Agent::new(AgentSpec::root(
+            SessionId::new("session-a").expect("session"),
+            AgentOptions::default(),
+        ));
+        agent.bind_bus(Arc::clone(&bus));
+        agent.steer(Message::user(
+            MessageId::new("msg-1").expect("message"),
+            "later",
+        ));
+        let inserted = seen.try_recv().expect("inserted");
+        assert_eq!(inserted.name, "agent/inbox/inserted");
+        assert_eq!(inserted.args["target"], "next-step");
+        assert_eq!(inserted.args["count"], 1);
+        assert_eq!(own.load(Ordering::Relaxed), 1);
+        assert_eq!(sibling.load(Ordering::Relaxed), 0);
+        assert_eq!(agent.take_queued_step().len(), 1);
+        let claimed = seen.try_recv().expect("claimed");
+        assert_eq!(claimed.name, "agent/inbox/claimed");
+        agent.followup(Message::user(
+            MessageId::new("msg-2").expect("message"),
+            "after",
+        ));
+        let _ = seen.try_recv().expect("followup");
+        agent.cancel(false);
+        let discarded = seen.try_recv().expect("discarded");
+        assert_eq!(discarded.name, "agent/inbox/discarded");
+        assert_eq!(discarded.args["target"], "next-turn");
+    }
+}

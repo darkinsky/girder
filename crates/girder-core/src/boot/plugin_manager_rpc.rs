@@ -8,7 +8,8 @@
 //! | Group | Methods | Needs |
 //! | --- | --- | --- |
 //! | Reads | `listPlugins`, `listBundles`, `listVersions`, `readBundleDetail`, `inspect`, `registries`, `listVersionExemptions` | A registry |
-//! | Enablement | `setPluginEnabled`, `setBundleEnabled` | The registry. A saved plugin switch waits for the next start |
+//! | Enablement | `setPluginEnabled`, `setBundleEnabled` | The registry. A compiled entry waits for the next start; a loaded bundle changes its fiber immediately |
+//! | Reload | `reload` | The live module cache |
 //! | Mutations | `installBundle`, `updateBundle`, `removeBundle`, `cancelInstall` | An installer |
 //! | Progress | `waitForInstall` | A running install |
 //!
@@ -20,13 +21,14 @@
 //! rather than about a tree.
 //!
 //! `setPluginEnabled` records the choice and `listPlugins` reports it. `setVersionExemption` writes
-//! `compatibility.json` beside that record, and `listVersionExemptions` reads it back. This build
-//! cannot reload a plugin in place, so a change that was saved answers `restart-required`.
-//! `installBundle` copies a local package directory into the profile. A registry, git, or tarball
-//! spec is refused with `code=registry_fetch` because this installer does not download.
+//! `compatibility.json` beside that record, and `listVersionExemptions` reads it back.
+//! A compiled entry stays `restart-required`. A bundle this process loaded is replaced in place.
+//! `installBundle` copies a local directory, extracts a tarball, clones a git spec, or fetches an
+//! exact registry version. The inventory updates immediately. A native bundle stays
+//! `restart-required`; every other bundle is `applied`.
 //! `removeBundle` deletes a bundle the profile installed. `setBundleEnabled` follows that record
-//! and answers `not-bundle` for anything else. Installs finish before the method returns, so
-//! `waitForInstall` and `cancelInstall` answer `no_install`.
+//! and answers `not-bundle` for anything else. `installBundle` runs off the async worker so
+//! `cancelInstall` can stop a fetch, and `waitForInstall` returns that job's result.
 //!
 //! # Why one registry rather than a tree
 //!
@@ -56,7 +58,7 @@ pub const READS: &[&str] = &[
     "listVersionExemptions",
 ];
 
-/// The mutations. Package installs copy a local directory; they do not download.
+/// The mutations. An install copies a directory, extracts a tarball, clones git, or fetches a registry version.
 pub const MUTATIONS: &[&str] = &[
     "setPluginEnabled",
     "setBundleEnabled",
@@ -138,23 +140,35 @@ fn inspect_spec(entries: &Registry, spec: &str) -> Value {
             answer
         }
         crate::boot::install::ParsedSpec::Path { path, .. } => inspect_path(entries, &path),
-        crate::boot::install::ParsedSpec::Registry { name, .. } => {
+        crate::boot::install::ParsedSpec::Registry { name, range, .. } => {
             if entries
                 .entries()
                 .iter()
                 .any(|entry| entry.module_name == name)
             {
-                json!({
+                return json!({
                     "status": "refused",
                     "problem": "already-installed",
                     "reason": format!("{name} is already installed"),
+                });
+            }
+            let fetchable = matches!(range.as_deref(), Some("latest"))
+                || range
+                    .as_deref()
+                    .is_some_and(crate::boot::install::is_exact_plugin_version);
+            if fetchable {
+                json!({
+                    "status": "accepted",
+                    "kind": "registry",
+                    "name": name,
+                    "bundle": null,
+                    "registry": crate::boot::install::OFFICIAL_NPM_REGISTRY,
                 })
             } else {
                 json!({
                     "status": "refused",
-                    "problem": "network",
-                    "reason": "this build does not query a package registry",
-                    "registries": [null],
+                    "problem": "invalid-spec",
+                    "reason": "code=registry_fetch; a registry spec needs an exact version or `latest`",
                 })
             }
         }
@@ -379,9 +393,13 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
     registry.register(NAMESPACE, "setBundleEnabled", move |call: RemoteCall| {
         let entries = Arc::clone(&bundle_toggle);
         Box::pin(async move {
-            let name = required_text(&call.args, "name", "setBundleEnabled")?;
+            let name = required_text(&call.args, "name", "setBundleEnabled")?.to_owned();
             let enabled = required_bool(&call.args, "enabled", "setBundleEnabled")?;
-            Ok(entries.set_bundle_enabled(name, enabled))
+            let joined =
+                tokio::task::spawn_blocking(move || entries.set_bundle_enabled(&name, enabled))
+                    .await
+                    .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
         })
     });
 
@@ -389,33 +407,89 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
     registry.register(NAMESPACE, "installBundle", move |call: RemoteCall| {
         let entries = Arc::clone(&installing);
         Box::pin(async move {
-            let spec = required_text(&call.args, "spec", "installBundle")?;
-            Ok(entries.install_bundle(spec))
+            let spec = required_text(&call.args, "spec", "installBundle")?.to_owned();
+            let request_id = call
+                .args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let registry = call
+                .args
+                .get("registry")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let enabled = call.args.get("enabled").and_then(Value::as_bool);
+            let joined = tokio::task::spawn_blocking(move || {
+                entries.install_request(&spec, request_id.as_deref(), registry.as_deref(), enabled)
+            })
+            .await
+            .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
         })
     });
     let updating = Arc::clone(entries);
     registry.register(NAMESPACE, "updateBundle", move |call: RemoteCall| {
         let entries = Arc::clone(&updating);
         Box::pin(async move {
-            let name = required_text(&call.args, "name", "updateBundle")?;
-            let spec = call.args.get("spec").and_then(Value::as_str);
-            Ok(entries.update_bundle(name, spec))
+            let name = required_text(&call.args, "name", "updateBundle")?.to_owned();
+            let spec = call
+                .args
+                .get("spec")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let joined =
+                tokio::task::spawn_blocking(move || entries.update_bundle(&name, spec.as_deref()))
+                    .await
+                    .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
         })
     });
     let removing = Arc::clone(entries);
     registry.register(NAMESPACE, "removeBundle", move |call: RemoteCall| {
         let entries = Arc::clone(&removing);
         Box::pin(async move {
-            let name = required_text(&call.args, "name", "removeBundle")?;
-            Ok(entries.remove_bundle(name))
+            let name = required_text(&call.args, "name", "removeBundle")?.to_owned();
+            let joined = tokio::task::spawn_blocking(move || entries.remove_bundle(&name))
+                .await
+                .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
         })
     });
-    registry.register(NAMESPACE, "cancelInstall", move |_call: RemoteCall| {
-        Box::pin(async move { Ok(no_install("cancelInstall")) })
+    let cancelling = Arc::clone(entries);
+    registry.register(NAMESPACE, "cancelInstall", move |call: RemoteCall| {
+        let entries = Arc::clone(&cancelling);
+        Box::pin(async move {
+            let id = call.args.get("requestId").and_then(Value::as_str);
+            Ok(entries.cancel_install(id))
+        })
     });
 
-    registry.register(NAMESPACE, "waitForInstall", move |_call: RemoteCall| {
-        Box::pin(async move { Ok(no_install("waitForInstall")) })
+    let waiting = Arc::clone(entries);
+    registry.register(NAMESPACE, "waitForInstall", move |call: RemoteCall| {
+        let entries = Arc::clone(&waiting);
+        Box::pin(async move {
+            let id = call
+                .args
+                .get("requestId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                match entries.install_job(id.as_deref()) {
+                    None => return Ok(no_install("waitForInstall")),
+                    Some(job) if job["status"] == "running" => {
+                        if std::time::Instant::now() > deadline {
+                            return Ok(job);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Some(job) => {
+                        let result = job.get("result").cloned().unwrap_or(Value::Null);
+                        return Ok(if result.is_null() { job } else { result });
+                    }
+                }
+            }
+        })
     });
 
     for method in READS {
@@ -436,6 +510,41 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
         NAMESPACE,
         "waitForInstall",
         crate::guard::access::Declaration::read("plugin"),
+    );
+    let reloading = Arc::clone(entries);
+    registry.register(NAMESPACE, "reload", move |call: RemoteCall| {
+        let entries = Arc::clone(&reloading);
+        Box::pin(async move {
+            let name = call
+                .args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let joined = tokio::task::spawn_blocking(move || entries.reload_live(name.as_deref()))
+                .await
+                .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
+        })
+    });
+    registry.declare(
+        NAMESPACE,
+        "reload",
+        crate::guard::access::Declaration::write("plugin"),
+    );
+    let polling = Arc::clone(entries);
+    registry.register(NAMESPACE, "poll", move |_call: RemoteCall| {
+        let entries = Arc::clone(&polling);
+        Box::pin(async move {
+            let joined = tokio::task::spawn_blocking(move || entries.poll_plugins())
+                .await
+                .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
+        })
+    });
+    registry.declare(
+        NAMESPACE,
+        "poll",
+        crate::guard::access::Declaration::write("plugin"),
     );
 }
 
@@ -459,7 +568,7 @@ pub fn register_plugin_inventory_methods(registry: &mut RemoteRegistry, entries:
                     "entryId": entry["entryId"],
                     "moduleName": entry["moduleName"],
                     "enabled": entry["enabled"],
-                    "fiberPhase": null,
+                    "fiberPhase": entry["fiberPhase"],
                 })).collect::<Vec<_>>(),
                 "presets": [],
             }))
@@ -661,5 +770,89 @@ mod tests {
             detail.to_string().contains("No such bundle: missing"),
             "{detail}"
         );
+    }
+
+    #[tokio::test]
+    async fn install_bundle_applies_a_local_package_and_cancel_is_idle() {
+        use crate::api::remote::{RemoteCall, RemoteRegistry};
+
+        let dir = std::env::temp_dir().join(format!(
+            "girder-plugin-rpc-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = dir.join("pkg");
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"rpc-plugin","version":"1.0.0","dsh":{"bundle":{}}}"#,
+        )
+        .expect("manifest");
+        let mut entries = Registry::new();
+        entries.insert(crate::boot::plugin_entries::Entry {
+            entry_id: "cli".to_owned(),
+            module_name: "girder".to_owned(),
+            options_id: "girder".to_owned(),
+        });
+        entries.load_enablement(dir.join("plugin-enablement.json"));
+        let entries = Arc::new(entries);
+        let mut registry = RemoteRegistry::new();
+        register_plugin_manager_methods(&mut registry, &entries);
+        let cancelled = registry
+            .dispatch(
+                NAMESPACE,
+                "cancelInstall",
+                RemoteCall {
+                    args: json!({}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("cancel");
+        assert_eq!(cancelled["code"], "no_install");
+        let installed = registry
+            .dispatch(
+                NAMESPACE,
+                "installBundle",
+                RemoteCall {
+                    args: json!({"spec": package.display().to_string(), "requestId": "rpc-1"}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("install");
+        assert_eq!(installed["application"], "applied", "{installed}");
+        let saved = std::fs::read_to_string(dir.join("profile.json")).expect("profile");
+        assert!(saved.contains("girder"), "{saved}");
+        assert!(saved.contains("rpc-plugin"), "{saved}");
+        assert_eq!(entries.profile()["layers"][0]["source"], "builtin");
+        assert_eq!(entries.profile()["layers"][1]["name"], "rpc-plugin");
+        let waited = registry
+            .dispatch(
+                NAMESPACE,
+                "waitForInstall",
+                RemoteCall {
+                    args: json!({"requestId": "rpc-1"}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("wait");
+        assert_eq!(waited["target"], "rpc-plugin", "{waited}");
+        let exact = registry
+            .dispatch(
+                NAMESPACE,
+                "inspect",
+                RemoteCall {
+                    args: json!({"spec": "other-plugin@1.2.3"}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("inspect");
+        assert_eq!(exact["status"], "accepted");
+        assert_eq!(exact["kind"], "registry");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

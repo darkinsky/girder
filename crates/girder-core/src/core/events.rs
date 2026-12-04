@@ -526,6 +526,37 @@ impl EventBus {
         self.announce(E::NAME, &args);
     }
 
+    /// Registers a [`Parallel`] listener that only receives dispatches in its scope.
+    pub fn on_parallel_scoped<E, F>(
+        &self,
+        owner: &'static str,
+        order: Order,
+        scope: ScopeKey,
+        listener: F,
+    ) -> ListenerId
+    where
+        E: Parallel,
+        F: Fn(E::Args) -> BoxFut<()> + Send + Sync + 'static,
+    {
+        let slots = self.slots::<dyn Fn(E::Args) -> BoxFut<()> + Send + Sync>(E::NAME);
+        let id = self
+            .lock()
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_with_scope(
+                id,
+                owner,
+                order,
+                ListenerScope::Scoped(scope),
+                Arc::new(listener),
+            );
+        self.bump(E::NAME, 1);
+        id
+    }
+
     /// Registers a listener for a [`Parallel`] event.
     pub fn on_parallel<E, F>(&self, owner: &'static str, order: Order, listener: F) -> ListenerId
     where
@@ -742,6 +773,46 @@ impl EventBus {
         Ok(())
     }
 
+    /// Dispatches a [`Parallel`] event inside a scope and waits for every admitted listener.
+    ///
+    /// Global listeners and listeners registered at `scope` or one of its ancestors run. A sibling
+    /// scope is omitted, so one agent's `session/flush` does not wait on another agent's listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError::Listeners`] when at least one listener failed. The current parallel
+    /// listeners report failure by panicking rather than by a `Result`, so this is `Ok` once every
+    /// admitted listener has settled.
+    pub async fn parallel_scoped<E: Parallel>(
+        &self,
+        scope: ScopeKey,
+        args: E::Args,
+    ) -> Result<(), DispatchError> {
+        let slots = self.slots::<dyn Fn(E::Args) -> BoxFut<()> + Send + Sync>(E::NAME);
+        let listeners = slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_scoped();
+        let futures = listeners
+            .into_iter()
+            .filter_map(|(listener_scope, listener)| {
+                let admitted = crate::core::scoped_events::Admission::scoped(
+                    scope,
+                    crate::core::scoped_events::Ancestry::Encoded,
+                )
+                .admits(listener_scope);
+                admitted.then(|| {
+                    let args = args.clone();
+                    async move {
+                        listener(args).await;
+                    }
+                })
+            });
+        futures::future::join_all(futures).await;
+        self.announce(E::NAME, &args);
+        Ok(())
+    }
+
     /// Dispatches a [`Serial`] event: listeners run in order, awaited, until one returns `Some`.
     ///
     /// Returns the first verdict, or `None` when every listener declined.
@@ -937,12 +1008,23 @@ impl EventBus {
     }
 }
 
-/// Whether `child` is `ancestor` or a descendant of it.
+/// A stable scope key for one agent id.
 ///
-/// Keys are minted as `parent << 8 | n`, so an ancestor is a prefix and the test is a shift-and-
-/// compare. Encoding the path in the number avoids storing a parent map and makes the check a
-/// constant-time comparison rather than a walk.
+/// The key is a root, not a child of another agent. A listener registered on it hears that agent.
+/// A listener registered on a different id does not. Global listeners hear every agent.
+#[must_use]
+pub fn agent_scope(agent_id: &str) -> ScopeKey {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in agent_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
 /// Mints a child scope key under `parent`.
+///
+/// Keys are `parent << 8 | n`. A root of `0` starts its first child at `1`.
 #[must_use]
 pub fn child_scope(parent: ScopeKey, index: u8) -> ScopeKey {
     if parent == 0 {
@@ -950,5 +1032,59 @@ pub fn child_scope(parent: ScopeKey, index: u8) -> ScopeKey {
         ScopeKey::from(index).max(1)
     } else {
         (parent << 8) | ScopeKey::from(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{EventBus, Order, Parallel, agent_scope, child_scope};
+    use crate::core::scope::BoxFut;
+
+    struct Probe;
+
+    impl Parallel for Probe {
+        const NAME: &'static str = "test/parallel-scoped";
+        type Args = u32;
+    }
+
+    #[tokio::test]
+    async fn a_sibling_scope_does_not_receive_a_parallel_dispatch() {
+        let bus = EventBus::new();
+        let root = child_scope(0, 1);
+        let child = child_scope(root, 1);
+        let sibling = child_scope(root, 2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for (name, scope) in [("root", root), ("child", child), ("sibling", sibling)] {
+            let seen = Arc::clone(&seen);
+            let name = name.to_owned();
+            bus.on_parallel_scoped::<Probe, _>("test", Order::Append, scope, move |value| {
+                let seen = Arc::clone(&seen);
+                let name = name.clone();
+                let future: BoxFut<()> = Box::pin(async move {
+                    seen.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((name, value));
+                });
+                future
+            });
+        }
+        bus.parallel_scoped::<Probe>(child, 7)
+            .await
+            .expect("dispatch");
+        let mut got = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        got.sort();
+        assert_eq!(got, vec![("child".to_owned(), 7), ("root".to_owned(), 7)]);
+    }
+
+    #[test]
+    fn an_agent_scope_is_stable_and_distinct() {
+        assert_eq!(agent_scope("alpha"), agent_scope("alpha"));
+        assert_ne!(agent_scope("alpha"), agent_scope("beta"));
+        assert_ne!(agent_scope("alpha"), 0);
     }
 }

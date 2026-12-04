@@ -5,13 +5,10 @@ use std::sync::Arc;
 use serde_json::json;
 
 use crate::api::config::WorkspaceRegistry;
-use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolRunContext, ToolResult};
+use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolResult, ToolRunContext};
 
 /// Registers `list_workspace` against the server's workspace registry.
-pub fn register_list_workspace_tool(
-    tools: &ToolRegistry,
-    workspaces: Arc<WorkspaceRegistry>,
-) {
+pub fn register_list_workspace_tool(tools: &ToolRegistry, workspaces: Arc<WorkspaceRegistry>) {
     let execute: ToolBody = Arc::new(move |_args: serde_json::Value, _ctx: ToolRunContext| {
         let workspaces = Arc::clone(&workspaces);
         Box::pin(async move {

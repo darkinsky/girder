@@ -249,10 +249,11 @@ impl KvBackend for SqliteBackend {
                 for row in rows {
                     let (table, key, raw) =
                         row.map_err(|error| Self::sql_error(&backend.path, error))?;
-                    let value = serde_json::from_str(&raw).map_err(|error| StorageError::Malformed {
-                        name: descriptor.name.clone(),
-                        reason: error.to_string(),
-                    })?;
+                    let value =
+                        serde_json::from_str(&raw).map_err(|error| StorageError::Malformed {
+                            name: descriptor.name.clone(),
+                            reason: error.to_string(),
+                        })?;
                     tables.entry(table).or_default().insert(key, value);
                 }
                 let global = connection

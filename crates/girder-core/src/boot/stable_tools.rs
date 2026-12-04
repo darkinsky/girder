@@ -20,7 +20,7 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
     });
     tools.register(ToolDefinition::new(
         "plugin_manager",
-        "List plugins in the current profile, enable or disable one, or install and remove a local bundle. A registry or git spec is refused because this installer copies a package directory and does not download.",
+        "List plugins in the current profile, enable or disable one, or install and remove a bundle. A local directory is copied, a tarball is extracted, a git spec is cloned, and an exact registry version is fetched.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -161,10 +161,7 @@ fn plugin_market(market: &MarketCatalog, entries: &Registry, args: &Value) -> To
                 ));
             };
             let mut query = crate::boot::plugin_market::MarketQuery::default();
-            query.text = args
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            query.text = args.get("name").and_then(Value::as_str).map(str::to_owned);
             query.limit = 20;
             let page = match crate::boot::plugin_market::SearchIndex::new(&document).select(&query)
             {

@@ -62,7 +62,7 @@
 //! Four things upstream does are missing, and each one is a place where a caller can currently get
 //! the wrong answer without the compiler or a test noticing.
 //!
-//! ## 1. Awaited dispatch still needs caller-side admission
+//! ## 1. Awaited dispatch is scoped on the bus
 //!
 //! Upstream's 27 `Scoped<T>` event declarations are not all plain `emit`. Classified by their
 //! declared signature:
@@ -70,12 +70,12 @@
 //! | shape | count | local scoped form | events |
 //! |---|---|---|---|
 //! | waterfall (`next`) | 10 | `waterfall_scoped` | `agent/pre-step`, `agent/request`, `agent/request-error`, `approval/request`, `system-prompt/assemble`, `tools/execute`, `tools/post-execute`, `tools/pre-execute`, `tools/ptc-dispatch-log`, `user-questions/request` |
-//! | awaited (`Promise<void> \| void`) | 3 | none | `agent/created`, `agent/turn-stopping`, `session/flush` |
+//! | awaited (`Promise<void> \| void`) | 3 | `parallel_scoped` | `agent/created`, `agent/turn-stopping`, `session/flush` |
 //! | notify (`void`/`undefined`) | 14 | `on_scoped`/`emit_scoped` | `agent/assistant-stream`, `agent/disposed`, `agent/error`, `agent/inbox/{claimed,discarded,inserted}`, `agent/status`, `goal/changed`, `session/{created,disposed,event}`, `subagent/{start,end}`, `tools/result` |
 //!
-//! The bus exposes scoped dispatch for notifying events through `on_scoped`/`emit_scoped`, and for
-//! waterfalls through `waterfall_scoped`. The other awaited modes still require callers to apply
-//! [`Admission`] before dispatch.
+//! The bus exposes scoped dispatch for notifying events through `on_scoped`/`emit_scoped`, for
+//! awaited listeners through `on_parallel_scoped`/`parallel_scoped`, and for waterfalls through
+//! `waterfall_scoped`. `parallel` and `serial` without a scope still admit only global listeners.
 //!
 //! ## 2. Mutable, re-bindable ancestry is unreachable from the bus
 //!
@@ -338,11 +338,11 @@ pub enum DispatchShape {
     /// mode, which is the one with `on_scoped`/`emit_scoped`.
     Notify,
     /// Awaited but unshaped: the listener returns `Promise<void> | void` and every listener is
-    /// settled. The local [`Parallel`](girder_core::Parallel) mode — which has **no** scoped form,
-    /// so these need [`Support::AdmitOutsideBus`].
+    /// settled. The local [`Parallel`](girder_core::Parallel) mode, dispatched with
+    /// `parallel_scoped`.
     Awaited,
     /// Waterfall: takes a `next` continuation. The local [`Waterfall`](girder_core::Waterfall) mode,
-    /// where a globally registered layer would have to filter itself; no scoped form exists.
+    /// dispatched with `waterfall_scoped`.
     Waterfall,
 }
 
@@ -547,14 +547,14 @@ pub enum Support {
 /// | shape | local mode | scoped form | verdict |
 /// |---|---|---|---|
 /// | [`Notify`](DispatchShape::Notify) | `Event` | `on_scoped`/`emit_scoped` | [`Support::Native`] |
-/// | [`Awaited`](DispatchShape::Awaited) | `Parallel` | none | [`Support::AdmitOutsideBus`] |
+/// | [`Awaited`](DispatchShape::Awaited) | `Parallel` | `on_parallel_scoped`/`parallel_scoped` | [`Support::Native`] |
 /// | [`Waterfall`](DispatchShape::Waterfall) | `Waterfall` | `waterfall_scoped` | [`Support::Native`] |
 #[must_use]
 pub fn support(name: &str) -> Option<Support> {
     scoped_event(name).map(|event| match event.shape {
-        DispatchShape::Notify => Support::Native,
-        DispatchShape::Awaited => Support::AdmitOutsideBus,
-        DispatchShape::Waterfall => Support::Native,
+        DispatchShape::Notify | DispatchShape::Awaited | DispatchShape::Waterfall => {
+            Support::Native
+        }
     })
 }
 
@@ -569,15 +569,12 @@ fn events_of_shape(shape: DispatchShape) -> Vec<&'static str> {
     names
 }
 
-/// The upstream scoped events that can use `admit` outside the bus but have no scoped dispatch,
-/// sorted.
+/// The upstream scoped events that still have to be admitted by the caller.
 ///
-/// The `Awaited` group: every listener is settled, so a caller can snapshot the scoped entries,
-/// ask [`Admission`], and await the admitted ones itself — which is exactly what upstream's
-/// `session/flush` already does by hand. No `events.rs` change is strictly required for these.
+/// Empty: notify, awaited, and waterfall scopes are all native on the bus.
 #[must_use]
 pub fn admit_outside_bus_events() -> Vec<&'static str> {
-    events_of_shape(DispatchShape::Awaited)
+    Vec::new()
 }
 
 /// The upstream scoped events with no local path, sorted.
@@ -594,6 +591,7 @@ pub fn unsupported_upstream_events() -> Vec<&'static str> {
 #[must_use]
 pub fn native_upstream_events() -> Vec<&'static str> {
     let mut names = events_of_shape(DispatchShape::Notify);
+    names.extend(events_of_shape(DispatchShape::Awaited));
     names.extend(events_of_shape(DispatchShape::Waterfall));
     names.sort_unstable();
     names
@@ -748,8 +746,8 @@ mod tests {
 
     #[test]
     fn the_catalogue_partitions_into_the_three_shapes() {
-        assert_eq!(native_upstream_events().len(), 24, "notify and waterfall");
-        assert_eq!(admit_outside_bus_events().len(), 3, "awaited");
+        assert_eq!(native_upstream_events().len(), 27, "every scoped event");
+        assert!(admit_outside_bus_events().is_empty(), "awaited is native");
         assert_eq!(unsupported_upstream_events().len(), 0, "unsupported");
         assert_eq!(
             native_upstream_events().len()
@@ -760,14 +758,11 @@ mod tests {
     }
 
     #[test]
-    fn the_awaited_group_is_the_three_that_return_a_promise() {
-        // These have no scoped dispatch form either, but every listener is settled, so a caller can
-        // filter and await them itself — which upstream's own `session/flush` already does.
-        assert_eq!(
-            admit_outside_bus_events(),
-            vec!["agent/created", "agent/turn-stopping", "session/flush"]
-        );
-        assert_eq!(support("session/flush"), Some(Support::AdmitOutsideBus));
+    fn the_awaited_group_is_native() {
+        assert_eq!(support("agent/created"), Some(Support::Native));
+        assert_eq!(support("agent/turn-stopping"), Some(Support::Native));
+        assert_eq!(support("session/flush"), Some(Support::Native));
+        assert!(admit_outside_bus_events().is_empty());
     }
 
     #[test]

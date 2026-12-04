@@ -25,7 +25,9 @@
 //! that is normal, and the branch is where a missed check becomes a request with no credential.
 
 pub mod account;
+mod account_platform;
 pub mod account_rpc;
+mod account_signin;
 pub mod credential_ref;
 pub mod local;
 pub mod permission_presets_rpc;

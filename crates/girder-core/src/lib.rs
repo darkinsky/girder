@@ -51,6 +51,7 @@ extern crate self as girder_core;
 pub mod api;
 pub mod attachment;
 pub mod boot;
+pub mod bridge;
 pub mod compaction;
 pub mod context;
 pub mod core;
@@ -133,9 +134,8 @@ pub use api::remote::{
     RemoteAttachmentSegment, RemoteCall, RemoteError, RemoteMethod, RemoteRegistry,
     RemoteStreamMethod, SessionAddress, SessionCatalog, SessionCreateRequest, SessionCreateValue,
     SessionEventsPage, SessionHeaderMeta, SessionHistoryRecord, SessionListValue,
-    SessionPageRequest,
-    SessionPromptRequest, SessionPromptValue, SessionRecord, SessionSummary, StreamOpen,
-    StreamYield, bind_session_places, bind_session_places_with_bus,
+    SessionPageRequest, SessionPromptRequest, SessionPromptValue, SessionRecord, SessionSummary,
+    StreamOpen, StreamYield, bind_session_places, bind_session_places_with_bus,
     bind_session_places_with_bus_and_archive, declared_gaps, default_registry,
     register_attachment_method, register_command_methods, register_extension_methods,
     register_job_methods, register_model_catalog, register_projection_methods,
@@ -261,7 +261,8 @@ pub use core::cache_invalidate::{
 };
 pub use core::events::{
     Bail, Chain, DispatchError, Event, EventBus, Layer, ListenerId, ListenerScope, Next,
-    ObservedEvent, Order, Parallel, ScopeKey, Serial, Terminal, Waterfall, child_scope,
+    ObservedEvent, Order, Parallel, ScopeKey, Serial, Terminal, Waterfall, agent_scope,
+    child_scope,
 };
 pub use core::fiber::{Disposer, Fiber, FiberError, FiberState, PluginBody, PluginSpec};
 pub use core::observation::{
@@ -515,7 +516,9 @@ pub use llm::{
     AssembleError, AssistantMessage, ChunkStream, ContentBlock, FinishReason, LlmError, LlmKey,
     LlmProvider, LlmRequest, Message, Role, StreamChunk, TokenUsage, ToolSchema,
 };
-pub use lsp::stdio::{commands_present as lsp_commands_present, discover_registry as discover_lsp_registry};
+pub use lsp::stdio::{
+    commands_present as lsp_commands_present, discover_registry as discover_lsp_registry,
+};
 pub use lsp::tool::{character_to_utf16_column, lsp_tool, utf16_column_to_character};
 pub use lsp::{
     Answer as LspAnswer, Location as LspLocation, LspError, Operation as LspOperation,
@@ -550,6 +553,7 @@ pub use mcp::{Resource as McpResource, ResourceContent as McpResourceContent};
 pub use ptc::policy::{
     Decision as PtcDecision, ExecRequest, Limits as PtcLimits, Policy as PtcPolicy,
 };
+pub use ptc::tools::register_run_code_tool;
 pub use sandbox::path::{Sandbox as PathSandbox, SandboxError, Verdict as SandboxVerdict};
 pub use sandbox::policy::{
     ConfineError as SandboxConfineError, ConfinedArgv, ESCALATION_TARGETS, EscalationApproval,
@@ -577,10 +581,9 @@ pub use schedule::runner::{
 };
 pub use schedule::{
     CreateError, CronExpression, DeliveryRecord, Firing, Instant as ScheduleInstant,
-    ScheduleTarget,
-    MAX_TITLE_CHARS, MIN_INTERVAL, Offset, Rule, Schedule, ScheduleError, ScheduleId, Scheduler,
-    Tick, TimeOfDay, create as create_schedule, next_fire, now_millis, pause as pause_schedule,
-    resume as resume_schedule, run_scheduler,
+    MAX_TITLE_CHARS, MIN_INTERVAL, Offset, Rule, Schedule, ScheduleError, ScheduleId,
+    ScheduleTarget, Scheduler, Tick, TimeOfDay, create as create_schedule, next_fire, now_millis,
+    pause as pause_schedule, resume as resume_schedule, run_scheduler,
 };
 pub use session::archive::{
     ArchiveOutcome, ArchivePolicy, LogStats, analyze as analyze_log, archive as archive_session,
@@ -637,6 +640,8 @@ pub use session::migration::{
     FormatVersion, Migration, MigrationError, Migrator, detect as detect_format,
     upgrade as upgrade_event, upgrade_in_session,
 };
+pub use session::migration_chain::{RestoredSession, read_session_artifact};
+pub use session::model_tools::{register_list_session_tool, register_session_send_message_tool};
 pub use session::persistence::{
     Footprint as PersistenceFootprint, Persistence, Pruned as PrunedData,
 };
@@ -659,8 +664,7 @@ pub use session::projection_extra::{
 pub use session::projection_host::{HostError, ProjectionHost, Registry as ProjectionHosts};
 pub use session::query::{
     Candidate, CatalogCatalogue, Catalogue as SearchCatalogue, FileCatalogue, Hit,
-    Kind as SearchKind,
-    Query as SearchQuery, Results as SearchResults, excerpt as session_excerpt,
+    Kind as SearchKind, Query as SearchQuery, Results as SearchResults, excerpt as session_excerpt,
     matches as search_matches, query as search_sessions, run as run_query, search_files,
     searchable_text,
 };
@@ -700,14 +704,11 @@ pub use session::search_persist::{
 pub use session::search_tool::{
     DEFAULT_HITS as SESSION_SEARCH_DEFAULT_HITS, session_search_catalog_tool, session_search_tool,
 };
-pub use session::sqlite_catalog::{
-    SessionImportFailure, SessionImportReport, SqliteSessionCatalog,
-};
-pub use session::model_tools::{
-    register_list_session_tool, register_session_send_message_tool,
-};
 pub use session::session_static::{
     Page as StaticPage, escape as escape_html, render as render_static_export,
+};
+pub use session::sqlite_catalog::{
+    SessionImportFailure, SessionImportReport, SqliteSessionCatalog,
 };
 pub use session::state_rpc::{
     LiveTurns, NoLiveTurns, NoPendingInputs, PendingInputs, register_session_state_method,
@@ -742,7 +743,6 @@ pub use session::{
     MemorySession, Session, SessionError, SessionEvent, SessionKey, SessionStore, TurnEndReason,
     read_session_file, read_session_header,
 };
-pub use session::migration_chain::{RestoredSession, read_session_artifact};
 pub use settings::call_config::{CallConfig, ConfigError as CallConfigError, ConfigTable};
 pub use settings::config::{
     ConfigError, ConfigSchema, ConfigValue, Entry, EntryList, Environment, FieldError, FieldRule,
@@ -797,6 +797,10 @@ pub use ssh::{
     DEFAULT_TIMEOUT as SSH_DEFAULT_TIMEOUT, Host as SshHost, Outcome as SshOutcome, SshError,
     Transport as SshTransport, Unavailable as UnavailableSsh,
 };
+pub use storage::domain::{
+    define_domain, Change as DomainChange, Domain, DomainFailure, DomainSpec, Facility as DomainFacility,
+    Global as DomainGlobal, RecordSchema, Table as DomainTable,
+};
 pub use storage::per_record::{
     Descriptor as RecordDescriptor, GLOBAL_DOCUMENT, Loaded as LoadedRecords, PerRecordUnit,
     RECORD_SUFFIX, RecordError, STAGED_SUFFIX, format_backup_stamp, global_path,
@@ -807,12 +811,11 @@ pub use storage::quota::{
     Footprint, Quota as StorageQuota, Usage as StorageUsage, evict as evict_storage, is_oversized,
     usage as storage_usage,
 };
+pub use storage::sqlite::SqliteBackend;
 pub use storage::{
     FileBackend, KvBackend, Layout, Records, Snapshot, StorageError, Unit, UnitDescriptor,
     is_valid_record_key, is_valid_unit_name,
 };
-pub use storage::sqlite::SqliteBackend;
-pub use ptc::tools::register_run_code_tool;
 pub use subagent::depth::{
     Depth as SubagentDepth, DepthError as SubagentDepthError, Limit as SubagentDepthLimit,
 };
@@ -943,7 +946,6 @@ pub use util::time::{
     parse_instant,
 };
 pub use web::tools::{DEFAULT_SOURCES as WEB_DEFAULT_SOURCES, fetch_tool, search_tool};
-pub use workspace::model_tools::register_list_workspace_tool;
 pub use web::{
     EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult, SearchProvider,
     SearchRequest, SearchResult, SearchSource, Web, WebError, build_web_from_env,
@@ -982,6 +984,7 @@ pub use workspace::files_extra::{
 pub use workspace::files_rpc::{
     register_workspace_file_methods, register_workspace_file_methods_with_sessions,
 };
+pub use workspace::model_tools::register_list_workspace_tool;
 pub use workspace::open_rpc::register_open_workspace_path;
 pub use workspace::path::{
     contains as workspace_contains, display as workspace_display, has_drive_prefix, is_absolute,

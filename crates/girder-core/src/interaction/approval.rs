@@ -503,13 +503,16 @@ impl Approver for EventBusApprover {
                 .unwrap_or_else(next_approval_key);
             let receiver = wait_approval(&key);
             let reason = request.detail.or(Some(request.description));
-            bus.emit::<ApprovalRequestEvent>((ApprovalRequestBody {
-                agent,
-                tool_name: request.action,
-                call_id: Some(key.clone()),
-                reason,
-                display_reason: request.display_reason,
-            },));
+            bus.emit_scoped::<ApprovalRequestEvent>(
+                crate::core::events::agent_scope(&agent),
+                (ApprovalRequestBody {
+                    agent,
+                    tool_name: request.action,
+                    call_id: Some(key.clone()),
+                    reason,
+                    display_reason: request.display_reason,
+                },),
+            );
             let outcome = match tokio::time::timeout(request.timeout, receiver).await {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(_)) => {

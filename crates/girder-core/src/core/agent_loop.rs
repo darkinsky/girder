@@ -342,6 +342,239 @@ impl crate::Event for AgentErrorNotice {
     type Args = AgentErrorPayload;
 }
 
+/// Arguments for `agent/created`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentCreatedArgs {
+    /// Session the new agent serves.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent that was created. This runtime uses the session id.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+}
+
+/// Awaited when an agent is created, before its first turn starts.
+pub struct AgentCreated;
+
+impl crate::Parallel for AgentCreated {
+    const NAME: &'static str = "agent/created";
+    type Args = AgentCreatedArgs;
+}
+
+/// Arguments for `agent/turn-stopping`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentTurnStoppingArgs {
+    /// Session whose turn is stopping.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent whose turn is stopping.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Turn that is stopping.
+    pub turn: u64,
+}
+
+/// Awaited when a turn is about to stop, before the runtime publishes the end.
+pub struct AgentTurnStopping;
+
+impl crate::Parallel for AgentTurnStopping {
+    const NAME: &'static str = "agent/turn-stopping";
+    type Args = AgentTurnStoppingArgs;
+}
+
+/// Arguments for `session/flush`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionFlushArgs {
+    /// Session whose log was just flushed.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent that flushed it.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+}
+
+/// Arguments for `system-prompt/assemble`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SystemPromptAssembleArgs {
+    /// Agent the prompt is being built for.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// The rendered prompt, which a listener may replace.
+    pub prompt: String,
+}
+
+/// Waterfall around the rendered system prompt.
+pub struct SystemPromptAssemble;
+
+impl crate::Waterfall for SystemPromptAssemble {
+    const NAME: &'static str = "system-prompt/assemble";
+    type Args = SystemPromptAssembleArgs;
+    type Out = String;
+}
+
+/// Awaited after a session log flush succeeds.
+pub struct SessionFlush;
+
+impl crate::Parallel for SessionFlush {
+    const NAME: &'static str = "session/flush";
+    type Args = SessionFlushArgs;
+}
+
+/// Payload for one completed tool dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolResultArgs {
+    /// Session that ran the tool.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent that ran the tool.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Provider call id.
+    pub id: String,
+    /// Whether the tool returned an error.
+    #[serde(rename = "isError")]
+    pub is_error: bool,
+    /// Returned content.
+    pub content: Vec<ContentBlock>,
+}
+
+/// Notified after a tool dispatch has completed.
+pub struct ToolResultNotice;
+
+impl crate::Event for ToolResultNotice {
+    const NAME: &'static str = "tools/result";
+    type Args = ToolResultArgs;
+}
+
+/// Payload for a subagent lifecycle transition.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentLifecycleArgs {
+    /// Child session id.
+    #[serde(rename = "childSessionId")]
+    pub child_session_id: String,
+}
+
+/// Notified when a child enters the running registry.
+pub struct SubagentStart;
+
+impl crate::Event for SubagentStart {
+    const NAME: &'static str = "subagent/start";
+    type Args = SubagentLifecycleArgs;
+}
+
+/// Notified when a child leaves the running registry.
+pub struct SubagentEnd;
+
+impl crate::Event for SubagentEnd {
+    const NAME: &'static str = "subagent/end";
+    type Args = SubagentLifecycleArgs;
+}
+
+/// Arguments for one assistant text delta.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentAssistantStreamArgs {
+    /// Session the text belongs to.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent that produced it.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// Turn the delta belongs to.
+    pub turn: u64,
+    /// The text just produced.
+    pub text: String,
+}
+
+/// Notified for each assistant text delta.
+pub struct AgentAssistantStream;
+
+impl crate::Event for AgentAssistantStream {
+    const NAME: &'static str = "agent/assistant-stream";
+    type Args = AgentAssistantStreamArgs;
+}
+
+/// Arguments for `agent/disposed`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentDisposedArgs {
+    /// Session the agent served.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent that stopped.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+}
+
+/// Notified when a running agent is reaped.
+pub struct AgentDisposed;
+
+impl crate::Event for AgentDisposed {
+    const NAME: &'static str = "agent/disposed";
+    type Args = AgentDisposedArgs;
+}
+
+/// Arguments for an inbox change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentInboxArgs {
+    /// Session whose inbox changed.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Agent that owns the inbox.
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    /// `next-turn` or `next-step`.
+    pub target: String,
+    /// How many messages this change moved.
+    pub count: u64,
+}
+
+/// Notified when messages are queued.
+pub struct AgentInboxInserted;
+
+impl crate::Event for AgentInboxInserted {
+    const NAME: &'static str = "agent/inbox/inserted";
+    type Args = AgentInboxArgs;
+}
+
+/// Notified when the loop takes queued messages.
+pub struct AgentInboxClaimed;
+
+impl crate::Event for AgentInboxClaimed {
+    const NAME: &'static str = "agent/inbox/claimed";
+    type Args = AgentInboxArgs;
+}
+
+/// Notified when queued messages are removed without being run.
+pub struct AgentInboxDiscarded;
+
+impl crate::Event for AgentInboxDiscarded {
+    const NAME: &'static str = "agent/inbox/discarded";
+    type Args = AgentInboxArgs;
+}
+
+/// Emits one agent notice inside that agent's scope.
+pub fn emit_agent<E: crate::Event>(
+    bus: &crate::core::events::EventBus,
+    agent_id: &str,
+    args: E::Args,
+) {
+    bus.emit_scoped::<E>(crate::core::events::agent_scope(agent_id), args);
+}
+
+async fn notify_session_flush(context: &LoopContext) {
+    let id = context.agent_id.as_str().to_owned();
+    let scope = crate::core::events::agent_scope(&id);
+    let _ = context
+        .bus
+        .parallel_scoped::<SessionFlush>(
+            scope,
+            SessionFlushArgs {
+                session_id: id.clone(),
+                agent_id: id,
+            },
+        )
+        .await;
+}
+
 /// How long to wait for the next chunk before calling the stream stalled.
 ///
 /// A free function because `turn_stream` was at the length the linter enforces, and because the arithmetic is the
@@ -1592,15 +1825,19 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
 
 fn publish_agent_error(context: &LoopContext, turn: u64, message: &str) {
     let id = context.agent_id.as_str().to_owned();
-    context.bus.emit::<AgentErrorNotice>(AgentErrorPayload {
-        session_id: id.clone(),
-        agent_id: id,
-        turn,
-        step: context
-            .current_step
-            .load(std::sync::atomic::Ordering::Relaxed),
-        message: message.to_owned(),
-    });
+    emit_agent::<AgentErrorNotice>(
+        &context.bus,
+        &id,
+        AgentErrorPayload {
+            session_id: id.clone(),
+            agent_id: id.clone(),
+            turn,
+            step: context
+                .current_step
+                .load(std::sync::atomic::Ordering::Relaxed),
+            message: message.to_owned(),
+        },
+    );
 }
 
 fn classify_provider_error(message: &str) -> Option<String> {
@@ -1730,7 +1967,8 @@ async fn run_steps(
         let selection = active_selection(context);
         let decision = context
             .bus
-            .waterfall::<AgentPreStep, _>(
+            .waterfall_scoped::<AgentPreStep, _>(
+                crate::core::events::agent_scope(context.agent_id.as_str()),
                 AgentPreStepArgs {
                     agent_id: context.agent_id.as_str().to_owned(),
                     turn,
@@ -2157,7 +2395,8 @@ async fn recover_failed_request(
     };
     let action = context
         .bus
-        .waterfall::<AgentRequestError, _>(
+        .waterfall_scoped::<AgentRequestError, _>(
+            crate::core::events::agent_scope(context.agent_id.as_str()),
             AgentRequestErrorArgs {
                 agent_id: context.agent_id.as_str().to_owned(),
                 turn,
@@ -2483,18 +2722,37 @@ fn turn_stream<'a>(
             // what leaves `system_prompt` unset rather than sending a blank system field.
             let guidance = prompt.render().unwrap_or_default();
             let context_snapshot = prompt.context_snapshot().unwrap_or_default();
-            let system_prompt = match (guidance.is_empty(), context_snapshot.is_empty()) {
+            let mut system_prompt = match (guidance.is_empty(), context_snapshot.is_empty()) {
                 (true, true) => None,
                 (false, true) => Some(guidance.clone()),
                 (true, false) => Some(context_snapshot),
                 (false, false) => Some(format!("{guidance}\n\n{context_snapshot}")),
             };
+            if let Some(text) = system_prompt.clone() {
+                let assembled = context
+                    .bus
+                    .waterfall_scoped::<SystemPromptAssemble, _>(
+                        crate::core::events::agent_scope(context.agent_id.as_str()),
+                        SystemPromptAssembleArgs {
+                            agent_id: context.agent_id.as_str().to_owned(),
+                            prompt: text,
+                        },
+                        |args| Box::pin(async move { args.prompt }),
+                    )
+                    .await;
+                system_prompt = if assembled.is_empty() {
+                    None
+                } else {
+                    Some(assembled)
+                };
+            }
             if let Some(system_prompt) = system_prompt {
                 request = request.with_system_prompt(system_prompt);
             }
             let proposed = context
                 .bus
-                .waterfall::<AgentRequest, _>(
+                .waterfall_scoped::<AgentRequest, _>(
+                    crate::core::events::agent_scope(context.agent_id.as_str()),
                     AgentRequestArgs {
                         agent_id: context.agent_id.as_str().to_owned(),
                         turn,
@@ -2528,6 +2786,7 @@ fn turn_stream<'a>(
                 yield Err(LoopError::Session(error));
                 return;
             }
+            notify_session_flush(context).await;
             if cancel.is_cancelled() {
                 yield Err(LoopError::Cancelled);
                 return;
@@ -3414,33 +3673,37 @@ async fn run_with_deadline(
     let body = async {
         context
             .bus
-            .waterfall::<crate::core::tools::ToolExecute, _>(execution.clone(), move |_args| {
-                let call = call.clone();
-                let tool = Arc::clone(&tool);
-                let cancel = cancel.clone();
-                let permissions = permissions.clone();
-                let escalation = escalation.clone();
-                let working_directory = working_directory.clone();
-                let workspace = workspace.clone();
-                let cwd = cwd.clone();
-                let session = Arc::clone(&session);
-                Box::pin(async move {
-                    run_body(
-                        tool,
-                        call,
-                        cancel,
-                        permissions,
-                        session_sandbox,
-                        outside_granted,
-                        escalation,
-                        workspace,
-                        cwd,
-                        working_directory,
-                        Some(session),
-                    )
-                    .await
-                })
-            })
+            .waterfall_scoped::<crate::core::tools::ToolExecute, _>(
+                crate::core::events::agent_scope(context.agent_id.as_str()),
+                execution.clone(),
+                move |_args| {
+                    let call = call.clone();
+                    let tool = Arc::clone(&tool);
+                    let cancel = cancel.clone();
+                    let permissions = permissions.clone();
+                    let escalation = escalation.clone();
+                    let working_directory = working_directory.clone();
+                    let workspace = workspace.clone();
+                    let cwd = cwd.clone();
+                    let session = Arc::clone(&session);
+                    Box::pin(async move {
+                        run_body(
+                            tool,
+                            call,
+                            cancel,
+                            permissions,
+                            session_sandbox,
+                            outside_granted,
+                            escalation,
+                            workspace,
+                            cwd,
+                            working_directory,
+                            Some(session),
+                        )
+                        .await
+                    })
+                },
+            )
             .await
     };
     // Around the call rather than checked after it: a future that never completes never returns control, and the
@@ -3584,11 +3847,15 @@ pub async fn dispatch(
     let rules = context.approval_rules.clone();
     let decision = context
         .bus
-        .waterfall::<ToolPreExecute, _>(execution.clone(), move |_args| {
-            let call = call.clone();
-            let rules = rules.clone();
-            Box::pin(async move { decide_by_rules(rules.as_deref(), &call) })
-        })
+        .waterfall_scoped::<ToolPreExecute, _>(
+            crate::core::events::agent_scope(context.agent_id.as_str()),
+            execution.clone(),
+            move |_args| {
+                let call = call.clone();
+                let rules = rules.clone();
+                Box::pin(async move { decide_by_rules(rules.as_deref(), &call) })
+            },
+        )
         .await;
     let decision = match decision {
         PreToolDecision::Allow
@@ -3655,6 +3922,7 @@ pub async fn dispatch(
     if let Err(error) = context.session.flush().await {
         return Err(LoopError::Session(error));
     }
+    notify_session_flush(context).await;
     if cancel.is_cancelled() {
         return Ok(ToolResult::error(
             "Error: tool call aborted before dispatch",
@@ -3696,7 +3964,11 @@ pub async fn dispatch(
     };
     let decision = context
         .bus
-        .waterfall::<ToolPostExecute, _>(args, accept_terminal)
+        .waterfall_scoped::<ToolPostExecute, _>(
+            crate::core::events::agent_scope(context.agent_id.as_str()),
+            args,
+            accept_terminal,
+        )
         .await;
 
     // Stored after the post-execute waterfall rather than before it, so what the model will actually see is what gets

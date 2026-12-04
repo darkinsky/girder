@@ -239,6 +239,7 @@ pub trait GoalStore: Send + Sync {
 pub struct MemoryGoalStore {
     goals: Mutex<BTreeMap<String, Goal>>,
     activation: Mutex<Activation>,
+    bus: Mutex<Option<Arc<crate::core::events::EventBus>>>,
 }
 
 impl MemoryGoalStore {
@@ -246,6 +247,30 @@ impl MemoryGoalStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Publishes goal mutations on the supplied event bus.
+    pub fn bind_bus(&self, bus: Arc<crate::core::events::EventBus>) {
+        *self.bus.lock().unwrap_or_else(PoisonError::into_inner) = Some(bus);
+    }
+
+    fn changed(&self, goal_id: &str, revision: u64, phase: Option<Phase>) {
+        let Some(bus) = self
+            .bus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        bus.emit_scoped::<crate::goal::GoalChanged>(
+            crate::core::events::agent_scope(goal_id),
+            crate::goal::GoalChangedArgs {
+                goal_id: goal_id.to_owned(),
+                revision,
+                phase: phase.map(|phase| phase.as_str().to_owned()),
+            },
+        );
     }
 
     /// How many goals are stored.
@@ -276,7 +301,11 @@ impl MemoryGoalStore {
 
 impl GoalStore for MemoryGoalStore {
     fn put(&self, goal: Goal) -> Result<(), GoalStoreError> {
-        self.goals().insert(goal.id.as_str().to_owned(), goal);
+        let id = goal.id.as_str().to_owned();
+        let revision = goal.revision;
+        let phase = goal.phase;
+        self.goals().insert(id.clone(), goal);
+        self.changed(&id, revision, Some(phase));
         Ok(())
     }
 
@@ -289,7 +318,11 @@ impl GoalStore for MemoryGoalStore {
     }
 
     fn remove(&self, id: &str) -> Result<bool, GoalStoreError> {
-        Ok(self.goals().remove(id).is_some())
+        let removed = self.goals().remove(id);
+        if let Some(goal) = &removed {
+            self.changed(id, goal.revision, None);
+        }
+        Ok(removed.is_some())
     }
 
     fn activation(&self) -> Activation {

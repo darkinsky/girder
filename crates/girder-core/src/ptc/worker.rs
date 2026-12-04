@@ -19,6 +19,24 @@ use crate::ptc::policy::{Decision, ExecRequest, Policy};
 use crate::shell::SandboxMode;
 use crate::shell::exec::{ExecOptions, launch_argv};
 
+/// Arguments for one nested tool call a program asked the host to run.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PtcDispatchArgs {
+    /// Tool the program named.
+    pub tool: String,
+    /// How many nested calls this program has made, including this one.
+    pub call: u32,
+}
+
+/// Waterfall logged before a program's nested tool call runs.
+pub struct PtcDispatchLog;
+
+impl crate::Waterfall for PtcDispatchLog {
+    const NAME: &'static str = "tools/ptc-dispatch-log";
+    type Args = PtcDispatchArgs;
+    type Out = ();
+}
+
 /// How many nested tool calls one program may make.
 pub(crate) const MAX_NESTED_CALLS: u32 = 16;
 
@@ -155,6 +173,17 @@ async fn answer_call(
     let Some(tool) = tools.get(name) else {
         return json!({"id": id, "ok": false, "error": format!("no tool named `{name}`")});
     };
+    if let Some(bus) = crate::session::event_bus() {
+        bus.waterfall_scoped::<PtcDispatchLog, _>(
+            crate::core::events::agent_scope(ctx.execution.agent_id.as_str()),
+            PtcDispatchArgs {
+                tool: name.to_owned(),
+                call: calls,
+            },
+            |_args| Box::pin(async {}),
+        )
+        .await;
+    }
     match (tool.execute)(arguments, ctx.clone()).await {
         Ok(result) => json!({"id": id, "ok": !result.is_error, "result": result_value(&result)}),
         Err(error) => json!({"id": id, "ok": false, "error": error.to_string()}),

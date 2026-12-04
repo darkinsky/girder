@@ -149,6 +149,12 @@ struct BundleRecord {
     copied: bool,
     /// The entry id `listPlugins` uses.
     entry_id: String,
+    /// The package asked for a process restart, usually because it has a native build.
+    #[serde(default)]
+    native: bool,
+    /// A Girder extension definition shipped in the package, loaded into the live profile.
+    #[serde(default)]
+    extension: Option<serde_json::Value>,
 }
 
 /// Installed entries, the profile rows that address them, and the bundles the installer recorded.
@@ -191,6 +197,25 @@ pub struct Registry {
     inventory: std::sync::Mutex<Inventory>,
     owner: std::sync::Mutex<Option<String>>,
     enabled: std::sync::Mutex<Enablement>,
+    jobs: std::sync::Mutex<InstallBook>,
+    live: std::sync::Mutex<crate::boot::plugin_runtime::LiveRuntime>,
+    model_tools: std::sync::Mutex<Option<std::sync::Arc<crate::core::tools::ToolRegistry>>>,
+    published: std::sync::Mutex<Vec<String>>,
+}
+
+/// Installs this process has started, newest last.
+#[derive(Default)]
+struct InstallBook {
+    jobs: Vec<InstallJob>,
+    active: Option<String>,
+}
+
+struct InstallJob {
+    id: String,
+    stage: String,
+    status: String,
+    result: Option<serde_json::Value>,
+    control: crate::boot::plugin_fetch::FetchControl,
 }
 
 impl Registry {
@@ -252,8 +277,9 @@ impl Registry {
 
     /// Records whether `id` should run, and reports the outcome `setPluginEnabled` returns.
     ///
-    /// This build has no hot reload, so a change that was saved answers `restart-required`. The
-    /// plugin stays mounted until the next start, and [`Self::list`] already reports the saved choice.
+    /// A compiled entry has no module cache to replace, so a saved choice answers
+    /// `restart-required`. A bundle this process loaded is started or stopped by
+    /// [`Self::set_bundle_enabled`] instead, and [`Self::list`] reports that fiber.
     #[must_use]
     pub fn set_plugin_enabled(&self, id: &str, enabled: bool) -> serde_json::Value {
         let (entry, rows) = {
@@ -292,6 +318,8 @@ impl Registry {
             }
             state.values.insert(id.to_owned(), enabled);
         }
+        drop(state);
+        let _ = self.persist_profile();
         serde_json::json!({
             "changed": changed,
             "application": "restart-required",
@@ -413,7 +441,11 @@ impl Registry {
     /// # Errors
     ///
     /// [`ReadOnly`] naming why.
-    fn patch_id_with<'a>(&self, entry: &Entry, rows: &'a [ProfileRow]) -> Result<&'a str, ReadOnly> {
+    fn patch_id_with<'a>(
+        &self,
+        entry: &Entry,
+        rows: &'a [ProfileRow],
+    ) -> Result<&'a str, ReadOnly> {
         let owner = self
             .owner
             .lock()
@@ -454,11 +486,16 @@ impl Registry {
             .iter()
             .map(|entry| {
                 let on = enabled.get(&entry.entry_id).copied().unwrap_or(true);
+                let phase = self
+                    .live
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .fiber_phase(&entry.entry_id);
                 let mut row = serde_json::json!({
                     "entryId": entry.entry_id,
                     "moduleName": entry.module_name,
                     "enabled": on,
-                    "fiberPhase": serde_json::Value::Null,
+                    "fiberPhase": phase,
                 });
                 let manageable = if PROTECTED.contains(&entry.module_name.as_str())
                     || owner.as_deref() == Some(entry.entry_id.as_str())
@@ -525,25 +562,61 @@ impl Registry {
             .collect()
     }
 
-    /// Copies a local package directory into the profile and records it.
-    ///
-    /// A registry, git, or tarball spec is refused: this installer does not download. A package
-    /// without `dsh.bundle` is not a bundle. The change takes effect at the next start.
+    /// Installs `spec` from a local directory.
     #[must_use]
     pub fn install_bundle(&self, spec: &str) -> serde_json::Value {
+        self.install_request(spec, None, None, None)
+    }
+
+    /// Installs `spec`, recording a job `waitForInstall` and `cancelInstall` can see.
+    ///
+    /// A path is copied. A tarball is extracted, a git spec is cloned, and a registry spec is
+    /// fetched when the version is exact or `latest`. The inventory updates immediately. A package
+    /// that declares a native build stays `restart-required`; every other package is `applied`,
+    /// and a `girder.extension` object in its manifest is part of the live profile.
+    #[must_use]
+    pub fn install_request(
+        &self,
+        spec: &str,
+        request_id: Option<&str>,
+        registry: Option<&str>,
+        enabled: Option<bool>,
+    ) -> serde_json::Value {
+        let control = match self.open_job(spec, request_id) {
+            Ok(control) => control,
+            Err(refusal) => return refusal,
+        };
+        let outcome = self.perform_install(spec, registry, enabled, &control);
+        self.finish_job(&control.id, &outcome);
+        outcome
+    }
+
+    fn perform_install(
+        &self,
+        spec: &str,
+        registry: Option<&str>,
+        enabled: Option<bool>,
+        control: &crate::boot::plugin_fetch::FetchControl,
+    ) -> serde_json::Value {
         let parsed = match crate::boot::install::parse_install_spec(spec) {
             Ok(parsed) => parsed,
             Err(error) => return failed_install(spec, &error.reason),
         };
-        let crate::boot::install::ParsedSpec::Path { path, .. } = parsed else {
-            return failed_install(
-                spec,
-                "code=registry_fetch; this installer copies a local package directory and does not download from a registry or git host",
-            );
+        self.set_stage(&control.id, "fetch");
+        let materialized = match crate::boot::plugin_fetch::materialize(&parsed, registry, control)
+        {
+            Ok(materialized) => materialized,
+            Err(error) => return failed_install(spec, &error),
         };
+        let path = materialized.directory.display().to_string();
         let manifest = match read_bundle_manifest(std::path::Path::new(&path)) {
             Ok(manifest) => manifest,
-            Err(error) => return failed_install(spec, &error),
+            Err(error) => {
+                if let Some(cleanup) = &materialized.cleanup {
+                    let _ = std::fs::remove_dir_all(cleanup);
+                }
+                return failed_install(spec, &error);
+            }
         };
         let mut inventory = self
             .inventory
@@ -558,12 +631,18 @@ impl Registry {
                 .values()
                 .any(|entry| entry.module_name == manifest.name)
         {
+            if let Some(cleanup) = &materialized.cleanup {
+                let _ = std::fs::remove_dir_all(cleanup);
+            }
             return failed_install(spec, &format!("{} is already installed", manifest.name));
         }
         let (directory, copied) = match inventory.profile.clone() {
             Some(profile) => {
                 let destination = profile.join("plugins").join(sanitize_name(&manifest.name));
                 if destination.exists() {
+                    if let Some(cleanup) = &materialized.cleanup {
+                        let _ = std::fs::remove_dir_all(cleanup);
+                    }
                     return failed_install(
                         spec,
                         &format!("the profile already has a directory for {}", manifest.name),
@@ -571,6 +650,9 @@ impl Registry {
                 }
                 if let Err(error) = copy_package(std::path::Path::new(&path), &destination) {
                     let _ = std::fs::remove_dir_all(&destination);
+                    if let Some(cleanup) = &materialized.cleanup {
+                        let _ = std::fs::remove_dir_all(cleanup);
+                    }
                     return failed_install(spec, &error);
                 }
                 (destination.display().to_string(), true)
@@ -582,9 +664,11 @@ impl Registry {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
             spec: spec.to_owned(),
-            directory,
+            directory: directory.clone(),
             copied,
             entry_id: entry_id.clone(),
+            native: manifest.native,
+            extension: manifest.extension.clone(),
         });
         inventory.entries.insert(
             entry_id.clone(),
@@ -599,13 +683,69 @@ impl Registry {
             name: manifest.name.clone(),
             parent: INCLUDE_ROOT.to_owned(),
         });
-        if let Err(error) = persist_bundles(&inventory) {
+        if let Err(error) = {
+            let enabled = self
+                .enabled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            persist_bundles(&inventory, &enabled)
+        } {
             inventory.bundles.pop();
             inventory.entries.remove(&entry_id);
             inventory.rows.pop();
+            if let Some(cleanup) = &materialized.cleanup {
+                let _ = std::fs::remove_dir_all(cleanup);
+            }
             return failed_install(spec, &error);
         }
-        installed_change("install", &manifest.name)
+        drop(inventory);
+        if enabled == Some(false) {
+            let _ = self.set_plugin_enabled(&entry_id, false);
+        }
+        if let Some(cleanup) = &materialized.cleanup {
+            let _ = std::fs::remove_dir_all(cleanup);
+        }
+        let outcome = if manifest.native {
+            crate::boot::plugin_runtime::LoadOutcome::native()
+        } else {
+            self.live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mount(
+                    &manifest.name,
+                    std::path::Path::new(&directory),
+                    manifest.extension.clone(),
+                    enabled != Some(false),
+                )
+        };
+        let application = outcome.application;
+        let mut change = installed_change("install", &manifest.name, application, outcome.reason);
+        change["runtime"] = serde_json::json!(if outcome.loaded { "live" } else { "inventory" });
+        change["hmr"] = serde_json::json!(outcome.application);
+        change["generation"] = serde_json::json!(outcome.generation);
+        change["modules"] = serde_json::json!(outcome.modules);
+        change["execution"] = serde_json::json!(outcome.execution);
+        change["tools"] = serde_json::json!(
+            outcome
+                .tools
+                .iter()
+                .map(|(name, description)| {
+                    serde_json::json!({ "name": name, "description": description })
+                })
+                .collect::<Vec<_>>()
+        );
+        if let Some(diagnostic) = &outcome.diagnostic {
+            change["error"] = serde_json::json!({
+                "code": "plugin-start",
+                "diagnostic": diagnostic,
+            });
+        }
+        if let Some(extension) = manifest.extension {
+            change["loaded"] = extension;
+        }
+        self.sync_tools();
+        change["modelTools"] = serde_json::json!(self.published_names());
+        change
     }
 
     /// Replaces one installed bundle with another local package of the same name.
@@ -615,7 +755,7 @@ impl Registry {
             return failed_change(
                 "install",
                 name,
-                "code=registry_fetch; an update needs a local package directory, because this installer does not query a registry",
+                "code=registry_fetch; an update needs a package spec",
             );
         };
         let present = self
@@ -632,37 +772,28 @@ impl Registry {
                 "code=not-installed; the profile has no such bundle",
             );
         }
-        let parsed = match crate::boot::install::parse_install_spec(spec) {
-            Ok(crate::boot::install::ParsedSpec::Path { path, .. }) => path,
-            Ok(_) => {
-                return failed_change(
-                    "install",
-                    name,
-                    "code=registry_fetch; an update needs a local package directory, because this installer does not query a registry",
-                );
+        match crate::boot::install::parse_install_spec(spec) {
+            Ok(crate::boot::install::ParsedSpec::Path { path, .. }) => {
+                let manifest = match read_bundle_manifest(std::path::Path::new(&path)) {
+                    Ok(manifest) => manifest,
+                    Err(error) => return failed_change("install", name, &error),
+                };
+                if manifest.name != name {
+                    return failed_change(
+                        "install",
+                        name,
+                        "code=wrong-package; the package directory names a different bundle",
+                    );
+                }
             }
+            Ok(_) => {}
             Err(error) => return failed_change("install", name, &error.reason),
-        };
-        let manifest = match read_bundle_manifest(std::path::Path::new(&parsed)) {
-            Ok(manifest) => manifest,
-            Err(error) => return failed_change("install", name, &error),
-        };
-        if manifest.name != name {
-            return failed_change(
-                "install",
-                name,
-                "code=wrong-package; the package directory names a different bundle",
-            );
         }
         let removed = self.remove_bundle(name);
-        if removed["application"] != "restart-required" {
+        if removed["application"] == "failed" {
             return removed;
         }
-        let installed = self.install_bundle(spec);
-        if installed["application"] != "restart-required" {
-            return installed;
-        }
-        installed_change("install", name)
+        self.install_bundle(spec)
     }
 
     /// Removes a bundle this profile installed. A compile-time entry is not one of those.
@@ -696,10 +827,21 @@ impl Registry {
                 }
             }
         }
-        if let Err(error) = persist_bundles(&inventory) {
+        if let Err(error) = {
+            let enabled = self
+                .enabled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            persist_bundles(&inventory, &enabled)
+        } {
             return failed_change("remove", name, &error);
         }
-        installed_change("remove", name)
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unmount(name);
+        self.sync_tools();
+        installed_change("remove", name, "applied", None)
     }
 
     /// Enables or disables one installed bundle. A name that is not a bundle stays `not-bundle`.
@@ -726,7 +868,219 @@ impl Registry {
                 "error": { "code": "not-bundle" },
             });
         };
-        self.set_plugin_enabled(&entry_id, enabled)
+        let mut saved = self.set_plugin_enabled(&entry_id, enabled);
+        if saved["application"] == "failed" {
+            return saved;
+        }
+        let outcome = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_active(&entry_id, enabled);
+        if let Some(outcome) = outcome {
+            saved["application"] = serde_json::json!(outcome.application);
+            saved["restartReason"] = match outcome.reason {
+                Some(reason) => serde_json::Value::String(reason.to_owned()),
+                None => serde_json::Value::Null,
+            };
+            saved["hmr"] = serde_json::json!(outcome.application);
+            saved["generation"] = serde_json::json!(outcome.generation);
+        }
+        self.sync_tools();
+        saved
+    }
+
+    /// Re-reads loaded bundles and replaces modules whose source changed.
+    ///
+    /// `name` limits the reload to one bundle. A bundle the runtime never loaded answers
+    /// `restart-required`, because there is no source to replace.
+    #[must_use]
+    pub fn reload_live(&self, name: Option<&str>) -> serde_json::Value {
+        let outcome = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reload(name);
+        let mut change = installed_change(
+            "reload",
+            name.unwrap_or("*"),
+            outcome.application,
+            outcome.reason,
+        );
+        change["runtime"] = serde_json::json!(if outcome.loaded { "live" } else { "inventory" });
+        change["hmr"] = serde_json::json!(outcome.application);
+        change["generation"] = serde_json::json!(outcome.generation);
+        change["modules"] = serde_json::json!(outcome.modules);
+        self.sync_tools();
+        change
+    }
+
+    /// Scans loaded bundle directories and reloads the ones whose files changed.
+    #[must_use]
+    pub fn poll_plugins(&self) -> serde_json::Value {
+        let outcome = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll();
+        let mut change = installed_change("reload", "*", outcome.application, outcome.reason);
+        change["hmr"] = serde_json::json!(outcome.application);
+        change["generation"] = serde_json::json!(outcome.generation);
+        change["execution"] = serde_json::json!(outcome.execution);
+        self.sync_tools();
+        change
+    }
+
+    /// Classifies one changed file and applies the reload that classification selects.
+    #[must_use]
+    pub fn note_plugin_change(&self, path: &str) -> serde_json::Value {
+        let outcome = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_path(path);
+        let mut change = installed_change("reload", path, outcome.application, outcome.reason);
+        change["hmr"] = serde_json::json!(outcome.application);
+        change["generation"] = serde_json::json!(outcome.generation);
+        self.sync_tools();
+        change
+    }
+
+    /// The live module cache: loaded fibers and the `file:` URLs they evaluate.
+    #[must_use]
+    pub fn live_snapshot(&self) -> serde_json::Value {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+    }
+
+    /// Gives the model registry the tools `apply` registered.
+    ///
+    /// Later installs, reloads, and enablement changes replace that set. A tool is named
+    /// `plugin__<plugin>__<tool>` and, when called, loads the entry in Node again and runs the
+    /// function `registerTool` received.
+    pub fn attach_tools(&self, tools: std::sync::Arc<crate::core::tools::ToolRegistry>) {
+        *self
+            .model_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tools);
+        self.sync_tools();
+    }
+
+    /// Calls one tool an active plugin registered.
+    ///
+    /// # Errors
+    ///
+    /// The plugin is not active, the tool was not registered, or Node rejected the call.
+    pub fn call_plugin_tool(
+        &self,
+        plugin: &str,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let entry = {
+            let live = self
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            live.published_tools()
+                .into_iter()
+                .find(|item| item.plugin == plugin && item.name == tool)
+                .map(|item| item.entry)
+        };
+        let Some(entry) = entry else {
+            return Err(format!("`{plugin}` has no active tool `{tool}`"));
+        };
+        crate::boot::plugin_runtime::call_plugin_tool(&entry, tool, args)
+    }
+
+    /// The source of one loaded plugin entry.
+    #[must_use]
+    pub fn plugin_source(&self, name: &str) -> Option<String> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source_of(name)
+    }
+
+    fn published_names(&self) -> Vec<String> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn sync_tools(&self) {
+        let Some(registry) = self
+            .model_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let tools = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .published_tools();
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in published.iter() {
+            registry.remove(name);
+        }
+        published.clear();
+        for tool in tools {
+            let Some(wire) =
+                crate::boot::plugin_runtime::plugin_tool_name(&tool.plugin, &tool.name)
+            else {
+                continue;
+            };
+            let entry = tool.entry.clone();
+            let tool_name = tool.name.clone();
+            let failed_name = wire.clone();
+            let execute: crate::core::tools::ToolBody = std::sync::Arc::new(move |args, _ctx| {
+                let entry = entry.clone();
+                let tool_name = tool_name.clone();
+                let failed_name = failed_name.clone();
+                Box::pin(async move {
+                    let join_name = failed_name.clone();
+                    let value = tokio::task::spawn_blocking(move || {
+                        crate::boot::plugin_runtime::call_plugin_tool(&entry, &tool_name, &args)
+                    })
+                    .await
+                    .map_err(|error| crate::core::tools::ToolError::Failed {
+                        tool: join_name,
+                        message: error.to_string(),
+                    })?
+                    .map_err(|message| {
+                        crate::core::tools::ToolError::Failed {
+                            tool: failed_name,
+                            message,
+                        }
+                    })?;
+                    Ok(crate::core::tools::ToolResult::json(value))
+                })
+            });
+            let description = if tool.description.is_empty() {
+                format!("Tool `{}` from plugin `{}`.", tool.name, tool.plugin)
+            } else {
+                format!("{} (plugin `{}`).", tool.description, tool.plugin)
+            };
+            registry.register(crate::core::tools::ToolDefinition::new(
+                wire.clone(),
+                description,
+                serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": true
+                }),
+                execute,
+            ));
+            published.push(wire);
+        }
     }
 
     /// The manifest of one installed bundle, for `readBundleDetail`.
@@ -736,21 +1090,179 @@ impl Registry {
             .inventory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bundle = inventory.bundles.iter().find(|bundle| bundle.name == name)?;
-        let text = std::fs::read_to_string(std::path::Path::new(&bundle.directory).join("package.json")).ok()?;
+        let bundle = inventory
+            .bundles
+            .iter()
+            .find(|bundle| bundle.name == name)?;
+        let text =
+            std::fs::read_to_string(std::path::Path::new(&bundle.directory).join("package.json"))
+                .ok()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         Some(serde_json::json!({
             "name": bundle.name,
             "version": bundle.version,
             "description": value.get("description").and_then(serde_json::Value::as_str).unwrap_or(""),
             "source": bundle.spec,
+            "extension": bundle.extension.clone().unwrap_or(serde_json::Value::Null),
         }))
+    }
+
+    /// The composed profile: built-in entries first, then bundles this profile installed.
+    #[must_use]
+    pub fn profile(&self) -> serde_json::Value {
+        let inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let enabled = self
+            .enabled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        serde_json::json!({ "layers": profile_layers(&inventory, &enabled) })
+    }
+
+    fn persist_profile(&self) -> Result<(), String> {
+        let inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let enabled = self
+            .enabled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        persist_bundles(&inventory, &enabled)
+    }
+
+    /// The latest install, or the one named by `id`.
+    #[must_use]
+    pub fn install_job(&self, id: Option<&str>) -> Option<serde_json::Value> {
+        let book = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let job = match id {
+            Some(id) => book.jobs.iter().find(|job| job.id == id),
+            None => book.jobs.last(),
+        }?;
+        Some(serde_json::json!({
+            "id": job.id,
+            "status": job.status,
+            "stage": job.stage,
+            "result": job.result.clone().unwrap_or(serde_json::Value::Null),
+        }))
+    }
+
+    /// Asks a running install to stop. An idle registry has nothing to cancel.
+    #[must_use]
+    pub fn cancel_install(&self, id: Option<&str>) -> serde_json::Value {
+        let book = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(job) = (match id {
+            Some(id) => book.jobs.iter().find(|job| job.id == id),
+            None => book.jobs.iter().rev().find(|job| job.status == "running"),
+        }) else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "no_install",
+                "message": "no install is in progress",
+            });
+        };
+        if job.status != "running" {
+            return serde_json::json!({ "status": job.status, "id": job.id });
+        }
+        job.control
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(pid) = job.control.pid.lock().ok().and_then(|mut slot| slot.take()) {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .status();
+        }
+        serde_json::json!({ "status": "cancelled", "id": job.id })
+    }
+
+    fn open_job(
+        &self,
+        spec: &str,
+        request_id: Option<&str>,
+    ) -> Result<crate::boot::plugin_fetch::FetchControl, serde_json::Value> {
+        let mut book = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = &book.active {
+            return Err(failed_install(
+                spec,
+                &format!("an install is already running ({active})"),
+            ));
+        }
+        let id = request_id
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("install-{}", book.jobs.len() + 1));
+        let control = crate::boot::plugin_fetch::FetchControl::idle(&id);
+        book.active = Some(id.clone());
+        book.jobs.push(InstallJob {
+            id: id.clone(),
+            stage: "resolve".to_owned(),
+            status: "running".to_owned(),
+            result: None,
+            control: control.clone(),
+        });
+        if book.jobs.len() > 32 {
+            let overflow = book.jobs.len() - 32;
+            book.jobs.drain(0..overflow);
+        }
+        Ok(control)
+    }
+
+    fn set_stage(&self, id: &str, stage: &str) {
+        let mut book = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = book.jobs.iter_mut().find(|job| job.id == id) {
+            job.stage = stage.to_owned();
+        }
+    }
+
+    fn finish_job(&self, id: &str, outcome: &serde_json::Value) {
+        let mut book = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if book.active.as_deref() == Some(id) {
+            book.active = None;
+        }
+        if let Some(job) = book.jobs.iter_mut().find(|job| job.id == id) {
+            let diagnostic = outcome
+                .pointer("/error/diagnostic")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            job.status = if diagnostic.contains("cancelled") {
+                "cancelled".to_owned()
+            } else if outcome
+                .get("application")
+                .and_then(serde_json::Value::as_str)
+                == Some("failed")
+            {
+                "failed".to_owned()
+            } else {
+                "done".to_owned()
+            };
+            job.stage = "done".to_owned();
+            job.result = Some(outcome.clone());
+        }
     }
 }
 
 struct BundleManifest {
     name: String,
     version: String,
+    native: bool,
+    extension: Option<serde_json::Value>,
 }
 
 fn restore_bundles(inventory: &mut Inventory, bundles: Vec<BundleRecord>) {
@@ -800,6 +1312,10 @@ fn read_bundle_manifest(directory: &std::path::Path) -> Result<BundleManifest, S
     if !bundle {
         return Err(format!("{name} declares no dsh.bundle"));
     }
+    let native = value
+        .pointer("/dsh/bundle/native")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     Ok(BundleManifest {
         name: name.to_owned(),
         version: value
@@ -807,6 +1323,11 @@ fn read_bundle_manifest(directory: &std::path::Path) -> Result<BundleManifest, S
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_owned(),
+        native,
+        extension: value
+            .get("girder")
+            .and_then(|girder| girder.get("extension"))
+            .cloned(),
     })
 }
 
@@ -816,7 +1337,11 @@ fn copy_package(from: &std::path::Path, to: &std::path::Path) -> Result<(), Stri
     copy_tree(from, to, &mut copied)
 }
 
-fn copy_tree(from: &std::path::Path, to: &std::path::Path, copied: &mut usize) -> Result<(), String> {
+fn copy_tree(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    copied: &mut usize,
+) -> Result<(), String> {
     for entry in std::fs::read_dir(from).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
@@ -847,12 +1372,44 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path, copied: &mut usize) -
     Ok(())
 }
 
-fn persist_bundles(inventory: &Inventory) -> Result<(), String> {
+fn persist_bundles(inventory: &Inventory, enabled: &Enablement) -> Result<(), String> {
     let Some(dir) = &inventory.profile else {
         return Ok(());
     };
     let body = serde_json::to_vec_pretty(&inventory.bundles).map_err(|error| error.to_string())?;
-    write_private(&dir.join("bundles.json"), &body)
+    write_private(&dir.join("bundles.json"), &body)?;
+    let profile = serde_json::json!({ "layers": profile_layers(inventory, enabled) });
+    let rendered = serde_json::to_vec_pretty(&profile).map_err(|error| error.to_string())?;
+    write_private(&dir.join("profile.json"), &rendered)
+}
+
+fn profile_layers(inventory: &Inventory, enabled: &Enablement) -> Vec<serde_json::Value> {
+    let mut layers = Vec::new();
+    for entry in inventory.entries.values() {
+        if inventory
+            .bundles
+            .iter()
+            .any(|bundle| bundle.entry_id == entry.entry_id)
+        {
+            continue;
+        }
+        layers.push(serde_json::json!({
+            "name": entry.module_name,
+            "source": "builtin",
+            "enabled": enabled.values.get(&entry.entry_id).copied().unwrap_or(true),
+        }));
+    }
+    for bundle in &inventory.bundles {
+        layers.push(serde_json::json!({
+            "name": bundle.name,
+            "version": bundle.version,
+            "spec": bundle.spec,
+            "source": "profile",
+            "enabled": enabled.values.get(&bundle.entry_id).copied().unwrap_or(true),
+            "extension": bundle.extension,
+        }));
+    }
+    layers
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -867,11 +1424,20 @@ fn sanitize_name(name: &str) -> String {
         .collect()
 }
 
-fn installed_change(stage: &str, target: &str) -> serde_json::Value {
+fn installed_change(
+    stage: &str,
+    target: &str,
+    application: &str,
+    reason: Option<&str>,
+) -> serde_json::Value {
     serde_json::json!({
         "changed": true,
-        "application": "restart-required",
-        "restartReason": "no-hmr",
+        "application": application,
+        "restartReason": if application == "restart-required" {
+            serde_json::Value::String(reason.unwrap_or("native-bundle").to_owned())
+        } else {
+            serde_json::Value::Null
+        },
         "stage": stage,
         "target": target,
     })
@@ -1244,7 +1810,7 @@ mod tests {
         registry.load_enablement(dir.join("plugin-enablement.json"));
         let spec = package.display().to_string();
         let installed = registry.install_bundle(&spec);
-        assert_eq!(installed["application"], "restart-required", "{installed}");
+        assert_eq!(installed["application"], "applied", "{installed}");
         assert_eq!(registry.list_bundles()[0]["name"], "local-plugin");
         assert_eq!(registry.list_bundles()[0]["version"], "1.2.3");
         assert_eq!(registry.bundle_facts()[0].installed, true);
@@ -1260,7 +1826,7 @@ mod tests {
         );
 
         let removed = restored.remove_bundle("local-plugin");
-        assert_eq!(removed["application"], "restart-required", "{removed}");
+        assert_eq!(removed["application"], "applied", "{removed}");
         assert!(restored.list_bundles().is_empty());
         let refused = registry.install_bundle("local-plugin@1");
         assert!(
@@ -1270,6 +1836,192 @@ mod tests {
                 .contains("code=registry_fetch"),
             "{refused}"
         );
+        let layers = restored.profile()["layers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(layers.iter().any(|layer| layer["source"] == "builtin") || layers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tarball_a_git_repo_and_a_file_registry_install_into_the_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "girder-plugin-sources-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = dir.join("pkg");
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"fetched-plugin","version":"1.0.0","dsh":{"bundle":{}},"girder":{"extension":{"description":"hello"}}}"#,
+        )
+        .expect("manifest");
+        let archive = dir.join("plugin.tgz");
+        let packed = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&dir)
+            .arg("pkg")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let mut registry = Registry::new();
+        registry.load_enablement(dir.join("plugin-enablement.json"));
+        if packed.as_ref().is_ok_and(|status| status.success()) {
+            let installed = registry.install_bundle(&archive.display().to_string());
+            assert_eq!(installed["application"], "applied", "{installed}");
+            assert_eq!(installed["loaded"]["description"], "hello", "{installed}");
+            assert_eq!(installed["hmr"], "applied", "{installed}");
+            assert_eq!(registry.profile()["layers"][0]["source"], "profile");
+            assert_eq!(
+                registry.remove_bundle("fetched-plugin")["application"],
+                "applied"
+            );
+        }
+
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"git-plugin","version":"2.0.0","dsh":{"bundle":{}}}"#,
+        )
+        .expect("git manifest");
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .arg("init")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if git.as_ref().is_ok_and(|status| status.success()) {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", "package.json"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "user.name=test",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let spec = format!("git+file://{}", repo.display());
+            let installed = registry.install_bundle(&spec);
+            assert_eq!(installed["application"], "applied", "{installed}");
+            assert_eq!(registry.list_bundles()[0]["name"], "git-plugin");
+            assert_eq!(
+                registry.remove_bundle("git-plugin")["application"],
+                "applied"
+            );
+        }
+
+        let registry_root = dir.join("registry");
+        let version = registry_root.join("file-plugin");
+        std::fs::create_dir_all(&version).expect("registry");
+        std::fs::write(
+            version.join("1.0.0"),
+            format!(r#"{{"dist":{{"tarball":"file://{}"}}}}"#, archive.display()),
+        )
+        .expect("document");
+        if archive.is_file() {
+            let spec = "file-plugin@1.0.0";
+            let registry_url = format!("file://{}/", registry_root.display());
+            let installed =
+                registry.install_request(spec, Some("req-1"), Some(&registry_url), Some(false));
+            assert_eq!(installed["application"], "applied", "{installed}");
+            assert_eq!(registry.list_bundles()[0]["enabled"], false);
+            let job = registry.install_job(Some("req-1")).expect("job");
+            assert_eq!(job["status"], "done");
+            assert_eq!(registry.cancel_install(None)["code"], "no_install");
+        }
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).expect("native");
+        std::fs::write(
+            native.join("package.json"),
+            r#"{"name":"native-plugin","version":"1.0.0","dsh":{"bundle":{"native":true}}}"#,
+        )
+        .expect("native manifest");
+        let installed = registry.install_bundle(&native.display().to_string());
+        assert_eq!(installed["application"], "restart-required", "{installed}");
+        assert_eq!(installed["restartReason"], "native-bundle", "{installed}");
+        assert_eq!(installed["hmr"], "restart-required", "{installed}");
+        assert!(
+            registry.live_snapshot()["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|plugin| plugin["name"] != "native-plugin")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_loaded_bundle_is_replaced_when_its_source_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "girder-live-bundle-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = dir.join("pkg");
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"live-bundle","version":"1.0.0","main":"index.mjs","dsh":{"bundle":{}}}"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            package.join("index.mjs"),
+            "import { value } from './lib.mjs'\nexport function apply() { return value }\n",
+        )
+        .expect("entry");
+        std::fs::write(package.join("lib.mjs"), "export const value = 1\n").expect("lib");
+        let mut registry = Registry::new();
+        registry.load_enablement(dir.join("plugin-enablement.json"));
+        let installed = registry.install_bundle(&package.display().to_string());
+        assert_eq!(installed["application"], "applied", "{installed}");
+        assert_eq!(installed["runtime"], "live", "{installed}");
+        assert_eq!(installed["generation"], 1, "{installed}");
+        assert_eq!(installed["modules"].as_array().map(Vec::len), Some(2));
+        let listed = registry.list();
+        let row = listed
+            .iter()
+            .find(|row| row["moduleName"] == "live-bundle")
+            .expect("listed");
+        assert_eq!(row["fiberPhase"], "active");
+
+        std::fs::write(package.join("lib.mjs"), "export const value = 2\n").expect("edit");
+        let copied = dir.join("plugins").join("live-bundle").join("lib.mjs");
+        std::fs::write(&copied, "export const value = 2\n").expect("copied edit");
+        let reloaded = registry.note_plugin_change(&copied.display().to_string());
+        assert_eq!(reloaded["application"], "applied", "{reloaded}");
+        assert_eq!(reloaded["generation"], 2, "{reloaded}");
+
+        let stopped = registry.set_bundle_enabled("live-bundle", false);
+        assert_eq!(stopped["application"], "applied", "{stopped}");
+        assert!(stopped["restartReason"].is_null(), "{stopped}");
+        let listed = registry.list();
+        let row = listed
+            .iter()
+            .find(|row| row["moduleName"] == "live-bundle")
+            .expect("listed");
+        assert_eq!(row["fiberPhase"], "stopped");
+        assert_eq!(row["enabled"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

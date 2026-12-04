@@ -683,8 +683,12 @@ fn create(args: &Value, store: &Arc<dyn ScheduleStore>) -> Result<Value, RemoteE
     // rule.
     let mut schedule = create_schedule(id, &request.title, &request.prompt, rule)
         .map_err(|error| invalid(CREATE_METHOD, error.to_string()))?;
-    schedule = apply_target(schedule, request.target.as_deref(), request.session.as_deref())
-        .map_err(|message| invalid(CREATE_METHOD, message))?;
+    schedule = apply_target(
+        schedule,
+        request.target.as_deref(),
+        request.session.as_deref(),
+    )
+    .map_err(|message| invalid(CREATE_METHOD, message))?;
 
     let id = schedule.id.as_str().to_owned();
     let armed = armed_for(store.as_ref(), &schedule);

@@ -248,6 +248,10 @@ impl CredentialSource for LocalCredentialSource {
     fn expiry_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(Arc::clone(&self.expiry))
     }
+
+    fn reveal(&self, reference: &str) -> Option<String> {
+        self.read_file_ref(reference)
+    }
 }
 
 /// Renders a fixed-length preview matching DSH `maskCredential`.

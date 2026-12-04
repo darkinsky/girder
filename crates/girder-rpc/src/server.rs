@@ -451,7 +451,9 @@ impl RpcServer {
     /// something that is not the mux and then fail confusingly. The invoke endpoint is HTTP because
     /// upstream's unary calls are, and because a method result is not a stream.
     pub fn router(self) -> Router {
-        let mut router = Router::new().route(REMOTE_STREAM_MUX_PATH, get(upgrade));
+        let mut router = Router::new()
+            .route(REMOTE_STREAM_MUX_PATH, get(upgrade))
+            .route("/oauth/callback", get(oauth_callback));
         if self.remote.is_some() {
             router = router.route(
                 INVOKE_PATH,
@@ -1850,6 +1852,23 @@ fn admit_socket(
 fn status_of(rejection: Rejection) -> axum::http::StatusCode {
     axum::http::StatusCode::from_u16(rejection.status())
         .unwrap_or(axum::http::StatusCode::FORBIDDEN)
+}
+
+async fn oauth_callback(uri: Uri) -> Response {
+    let answer =
+        girder_core::credentials::account_rpc::http_callback(uri.query().unwrap_or("")).await;
+    let mut builder = Response::builder().status(answer.status);
+    for (name, value) in answer.headers {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::try_from(name),
+            axum::http::HeaderValue::try_from(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+        .body(axum::body::Body::from(answer.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn upgrade(

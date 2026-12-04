@@ -44,7 +44,10 @@ pub fn read_session_artifact(path: &Path) -> Result<RestoredSession, SessionErro
     restore_text(&text, Some(path))
 }
 
-pub(crate) fn restore_text(text: &str, path: Option<&Path>) -> Result<RestoredSession, SessionError> {
+pub(crate) fn restore_text(
+    text: &str,
+    path: Option<&Path>,
+) -> Result<RestoredSession, SessionError> {
     let rows = numbered_rows(text)?;
     let Some((_, first)) = rows.first() else {
         return Ok(RestoredSession::default());
@@ -129,10 +132,11 @@ fn decode_native(rows: &[(usize, Value)]) -> Result<RestoredSession, SessionErro
             continue;
         }
         let time = value.get("time").and_then(Value::as_u64);
-        let event = serde_json::from_value(value.clone()).map_err(|source| SessionError::Corrupt {
-            line: *line,
-            source,
-        })?;
+        let event =
+            serde_json::from_value(value.clone()).map_err(|source| SessionError::Corrupt {
+                line: *line,
+                source,
+            })?;
         events.push((event, time));
     }
     Ok(RestoredSession { header, events })
@@ -193,7 +197,10 @@ fn migration_failure(error: MigrationError) -> Failure {
     }
 }
 
-fn decode_released(values: &[Value], version: u64) -> Result<(LogicalHeader, Vec<Row>), SessionError> {
+fn decode_released(
+    values: &[Value],
+    version: u64,
+) -> Result<(LogicalHeader, Vec<Row>), SessionError> {
     let Some(header_value) = values.first() else {
         return Err(SessionError::MigrationInvalid(
             "session log has no header".to_owned(),
@@ -241,7 +248,10 @@ fn parse_header(value: &Value, version: u64) -> Result<LogicalHeader, Failure> {
         match record.get("seedLength") {
             Some(seed) => (true, count_of(Some(seed), "seedLength")?),
             None => (
-                record.get("isSeeded").and_then(Value::as_bool).unwrap_or(false),
+                record
+                    .get("isSeeded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 0,
             ),
         }
@@ -333,10 +343,7 @@ fn expand_packed(value: &Value, index: usize, expected: usize) -> Result<Vec<Row
         let mut chunk = Map::new();
         chunk.insert("index".to_owned(), Value::from(chunk_index));
         let chunk_type = if type_ == "text-chunks" {
-            chunk.insert(
-                "text".to_owned(),
-                text.clone(),
-            );
+            chunk.insert("text".to_owned(), text.clone());
             "text-delta"
         } else if type_ == "reasoning-chunks" {
             chunk.insert("text".to_owned(), text.clone());
@@ -394,7 +401,10 @@ fn parse_row(value: &Value, index: usize, expected: usize) -> Result<Row, Failur
         seq,
         time: signed(record.get("time"), "time")?,
         data: object(record.get("data").unwrap_or(&Value::Null), "event data")?.clone(),
-        ignorable: record.get("ignorable").and_then(Value::as_bool).unwrap_or(false),
+        ignorable: record
+            .get("ignorable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         sources,
         surface: record.get("surfaceOp").cloned(),
     })
@@ -507,7 +517,8 @@ fn normalize_v0_row(
             header.id, row.type_, row.seq
         )));
     }
-    if row.type_ == "request/header" && row.data.get("reason").and_then(Value::as_str) == Some("fallback")
+    if row.type_ == "request/header"
+        && row.data.get("reason").and_then(Value::as_str) == Some("fallback")
     {
         return Err(unsupported(format!(
             "session {} contains unsupported request/header reason \"fallback\" at seq {}",
@@ -561,7 +572,10 @@ fn normalize_turn_end(row: &mut Row) -> Result<(), Failure> {
     let Some(reason) = row.data.get("reason").and_then(Value::as_object).cloned() else {
         return Ok(());
     };
-    let kind = reason.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let kind = reason
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let replacement = match kind {
         "aborted" if !reason.contains_key("reason") => Some(json_map(&[
             ("kind", Value::String("aborted".to_owned())),
@@ -657,7 +671,9 @@ fn normalize_retry(header: &LogicalHeader, row: &mut Row, state: &mut V0State) {
     }
     let chain = ["turn", "step", "provider", "policyKey"]
         .into_iter()
-        .map(|key| serde_json::to_string(row.data.get(key).unwrap_or(&Value::Null)).unwrap_or_default())
+        .map(|key| {
+            serde_json::to_string(row.data.get(key).unwrap_or(&Value::Null)).unwrap_or_default()
+        })
         .collect::<Vec<_>>()
         .join("\u{0}");
     if let Some(retry_id) = row.data.get("retryId").and_then(Value::as_str) {
@@ -672,7 +688,8 @@ fn normalize_retry(header: &LogicalHeader, row: &mut Row, state: &mut V0State) {
         .cloned()
         .unwrap_or_else(|| format!("legacy-retry:{}:{}", header.id, row.seq));
     state.retry_ids.insert(chain, retry_id.clone());
-    row.data.insert("retryId".to_owned(), Value::String(retry_id));
+    row.data
+        .insert("retryId".to_owned(), Value::String(retry_id));
 }
 
 fn normalize_compaction(header: &LogicalHeader, row: &mut Row, state: &mut V0State) {
@@ -705,8 +722,10 @@ fn normalize_compaction(header: &LogicalHeader, row: &mut Row, state: &mut V0Sta
     if matches!(row.type_.as_str(), "compaction/summary" | "compaction/end")
         && !row.data.contains_key("compactionId")
     {
-        row.data
-            .insert("compactionId".to_owned(), Value::String(compaction_id.clone()));
+        row.data.insert(
+            "compactionId".to_owned(),
+            Value::String(compaction_id.clone()),
+        );
         if row.type_ == "compaction/end" {
             state.compaction_id = None;
         }
@@ -769,7 +788,8 @@ fn normalize_message(
             message.insert("source".to_owned(), Value::Object(source));
             row.data.remove("content");
             row.data.remove("provenance");
-            row.data.insert("message".to_owned(), Value::Object(message));
+            row.data
+                .insert("message".to_owned(), Value::Object(message));
         }
         "tool/result"
             if !row.data.contains_key("message")
@@ -784,14 +804,19 @@ fn normalize_message(
                 .unwrap_or_default()
                 .to_owned();
             let content = row.data.get("content").cloned().unwrap_or(Value::Null);
-            let is_error = row.data.get("isError").cloned().unwrap_or(Value::Bool(false));
+            let is_error = row
+                .data
+                .get("isError")
+                .cloned()
+                .unwrap_or(Value::Bool(false));
             let inherited = replacement_start(row.surface.as_ref());
             let message_id = if let Some(start) = inherited {
-                state
-                    .message_ids
-                    .get(&start)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("tool/result {} replacement cites a message without identity", row.seq)))?
+                state.message_ids.get(&start).cloned().ok_or_else(|| {
+                    invalid(format!(
+                        "tool/result {} replacement cites a message without identity",
+                        row.seq
+                    ))
+                })?
             } else {
                 format!("legacy-message:{}:{}", header.id, row.seq)
             };
@@ -807,12 +832,16 @@ fn normalize_message(
             let mut message = Map::new();
             message.insert("id".to_owned(), Value::String(message_id));
             message.insert("role".to_owned(), Value::String("user".to_owned()));
-            message.insert("content".to_owned(), Value::Array(vec![Value::Object(block)]));
+            message.insert(
+                "content".to_owned(),
+                Value::Array(vec![Value::Object(block)]),
+            );
             message.insert("source".to_owned(), Value::Object(source));
             row.data.remove("callId");
             row.data.remove("content");
             row.data.remove("isError");
-            row.data.insert("message".to_owned(), Value::Object(message));
+            row.data
+                .insert("message".to_owned(), Value::Object(message));
         }
         _ => {}
     }
@@ -824,7 +853,10 @@ fn replacement_start(surface: Option<&Value>) -> Option<usize> {
     if record.get("op").and_then(Value::as_str) != Some("replace") {
         return None;
     }
-    record.get("start").and_then(Value::as_u64).and_then(|value| usize::try_from(value).ok())
+    record
+        .get("start")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
 }
 
 fn message_identity(row: &Row) -> Option<String> {
@@ -927,11 +959,29 @@ fn fold_v1(header: &LogicalHeader, rows: Vec<Row>) -> Result<(Vec<Row>, usize), 
             continue;
         }
         if row.type_ == "assistant/chunk" {
-            absorb_chunk(&mut pending, row, &mut output, &mut mapping, &mut target_seq, &mut target_cut, header, source_cut)?;
+            absorb_chunk(
+                &mut pending,
+                row,
+                &mut output,
+                &mut mapping,
+                &mut target_seq,
+                &mut target_cut,
+                header,
+                source_cut,
+            )?;
             continue;
         }
         if row.type_ == "assistant/message" {
-            absorb_message(&mut pending, row, &mut output, &mut mapping, &mut target_seq, &mut target_cut, header, source_cut)?;
+            absorb_message(
+                &mut pending,
+                row,
+                &mut output,
+                &mut mapping,
+                &mut target_seq,
+                &mut target_cut,
+                header,
+                source_cut,
+            )?;
             continue;
         }
         if closes_attempt(&row.type_) {
@@ -1083,7 +1133,10 @@ fn interrupted_turn(cursor: &TurnCursor, row: &Row) -> Option<Row> {
             ("turn", Value::from(open)),
             (
                 "reason",
-                Value::Object(json_map(&[("kind", Value::String("interrupted".to_owned()))])),
+                Value::Object(json_map(&[(
+                    "kind",
+                    Value::String("interrupted".to_owned()),
+                )])),
             ),
         ]),
         ignorable: false,
@@ -1095,7 +1148,11 @@ fn interrupted_turn(cursor: &TurnCursor, row: &Row) -> Option<Row> {
 fn observe_turn(cursor: &mut TurnCursor, row: &Row) {
     match row.type_.as_str() {
         "turn/start" => {
-            cursor.open_turn = row.data.get("turn").and_then(Value::as_u64).and_then(|value| usize::try_from(value).ok());
+            cursor.open_turn = row
+                .data
+                .get("turn")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok());
             cursor.open_step = None;
         }
         "turn/end" => {
@@ -1103,7 +1160,11 @@ fn observe_turn(cursor: &mut TurnCursor, row: &Row) {
             cursor.open_step = None;
         }
         "step/start" => {
-            cursor.open_step = row.data.get("step").and_then(Value::as_u64).and_then(|value| usize::try_from(value).ok());
+            cursor.open_step = row
+                .data
+                .get("step")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok());
         }
         "step/end" => cursor.open_step = None,
         _ => {}
@@ -1131,7 +1192,9 @@ fn split_goal(row: &Row) -> Result<Option<(Row, Row)>, Failure> {
     let mut source = Map::new();
     source.insert("kind".to_owned(), Value::String("plugin".to_owned()));
     source.insert("plugin".to_owned(), Value::String("goal".to_owned()));
-    message.data.insert("source".to_owned(), Value::Object(source));
+    message
+        .data
+        .insert("source".to_owned(), Value::Object(source));
     Ok(Some((
         Row {
             type_: "goal/change".to_owned(),
@@ -1187,12 +1250,17 @@ fn absorb_chunk(
         .get("chunk")
         .cloned()
         .ok_or_else(|| invalid("assistant chunk requires chunk"))?;
-    if pending.as_ref().is_some_and(|attempt| {
-        attempt.terminal || attempt.turn != turn || attempt.step != step
-    }) {
-        finish_attempt(pending, output, mapping, target_seq, target_cut, header, source_cut)?;
+    if pending
+        .as_ref()
+        .is_some_and(|attempt| attempt.terminal || attempt.turn != turn || attempt.step != step)
+    {
+        finish_attempt(
+            pending, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
     } else if let Some(attempt) = pending.as_mut() {
-        flush_after(attempt, output, mapping, target_seq, target_cut, header, source_cut)?;
+        flush_after(
+            attempt, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
     }
     let attempt = pending.get_or_insert_with(|| Attempt {
         turn,
@@ -1217,7 +1285,12 @@ fn absorb_chunk(
     attempt.seqs.push(row.seq);
     attempt.last_seq = row.seq;
     attempt.last_time = row.time;
-    if row.data.get("chunk").and_then(|chunk| chunk.get("type")).and_then(Value::as_str) == Some("finish")
+    if row
+        .data
+        .get("chunk")
+        .and_then(|chunk| chunk.get("type"))
+        .and_then(Value::as_str)
+        == Some("finish")
         || chunk_type(&row) == Some("finish")
     {
         attempt.terminal = true;
@@ -1250,10 +1323,15 @@ fn absorb_message(
         .as_ref()
         .is_some_and(|attempt| attempt.turn != turn || attempt.step != step)
     {
-        finish_attempt(pending, output, mapping, target_seq, target_cut, header, source_cut)?;
+        finish_attempt(
+            pending, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
         row.sources = None;
-        row.data.insert("stream".to_owned(), Value::Array(Vec::new()));
-        emit_source(&row, output, mapping, target_seq, target_cut, header, source_cut)?;
+        row.data
+            .insert("stream".to_owned(), Value::Array(Vec::new()));
+        emit_source(
+            &row, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
         return Ok(());
     }
     let Some(sources) = sources else {
@@ -1263,15 +1341,23 @@ fn absorb_message(
                 row.seq
             )));
         }
-        row.data.insert("stream".to_owned(), Value::Array(Vec::new()));
-        emit_source(&row, output, mapping, target_seq, target_cut, header, source_cut)?;
+        row.data
+            .insert("stream".to_owned(), Value::Array(Vec::new()));
+        emit_source(
+            &row, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
         return Ok(());
     };
     if sources.is_empty() {
-        finish_attempt(pending, output, mapping, target_seq, target_cut, header, source_cut)?;
+        finish_attempt(
+            pending, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
         row.sources = None;
-        row.data.insert("stream".to_owned(), Value::Array(Vec::new()));
-        emit_source(&row, output, mapping, target_seq, target_cut, header, source_cut)?;
+        row.data
+            .insert("stream".to_owned(), Value::Array(Vec::new()));
+        emit_source(
+            &row, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
         return Ok(());
     }
     let matched = pending
@@ -1296,10 +1382,14 @@ fn absorb_message(
     }
     attempt.terminal = true;
     let stream = attempt.stream.clone();
-    flush_after(attempt, output, mapping, target_seq, target_cut, header, source_cut)?;
+    flush_after(
+        attempt, output, mapping, target_seq, target_cut, header, source_cut,
+    )?;
     row.sources = None;
     row.data.insert("stream".to_owned(), Value::Array(stream));
-    emit_source(&row, output, mapping, target_seq, target_cut, header, source_cut)?;
+    emit_source(
+        &row, output, mapping, target_seq, target_cut, header, source_cut,
+    )?;
     *pending = None;
     Ok(())
 }
@@ -1363,7 +1453,9 @@ fn flush_after(
     source_cut: usize,
 ) -> Result<(), Failure> {
     for row in std::mem::take(&mut attempt.after) {
-        emit_source(&row, output, mapping, target_seq, target_cut, header, source_cut)?;
+        emit_source(
+            &row, output, mapping, target_seq, target_cut, header, source_cut,
+        )?;
     }
     Ok(())
 }
@@ -1382,7 +1474,9 @@ fn emit_source(
     if header.is_seeded && row.seq == source_cut && row.type_ == "session/end-seed" {
         row.data = json_map(&[("inherited", Value::Bool(true))]);
     }
-    ensure_cut(row.seq, row.time, &row.type_, output, target_seq, target_cut, header, source_cut)?;
+    ensure_cut(
+        row.seq, row.time, &row.type_, output, target_seq, target_cut, header, source_cut,
+    )?;
     mapping.insert(row.seq, *target_seq);
     output.push(remap_row(row, *target_seq, mapping)?);
     *target_seq += 1;
@@ -1400,7 +1494,9 @@ fn emit_generated(
     header: &LogicalHeader,
     source_cut: usize,
 ) -> Result<(), Failure> {
-    ensure_cut(origin, row.time, &row.type_, output, target_seq, target_cut, header, source_cut)?;
+    ensure_cut(
+        origin, row.time, &row.type_, output, target_seq, target_cut, header, source_cut,
+    )?;
     output.push(remap_row(row.clone(), *target_seq, mapping)?);
     *target_seq += 1;
     Ok(())
@@ -1439,12 +1535,19 @@ fn ensure_cut(
 
 fn remap_row(mut row: Row, seq: usize, mapping: &HashMap<usize, usize>) -> Result<Row, Failure> {
     if let Some(sources) = row.sources.take() {
-        row.sources = Some(map_list(&sources, mapping, &format!("{} sources", row.type_))?);
+        row.sources = Some(map_list(
+            &sources,
+            mapping,
+            &format!("{} sources", row.type_),
+        )?);
     }
     if let Some(surface) = row.surface.as_ref().and_then(Value::as_object) {
         if surface.get("op").and_then(Value::as_str) == Some("replace") {
             let start = map_one(
-                count_of(surface.get("start").or_else(|| surface.get("startSeq")), "start")?,
+                count_of(
+                    surface.get("start").or_else(|| surface.get("startSeq")),
+                    "start",
+                )?,
                 mapping,
                 "surface start",
             )?;
@@ -1468,11 +1571,18 @@ fn remap_row(mut row: Row, seq: usize, mapping: &HashMap<usize, usize>) -> Resul
     Ok(row)
 }
 
-fn remap_payload(row: &Row, mapping: &HashMap<usize, usize>) -> Result<Map<String, Value>, Failure> {
+fn remap_payload(
+    row: &Row,
+    mapping: &HashMap<usize, usize>,
+) -> Result<Map<String, Value>, Failure> {
     let mut data = row.data.clone();
     match row.type_.as_str() {
         "command/done" if data.contains_key("sourceEventSeq") => {
-            let mapped = map_one(count_of(data.get("sourceEventSeq"), "sourceEventSeq")?, mapping, "sourceEventSeq")?;
+            let mapped = map_one(
+                count_of(data.get("sourceEventSeq"), "sourceEventSeq")?,
+                mapping,
+                "sourceEventSeq",
+            )?;
             data.insert("sourceEventSeq".to_owned(), Value::from(mapped));
         }
         "compaction/summary" | "compaction/prune" => {
@@ -1481,23 +1591,40 @@ fn remap_payload(row: &Row, mapping: &HashMap<usize, usize>) -> Result<Map<Strin
                 .and_then(Value::as_object)
                 .cloned()
                 .ok_or_else(|| invalid("shadowedRange must be an object"))?;
-            let start = map_one(count_of(range.get("start"), "start")?, mapping, "shadowed start")?;
+            let start = map_one(
+                count_of(range.get("start"), "start")?,
+                mapping,
+                "shadowed start",
+            )?;
             let end = map_one(count_of(range.get("end"), "end")?, mapping, "shadowed end")?;
             data.insert(
                 "shadowedRange".to_owned(),
-                Value::Object(json_map(&[("start", Value::from(start)), ("end", Value::from(end))])),
+                Value::Object(json_map(&[
+                    ("start", Value::from(start)),
+                    ("end", Value::from(end)),
+                ])),
             );
             let seqs = number_list(data.get("shadowedSeqs"))?;
             data.insert(
                 "shadowedSeqs".to_owned(),
-                Value::Array(map_list(&seqs, mapping, "shadowedSeqs")?.into_iter().map(Value::from).collect()),
+                Value::Array(
+                    map_list(&seqs, mapping, "shadowedSeqs")?
+                        .into_iter()
+                        .map(Value::from)
+                        .collect(),
+                ),
             );
         }
         "session/title" | "session/title-llm-request" => {
             let seqs = number_list(data.get("messageSeqs"))?;
             data.insert(
                 "messageSeqs".to_owned(),
-                Value::Array(map_list(&seqs, mapping, "messageSeqs")?.into_iter().map(Value::from).collect()),
+                Value::Array(
+                    map_list(&seqs, mapping, "messageSeqs")?
+                        .into_iter()
+                        .map(Value::from)
+                        .collect(),
+                ),
             );
         }
         _ => {}
@@ -1505,14 +1632,22 @@ fn remap_payload(row: &Row, mapping: &HashMap<usize, usize>) -> Result<Map<Strin
     Ok(data)
 }
 
-fn map_list(values: &[usize], mapping: &HashMap<usize, usize>, label: &str) -> Result<Vec<usize>, Failure> {
-    values.iter().map(|value| map_one(*value, mapping, label)).collect()
+fn map_list(
+    values: &[usize],
+    mapping: &HashMap<usize, usize>,
+    label: &str,
+) -> Result<Vec<usize>, Failure> {
+    values
+        .iter()
+        .map(|value| map_one(*value, mapping, label))
+        .collect()
 }
 
 fn map_one(value: usize, mapping: &HashMap<usize, usize>, label: &str) -> Result<usize, Failure> {
-    mapping.get(&value).copied().ok_or_else(|| {
-        unsupported(format!("{label} targets consumed assistant/chunk {value}"))
-    })
+    mapping
+        .get(&value)
+        .copied()
+        .ok_or_else(|| unsupported(format!("{label} targets consumed assistant/chunk {value}")))
 }
 
 fn migrate_v2(
@@ -1544,7 +1679,8 @@ fn migrate_v2(
             migration_steps::Event::from_value(&prepared.to_value()).map_err(migration_failure)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    migration_steps::migrate_session(&source, events, Some(header.inherited)).map_err(migration_failure)
+    migration_steps::migrate_session(&source, events, Some(header.inherited))
+        .map_err(migration_failure)
 }
 
 fn ensure_step_before_surface(rows: &mut Vec<Row>) {
@@ -1672,7 +1808,10 @@ fn parse_loose_row(value: &Value) -> Result<Row, Failure> {
         seq: count_of(record.get("seq"), "seq")?,
         time: signed(record.get("time"), "time")?,
         data: object(record.get("data").unwrap_or(&Value::Null), "data")?.clone(),
-        ignorable: record.get("ignorable").and_then(Value::as_bool).unwrap_or(false),
+        ignorable: record
+            .get("ignorable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         sources: match record.get("sourceEventSeqs") {
             None => None,
             Some(value) => Some(number_list(Some(value))?),
@@ -1730,7 +1869,13 @@ fn migrate_v3(
                 .and_then(Value::as_array)
                 .is_some_and(|items| !items.is_empty());
         match row.type_.as_str() {
-            "turn/start" => turn = row.data.get("turn").and_then(Value::as_u64).and_then(|value| usize::try_from(value).ok()),
+            "turn/start" => {
+                turn = row
+                    .data
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+            }
             "turn/end" => turn = None,
             "step/start" => step_open = true,
             "step/end" => step_open = false,
@@ -1739,7 +1884,9 @@ fn migrate_v3(
         let target = next_seq;
         next_seq += 1;
         time = row.time;
-        if row.type_ == "session/end-seed" && row.data.get("inherited").and_then(Value::as_bool) == Some(true) {
+        if row.type_ == "session/end-seed"
+            && row.data.get("inherited").and_then(Value::as_bool) == Some(true)
+        {
             if !header.is_seeded {
                 return Err(invalid(
                     "unseeded format v3 Session contains an inherited end-seed marker",
@@ -1805,17 +1952,31 @@ fn migrate_v3(
     }
     let mut candidates = children.to_vec();
     candidates.sort_by(|left, right| {
-        let left_time = left.get("childCreatedAt").and_then(Value::as_i64).unwrap_or(0);
-        let right_time = right.get("childCreatedAt").and_then(Value::as_i64).unwrap_or(0);
+        let left_time = left
+            .get("childCreatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let right_time = right
+            .get("childCreatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         left_time.cmp(&right_time).then_with(|| {
             left.get("childId")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .cmp(right.get("childId").and_then(Value::as_str).unwrap_or_default())
+                .cmp(
+                    right
+                        .get("childId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )
         })
     });
     for child in candidates {
-        let id = child.get("childId").and_then(Value::as_str).unwrap_or_default();
+        let id = child
+            .get("childId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if seen.contains_key(id) {
             continue;
         }
@@ -1825,7 +1986,10 @@ fn migrate_v3(
                 ("childId", Value::String(id.to_owned())),
                 (
                     "childCreatedAt",
-                    child.get("childCreatedAt").cloned().unwrap_or(Value::from(0)),
+                    child
+                        .get("childCreatedAt")
+                        .cloned()
+                        .unwrap_or(Value::from(0)),
                 ),
                 ("mode", Value::String("unknown".to_owned())),
             ])
@@ -1868,7 +2032,8 @@ fn remap_v3(mut row: Row, seq: usize, mapping: &[usize]) -> Result<Row, Failure>
     match row.type_.as_str() {
         "command/done" if row.data.contains_key("sourceEventSeq") => {
             let mapped = reference(count_of(row.data.get("sourceEventSeq"), "sourceEventSeq")?)?;
-            row.data.insert("sourceEventSeq".to_owned(), Value::from(mapped));
+            row.data
+                .insert("sourceEventSeq".to_owned(), Value::from(mapped));
         }
         "compaction/summary" | "compaction/prune" => {
             let range = row
@@ -1881,7 +2046,10 @@ fn remap_v3(mut row: Row, seq: usize, mapping: &[usize]) -> Result<Row, Failure>
             let end = reference(count_of(range.get("end"), "end")?)?;
             row.data.insert(
                 "shadowedRange".to_owned(),
-                Value::Object(json_map(&[("start", Value::from(start)), ("end", Value::from(end))])),
+                Value::Object(json_map(&[
+                    ("start", Value::from(start)),
+                    ("end", Value::from(end)),
+                ])),
             );
             let seqs = number_list(row.data.get("shadowedSeqs"))?;
             row.data.insert(
@@ -1933,7 +2101,11 @@ fn remap_v3(mut row: Row, seq: usize, mapping: &[usize]) -> Result<Row, Failure>
                 .collect::<Result<_, _>>()?,
         );
     }
-    if let Some(surface) = row.surface.clone().and_then(|value| value.as_object().cloned()) {
+    if let Some(surface) = row
+        .surface
+        .clone()
+        .and_then(|value| value.as_object().cloned())
+    {
         if surface.get("op").and_then(Value::as_str) == Some("replace") {
             let start = reference(count_of(
                 surface.get("startSeq").or_else(|| surface.get("start")),
@@ -1971,7 +2143,8 @@ fn rewrite_sources(row: &mut Row) -> Result<(), Failure> {
             if let Some(message) = row.data.get("message").and_then(Value::as_object).cloned() {
                 let mut message = message;
                 rewrite(&mut message)?;
-                row.data.insert("message".to_owned(), Value::Object(message));
+                row.data
+                    .insert("message".to_owned(), Value::Object(message));
             }
         }
         "agent/inbox/spliced" | "session/title-llm-request" => {
@@ -2049,12 +2222,27 @@ fn lift_tool_result(row: &mut Row) -> Result<(), Failure> {
         .unwrap_or_default()
         .to_owned();
     let content = message.get("content").and_then(Value::as_array);
-    let wrapper = content.and_then(|items| items.first()).and_then(Value::as_object);
-    let valid = message.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
-        && source.as_ref().and_then(|source| source.get("kind")).and_then(Value::as_str) == Some("tool")
+    let wrapper = content
+        .and_then(|items| items.first())
+        .and_then(Value::as_object);
+    let valid = message
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+        && source
+            .as_ref()
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str)
+            == Some("tool")
         && !call_id.is_empty()
-        && wrapper.and_then(|block| block.get("type")).and_then(Value::as_str) == Some("tool-result")
-        && wrapper.and_then(|block| block.get("toolCallId")).and_then(Value::as_str) == Some(call_id.as_str());
+        && wrapper
+            .and_then(|block| block.get("type"))
+            .and_then(Value::as_str)
+            == Some("tool-result")
+        && wrapper
+            .and_then(|block| block.get("toolCallId"))
+            .and_then(Value::as_str)
+            == Some(call_id.as_str());
     if !valid {
         return Err(invalid(format!(
             "format v3 tool/result at seq {} requires exactly one tool-result wrapper",
@@ -2066,7 +2254,9 @@ fn lift_tool_result(row: &mut Row) -> Result<(), Failure> {
         .get("content")
         .and_then(Value::as_array)
         .is_some_and(|blocks| {
-            blocks.iter().any(|block| block.get("type").and_then(Value::as_str) == Some("tool-result"))
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("tool-result"))
         })
     {
         return Err(unsupported(
@@ -2078,7 +2268,10 @@ fn lift_tool_result(row: &mut Row) -> Result<(), Failure> {
     lifted.insert("toolCallId".to_owned(), Value::String(call_id));
     lifted.insert(
         "content".to_owned(),
-        wrapper.get("content").cloned().unwrap_or(Value::Array(Vec::new())),
+        wrapper
+            .get("content")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new())),
     );
     if let Some(is_error) = wrapper.get("isError").cloned() {
         lifted.insert("isError".to_owned(), is_error);
@@ -2141,7 +2334,8 @@ fn namespace_content(row: &mut Row) -> Result<(), Failure> {
             let rewritten = rewrite_blocks(&message["content"]);
             message.insert("content".to_owned(), rewritten);
         }
-        row.data.insert("message".to_owned(), Value::Object(message));
+        row.data
+            .insert("message".to_owned(), Value::Object(message));
     }
     Ok(())
 }
@@ -2172,11 +2366,20 @@ fn child_catalog_fact(source: &Value) -> Option<Map<String, Value>> {
         ("version", Value::from(1)),
         (
             "childId",
-            Value::String(source.get("childId").and_then(Value::as_str).unwrap_or_default().to_owned()),
+            Value::String(
+                source
+                    .get("childId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
         ),
         (
             "childCreatedAt",
-            source.get("childCreatedAt").cloned().unwrap_or(Value::from(0)),
+            source
+                .get("childCreatedAt")
+                .cloned()
+                .unwrap_or(Value::from(0)),
         ),
         ("mode", Value::String(mode.to_owned())),
     ]);
@@ -2266,7 +2469,11 @@ fn project_current(header: &LogicalHeader, rows: &[Row]) -> Result<RestoredSessi
             )));
         }
         let time = u64::try_from(row.time).ok();
-        events.extend(project_row(row, rows)?.into_iter().map(|event| (event, time)));
+        events.extend(
+            project_row(row, rows)?
+                .into_iter()
+                .map(|event| (event, time)),
+        );
     }
     Ok(RestoredSession {
         header: SessionHeaderMeta {
@@ -2327,13 +2534,20 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             let message = message_record(&row.data)?;
             let call = message
                 .get("toolCallId")
-                .or_else(|| message.get("source").and_then(|source| source.get("callId")))
+                .or_else(|| {
+                    message
+                        .get("source")
+                        .and_then(|source| source.get("callId"))
+                })
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             return Ok(vec![SessionEvent::ToolResult {
                 id: tool_id(call)?,
                 content: content_blocks(message.get("content"))?,
-                is_error: message.get("isError").and_then(Value::as_bool).unwrap_or(false)
+                is_error: message
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
                     || row.data.get("error").is_some(),
             }]);
         }
@@ -2352,14 +2566,22 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             preset: text_field(&row.data, "preset"),
         },
         "plan/mode" => SessionEvent::PlanMode {
-            active: row.data.get("active").and_then(Value::as_bool).unwrap_or(false),
+            active: row
+                .data
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "workspace-root/change" | "working-directory/change" => SessionEvent::WorkspaceRootChange {
             cwd: directory_field(&row.data),
         },
         "sandbox/mode" => SessionEvent::SandboxMode {
             mode: text_field(&row.data, "mode"),
-            source: row.data.get("source").and_then(Value::as_str).map(str::to_owned),
+            source: row
+                .data
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         },
         "approval/policy" => SessionEvent::ApprovalPolicy {
             policy: text_field(&row.data, "policy"),
@@ -2412,8 +2634,16 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
                 .to_owned(),
         },
         "feedback/record" => SessionEvent::SessionFeedbackRecord {
-            text: row.data.get("text").and_then(Value::as_str).map(str::to_owned),
-            category: row.data.get("category").and_then(Value::as_str).map(str::to_owned),
+            text: row
+                .data
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            category: row
+                .data
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         },
         "compaction/summary" => {
             let seqs = number_list(row.data.get("shadowedSeqs"))?;
@@ -2427,7 +2657,11 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             attachments: offloaded_attachments(row, rows),
         },
         "team/mode" => SessionEvent::TeamMode {
-            enabled: row.data.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            enabled: row
+                .data
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "team/task" => SessionEvent::TeamTask {
             version: row.data.get("version").and_then(Value::as_u64).unwrap_or(0),
@@ -2441,8 +2675,13 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             data: row.data.get("data").cloned(),
         },
         "todo/write" => SessionEvent::TodoWrite {
-            todos: serde_json::from_value(row.data.get("todos").cloned().unwrap_or(Value::Array(Vec::new())))
-                .map_err(|error| invalid(format!("todo/write is not a todo list: {error}")))?,
+            todos: serde_json::from_value(
+                row.data
+                    .get("todos")
+                    .cloned()
+                    .unwrap_or(Value::Array(Vec::new())),
+            )
+            .map_err(|error| invalid(format!("todo/write is not a todo list: {error}")))?,
         },
         _ => return Ok(Vec::new()),
     };
@@ -2462,8 +2701,14 @@ fn feedback_put(data: &Map<String, Value>) -> Result<Vec<SessionEvent>, Failure>
             .unwrap_or_default()
             .to_owned(),
         rating,
-        note: source.get("note").and_then(Value::as_str).map(str::to_owned),
-        category: source.get("category").and_then(Value::as_str).map(str::to_owned),
+        note: source
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        category: source
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         version: source
             .get("version")
             .and_then(Value::as_str)
@@ -2489,8 +2734,12 @@ fn message_from(record: &Map<String, Value>, fallback: Role) -> Result<Message, 
         Some("user") => Role::User,
         _ => fallback,
     };
-    let id = record.get("id").and_then(Value::as_str).unwrap_or("message");
-    let id = MessageId::new(id).map_err(|error| invalid(format!("message id is invalid: {error}")))?;
+    let id = record
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("message");
+    let id =
+        MessageId::new(id).map_err(|error| invalid(format!("message id is invalid: {error}")))?;
     let source_record = record.get("source").and_then(Value::as_object);
     Ok(Message::new(
         id,
@@ -2500,13 +2749,19 @@ fn message_from(record: &Map<String, Value>, fallback: Role) -> Result<Message, 
     ))
 }
 
-fn message_source(role: Role, source: Option<&Map<String, Value>>) -> Result<MessageSource, Failure> {
+fn message_source(
+    role: Role,
+    source: Option<&Map<String, Value>>,
+) -> Result<MessageSource, Failure> {
     if role == Role::System {
         return Ok(MessageSource::SystemPrompt);
     }
     let source = source.cloned().unwrap_or_default();
     let kind = source.get("kind").and_then(Value::as_str).unwrap_or("user");
-    let rpc_id = source.get("rpcId").and_then(Value::as_str).map(str::to_owned);
+    let rpc_id = source
+        .get("rpcId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let client_time_zone = source
         .get("clientTimeZone")
         .and_then(Value::as_str)
@@ -2530,7 +2785,11 @@ fn message_source(role: Role, source: Option<&Map<String, Value>>) -> Result<Mes
         });
     }
     if kind == "tool" {
-        let call = source.get("callId").or_else(|| source.get("call_id")).and_then(Value::as_str).unwrap_or("tool");
+        let call = source
+            .get("callId")
+            .or_else(|| source.get("call_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("tool");
         return Ok(MessageSource::Tool {
             call_id: tool_id(call)?,
         });
@@ -2543,12 +2802,24 @@ fn message_source(role: Role, source: Option<&Map<String, Value>>) -> Result<Mes
     }
     if kind == "user-question-reply" {
         return Ok(MessageSource::UserQuestionReply {
-            call_id: source.get("callId").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            outcome: source.get("outcome").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            call_id: source
+                .get("callId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            outcome: source
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
         });
     }
     if matches!(kind, "relay" | "agent-message")
-        && source.get("form").and_then(Value::as_str).unwrap_or("relay") == "relay"
+        && source
+            .get("form")
+            .and_then(Value::as_str)
+            .unwrap_or("relay")
+            == "relay"
         && let Some(from) = source
             .get("from")
             .or_else(|| source.get("senderSessionId"))
@@ -2599,7 +2870,11 @@ fn content_block(value: &Value) -> Result<ContentBlock, Failure> {
     let type_ = record.get("type").and_then(Value::as_str).unwrap_or("text");
     match type_ {
         "text" | "reasoning" => {
-            let text = record.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let text = record
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             if type_ == "reasoning" {
                 Ok(ContentBlock::Reasoning { text })
             } else {
@@ -2619,7 +2894,11 @@ fn content_block(value: &Value) -> Result<ContentBlock, Failure> {
             };
             Ok(ContentBlock::ToolCall {
                 id: tool_id(id)?,
-                name: record.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                name: record
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
                 arguments,
             })
         }
@@ -2671,7 +2950,10 @@ fn usage_event(value: Option<&Value>, message: &Message) -> Option<SessionEvent>
 
 fn turn_reason(value: Option<&Value>) -> Result<TurnEndReason, Failure> {
     let record = value.and_then(Value::as_object);
-    let kind = record.and_then(|record| record.get("kind")).and_then(Value::as_str).unwrap_or("completed");
+    let kind = record
+        .and_then(|record| record.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
     Ok(match kind {
         "completed" => TurnEndReason::Completed,
         "blocked" => TurnEndReason::Blocked,
@@ -2685,12 +2967,19 @@ fn turn_reason(value: Option<&Value>) -> Result<TurnEndReason, Failure> {
         "aborted" => TurnEndReason::Aborted {
             cause: record
                 .and_then(|record| record.get("reason"))
-                .and_then(|reason| reason.get("kind").and_then(Value::as_str).or_else(|| reason.as_str()))
+                .and_then(|reason| {
+                    reason
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .or_else(|| reason.as_str())
+                })
                 .unwrap_or("aborted")
                 .to_owned(),
         },
         "error" => {
-            let error = record.and_then(|record| record.get("error")).and_then(Value::as_object);
+            let error = record
+                .and_then(|record| record.get("error"))
+                .and_then(Value::as_object);
             TurnEndReason::Failed {
                 message: error
                     .and_then(|error| error.get("message"))
@@ -2745,10 +3034,16 @@ fn row_shadow_ids(row: &Row) -> Vec<String> {
     } else {
         row.data.get("message").and_then(Value::as_object)
     };
-    if let Some(id) = message.and_then(|message| message.get("id")).and_then(Value::as_str) {
+    if let Some(id) = message
+        .and_then(|message| message.get("id"))
+        .and_then(Value::as_str)
+    {
         ids.push(id.to_owned());
     }
-    if let Some(content) = message.and_then(|message| message.get("content")).and_then(Value::as_array) {
+    if let Some(content) = message
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+    {
         for block in content {
             if block.get("type").and_then(Value::as_str) == Some("tool-call")
                 && let Some(id) = block.get("id").and_then(Value::as_str)
@@ -2782,7 +3077,11 @@ fn offloaded_attachments(row: &Row, rows: &[Row]) -> Vec<String> {
         let Some(target) = target.as_object() else {
             continue;
         };
-        let Some(seq) = target.get("seq").and_then(Value::as_u64).and_then(|value| usize::try_from(value).ok()) else {
+        let Some(seq) = target
+            .get("seq")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
             continue;
         };
         let Some(source) = rows.iter().find(|row| row.seq == seq) else {
@@ -2799,13 +3098,18 @@ fn offloaded_attachments(row: &Row, rows: &[Row]) -> Vec<String> {
         let Some(blocks) = content.and_then(Value::as_array) else {
             continue;
         };
-        let indexes = target.get("imageIndexes").and_then(Value::as_array).cloned();
+        let indexes = target
+            .get("imageIndexes")
+            .and_then(Value::as_array)
+            .cloned();
         for (index, block) in blocks.iter().enumerate() {
             if block.get("type").and_then(Value::as_str) != Some("image") {
                 continue;
             }
             let selected = indexes.as_ref().is_none_or(|indexes| {
-                indexes.iter().any(|value| value.as_u64() == Some(index as u64))
+                indexes
+                    .iter()
+                    .any(|value| value.as_u64() == Some(index as u64))
             });
             if selected {
                 attachments.push(attachment_id(block.get("attachment")));
@@ -2818,13 +3122,16 @@ fn offloaded_attachments(row: &Row, rows: &[Row]) -> Vec<String> {
 fn preset_from_events(rows: &[Row]) -> Option<String> {
     rows.iter().rev().find_map(|row| {
         if row.type_ == "agent-preset/selected" {
-            row.data.get("agentPreset").and_then(Value::as_str).map(|preset| {
-                if preset == "code" {
-                    "ptc".to_owned()
-                } else {
-                    preset.to_owned()
-                }
-            })
+            row.data
+                .get("agentPreset")
+                .and_then(Value::as_str)
+                .map(|preset| {
+                    if preset == "code" {
+                        "ptc".to_owned()
+                    } else {
+                        preset.to_owned()
+                    }
+                })
         } else {
             None
         }
@@ -2859,7 +3166,10 @@ fn directory_field(data: &Map<String, Value>) -> String {
 }
 
 fn text_field(data: &Map<String, Value>, key: &str) -> String {
-    data.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+    data.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn tool_id(value: &str) -> Result<ToolCallId, Failure> {
@@ -3070,7 +3380,11 @@ fn non_negative(value: Option<&Value>, label: &str) -> Result<i64, Failure> {
 fn signed(value: Option<&Value>, label: &str) -> Result<i64, Failure> {
     value
         .and_then(Value::as_i64)
-        .or_else(|| value.and_then(Value::as_u64).and_then(|number| i64::try_from(number).ok()))
+        .or_else(|| {
+            value
+                .and_then(Value::as_u64)
+                .and_then(|number| i64::try_from(number).ok())
+        })
         .ok_or_else(|| invalid(format!("{label} must be an integer")))
 }
 

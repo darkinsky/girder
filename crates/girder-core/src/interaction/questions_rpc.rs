@@ -1241,11 +1241,15 @@ pub fn ask_user_question_tool_with_bus(
                         .enumerate()
                         .map(|(index, item)| present_question_item(index, item))
                         .collect();
-                    bus.emit::<UserQuestionRequest>((UserQuestionRequestBody {
-                        agent: context.execution.agent_id.as_str().to_owned(),
-                        questions: Value::Array(presented),
-                        wait: json!({ "callId": call_id }),
-                    },));
+                    let agent = context.execution.agent_id.as_str().to_owned();
+                    bus.emit_scoped::<UserQuestionRequest>(
+                        girder_core::agent_scope(&agent),
+                        (UserQuestionRequestBody {
+                            agent,
+                            questions: Value::Array(presented),
+                            wait: json!({ "callId": call_id }),
+                        },),
+                    );
                     let value =
                         tokio::time::timeout(girder_core::DEFAULT_QUESTION_TIMEOUT, receiver)
                             .await

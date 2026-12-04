@@ -34,7 +34,7 @@ pub mod scoped_events_gap;
 use girder_core::{Event, EventBus, ListenerScope, Order, ScopeGraph, ScopeKey, child_scope};
 
 use scoped_events_gap::{
-    Admission, Ancestry, DispatchShape, SCOPED_EVENTS, Support, admit_outside_bus_events,
+    Admission, Ancestry, SCOPED_EVENTS, Support, admit_outside_bus_events,
     encoded_is_within, is_scoped_waterfall, mint_child, native_upstream_events, scoped_event,
     support, unsupported_upstream_events,
 };
@@ -310,8 +310,8 @@ fn the_three_shapes_partition_the_catalogue() {
     let awaited = admit_outside_bus_events();
     let unsupported = unsupported_upstream_events();
 
-    assert_eq!(native.len(), 24, "notify and waterfall");
-    assert_eq!(awaited.len(), 3, "awaited");
+    assert_eq!(native.len(), 27, "notify, awaited, and waterfall");
+    assert!(awaited.is_empty(), "awaited is native");
     assert_eq!(unsupported.len(), 0, "unsupported");
     assert_eq!(
         native.len() + awaited.len() + unsupported.len(),
@@ -320,15 +320,11 @@ fn the_three_shapes_partition_the_catalogue() {
 }
 
 #[test]
-fn an_awaited_event_is_admissible_outside_the_bus() {
-    // `session/flush` returns `Promise<void> | void`: every listener settles, so a caller can
-    // filter with `Admission` and await the admitted ones. Upstream's own `flush` does exactly
-    // that, which is why this group is not in the unsupported set.
-    assert_eq!(
-        admit_outside_bus_events(),
-        vec!["agent/created", "agent/turn-stopping", "session/flush"]
-    );
-    assert_eq!(support("session/flush"), Some(Support::AdmitOutsideBus));
+fn an_awaited_event_uses_the_scoped_parallel_dispatch() {
+    assert!(admit_outside_bus_events().is_empty());
+    assert_eq!(support("session/flush"), Some(Support::Native));
+    assert_eq!(support("agent/created"), Some(Support::Native));
+    assert_eq!(support("agent/turn-stopping"), Some(Support::Native));
     assert!(!is_scoped_waterfall("session/flush"));
 }
 
@@ -347,9 +343,14 @@ fn the_scoped_waterfalls_have_a_native_dispatch() {
 
     for event in SCOPED_EVENTS {
         assert_eq!(
-            event.shape == DispatchShape::Awaited,
-            admit_outside_bus_events().contains(&event.name),
-            "{} must be in the awaited group iff its shape is awaited",
+            support(event.name),
+            Some(Support::Native),
+            "{} has a scoped dispatch",
+            event.name
+        );
+        assert!(
+            !admit_outside_bus_events().contains(&event.name),
+            "{} is no longer admitted outside the bus",
             event.name
         );
     }
@@ -377,7 +378,7 @@ fn an_event_upstream_does_not_scope_makes_no_claim() {
 fn the_support_verdicts_match_the_shapes() {
     assert_eq!(support("session/created"), Some(Support::Native));
     assert_eq!(support("goal/changed"), Some(Support::Native));
-    assert_eq!(support("agent/created"), Some(Support::AdmitOutsideBus));
+    assert_eq!(support("agent/created"), Some(Support::Native));
     assert_eq!(support("tools/execute"), Some(Support::Native));
     assert_eq!(support("user-questions/request"), Some(Support::Native));
 }
