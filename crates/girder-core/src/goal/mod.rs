@@ -37,6 +37,26 @@ pub mod projection;
 pub mod rpc;
 pub mod tool;
 
+/// Payload emitted when the current goal changes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoalChangedArgs {
+    /// Goal id, or the id that was cleared.
+    #[serde(rename = "goalId")]
+    pub goal_id: String,
+    /// New revision, or the last revision before a clear.
+    pub revision: u64,
+    /// New phase, or `null` when the goal was cleared.
+    pub phase: Option<String>,
+}
+
+/// Notified for every durable goal mutation.
+pub struct GoalChanged;
+
+impl crate::Event for GoalChanged {
+    const NAME: &'static str = "goal/changed";
+    type Args = GoalChangedArgs;
+}
+
 /// Identifies one goal across its durable revisions.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoalId(String);

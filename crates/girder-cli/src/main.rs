@@ -128,6 +128,16 @@ enum Command {
     /// Print the RPC JSON Schema that the client side is checked against.
     Schema,
 
+    /// Speak the Agent Client Protocol on stdin and stdout.
+    ///
+    /// Handled before boot so stdout stays a protocol stream.
+    Acp,
+
+    /// Speak the DeepSeek Harness SDK JSON-RPC protocol on stdin and stdout.
+    ///
+    /// Handled before boot so stdout stays a protocol stream.
+    Sdk,
+
     /// Explain how a plugin installation spec is understood.
     ///
     /// The spec grammar decides what a `plugins` entry names: a registry package at a version range,
@@ -154,6 +164,10 @@ enum Mode {
     Schema,
     /// Explain one installation spec.
     Plugin(String),
+    /// ACP on stdio, before boot.
+    Acp,
+    /// SDK JSON-RPC on stdio, before boot.
+    Sdk,
     /// Print what boot assembled, then exit.
     BootReport,
 }
@@ -190,6 +204,8 @@ async fn main() -> Result<()> {
             tls_key,
         },
         (Some(Command::Schema), _) => Mode::Schema,
+        (Some(Command::Acp), _) => Mode::Acp,
+        (Some(Command::Sdk), _) => Mode::Sdk,
         (Some(Command::Plugin { spec }), _) => Mode::Plugin(spec),
         (None, Some(prompt)) => Mode::Prompt(prompt),
         (None, None) if cli.boot_report => Mode::BootReport,
@@ -199,6 +215,23 @@ async fn main() -> Result<()> {
             return Ok(());
         }
     };
+
+    // ACP and SDK own stdout. Boot logs would corrupt the protocol stream, so they run first.
+    match &mode {
+        Mode::Acp => {
+            girder_core::bridge::serve_acp_stdio().context("acp")?;
+            return Ok(());
+        }
+        Mode::Sdk => {
+            girder_core::bridge::serve_sdk_stdio().context("sdk")?;
+            return Ok(());
+        }
+        Mode::Prompt(_)
+        | Mode::Serve { .. }
+        | Mode::Schema
+        | Mode::Plugin(_)
+        | Mode::BootReport => {}
+    }
 
     // Every mode starts from the same assembled system, so a component that failed is reported once
     // rather than differently per command.
@@ -258,6 +291,8 @@ async fn main() -> Result<()> {
         }
         // Handled above: the report prints and returns before any mode runs.
         Mode::BootReport => Ok(()),
+        // Handled above, before boot, so this arm is only reached if that return is removed.
+        Mode::Acp | Mode::Sdk => Ok(()),
         Mode::Prompt(prompt) => run_prompt(cli, prompt).await,
     }
 }
@@ -625,6 +660,7 @@ async fn serve(
         eprint!("{env}");
     }
     let bus = Arc::new(EventBus::new());
+    girder_core::session::bind_event_bus(Arc::clone(&bus));
     let endpoint = resolve_bind(&bind)?;
     let tls = load_tls(&tls_cert, &tls_key)?;
     let listener = tokio::net::TcpListener::bind(&endpoint).await?;
@@ -1428,12 +1464,12 @@ fn register_workspace_file_surface(
     bus: &Arc<EventBus>,
     local_credentials: Option<Arc<girder_core::LocalCredentialSource>>,
     workflows: Arc<girder_core::WorkflowRegistry>,
-    tools: &girder_core::ToolRegistry,
+    tools: &Arc<girder_core::ToolRegistry>,
 ) -> Arc<girder_core::QuestionQueue> {
     // Settings share this function rather than `serve` because they are the other half of what a client configures --
     // and because `serve` has been at the length limit three times now, which is the lint saying the same thing.
     register_settings_surface(remote);
-    register_goal_surface(remote);
+    register_goal_surface(remote, bus);
     register_workflow_surface(remote, workflows);
     let questions = register_question_surface(remote);
     // Task-graph validation, so a client can refuse a cyclic plan before submitting it: every
@@ -1458,6 +1494,7 @@ fn register_workspace_file_surface(
     // `subagents.{prompt, interruptByUser}`: delivering input to a running child. The substrate is
     // the two inbox queues the agent loop already reads, so this is not a resident-session
     // subsystem -- it is the way to put a message into a session from outside.
+    children.bind_bus(Arc::clone(&bus));
     girder_core::subagent::rpc::register_subagent_methods(remote, children);
     // `skills.list`: the ranked catalog over the six roots upstream scans, with the project's own
     // skill shadowing a bundled one of the same name. `skill_catalog` renders a prompt and does not
@@ -1564,8 +1601,8 @@ fn register_workspace_file_surface(
     );
     // `pluginManager.*`: the reads answer from an explicit entry registry. `setPluginEnabled` and
     // `setVersionExemption` record the choice beside the sessions and report that it takes effect
-    // at the next start. `installBundle` copies a local package into that profile; a registry or
-    // git spec is refused because this installer does not download.
+    // at the next start. `installBundle` copies a directory, extracts a tarball, clones a git spec,
+    // or fetches an exact registry version into that profile.
     //
     // One instance, because `pluginMarket.search` annotates its listings with the exemptions this
     // registry holds. Two registries would let a person grant an exemption through
@@ -1580,8 +1617,18 @@ fn register_workspace_file_surface(
         });
         entries.set_owner("cli");
         entries.load_enablement(sessions_root().join("plugin-enablement.json"));
+        entries.attach_tools(Arc::clone(tools));
         Arc::new(entries)
     };
+    {
+        let watching = std::sync::Arc::clone(&plugin_entries);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let _ = watching.poll_plugins();
+            }
+        });
+    }
     girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(remote, &plugin_entries);
     girder_core::boot::stable_tools::register_plugin_manager_tool(
         &tools,
@@ -1599,21 +1646,30 @@ fn register_workspace_file_surface(
     // `officeKit.*`: the rendering generation is answered; `render` refuses with `no_renderer`
     // because converting a document needs an engine this build does not embed.
     girder_core::document::office_kit::register_office_kit_methods(remote);
-    // `account.*`: the credential store answers `getState`; everything that needs a Platform
-    // endpoint refuses with `no_platform` rather than answering `null`, which a client would read as
-    // "signed out" for a deployment where signing in cannot succeed.
-    let platform_configured =
-        lookup_credential(local_credentials.as_deref(), "DEEPSEEK_API_KEY").is_some();
+    // `account.*`: `getState` comes from the credential store. `GIRDER_PLATFORM_ORIGIN` is the
+    // Platform site `startSignIn` posts PKCE to. The browser returns to `/oauth/callback`, which
+    // exchanges the code and stores the grant. Without an origin, `startSignIn` rejects so the
+    // dialog shows a failure instead of treating a resolved body as an attempt.
+    let platform_origin = std::env::var("GIRDER_PLATFORM_ORIGIN")
+        .ok()
+        .and_then(|value| girder_core::credentials::account_rpc::parse_platform_origin(&value));
+    let platform_transport = girder_core::credentials::account_rpc::account_transport(
+        std::env::var("GIRDER_PLATFORM_HEADERS").ok().as_deref(),
+        std::env::var("GIRDER_PLATFORM_COOKIE").ok().as_deref(),
+        std::env::var("GIRDER_PLATFORM_CLIENT").ok().as_deref(),
+    );
     let credentials: Arc<dyn girder_core::CredentialSource> = match local_credentials {
         Some(creds) => creds,
         None => Arc::new(girder_core::MemoryCredentialSource::new()),
     };
     girder_core::register_credential_methods(remote, &credentials);
-    girder_core::credentials::account_rpc::register_account_methods(
+    girder_core::credentials::account_rpc::register_account_methods_with(
         remote,
         &credentials,
-        platform_configured,
+        platform_origin,
+        platform_transport,
     );
+    girder_core::bridge::register_bridge_methods(remote);
     // `agentTeams.setEnabled`: whether a session's tree runs as a team. The root is the caller's
     // assertion, checked rather than trusted, because this build holds no subagent tree to derive it.
     girder_core::team::agent_teams::register_agent_team_methods(remote, &session_catalog());
@@ -1655,7 +1711,10 @@ fn register_workspace_file_surface(
     girder_core::extensions::plugin_recommendations_rpc::register_plugin_recommendation_methods(
         remote,
     );
-    girder_core::extensions::dynamic_runner_rpc::register_dynamic_runner_methods(remote);
+    girder_core::extensions::dynamic_runner_rpc::register_dynamic_runner_methods_for(
+        remote,
+        Some(Arc::clone(&plugin_entries)),
+    );
     girder_core::credentials::permission_presets_rpc::register_permission_preset_methods(
         remote,
         &girder_core::credentials::permission_presets_rpc::default_catalogue(),
@@ -2549,9 +2608,9 @@ fn probe_tool_names() -> Vec<String> {
 ///   a warning. Reporting them as fatal would make every credential-free start look broken, which is
 ///   the exact mistake the audit's two severities exist to avoid.
 ///
-/// Ids this build has no capability for at all (`acp`, `modules`, `connection`, `sdk-jsonrpc-server`)
-/// are not audited: reporting a capability the deployment never offered would make every start look
-/// broken for a reason nobody can fix.
+/// `acp` and `sdk-jsonrpc-server` have stdio commands, and `modules` and `connection` still have no
+/// capability here. None of them is a `girder serve` startup item, so this audit does not require
+/// them to activate: a serve process that never opens those stdio streams is not a failed start.
 fn audit_tool_surface(tool_names: &[String]) -> girder_core::boot::app::StartupVerdict {
     use girder_core::boot::app::{InactiveEntry, InactiveOutcome, REQUIRED_STARTUP_ENTRY_IDS};
 
@@ -2725,8 +2784,10 @@ fn boot_check(cli: &Cli) -> Result<Option<String>> {
 /// A goal decides whether a turn ends the session or continues it, and 575 lines of state machine were reachable only from
 /// inside this build. The store is in-memory on purpose: `goal.rs` treats a restart as disarming a goal, so persisting one
 /// across a restart would contradict the rule the state machine is built on.
-fn register_goal_surface(remote: &mut girder_core::RemoteRegistry) {
-    let goals: Arc<dyn girder_core::GoalStore> = Arc::new(girder_core::MemoryGoalStore::new());
+fn register_goal_surface(remote: &mut girder_core::RemoteRegistry, bus: &Arc<EventBus>) {
+    let goals = Arc::new(girder_core::MemoryGoalStore::new());
+    goals.bind_bus(Arc::clone(bus));
+    let goals: Arc<dyn girder_core::GoalStore> = goals;
     girder_core::register_goal_methods(remote, &goals);
 }
 

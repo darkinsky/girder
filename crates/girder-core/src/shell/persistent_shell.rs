@@ -62,8 +62,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -391,9 +391,8 @@ impl PersistentShell {
                 options.cwd = Some(cwd.clone());
                 options.workspace = workspace.or_else(|| Some(cwd.clone()));
                 options.confine = Some(mode);
-                crate::shell::exec::launch_argv(&shell, &["-s".to_owned()], &options).map_err(
-                    |error| ShellError::Sandbox(error.to_string()),
-                )?
+                crate::shell::exec::launch_argv(&shell, &["-s".to_owned()], &options)
+                    .map_err(|error| ShellError::Sandbox(error.to_string()))?
             }
             _ => (shell.clone(), vec!["-s".to_owned()]),
         };
@@ -980,7 +979,9 @@ async fn drain(
 /// variables of that process, and they wait for each other rather than interleaving commands.
 pub async fn run_keyed(key: &str, config: Config, command: &str) -> Result<Output, ShellError> {
     let shell = {
-        let mut table = session_shells().lock().unwrap_or_else(|error| error.into_inner());
+        let mut table = session_shells()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Some(existing) = table.get(key) {
             Arc::clone(existing)
         } else {

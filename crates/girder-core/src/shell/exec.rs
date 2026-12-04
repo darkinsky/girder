@@ -647,8 +647,8 @@ pub fn bwrap_usable() -> bool {
 pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
     use std::sync::Arc;
 
-    let execute: crate::core::tools::ToolBody =
-        Arc::new(|args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {
+    let execute: crate::core::tools::ToolBody = Arc::new(
+        |args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {
             Box::pin(async move {
                 if !has_program("pwsh") {
                     return Ok(crate::core::tools::ToolResult::error(
@@ -703,7 +703,8 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     Err(error) => Ok(crate::core::tools::ToolResult::error(error.to_string())),
                 }
             })
-        });
+        },
+    );
     tools.register(crate::core::tools::ToolDefinition::new(
         "pwsh",
         "Run a PowerShell command under the session sandbox. Refuses when pwsh or the sandbox runner is unavailable.",

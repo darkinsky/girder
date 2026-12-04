@@ -28,9 +28,10 @@
 //! # What this module does not do
 //!
 //! It does not serialize concurrent writers to one unit. Upstream says the same in its contract:
-//! write ordering is the caller's responsibility, and the domain layer runs one write chain per
-//! unit. Adding a lock here would hide that requirement rather than satisfy it.
+//! write ordering is the caller's responsibility, and [`domain`] runs one write chain per unit.
+//! Adding a lock here would hide that requirement rather than satisfy it.
 
+pub mod domain;
 pub mod per_record;
 pub mod persistence_lease;
 pub mod persistence_win32;

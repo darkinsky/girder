@@ -323,12 +323,7 @@ pub fn register_market_methods(
                 .iter()
                 .filter_map(|position| document.plugins.get(*position))
                 .map(|plugin| {
-                    listing_json(&listing_of(
-                        plugin,
-                        &bundles,
-                        &exemptions,
-                        RUNTIME_VERSION,
-                    ))
+                    listing_json(&listing_of(plugin, &bundles, &exemptions, RUNTIME_VERSION))
                 })
                 .collect();
             let mut answer = serde_json::Map::new();

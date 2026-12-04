@@ -12,10 +12,7 @@ use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolResult, Too
 use crate::llm::providers::{Modality, RouteRegistry};
 
 /// Registers the route discovery tool against `routes`.
-pub fn register_list_subagent_models_tool(
-    tools: &ToolRegistry,
-    routes: Arc<RouteRegistry>,
-) {
+pub fn register_list_subagent_models_tool(tools: &ToolRegistry, routes: Arc<RouteRegistry>) {
     let execute: ToolBody = Arc::new(move |_args: serde_json::Value, _context: ToolRunContext| {
         let routes = Arc::clone(&routes);
         Box::pin(async move {

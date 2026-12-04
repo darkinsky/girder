@@ -252,7 +252,10 @@ fn restrict(readonly: &[OsString], readwrite: &[OsString]) -> Result<bool, i32> 
     }
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes no pointers. It is required before an unprivileged
     // `landlock_restrict_self`.
-    #[allow(unsafe_code, reason = "no_new_privs is required before Landlock restrict")]
+    #[allow(
+        unsafe_code,
+        reason = "no_new_privs is required before Landlock restrict"
+    )]
     let no_new_privs = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if no_new_privs != 0 {
         return Err(fail_errno("landlock ruleset error"));
@@ -288,7 +291,10 @@ fn add_rule(ruleset_fd: i32, path: &OsStr, mut access: u64) -> Result<(), i32> {
     }
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `path_fd` is open and `stat` is a valid out-buffer for `fstat`.
-    #[allow(unsafe_code, reason = "fstat decides which Landlock bits a non-directory may carry")]
+    #[allow(
+        unsafe_code,
+        reason = "fstat decides which Landlock bits a non-directory may carry"
+    )]
     let stat_ok = unsafe { libc::fstat(path_fd, stat.as_mut_ptr()) };
     if stat_ok == 0 {
         // SAFETY: `fstat` returned 0, so the buffer is initialized.

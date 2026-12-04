@@ -16,10 +16,10 @@
 //! client compares it against the generation it cached a PDF under, so a stable value is what makes
 //! the cache correct -- not the value itself.
 //!
-//! `render` refuses with `no_renderer`. Converting a document needs a rendering engine this build
-//! does not embed, and the honest answer is the one that says so: a client that received empty bytes
-//! would cache an empty PDF, and one that received an error with no code could not tell a missing
-//! engine from a corrupt file.
+//! `render` converts through `@deepseek-ai/libreoffice-kit` when that package can be imported, and
+//! refuses with `no_renderer` when it cannot. A client that received empty bytes would cache an
+//! empty PDF, and one that received an error with no code could not tell a missing engine from a
+//! corrupt file. System LibreOffice is not consulted.
 //!
 //! # Why the generation is per-process
 //!
@@ -88,7 +88,9 @@ pub fn register_office_kit_methods(registry: &mut RemoteRegistry) {
                     "message": "the path must end in doc, docx, xls, xlsx, ppt, or pptx",
                 }));
             }
-            Ok(no_renderer())
+            let path = path.to_owned();
+            let rendered = tokio::task::spawn_blocking(move || render_pdf(&path)).await;
+            Ok(rendered.unwrap_or_else(|_| no_renderer()))
         })
     });
 
@@ -102,6 +104,58 @@ pub fn register_office_kit_methods(registry: &mut RemoteRegistry) {
         "render",
         crate::guard::access::Declaration::read("officeKit"),
     );
+}
+
+fn render_pdf(path: &str) -> Value {
+    let Some(module) = crate::document::office_engine::locate() else {
+        return no_renderer();
+    };
+    render_pdf_with(&module, path)
+}
+
+fn render_pdf_with(module: &std::path::Path, path: &str) -> Value {
+    let source = std::path::Path::new(path);
+    if !source.is_file() {
+        return json!({
+            "ok": false,
+            "code": "invalid-document",
+            "message": "the source is not a regular file",
+        });
+    }
+    let scratch = crate::document::office_engine::scratch_dir();
+    let output = scratch.join("converted.pdf");
+    let request = json!({
+        "operation": "pdf",
+        "input": source.display().to_string(),
+        "output": output.display().to_string(),
+    });
+    match crate::document::office_engine::run(module, &request) {
+        Ok(value) => match crate::document::office_engine::read_output(&output) {
+            Ok(bytes) if bytes.starts_with(b"%PDF-") => json!({
+                "ok": true,
+                "generation": generation(),
+                "absolutePath": path,
+                "bytes": bytes.len(),
+                "data": crate::document::office_engine::base64(&bytes),
+                "missingFonts": value.get("missingFonts").cloned().unwrap_or_else(|| json!([])),
+            }),
+            Ok(_) => json!({
+                "ok": false,
+                "code": "invalid-output",
+                "message": "the converter did not produce a PDF",
+            }),
+            Err(error) => json!({
+                "ok": false,
+                "code": error.code,
+                "message": error.message,
+            }),
+        },
+        Err(error) => json!({
+            "ok": false,
+            "code": error.code,
+            "message": error.message,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +173,44 @@ mod tests {
     fn the_generation_names_its_source() {
         // A bug report saying "generation officekit-1234" is easier to act on than a bare UUID.
         assert!(generation().starts_with("officekit-"));
+    }
+
+    #[test]
+    fn a_located_kit_returns_pdf_bytes() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        if node.is_err() {
+            return;
+        }
+        let dir = crate::document::office_engine::scratch_dir();
+        let module = dir.join("kit.mjs");
+        let source = dir.join("report.docx");
+        std::fs::write(&source, b"doc").expect("source");
+        std::fs::write(
+            &module,
+            r#"
+import { writeFileSync } from 'node:fs';
+export async function createConverter() {
+  return {
+    async render({ outputPath }) {
+      writeFileSync(outputPath, Buffer.from('%PDF-1.4\n'));
+      return { missingFonts: ['MissingFace'] };
+    },
+  };
+}
+"#,
+        )
+        .expect("kit");
+        let rendered = render_pdf_with(&module, &source.display().to_string());
+        assert_eq!(rendered["ok"], true);
+        assert_eq!(rendered["data"], "JVBERi0xLjQK");
+        assert_eq!(rendered["missingFonts"][0], "MissingFace");
+        assert!(
+            rendered["generation"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("officekit-")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

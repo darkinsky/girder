@@ -90,6 +90,13 @@ fn serve_shaped_registry(scratch: &std::path::Path) -> girder_core::RemoteRegist
         max_turns: 1,
         token_budget: girder_core::Ceiling::Unlimited,
     });
+    let mut runtime = runtime;
+    let attachments = Arc::new(
+        girder_core::AttachmentFileStore::open(scratch.join("attachments")).expect("attachments"),
+    );
+    let staged = Arc::new(girder_core::StagedUploadRegistry::new());
+    girder_core::AgentRuntime::set_attachments(&mut runtime, Arc::clone(&attachments));
+    girder_core::AgentRuntime::set_staged_uploads(&mut runtime, staged);
     let mut routes = RouteRegistry::new();
     let _ = routes.register(girder_core::deepseek_route("deepseek", "test"));
     let routes = Arc::new(routes);
@@ -123,6 +130,7 @@ fn serve_shaped_registry(scratch: &std::path::Path) -> girder_core::RemoteRegist
         &mut registry,
     );
     girder_core::extensions::dynamic_runner_rpc::register_dynamic_runner_methods(&mut registry);
+    girder_core::bridge::register_bridge_methods(&mut registry);
 
     registry
 }
@@ -197,7 +205,7 @@ fn register_runtime_surfaces(registry: &mut girder_core::RemoteRegistry) {
     girder_core::credentials::account_rpc::register_account_methods(
         registry,
         &account_credentials,
-        false,
+        None,
     );
     girder_core::document::office_kit::register_office_kit_methods(registry);
     let plugin_entries = Arc::new({

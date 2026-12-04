@@ -75,10 +75,10 @@ pub mod rewind;
 pub mod search_index;
 pub mod search_persist;
 pub mod search_tool;
-pub mod sqlite_catalog;
 pub mod session_final;
 pub mod session_static;
 pub mod snapshot;
+pub mod sqlite_catalog;
 pub mod state_rpc;
 pub mod stats;
 pub mod stats_rollup;
@@ -105,6 +105,110 @@ use serde::{Deserialize, Serialize};
 use crate::core::scope::BoxFut;
 use crate::llm::{ContentBlock, FinishReason};
 use crate::util::brand::ToolCallId;
+
+/// The process bus that hears session lifecycle events.
+static SESSION_BUS: std::sync::OnceLock<Arc<crate::core::events::EventBus>> =
+    std::sync::OnceLock::new();
+
+/// Publishes later session writes on `bus`.
+pub fn bind_event_bus(bus: Arc<crate::core::events::EventBus>) {
+    let _ = SESSION_BUS.set(bus);
+}
+
+/// The bus bound by [`bind_event_bus`], if the process set one.
+pub(crate) fn event_bus() -> Option<&'static Arc<crate::core::events::EventBus>> {
+    SESSION_BUS.get()
+}
+
+/// Arguments for a session lifecycle notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLifecycleArgs {
+    /// Session that was created or disposed.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
+/// Notified when a session is created.
+pub struct SessionCreated;
+
+impl crate::Event for SessionCreated {
+    const NAME: &'static str = "session/created";
+    type Args = SessionLifecycleArgs;
+}
+
+/// Notified when a session is deleted.
+pub struct SessionDisposed;
+
+impl crate::Event for SessionDisposed {
+    const NAME: &'static str = "session/disposed";
+    type Args = SessionLifecycleArgs;
+}
+
+/// Arguments for one appended session event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventArgs {
+    /// Session the event was written to.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// The event's `type` field.
+    pub kind: String,
+}
+
+/// Notified after a session event is appended.
+pub struct SessionEventNotice;
+
+impl crate::Event for SessionEventNotice {
+    const NAME: &'static str = "session/event";
+    type Args = SessionEventArgs;
+}
+
+pub(crate) fn notify_session_created(bus: &crate::core::events::EventBus, session_id: &str) {
+    bus.emit_scoped::<SessionCreated>(
+        crate::core::events::agent_scope(session_id),
+        SessionLifecycleArgs {
+            session_id: session_id.to_owned(),
+        },
+    );
+}
+
+pub(crate) fn notify_session_disposed(bus: &crate::core::events::EventBus, session_id: &str) {
+    bus.emit_scoped::<SessionDisposed>(
+        crate::core::events::agent_scope(session_id),
+        SessionLifecycleArgs {
+            session_id: session_id.to_owned(),
+        },
+    );
+}
+
+pub(crate) fn notify_appended(session_id: &str, event: &SessionEvent) {
+    let Some(bus) = SESSION_BUS.get() else {
+        return;
+    };
+    let kind = serde_json::to_value(event)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "event".to_owned());
+    bus.emit_scoped::<SessionEventNotice>(
+        crate::core::events::agent_scope(session_id),
+        SessionEventArgs {
+            session_id: session_id.to_owned(),
+            kind,
+        },
+    );
+}
+
+fn session_id_of(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("session");
+    stem.trim_end_matches(".jsonl").to_owned()
+}
 
 /// Why a turn ended.
 ///
@@ -975,6 +1079,7 @@ impl SessionStore {
         // Deliberately *not* `sync_data` per event. It costs about 3 ms here, twenty times the
         // compress-and-write. The checkpoint before a model request and before a tool body is the
         // cadence that asks for durability; this write only needs to reach the page cache.
+        notify_appended(&session_id_of(&self.path), event);
         Ok(())
     }
 
@@ -1033,9 +1138,10 @@ impl SessionStore {
     /// short one, so the common cases are cheap.
     pub fn has_user_message(&self) -> Result<bool, SessionError> {
         match migration_chain::read_session_artifact(&self.path) {
-            Ok(restored) => Ok(restored.events.iter().any(|(event, _)| {
-                matches!(event, SessionEvent::UserMessage { .. })
-            })),
+            Ok(restored) => Ok(restored
+                .events
+                .iter()
+                .any(|(event, _)| matches!(event, SessionEvent::UserMessage { .. }))),
             Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(false)
             }
@@ -1718,5 +1824,57 @@ mod history_tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, Role::User);
         assert!(format!("{:?}", messages[0].content).contains("earlier"));
+    }
+}
+
+#[cfg(test)]
+mod scoped_write_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::{SessionEvent, SessionStore, bind_event_bus};
+    use crate::agent_scope;
+    use crate::session::SessionEventNotice;
+    use crate::{EventBus, Order};
+
+    #[test]
+    fn an_append_reaches_only_that_sessions_scope() {
+        let bus = Arc::new(EventBus::new());
+        bind_event_bus(Arc::clone(&bus));
+        let own = Arc::new(AtomicU32::new(0));
+        let sibling = Arc::new(AtomicU32::new(0));
+        let own_hits = Arc::clone(&own);
+        bus.on_scoped::<SessionEventNotice, _>(
+            "test",
+            Order::Append,
+            agent_scope("scoped-session"),
+            move |args| {
+                if args.kind == "turn/start" {
+                    own_hits.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        let sibling_hits = Arc::clone(&sibling);
+        bus.on_scoped::<SessionEventNotice, _>(
+            "test",
+            Order::Append,
+            agent_scope("other-session"),
+            move |_| {
+                sibling_hits.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "girder-session-event-{}-{}",
+            std::process::id(),
+            crate::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = SessionStore::new(dir.join("scoped-session.jsonl.zst"));
+        store
+            .append(&SessionEvent::TurnStart { turn: 1 })
+            .expect("append");
+        assert_eq!(own.load(Ordering::Relaxed), 1);
+        assert_eq!(sibling.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

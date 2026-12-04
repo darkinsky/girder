@@ -755,6 +755,7 @@ impl AgentRuntime {
             AgentOptions::default(),
         )));
         agent.bind_activity(std::sync::Arc::clone(&this.activity));
+        agent.bind_bus(std::sync::Arc::clone(&this.config.bus));
         // Taken and released before the await: the lock must not be held across a write, and the
         // check-then-insert must be atomic or two prompts could both see "idle".
         {
@@ -799,6 +800,17 @@ impl AgentRuntime {
         this.publish_activity(session_id);
         crate::session::title::record_opening_title(session.as_ref()).await?;
         this.publish_status(session_id, true);
+        let _ = this
+            .config
+            .bus
+            .parallel_scoped::<crate::core::agent_loop::AgentCreated>(
+                crate::core::events::agent_scope(session_id),
+                crate::core::agent_loop::AgentCreatedArgs {
+                    session_id: session_id.to_owned(),
+                    agent_id: session_id.to_owned(),
+                },
+            )
+            .await;
         if this.refine_titles {
             crate::session::title_dispatch::spawn_provider_title(
                 Arc::clone(&this.config.provider),
@@ -819,6 +831,7 @@ impl AgentRuntime {
             runtime
                 .drive(&session_id, blocks, session, cancel, turn, agent)
                 .await;
+            runtime.publish_disposed(&session_id);
             // Cleared however the turn ended, so a failed turn does not wedge the session forever.
             runtime.lock().remove(&session_id);
             runtime.publish_status(&session_id, false);
@@ -1093,6 +1106,7 @@ impl AgentRuntime {
                         self.assistant.push_chunk(session_id, visible);
                     }
                     if let StreamChunk::TextDelta { text, .. } = chunk {
+                        self.publish_assistant_stream(session_id, assistant_turn, &text);
                         self.publish(AgentEvent::TextDelta {
                             session_id: session_id.to_owned(),
                             text,
@@ -1127,13 +1141,29 @@ impl AgentRuntime {
                         name,
                     });
                 }
-                Ok(LoopStep::ToolFinished { is_error, .. }) => {
+                Ok(LoopStep::ToolFinished {
+                    id,
+                    is_error,
+                    content,
+                }) => {
                     self.publish(AgentEvent::ToolFinished {
                         session_id: session_id.to_owned(),
                         is_error,
                     });
+                    crate::core::agent_loop::emit_agent::<crate::core::agent_loop::ToolResultNotice>(
+                        &self.config.bus,
+                        session_id,
+                        crate::core::agent_loop::ToolResultArgs {
+                            session_id: session_id.to_owned(),
+                            agent_id: session_id.to_owned(),
+                            id,
+                            is_error,
+                            content,
+                        },
+                    );
                 }
                 Ok(LoopStep::TurnEnded { turn, reason }) => {
+                    self.publish_turn_stopping(session_id, turn).await;
                     if let FinishReason::Error { message } = &reason {
                         self.publish_error(session_id, message);
                     }
@@ -1166,6 +1196,7 @@ impl AgentRuntime {
                     if let FinishReason::Error { message } = &reason {
                         self.publish_error(session_id, message);
                     }
+                    self.publish_turn_stopping(session_id, first_turn).await;
                     self.publish(AgentEvent::TurnEnded {
                         session_id: session_id.to_owned(),
                         turn: 0,
@@ -1191,6 +1222,48 @@ impl AgentRuntime {
         (self.context_window, self.max_output_tokens)
     }
 
+    /// Publishes one assistant text delta inside the agent's scope.
+    fn publish_assistant_stream(&self, session_id: &str, turn: u64, text: &str) {
+        crate::core::agent_loop::emit_agent::<crate::core::agent_loop::AgentAssistantStream>(
+            &self.config.bus,
+            session_id,
+            crate::core::agent_loop::AgentAssistantStreamArgs {
+                session_id: session_id.to_owned(),
+                agent_id: session_id.to_owned(),
+                turn,
+                text: text.to_owned(),
+            },
+        );
+    }
+
+    /// Publishes that the running agent has been reaped.
+    fn publish_disposed(&self, session_id: &str) {
+        crate::core::agent_loop::emit_agent::<crate::core::agent_loop::AgentDisposed>(
+            &self.config.bus,
+            session_id,
+            crate::core::agent_loop::AgentDisposedArgs {
+                session_id: session_id.to_owned(),
+                agent_id: session_id.to_owned(),
+            },
+        );
+    }
+
+    /// Tells listeners the turn is stopping, then returns so the end can be published.
+    async fn publish_turn_stopping(&self, session_id: &str, turn: u64) {
+        let _ = self
+            .config
+            .bus
+            .parallel_scoped::<crate::core::agent_loop::AgentTurnStopping>(
+                crate::core::events::agent_scope(session_id),
+                crate::core::agent_loop::AgentTurnStoppingArgs {
+                    session_id: session_id.to_owned(),
+                    agent_id: session_id.to_owned(),
+                    turn,
+                },
+            )
+            .await;
+    }
+
     /// Publishes one event on the bus.
     fn publish(&self, event: AgentEvent) {
         self.config.bus.emit::<AgentTurn>(event);
@@ -1203,19 +1276,19 @@ impl AgentRuntime {
             .emit::<SessionStatus>((session_id.to_owned(), running));
         // The browser list reads `api-session/status`. `agent/status` is the upstream driver
         // transition, with the same session id this runtime uses as the agent id.
-        self.config
-            .bus
-            .emit::<crate::core::agent_loop::AgentStatusNotice>(
-                crate::core::agent_loop::AgentStatusPayload {
-                    session_id: session_id.to_owned(),
-                    agent_id: session_id.to_owned(),
-                    status: if running {
-                        crate::core::agent_loop::AgentRunStatus::Running
-                    } else {
-                        crate::core::agent_loop::AgentRunStatus::Idle
-                    },
+        crate::core::agent_loop::emit_agent::<crate::core::agent_loop::AgentStatusNotice>(
+            &self.config.bus,
+            session_id,
+            crate::core::agent_loop::AgentStatusPayload {
+                session_id: session_id.to_owned(),
+                agent_id: session_id.to_owned(),
+                status: if running {
+                    crate::core::agent_loop::AgentRunStatus::Running
+                } else {
+                    crate::core::agent_loop::AgentRunStatus::Idle
                 },
-            );
+            },
+        );
     }
 
     fn publish_activity(&self, session_id: &str) {

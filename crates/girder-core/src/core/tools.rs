@@ -564,6 +564,11 @@ impl ToolRegistry {
         Self::default()
     }
 
+    /// Drops a tool. Returns whether one was registered under `name`.
+    pub fn remove(&self, name: &str) -> bool {
+        self.lock().remove(name).is_some()
+    }
+
     /// Registers a tool, replacing any previous one with the same name.
     ///
     /// Takes `&self` rather than `&mut self` because a tool may need a reference to the loop that

@@ -5,15 +5,12 @@ use std::sync::Arc;
 use serde_json::json;
 
 use crate::api::remote::SessionCatalog;
-use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolRunContext, ToolResult};
 use crate::core::runtime::AgentRuntime;
+use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolResult, ToolRunContext};
 use crate::session::Session;
 
 /// Registers `list_session` against the same catalog used by Remote session methods.
-pub fn register_list_session_tool(
-    tools: &ToolRegistry,
-    catalog: Arc<dyn SessionCatalog>,
-) {
+pub fn register_list_session_tool(tools: &ToolRegistry, catalog: Arc<dyn SessionCatalog>) {
     let execute: ToolBody = Arc::new(move |_args: serde_json::Value, _ctx: ToolRunContext| {
         let catalog = Arc::clone(&catalog);
         Box::pin(async move {
@@ -93,14 +90,7 @@ pub fn register_session_send_message_tool(
                     "session `{session_id}` was not found"
                 )));
             };
-            match AgentRuntime::prompt(
-                &runtime,
-                session_id,
-                text,
-                session,
-            )
-            .await
-            {
+            match AgentRuntime::prompt(&runtime, session_id, text, session).await {
                 Ok(turn) => Ok(ToolResult::json(json!({
                     "sessionId": session_id,
                     "queued": false,

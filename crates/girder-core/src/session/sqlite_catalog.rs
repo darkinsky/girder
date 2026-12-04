@@ -702,6 +702,7 @@ impl Session for SqliteSession {
                 crate::session::SessionError::Io(std::io::Error::other(error.to_string()))
             })?;
             changed.notify_one();
+            super::notify_appended(&id, &event);
             Ok(())
         })
     }

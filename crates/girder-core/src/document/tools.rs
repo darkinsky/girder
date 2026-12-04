@@ -1,9 +1,8 @@
 //! Model-facing Office tools.
 //!
-//! The upstream tools delegate to the shared Office Kit. Girder already exposes the matching
-//! `officeKit` RPC surface, but this build has no conversion engine or attachment service. The
-//! tools are still registered with their real names and schemas; every otherwise valid call
-//! returns a coded refusal instead of claiming that an empty file was produced.
+//! The upstream tools delegate to the shared Office Kit. Girder does the same with
+//! `@deepseek-ai/libreoffice-kit`: a missing kit returns `code=no_renderer`, and a located kit
+//! returns the rendered images or the temporary output file. System LibreOffice is not a substitute.
 
 use std::sync::Arc;
 
@@ -25,7 +24,7 @@ pub fn register_office_tools(tools: &ToolRegistry) {
 fn office_render() -> ToolDefinition {
     office_tool(
         "office_render",
-        "Render document pages, slides, or worksheet areas as images you can view. This deployment has no Office rendering engine, so valid calls return a no_renderer refusal.",
+        "Render document pages, slides, or worksheet areas as images you can view. Uses @deepseek-ai/libreoffice-kit when it is installed; otherwise a valid call returns code=no_renderer.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -52,7 +51,7 @@ fn office_render() -> ToolDefinition {
 fn office_convert() -> ToolDefinition {
     office_tool(
         "office_convert",
-        "Convert a document to another format. This deployment has no Office conversion engine, so valid calls return a no_renderer refusal.",
+        "Convert a document to another format. Uses @deepseek-ai/libreoffice-kit when it is installed; otherwise a valid call returns code=no_renderer. Copy the temporary file into the workspace with the shell.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -76,7 +75,7 @@ fn office_convert() -> ToolDefinition {
 fn office_recalculate() -> ToolDefinition {
     office_tool(
         "office_recalculate",
-        "Recalculate spreadsheet formulas. This deployment has no Office calculation engine, so valid calls return a no_renderer refusal.",
+        "Recalculate spreadsheet formulas. Uses @deepseek-ai/libreoffice-kit when it is installed; otherwise a valid call returns code=no_renderer. Copy the temporary workbook into the workspace with the shell.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -99,31 +98,37 @@ fn office_tool(
     parameters: Value,
     concurrency_safe: bool,
 ) -> ToolDefinition {
-    let execute: ToolBody = Arc::new(move |args: Value, _context| {
+    let execute: ToolBody = Arc::new(move |args: Value, context| {
         Box::pin(async move {
-            let input = required_string(&args, "input").map_err(|message| {
-                crate::core::tools::ToolError::InvalidArguments {
-                    tool: name.to_owned(),
-                    message,
-                }
-            })?;
-            if !is_office_path(input) {
+            let input =
+                required_string(&args, "input").map_err(|message| invalid(name, message))?;
+            check_arguments(name, input, &args)?;
+            let Some(module) = crate::document::office_engine::locate() else {
+                return Ok(no_renderer(name));
+            };
+            let source = resolve_input(input, &context);
+            if !source.is_file() {
                 return Ok(ToolResult::error(format!(
-                    "invalid arguments for `{name}`: `input` must name an Office document ({})",
-                    OFFICE_EXTENSIONS.join(", ")
+                    "{name} refused: code=invalid-document; cannot read \"{input}\": not a regular file"
                 )));
             }
-            if name != "office_render" {
-                required_string(&args, "format").map_err(|message| {
-                    crate::core::tools::ToolError::InvalidArguments {
-                        tool: name.to_owned(),
-                        message,
-                    }
-                })?;
-            }
-            Ok(ToolResult::error(format!(
-                "{name} refused: code=no_renderer; this deployment has no Office conversion engine. Install or configure an Office Kit service; do not substitute system soffice, npx, or another converter."
-            )))
+            let outcome =
+                tokio::task::spawn_blocking(move || dispatch(name, &source, &args, &module))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(crate::document::office_engine::EngineError {
+                            code: "failed",
+                            message: "the Office kit task was cancelled".to_owned(),
+                        })
+                    });
+            Ok(match outcome {
+                Ok(result) => result,
+                Err(error) if error.code == "no_renderer" => no_renderer(name),
+                Err(error) => ToolResult::error(format!(
+                    "{name} refused: code={}; {}",
+                    error.code, error.message
+                )),
+            })
         })
     });
     let tool = ToolDefinition::new(name, description, parameters, execute);
@@ -149,6 +154,250 @@ fn is_office_path(path: &str) -> bool {
     OFFICE_EXTENSIONS
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known))
+}
+
+fn invalid(tool: &str, message: String) -> crate::core::tools::ToolError {
+    crate::core::tools::ToolError::InvalidArguments {
+        tool: tool.to_owned(),
+        message,
+    }
+}
+
+fn no_renderer(name: &str) -> ToolResult {
+    ToolResult::error(format!(
+        "{name} refused: code=no_renderer; this deployment has no Office conversion engine. Install or configure an Office Kit service; do not substitute system soffice, npx, or another converter."
+    ))
+}
+
+fn check_arguments(
+    name: &'static str,
+    input: &str,
+    args: &Value,
+) -> Result<(), crate::core::tools::ToolError> {
+    if !is_office_path(input) {
+        return Err(invalid(
+            name,
+            format!(
+                "`input` must name an Office document ({})",
+                OFFICE_EXTENSIONS.join(", ")
+            ),
+        ));
+    }
+    let extension = input
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let family = match extension.as_str() {
+        "doc" | "docx" | "odt" => "text",
+        "xls" | "xlsx" | "ods" => "spreadsheet",
+        "ppt" | "pptx" | "odp" => "presentation",
+        "pdf" => "pdf",
+        _ => "other",
+    };
+    if name == "office_render" {
+        if family == "spreadsheet" && args.get("pages").is_some() {
+            return Err(invalid(
+                name,
+                "pages does not apply to spreadsheets; select sheet and range instead".to_owned(),
+            ));
+        }
+        if family != "spreadsheet" && args.get("sheet").is_some() {
+            return Err(invalid(
+                name,
+                "sheet applies only to spreadsheets".to_owned(),
+            ));
+        }
+        if args.get("range").is_some() && args.get("sheet").is_none() {
+            return Err(invalid(name, "range requires sheet".to_owned()));
+        }
+        if let Some(dpi) = args.get("dpi") {
+            let dpi = dpi.as_i64().unwrap_or(0);
+            if !(24..=600).contains(&dpi) {
+                return Err(invalid(
+                    name,
+                    "dpi must be an integer from 24 to 600".to_owned(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let format = required_string(args, "format").map_err(|message| invalid(name, message))?;
+    if name == "office_recalculate" {
+        if family != "spreadsheet" {
+            return Err(invalid(
+                name,
+                format!(
+                    "cannot recalculate \"{input}\": recalculate accepts xls, xlsx, or ods workbooks"
+                ),
+            ));
+        }
+        if format != "xlsx" && format != "ods" {
+            return Err(invalid(name, "format must be xlsx or ods".to_owned()));
+        }
+        return Ok(());
+    }
+    if family == "pdf" {
+        return Err(invalid(
+            name,
+            format!(
+                "cannot convert \"{input}\": convert accepts doc, docx, odt, xls, xlsx, ods, ppt, pptx, or odp files"
+            ),
+        ));
+    }
+    let accepted: &[&str] = match family {
+        "text" => &["pdf", "docx", "odt", "txt"],
+        "spreadsheet" => &["pdf", "xlsx", "ods", "csv"],
+        "presentation" => &["pdf", "pptx", "odp"],
+        _ => &[],
+    };
+    if !accepted.contains(&format) {
+        return Err(invalid(
+            name,
+            format!(
+                "cannot convert \"{input}\" to {format}: this file converts to {}",
+                accepted.join(", ")
+            ),
+        ));
+    }
+    if args.get("sheet").is_some() && format != "csv" {
+        return Err(invalid(
+            name,
+            "sheet applies only to CSV conversion".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_input(input: &str, context: &crate::core::tools::ToolRunContext) -> std::path::PathBuf {
+    let path = std::path::Path::new(input);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Some(cwd) = &context.cwd {
+        return cwd.join(path);
+    }
+    if let Some(workspace) = &context.workspace {
+        return workspace.join(path);
+    }
+    path.to_path_buf()
+}
+
+fn dispatch(
+    name: &str,
+    source: &std::path::Path,
+    args: &Value,
+    module: &std::path::Path,
+) -> Result<ToolResult, crate::document::office_engine::EngineError> {
+    let scratch = crate::document::office_engine::scratch_dir();
+    let input = source.display().to_string();
+    let value = if name == "office_render" {
+        let mut request = serde_json::json!({
+            "operation": "images",
+            "input": input,
+            "outputDir": scratch.join("images"),
+        });
+        if let Some(pages) = args.get("pages") {
+            request["pages"] = pages.clone();
+        }
+        if let Some(sheet) = args.get("sheet") {
+            request["sheet"] = sheet.clone();
+        }
+        if let Some(range) = args.get("range") {
+            request["range"] = range.clone();
+        }
+        if let Some(dpi) = args.get("dpi") {
+            request["dpi"] = dpi.clone();
+        }
+        crate::document::office_engine::run(module, &request)?
+    } else {
+        let format = args.get("format").and_then(Value::as_str).unwrap_or("pdf");
+        let output = scratch.join(format!("output.{format}"));
+        let mut request = serde_json::json!({
+            "operation": if name == "office_recalculate" { "recalculate" } else { "convert" },
+            "input": input,
+            "output": output,
+        });
+        if let Some(sheet) = args.get("sheet") {
+            request["sheet"] = sheet.clone();
+        }
+        let rendered = crate::document::office_engine::run(module, &request)?;
+        crate::document::office_engine::read_output(&output)?;
+        rendered
+    };
+    Ok(present(name, &input, &value))
+}
+
+fn present(name: &str, input: &str, value: &Value) -> ToolResult {
+    let missing = value
+        .get("missingFonts")
+        .and_then(Value::as_array)
+        .map(|fonts| {
+            fonts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let fonts = if missing.is_empty() {
+        String::new()
+    } else {
+        format!("\nFonts not installed and substituted: {missing}.")
+    };
+    let text = if name == "office_render" {
+        let images = value
+            .get("images")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = images.len();
+        let page_count = value.get("pageCount").and_then(Value::as_u64).unwrap_or(0);
+        let dpi = value.get("dpi").and_then(Value::as_u64).unwrap_or(144);
+        let mut lines = vec![format!(
+            "Rendered {count} image{} of {input} ({page_count} in the document) at {dpi} DPI.{fonts}",
+            if count == 1 { "" } else { "s" }
+        )];
+        for image in images {
+            let width = image.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let height = image.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let place = if let Some(page) = image.get("page").and_then(Value::as_u64) {
+                format!("Page {page}")
+            } else if let Some(sheet) = image.get("sheet").and_then(Value::as_str) {
+                format!("Sheet \"{sheet}\"")
+            } else {
+                "Image".to_owned()
+            };
+            let path = image.get("path").and_then(Value::as_str).unwrap_or("");
+            lines.push(format!("{place}: {width}x{height} px ({path})"));
+        }
+        lines.join("\n")
+    } else {
+        let verb = if name == "office_recalculate" {
+            "Recalculated"
+        } else {
+            "Converted"
+        };
+        let format = value
+            .get("output")
+            .and_then(Value::as_str)
+            .and_then(|path| path.rsplit_once('.').map(|(_, extension)| extension))
+            .unwrap_or("");
+        let file = value.get("output").and_then(Value::as_str).unwrap_or("");
+        let bytes = std::fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
+        let pages = value
+            .get("pageCount")
+            .and_then(Value::as_u64)
+            .map(|count| format!(", {count} page{}", if count == 1 { "" } else { "s" }))
+            .unwrap_or_default();
+        format!(
+            "{verb} {input} to {format} ({bytes} bytes{pages}): {file}\nCopy this temporary file to its destination with the shell now; it may be deleted after a retention period or to free space, and is deleted when this conversation ends.{fonts}"
+        )
+    };
+    ToolResult {
+        content: vec![crate::llm::ContentBlock::Text { text }],
+        value: Some(crate::core::tools::ToolValue::Json(value.clone())),
+        is_error: false,
+    }
 }
 
 #[cfg(test)]
@@ -178,11 +427,15 @@ mod tests {
         let result = (tool.execute)(json!({"input": "report.docx"}), ToolRunContext::default())
             .await
             .expect("tool body");
-        assert!(result.is_error);
         let crate::llm::ContentBlock::Text { text } = &result.content[0] else {
-            panic!("office refusal should be text");
+            panic!("office result should be text");
         };
-        assert!(text.contains("code=no_renderer"));
+        if crate::document::office_engine::locate().is_none() {
+            assert!(result.is_error);
+            assert!(text.contains("code=no_renderer"));
+        } else {
+            assert!(result.is_error || text.contains("Rendered "));
+        }
     }
 
     #[tokio::test]

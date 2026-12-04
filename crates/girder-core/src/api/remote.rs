@@ -2245,6 +2245,7 @@ fn register_create(
                         summary.delegation_depth = Some(header.delegation_depth);
                     }
                     bus.emit::<crate::core::runtime::SessionAdded>((summary,));
+                    crate::session::notify_session_created(&bus, &id);
                 }
             }
             if let Some(cwd) = place {
@@ -3613,7 +3614,7 @@ struct ParsedPromptRequest {
     client_time_zone: Option<String>,
 }
 
-fn canonical_client_time_zone(raw: &str) -> Option<String> {
+pub(crate) fn canonical_client_time_zone(raw: &str) -> Option<String> {
     if raw == "UTC" {
         return Some("UTC".to_owned());
     }
@@ -4911,6 +4912,7 @@ fn register_delete(
             if deleted {
                 if let Some(bus) = bus {
                     bus.emit::<crate::core::runtime::SessionRemoved>((session_id.clone(),));
+                    crate::session::notify_session_disposed(&bus, &session_id);
                 }
             }
             Ok(serde_json::json!({ "deleted": deleted }))
@@ -5238,6 +5240,7 @@ fn register_fork_with_workspaces_inner(
                         summary.is_seeded = Some(true);
                     }
                     bus.emit::<crate::core::runtime::SessionAdded>((summary,));
+                    crate::session::notify_session_created(&bus, &forked);
                 }
             }
             Ok(serde_json::json!({ "sessionId": forked }))

@@ -61,6 +61,7 @@ pub const NAMESPACE: &str = "subagents";
 #[derive(Default)]
 pub struct RunningChildren {
     children: Mutex<BTreeMap<String, Arc<Agent>>>,
+    bus: Mutex<Option<Arc<crate::core::events::EventBus>>>,
 }
 
 impl RunningChildren {
@@ -70,17 +71,51 @@ impl RunningChildren {
         Self::default()
     }
 
+    /// Connects lifecycle notifications to the process event bus.
+    pub fn bind_bus(&self, bus: Arc<crate::core::events::EventBus>) {
+        if let Ok(mut stored) = self.bus.lock() {
+            *stored = Some(bus);
+        }
+    }
+
     /// Records one running child.
     pub fn insert(&self, session_id: impl Into<String>, agent: Arc<Agent>) {
+        let session_id = session_id.into();
         if let Ok(mut held) = self.children.lock() {
-            held.insert(session_id.into(), agent);
+            held.insert(session_id.clone(), agent);
+        }
+        if let Ok(bus) = self.bus.lock() {
+            if let Some(bus) = bus.as_ref() {
+                crate::core::agent_loop::emit_agent::<crate::core::agent_loop::SubagentStart>(
+                    bus,
+                    &session_id,
+                    crate::core::agent_loop::SubagentLifecycleArgs {
+                        child_session_id: session_id.clone(),
+                    },
+                );
+            }
         }
     }
 
     /// Forgets one child that has stopped.
     pub fn remove(&self, session_id: &str) {
         if let Ok(mut held) = self.children.lock() {
-            held.remove(session_id);
+            if held.remove(session_id).is_none() {
+                return;
+            }
+        } else {
+            return;
+        }
+        if let Ok(bus) = self.bus.lock() {
+            if let Some(bus) = bus.as_ref() {
+                crate::core::agent_loop::emit_agent::<crate::core::agent_loop::SubagentEnd>(
+                    bus,
+                    session_id,
+                    crate::core::agent_loop::SubagentLifecycleArgs {
+                        child_session_id: session_id.to_owned(),
+                    },
+                );
+            }
         }
     }
 

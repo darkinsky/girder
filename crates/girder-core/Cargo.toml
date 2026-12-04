@@ -16,6 +16,7 @@ nix = { version = "0.31.3", features = ["signal", "process"] }
 reqwest = { version = "0.13.5", features = ["json", "stream", "query"] }
 rusqlite = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.10"
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 serde_norway = "0.9.42"
 thiserror = "2"

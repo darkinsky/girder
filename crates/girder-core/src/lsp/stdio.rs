@@ -183,10 +183,7 @@ async fn query_stdio(
     .await;
     let _ = child.kill().await;
     match result {
-        Ok(answer) => answer.map_err(|reason| LspError::Protocol {
-            name,
-            reason,
-        }),
+        Ok(answer) => answer.map_err(|reason| LspError::Protocol { name, reason }),
         Err(_) => Err(LspError::Protocol {
             name,
             reason: "the language server did not answer within 20s".to_owned(),
@@ -266,7 +263,10 @@ async fn exchange(
     Ok(decode_answer(request.operation, &response))
 }
 
-async fn write_message(stdin: &mut tokio::process::ChildStdin, message: &Value) -> Result<(), String> {
+async fn write_message(
+    stdin: &mut tokio::process::ChildStdin,
+    message: &Value,
+) -> Result<(), String> {
     let body = serde_json::to_vec(message).map_err(|error| error.to_string())?;
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
     stdin
