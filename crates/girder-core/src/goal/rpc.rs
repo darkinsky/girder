@@ -239,7 +239,7 @@ pub trait GoalStore: Send + Sync {
 pub struct MemoryGoalStore {
     goals: Mutex<BTreeMap<String, Goal>>,
     activation: Mutex<Activation>,
-    bus: Mutex<Option<Arc<crate::core::events::EventBus>>>,
+    bus: Mutex<Option<Arc<girder_core::core::events::EventBus>>>,
 }
 
 impl MemoryGoalStore {
@@ -250,7 +250,7 @@ impl MemoryGoalStore {
     }
 
     /// Publishes goal mutations on the supplied event bus.
-    pub fn bind_bus(&self, bus: Arc<crate::core::events::EventBus>) {
+    pub fn bind_bus(&self, bus: Arc<girder_core::core::events::EventBus>) {
         *self.bus.lock().unwrap_or_else(PoisonError::into_inner) = Some(bus);
     }
 
@@ -263,9 +263,9 @@ impl MemoryGoalStore {
         else {
             return;
         };
-        bus.emit_scoped::<crate::goal::GoalChanged>(
-            crate::core::events::agent_scope(goal_id),
-            crate::goal::GoalChangedArgs {
+        bus.emit_scoped::<girder_core::goal::GoalChanged>(
+            girder_core::core::events::agent_scope(goal_id),
+            girder_core::goal::GoalChangedArgs {
                 goal_id: goal_id.to_owned(),
                 revision,
                 phase: phase.map(|phase| phase.as_str().to_owned()),

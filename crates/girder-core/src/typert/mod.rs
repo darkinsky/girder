@@ -25,15 +25,18 @@
 //! required on the server. That distinction cannot live in the schema and is recorded beside it.
 
 pub mod json;
+pub mod loader;
 pub mod registry;
 
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 /// A JSON Schema fragment describing one value.
 ///
 /// A small enum rather than raw `serde_json::Value`: a schema built from a `Value` can be anything,
 /// including wrong, and the compiler cannot help. This enum can only represent shapes that exist.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Schema {
     /// A string.
     String,
@@ -112,7 +115,7 @@ impl Schema {
 }
 
 /// One branch of a discriminated union.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Variant {
     /// The value of the discriminating field for this branch.
     pub tag: String,
@@ -135,7 +138,7 @@ impl Schema {
 }
 
 /// One field of an object.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Field {
     /// Its name on the wire.
     pub name: String,
@@ -209,7 +212,7 @@ impl Field {
 }
 
 /// An object's shape.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct ObjectSchema {
     /// Its name, used for the `$ref` target and the generated type.
     pub name: String,
@@ -299,7 +302,7 @@ impl ObjectSchema {
 }
 
 /// One parameter of a Remote method.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Parameter {
     /// Its name.
     pub name: String,
@@ -343,7 +346,7 @@ impl Parameter {
 }
 
 /// One Remote method's signature.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Method {
     /// Its namespace, for grouping in a generated client.
     pub namespace: String,
@@ -437,7 +440,7 @@ impl Method {
 }
 
 /// A set of types and methods, as a client receives them.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Catalogue {
     /// The named types, keyed by name.
     pub types: BTreeMap<String, ObjectSchema>,

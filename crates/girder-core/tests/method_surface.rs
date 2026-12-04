@@ -131,6 +131,7 @@ fn serve_shaped_registry(scratch: &std::path::Path) -> girder_core::RemoteRegist
     );
     girder_core::extensions::dynamic_runner_rpc::register_dynamic_runner_methods(&mut registry);
     girder_core::bridge::register_bridge_methods(&mut registry);
+    girder_core::connector::register_connector_account_methods(&mut registry);
 
     registry
 }

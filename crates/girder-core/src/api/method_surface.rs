@@ -15,8 +15,8 @@
 //! # Where the table comes from
 //!
 //! Every entry names the `register_*` function that adds it, and the table was read off those
-//! functions rather than copied from a running server. `serve` mounts the 210 methods in
-//! [`DECLARED`] across the 70 distinct `register_*` functions they name; each entry's
+//! functions rather than copied from a running server. `serve` mounts the 213 methods in
+//! [`DECLARED`] across the 71 distinct `register_*` functions they name; each entry's
 //! `registration` field says which one.
 //!
 //! Both counts are mechanical rather than remembered — `DECLARED.len()`, and the number of distinct
@@ -1186,6 +1186,24 @@ const DECLARED: &[Declared] = &[
     Declared {
         method: "sdk.shutdown",
         registration: "register_bridge_methods",
+        capability: None,
+    },
+    // ---- connectorAccounts -----------------------------------------------------------------
+    // watch shows the seven upstream connectors. start refuses until a CLI or MCP location is
+    // configured, and still refuses the vendor command after that location is present.
+    Declared {
+        method: "connectorAccounts.watch",
+        registration: "register_connector_account_methods",
+        capability: None,
+    },
+    Declared {
+        method: "connectorAccounts.start",
+        registration: "register_connector_account_methods",
+        capability: None,
+    },
+    Declared {
+        method: "connectorAccounts.cancel",
+        registration: "register_connector_account_methods",
         capability: None,
     },
 ];

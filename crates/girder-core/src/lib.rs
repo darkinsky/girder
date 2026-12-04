@@ -53,6 +53,7 @@ pub mod attachment;
 pub mod boot;
 pub mod bridge;
 pub mod compaction;
+pub mod connector;
 pub mod context;
 pub mod core;
 pub mod credentials;
@@ -798,8 +799,8 @@ pub use ssh::{
     Transport as SshTransport, Unavailable as UnavailableSsh,
 };
 pub use storage::domain::{
-    define_domain, Change as DomainChange, Domain, DomainFailure, DomainSpec, Facility as DomainFacility,
-    Global as DomainGlobal, RecordSchema, Table as DomainTable,
+    Change as DomainChange, Domain, DomainFailure, DomainSpec, Facility as DomainFacility,
+    Global as DomainGlobal, RecordSchema, Table as DomainTable, define_domain,
 };
 pub use storage::per_record::{
     Descriptor as RecordDescriptor, GLOBAL_DOCUMENT, Loaded as LoadedRecords, PerRecordUnit,
@@ -894,6 +895,9 @@ pub use terminal::{
 pub use todo::tool::{Status as TodoStatus, Todo, read_todos, todo_tool};
 pub use tokio_util::sync::CancellationToken;
 pub use typert::json::{catalogue_to_json_schema, method_to_json_schema, to_json_schema};
+pub use typert::loader::{
+    ArtifactError as TypertArtifactError, TypertArtifact, load_into as load_typert_artifact,
+};
 pub use typert::{
     Catalogue, Field, Method, ObjectSchema, Parameter, Schema, Variant, to_typescript,
 };

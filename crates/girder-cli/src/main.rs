@@ -1670,6 +1670,11 @@ fn register_workspace_file_surface(
         platform_transport,
     );
     girder_core::bridge::register_bridge_methods(remote);
+    // `connectorAccounts.*`: the Plugins page can list Feishu, DingTalk, WeCom, Tencent Meeting,
+    // Linear, Notion, and Tencent Docs. An operation refuses with `connector/not-configured` until
+    // its CLI path or MCP URL is set, and with `connector/not-authorized` after that, because this
+    // process does not launch the vendor CLI or open the vendor authorization page.
+    girder_core::connector::register_connector_account_methods(remote);
     // `agentTeams.setEnabled`: whether a session's tree runs as a team. The root is the caller's
     // assertion, checked rather than trusted, because this build holds no subagent tree to derive it.
     girder_core::team::agent_teams::register_agent_team_methods(remote, &session_catalog());

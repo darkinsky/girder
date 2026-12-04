@@ -184,7 +184,16 @@ async fn a_read_with_nothing_to_read_returns_none() {
     let shell = ProcessShell::start(&launch("t1", &dir)).expect("started");
 
     // Drain anything the shell printed on startup first, so the next read is a genuinely idle one.
-    while shell.read(WAIT).await.expect("read").is_some() {}
+    // A login shell can emit its title after the first bounded read, so require two quiet reads
+    // with a short settling window instead of treating the first timeout as the end of startup.
+    loop {
+        if shell.read(WAIT).await.expect("read").is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if shell.read(WAIT).await.expect("read").is_none() {
+                break;
+            }
+        }
+    }
 
     let started = std::time::Instant::now();
     let chunk = shell.read(Duration::from_millis(150)).await.expect("read");

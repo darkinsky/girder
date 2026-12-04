@@ -571,7 +571,7 @@ fn the_tool_list_reports_names_descriptions_and_input_schemas() {
     assert_eq!(tool.input_schema["required"], json!(["text"]));
     assert_eq!(
         tool.qualified("fixture"),
-        "fixture__echo",
+        "mcp__fixture__echo",
         "the registry name must carry the server namespace"
     );
 }
@@ -781,7 +781,7 @@ async fn a_tool_call_through_the_registry_returns_the_content_blocks() {
     );
 
     let result = registry
-        .call("fixture__echo", json!({"text": "hello from the test"}))
+        .call("mcp__fixture__echo", json!({"text": "hello from the test"}))
         .await
         .expect("the call succeeds");
     assert!(!result.is_error);
@@ -805,14 +805,14 @@ async fn a_server_flagged_tool_failure_reaches_the_registry_as_a_tool_error() {
     // is the whole reason `isError` is carried separately from a JSON-RPC `error`: the caller reports
     // a broken tool, not a broken server, and the model can try something else.
     let error = registry
-        .call("fixture__echo", json!({"text": "hello"}))
+        .call("mcp__fixture__echo", json!({"text": "hello"}))
         .await
         .expect_err("a flagged failure is not a result");
 
     assert_eq!(
         error,
         RegistryError::ToolFailed {
-            name: "fixture__echo".to_owned(),
+            name: "mcp__fixture__echo".to_owned(),
             message: "the echo tool broke".to_owned(),
         }
     );

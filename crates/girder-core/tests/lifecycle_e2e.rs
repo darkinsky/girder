@@ -347,7 +347,10 @@ async fn a_full_lifecycle_produces_the_same_conversation_in_every_view() {
         .await
         .expect("state reads a known session");
 
-    assert_eq!(state["events"], 9, "nine durable events, including the logged system prompt");
+    assert_eq!(
+        state["events"], 9,
+        "nine durable events, including the logged system prompt"
+    );
     assert_eq!(
         state["lastSeq"], 9,
         "sequence numbers are one-based positions, so the last of nine events is 9 -- the number a \
@@ -1135,16 +1138,14 @@ async fn a_tear_with_readable_frames_after_it_is_refused_rather_than_cut() {
     let store = SessionStore::new(&path);
     store.touch().expect("created");
 
-    // Learn the frame boundaries by writing the events one at a time and measuring.
-    let boundary = harness.dir().join("three.jsonl.zst");
-    let boundary_store = SessionStore::new(&boundary);
-    boundary_store.touch().expect("created");
+    // Learn the frame boundary from this same log. Timestamps are filled in when an event is
+    // appended, so a separately written reference log is not byte-for-byte identical when an
+    // append crosses a millisecond boundary.
     for index in 1..=3u64 {
         let event = SessionEvent::user_text(&format!("m{index}"), format!("body {index}"));
         store.append(&event).expect("appends");
-        boundary_store.append(&event).expect("appends");
     }
-    let third_frame_end = std::fs::metadata(&boundary).expect("exists").len();
+    let third_frame_end = std::fs::metadata(&path).expect("exists").len();
     store
         .append(&SessionEvent::user_text("m4", "body 4"))
         .expect("appends");

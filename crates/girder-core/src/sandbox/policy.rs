@@ -72,10 +72,11 @@
 //!
 //! # Deliberately absent
 //!
-//! The Windows ACL grant materialization (`AclWriteGrant`, SID derivation, private temp directories)
-//! and the session-lifetime registration bookkeeping (a `WeakMap` of disposers upstream, which
-//! belongs to whichever local registry owns session state). [`Runner::WindowsAcl`] reports its facts
-//! but refuses to produce an invocation this build cannot prepare. Landlock's `--ro` / `--rw`
+//! The Windows ACL grant materialization (`AclWriteGrant`, private temp directories) and the
+//! session-lifetime registration bookkeeping (a `WeakMap` of disposers upstream, which belongs to
+//! whichever local registry owns session state) are still absent. The pure SID derivation lives in
+//! [`crate::sandbox::windows_acl`]. [`Runner::WindowsAcl`] reports its facts but refuses to produce
+//! an invocation this build cannot prepare. Landlock's `--ro` / `--rw`
 //! spelling is [`landlock_profile_args`]; the launcher itself lives in `sandbox::landlock`.
 
 use std::collections::BTreeSet;
