@@ -307,6 +307,9 @@ async fn create(
         .get("file_text")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if let Err(reason) = context.filesystem_intent("write", path).await {
+        return Ok(ToolResult::error(reason));
+    }
     if let Err(error) = tokio::fs::write(path, content).await {
         return Ok(ToolResult::error(format!(
             "cannot create `{}`: {error}",
@@ -404,6 +407,9 @@ async fn mutate(
             )));
         }
     };
+    if let Err(reason) = context.filesystem_intent("edit", path).await {
+        return Ok(ToolResult::error(reason));
+    }
     if let Err(conflict) = context.check_write(path) {
         return Ok(ToolResult::error(format!(
             "refusing to edit `{}`: {}",

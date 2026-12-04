@@ -220,8 +220,29 @@ impl ToolRunContext {
     /// contradict, and a tool must not refuse to work because a policy is absent.
     pub fn observe(&self, path: &std::path::Path, observation: Observation) {
         if let Some(session) = &self.observations {
-            session.observe(path, observation);
+            session.observe(path, observation.clone());
         }
+        if let Some(bus) = crate::session::event_bus() {
+            crate::core::fs_events::publish_observed(bus, self, path, &observation);
+        }
+    }
+
+    /// Asks a bound filesystem listener whether this mutation may proceed.
+    ///
+    /// No bus means the mutation is allowed. A listener that refuses returns the reason the tool
+    /// reports instead of changing the file.
+    pub async fn filesystem_intent(
+        &self,
+        operation: &str,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        crate::core::fs_events::filesystem_intent(
+            crate::session::event_bus().map(std::convert::AsRef::as_ref),
+            self,
+            operation,
+            path,
+        )
+        .await
     }
 
     /// Forgets a path, after a successful write or a delete.

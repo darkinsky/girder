@@ -220,6 +220,10 @@ async fn write(
         return Ok(ToolResult::error("`content` is required"));
     }
 
+    if let Err(reason) = ctx.filesystem_intent("write", &path).await {
+        return Ok(ToolResult::error(reason));
+    }
+
     // The conflict check runs before anything is written: a write that clobbered a change the session never saw is
     // the failure this exists to prevent, and discovering it after the write is too late.
     if let Err(conflict) = ctx.check_write(&path) {
@@ -376,6 +380,9 @@ async fn edit(
         }
     };
 
+    if let Err(reason) = ctx.filesystem_intent("edit", &path).await {
+        return Ok(ToolResult::error(reason));
+    }
     if let Err(conflict) = ctx.check_write(&path) {
         return Ok(ToolResult::error(format!(
             "refusing to edit `{}`: {}",
@@ -542,6 +549,10 @@ async fn apply(
     }
 
     for (path, content) in &planned {
+        let operation = if content.is_some() { "write" } else { "delete" };
+        if let Err(reason) = ctx.filesystem_intent(operation, path).await {
+            return Ok(ToolResult::error(reason));
+        }
         if let Some(content) = content {
             if let Some(parent) = path.parent()
                 && !parent.is_dir()

@@ -11,6 +11,7 @@ pub mod cache_invalidate;
 pub mod commands;
 pub mod events;
 pub mod fiber;
+pub mod fs_events;
 pub mod intercept;
 pub mod observation;
 pub mod plan_mode;

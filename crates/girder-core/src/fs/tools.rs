@@ -538,6 +538,9 @@ async fn do_delete(args: &Value, workspace: &Path, ctx: &ToolRunContext) -> Resu
         ));
     }
 
+    if let Err(reason) = ctx.filesystem_intent("delete", &path).await {
+        return Err(reason);
+    }
     let metadata = require_existing(&path, "path").await?;
     if metadata.is_dir() {
         if !recursive {
@@ -556,6 +559,9 @@ async fn do_delete(args: &Value, workspace: &Path, ctx: &ToolRunContext) -> Resu
     }
 
     // The path is gone, so whatever was observed there no longer describes anything.
+    // The absent notice is published first; forgetting it afterwards keeps a later create from
+    // looking like it contradicted a read.
+    ctx.observe(&path, girder_core::core::observation::Observation::Absent);
     ctx.forget(&path);
     Ok(format!("deleted `{}`", path.display()))
 }
