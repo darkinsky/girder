@@ -45,7 +45,7 @@
 - [x] PTC：`run_code`、Node worker、沙箱启动、嵌套工具调用和 16 次子调用配额。
 - [ ] Cordis host runner 和 `tool-cordis` 的手写部分。生成 catalog 用上游脚本产物，不手写。
 - [x] ACP：session 持久化、model/reasoning 配置、图片/资源 prompt、stdio/HTTP MCP 和 permission response 路由已接入。
-- [ ] SDK server。`session/prompt` 在挂载 provider 后会执行回合，`session/wait` 等到该回合结束；没有 provider 时仍只排队。挂载会话目录后，`session/resume` 会重新打开已保存的会话，并拒绝子代理会话；没有权限预设服务时拒绝 `permissionMode`。stdio 已支持 `session.event` 通知和 `approval/request` 往返；真实 subagent 生命周期通知、完整权限预设和图片 attachment 仍没有。
+- [ ] SDK server。`session/prompt` 在挂载 provider 后会执行回合，`session/wait` 等到该回合结束；没有 provider 时仍只排队。挂载会话目录后，`session/resume` 会重新打开已保存的会话，并拒绝子代理会话。持久化 SDK 进程挂载内置权限预设目录：可用的 `permissionMode` 会把 `permission/preset`、`sandbox/mode` 和 `approval/policy` 写入该会话；未挂载目录时仍拒绝，未知或未开放的预设在打开会话前拒绝。stdio 已支持 `session.event` 通知和 `approval/request` 往返；真实 subagent 生命周期通知、图片 attachment 和原生 command 仍没有。
 
 ### 5. 连接器和其余宿主包
 

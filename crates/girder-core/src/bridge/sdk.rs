@@ -6,7 +6,9 @@
 //! provider the prompt stays queued and `session/wait` returns immediately. A mounted session
 //! catalog writes that turn into the same store the rest of this build reads, and `session/resume`
 //! opens it again. A subagent session is refused. A permission override is refused until a
-//! permission-presets service is mounted. When the stdio transport is attached, completed turn
+//! permission-presets catalogue is mounted; a mounted catalogue accepts only a preset it offers
+//! and writes that preset, sandbox mode, and approval policy into the restored session. When the
+//! stdio transport is attached, completed turn
 //! events are emitted as `session.event` notifications and approval requests use JSON-RPC
 //! `approval/request` with a correlated response.
 
@@ -21,6 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::jsonrpc::Fault;
 use crate::api::remote::canonical_client_time_zone;
+
+struct PermissionChoice {
+    preset: String,
+    sandbox: String,
+    approval: String,
+}
 
 struct Session {
     cwd: PathBuf,
@@ -65,6 +73,7 @@ pub struct Server {
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
     catalog: Option<Arc<dyn crate::SessionCatalog>>,
+    presets: Option<Arc<crate::credentials::permissions::Catalogue>>,
     approval_requests: AtomicBool,
     notifications: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     permission_waiters: Arc<
@@ -90,6 +99,7 @@ impl Server {
             workers: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             catalog: None,
+            presets: None,
             approval_requests: AtomicBool::new(false),
             notifications: Arc::new(Mutex::new(None)),
             permission_waiters: Arc::new(Mutex::new(BTreeMap::new())),
@@ -104,6 +114,19 @@ impl Server {
     #[must_use]
     pub fn persist(mut self, catalog: Arc<dyn crate::SessionCatalog>) -> Self {
         self.catalog = Some(catalog);
+        self
+    }
+
+    /// Accepts `session/resume` `permissionMode` values from `catalogue`.
+    ///
+    /// Without this, resume refuses every permission override. A mounted catalogue still refuses a
+    /// name it does not offer, and it does not open the session in that case.
+    #[must_use]
+    pub fn with_permission_presets(
+        mut self,
+        catalogue: Arc<crate::credentials::permissions::Catalogue>,
+    ) -> Self {
+        self.presets = Some(catalogue);
         self
     }
 
@@ -333,12 +356,131 @@ impl Server {
             )));
         }
         drop(sessions);
-        if params.get("permissionMode").is_some() {
+        let preset = params
+            .get("permissionMode")
+            .and_then(Value::as_str)
+            .map(|mode| self.accepted_preset(mode))
+            .transpose()?;
+        let restored = self.restore(&session_id)?;
+        if let Some(preset) = preset
+            && let Err(error) = self.record_preset(&session_id, preset)
+        {
+            self.forget_session(&session_id);
+            return Err(error);
+        }
+        Ok(restored)
+    }
+
+    fn accepted_preset(&self, mode: &str) -> Result<PermissionChoice, Fault> {
+        let Some(catalogue) = &self.presets else {
             return Err(Fault::internal(
                 "session/resume permissionMode requires the permission-presets service",
             ));
+        };
+        let Some(entry) = catalogue.get(mode) else {
+            return Err(Fault::internal(format!(
+                "unknown permission preset `{mode}`"
+            )));
+        };
+        if !entry.available {
+            return Err(Fault::internal(format!(
+                "permission preset `{mode}` is not available in this deployment"
+            )));
         }
-        self.restore(&session_id)
+        Ok(PermissionChoice {
+            preset: entry.preset.name.clone(),
+            sandbox: entry.preset.knobs.sandbox.as_str().to_owned(),
+            approval: match entry.preset.knobs.approval {
+                crate::credentials::permissions::Approval::Always
+                | crate::credentials::permissions::Approval::OutsideWorkspace => "ask",
+                crate::credentials::permissions::Approval::Never => "never",
+            }
+            .to_owned(),
+        })
+    }
+
+    fn record_preset(&self, session_id: &str, choice: PermissionChoice) -> Result<(), Fault> {
+        let log = {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .get(session_id)
+                .and_then(|session| session.log.clone())
+        };
+        let Some(log) = log else {
+            return Err(Fault::internal(
+                "session/resume permissionMode requires a persistent session",
+            ));
+        };
+        let events = drive(log.replay())
+            .and_then(|read| read.map_err(|error| error.to_string()))
+            .map_err(|error| {
+                Fault::internal(format!(
+                    "session/resume could not read permission state: {error}"
+                ))
+            })?;
+        let mut current_preset = None;
+        let mut current_sandbox = None;
+        let mut current_approval = None;
+        for event in &events {
+            match event {
+                crate::SessionEvent::PermissionPreset { preset } => {
+                    current_preset = Some(preset.clone());
+                }
+                crate::SessionEvent::SandboxMode { mode, .. } => {
+                    current_sandbox = Some(mode.clone());
+                }
+                crate::SessionEvent::ApprovalPolicy { policy } => {
+                    current_approval = Some(policy.clone());
+                }
+                _ => {}
+            }
+        }
+        let write_preset = current_preset.as_deref() != Some(choice.preset.as_str());
+        let write_sandbox = current_sandbox.as_deref() != Some(choice.sandbox.as_str());
+        let write_approval = current_approval.as_deref() != Some(choice.approval.as_str());
+        drive(async move {
+            if write_preset {
+                log.append(crate::SessionEvent::PermissionPreset {
+                    preset: choice.preset,
+                })
+                .await?;
+            }
+            if write_sandbox {
+                log.append(crate::SessionEvent::SandboxMode {
+                    mode: choice.sandbox,
+                    source: Some("sdk".to_owned()),
+                })
+                .await?;
+            }
+            if write_approval {
+                log.append(crate::SessionEvent::ApprovalPolicy {
+                    policy: choice.approval,
+                })
+                .await?;
+            }
+            Ok::<(), crate::SessionError>(())
+        })
+        .and_then(|written| written.map_err(|error| error.to_string()))
+        .map_err(|error| {
+            Fault::internal(format!(
+                "session/resume could not record permission preset: {error}"
+            ))
+        })
+    }
+
+    fn forget_session(&self, session_id: &str) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = sessions.remove(session_id)
+            && let Some(lane) = session.lane
+        {
+            lane.cancel.cancel();
+        }
     }
 
     fn restore(&self, session_id: &str) -> Result<Value, Fault> {
@@ -677,6 +819,25 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+fn drive<T: Send + 'static>(
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("sdk-permission".to_owned())
+        .spawn(move || {
+            let built = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let _ = sender.send(match built {
+                Ok(runtime) => Ok(runtime.block_on(future)),
+                Err(error) => Err(error.to_string()),
+            });
+        })
+        .map_err(|error| error.to_string())?;
+    receiver.recv().map_err(|error| error.to_string())?
 }
 
 fn drive_lane(
@@ -1435,6 +1596,152 @@ mod tests {
                 .lock()
                 .expect("sessions")
                 .contains_key("saved-turn")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_records_an_offered_permission_preset() {
+        let root =
+            std::env::temp_dir().join(format!("girder-sdk-resume-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let catalog = crate::DirectoryCatalog::new(&root);
+        use crate::SessionCatalog as _;
+        futures::executor::block_on(catalog.create_with_header(
+            "saved-mode",
+            crate::SessionHeaderMeta {
+                created_at: 1,
+                cwd: Some(root.display().to_string()),
+                ..crate::SessionHeaderMeta::default()
+            },
+        ))
+        .expect("session");
+        let catalog: Arc<dyn crate::SessionCatalog> = Arc::new(catalog);
+        let init = json!({ "cwd": root, "provider": "deepseek", "model": "test-model" });
+
+        let unknown = Server::with_provider(Arc::new(ScriptedProvider), "test-model")
+            .persist(Arc::clone(&catalog))
+            .with_permission_presets(
+                crate::credentials::permission_presets_rpc::default_catalogue(),
+            );
+        unknown.handle("initialize", &init).expect("init");
+        let rejected = unknown
+            .handle(
+                "session/resume",
+                &json!({ "sessionId": "saved-mode", "permissionMode": "not-a-preset" }),
+            )
+            .expect_err("unknown preset");
+        assert!(
+            rejected.message.contains("unknown permission preset"),
+            "{}",
+            rejected.message
+        );
+        assert!(
+            !unknown
+                .sessions
+                .lock()
+                .expect("sessions")
+                .contains_key("saved-mode")
+        );
+
+        let mut held_back = crate::credentials::permissions::Catalogue::builtin();
+        held_back.set_available("danger-full-access", false);
+        let unavailable = Server::with_provider(Arc::new(ScriptedProvider), "test-model")
+            .persist(Arc::clone(&catalog))
+            .with_permission_presets(Arc::new(held_back));
+        unavailable.handle("initialize", &init).expect("init");
+        let denied = unavailable
+            .handle(
+                "session/resume",
+                &json!({ "sessionId": "saved-mode", "permissionMode": "danger-full-access" }),
+            )
+            .expect_err("unavailable preset");
+        assert!(
+            denied.message.contains("not available"),
+            "{}",
+            denied.message
+        );
+        assert!(
+            !unavailable
+                .sessions
+                .lock()
+                .expect("sessions")
+                .contains_key("saved-mode")
+        );
+
+        let server = Server::with_provider(Arc::new(ScriptedProvider), "test-model")
+            .persist(Arc::clone(&catalog))
+            .with_permission_presets(
+                crate::credentials::permission_presets_rpc::default_catalogue(),
+            );
+        server.handle("initialize", &init).expect("init");
+        server
+            .handle(
+                "session/resume",
+                &json!({ "sessionId": "saved-mode", "permissionMode": "workspace-write" }),
+            )
+            .expect("resume");
+        let log = Arc::clone(
+            server
+                .sessions
+                .lock()
+                .expect("sessions")
+                .get("saved-mode")
+                .expect("session")
+                .log
+                .as_ref()
+                .expect("log"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let events = runtime.block_on(log.replay()).expect("replay");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            crate::SessionEvent::PermissionPreset { preset } if preset == "workspace-write"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            crate::SessionEvent::SandboxMode { mode, source }
+                if mode == "workspace-write" && source.as_deref() == Some("sdk")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            crate::SessionEvent::ApprovalPolicy { policy } if policy == "ask"
+        )));
+
+        let again = Server::with_provider(Arc::new(ScriptedProvider), "test-model")
+            .persist(catalog)
+            .with_permission_presets(
+                crate::credentials::permission_presets_rpc::default_catalogue(),
+            );
+        again.handle("initialize", &init).expect("init");
+        again
+            .handle(
+                "session/resume",
+                &json!({ "sessionId": "saved-mode", "permissionMode": "workspace-write" }),
+            )
+            .expect("resume again");
+        let again_log = Arc::clone(
+            again
+                .sessions
+                .lock()
+                .expect("sessions")
+                .get("saved-mode")
+                .expect("session")
+                .log
+                .as_ref()
+                .expect("log"),
+        );
+        let replayed = runtime.block_on(again_log.replay()).expect("replay");
+        assert_eq!(
+            replayed
+                .iter()
+                .filter(|event| matches!(event, crate::SessionEvent::PermissionPreset { .. }))
+                .count(),
+            1
         );
         let _ = std::fs::remove_dir_all(&root);
     }
