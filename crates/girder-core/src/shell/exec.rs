@@ -489,7 +489,8 @@ fn confined_argv(
 /// The argv that starts `program` under the same confinement as a shell command.
 ///
 /// `None` and `danger-full-access` return the program unchanged. Every other mode is wrapped by
-/// bubblewrap or the Landlock launcher, and a host with neither usable backend refuses.
+/// bubblewrap, the Landlock launcher, or the user-namespace launcher, in that order. A host with
+/// no usable backend refuses.
 pub(crate) fn launch_argv(
     program: &str,
     args: &[String],
@@ -525,6 +526,7 @@ pub(crate) fn launch_argv(
                 Some(crate::sandbox::policy::static_enforcement(runner))
             }
             crate::sandbox::policy::Runner::Landlock => crate::sandbox::landlock::probe(),
+            crate::sandbox::policy::Runner::Userns => crate::sandbox::userns::probe(),
             crate::sandbox::policy::Runner::Seatbelt
                 if runner.program().is_some_and(has_program) =>
             {
@@ -740,21 +742,30 @@ pub fn sandbox_host_line() -> String {
         Some(crate::shell::render::SandboxEnforcement::Partial) => {
             "sandbox: workspace-write is enforced with landlock (older ABI, partial)".to_owned()
         }
-        None => {
-            let bwrap = if has_program("bwrap") {
-                "bubblewrap is installed but its confinement probe failed"
-            } else {
-                "bubblewrap is not installed"
-            };
-            let landlock = if landlock_abi().is_some() {
-                "Landlock is present but the launcher probe failed"
-            } else {
-                "this kernel has no Landlock"
-            };
-            format!(
-                "sandbox: workspace-write is unavailable ({bwrap}; {landlock}); confined commands will be refused"
-            )
-        }
+        None => match crate::sandbox::userns::probe() {
+            Some(crate::shell::render::SandboxEnforcement::Full) => {
+                "sandbox: workspace-write is enforced with a user mount namespace".to_owned()
+            }
+            Some(crate::shell::render::SandboxEnforcement::Partial) => {
+                "sandbox: workspace-write is enforced with a user mount namespace (partial)"
+                    .to_owned()
+            }
+            None => {
+                let bwrap = if has_program("bwrap") {
+                    "bubblewrap is installed but its confinement probe failed"
+                } else {
+                    "bubblewrap is not installed"
+                };
+                let landlock = if landlock_abi().is_some() {
+                    "Landlock is present but the launcher probe failed"
+                } else {
+                    "this kernel has no Landlock"
+                };
+                format!(
+                    "sandbox: workspace-write is unavailable ({bwrap}; {landlock}; user namespace confinement is not available); confined commands will be refused"
+                )
+            }
+        },
     }
 }
 

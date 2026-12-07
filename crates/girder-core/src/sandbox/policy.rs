@@ -1260,6 +1260,8 @@ pub enum Runner {
     Bwrap,
     /// The Landlock launcher, the Linux chain's second rung.
     Landlock,
+    /// A user and mount namespace, used when bubblewrap and Landlock are both unavailable.
+    Userns,
     /// `sandbox-exec` with an SBPL profile, darwin's sole rung.
     Seatbelt,
     /// The ACL restricted-token runner, Windows' sole rung.
@@ -1273,6 +1275,7 @@ impl Runner {
         match self {
             Self::Bwrap => "bwrap",
             Self::Landlock => "landlock",
+            Self::Userns => "userns",
             Self::Seatbelt => "seatbelt",
             Self::WindowsAcl => "windows-acl",
         }
@@ -1288,6 +1291,7 @@ impl Runner {
         match self {
             Self::Bwrap => Some("bwrap"),
             Self::Landlock => Some("landlock-run"),
+            Self::Userns => Some("userns-run"),
             Self::Seatbelt => Some("sandbox-exec"),
             Self::WindowsAcl => None,
         }
@@ -1313,12 +1317,13 @@ pub const WINDOWS_ACL_RUNNER_FAILURE_EXIT: i32 = 127;
 /// arbitrates a choice and does not re-validate one that has no alternative. A platform with no chain
 /// fails closed at [`confine`].
 ///
-/// Linux prefers `bwrap` (its mount profile is closest to the mode vocabulary) over the Landlock
-/// launcher; darwin and Windows each have exactly one candidate.
+/// Linux prefers `bwrap` (its mount profile is closest to the mode vocabulary), then the Landlock
+/// launcher, then a user mount namespace when neither of those can enforce the mode. Darwin and
+/// Windows each have exactly one candidate.
 #[must_use]
 pub fn platform_chain(os: &str) -> &'static [Runner] {
     match os {
-        "linux" => &[Runner::Bwrap, Runner::Landlock],
+        "linux" => &[Runner::Bwrap, Runner::Landlock, Runner::Userns],
         "darwin" => &[Runner::Seatbelt],
         "win32" => &[Runner::WindowsAcl],
         _ => &[],
@@ -1335,7 +1340,9 @@ pub fn platform_chain(os: &str) -> &'static [Runner] {
 #[must_use]
 pub fn static_enforcement(runner: Runner) -> SandboxEnforcement {
     match runner {
-        Runner::Bwrap | Runner::Landlock | Runner::Seatbelt => SandboxEnforcement::Full,
+        Runner::Bwrap | Runner::Landlock | Runner::Userns | Runner::Seatbelt => {
+            SandboxEnforcement::Full
+        }
         Runner::WindowsAcl => SandboxEnforcement::Partial,
     }
 }
@@ -1351,7 +1358,7 @@ pub fn static_enforcement(runner: Runner) -> SandboxEnforcement {
 #[must_use]
 pub fn denial_signatures(runner: Runner) -> &'static [&'static str] {
     match runner {
-        Runner::Bwrap => &["read-only file system"],
+        Runner::Bwrap | Runner::Userns => &["read-only file system"],
         Runner::Landlock => &["permission denied"],
         Runner::Seatbelt => &["operation not permitted"],
         // pwsh/.NET: "Access to the path '...' is denied."; cmd: "Access is denied."; Node EACCES:
@@ -1393,6 +1400,11 @@ pub fn runner_failure_rules(runner: Runner) -> Vec<RunnerFailureRule> {
     match runner {
         Runner::Bwrap => vec![RunnerFailureRule {
             fatal_signatures: vec!["bwrap: ".to_owned()],
+            ..RunnerFailureRule::default()
+        }],
+        Runner::Userns => vec![RunnerFailureRule {
+            allowed_exit_codes: Some(vec![LANDLOCK_LAUNCHER_FAILURE_EXIT]),
+            fatal_signatures: vec!["userns-run: ".to_owned()],
             ..RunnerFailureRule::default()
         }],
         Runner::Landlock => vec![RunnerFailureRule {
@@ -1556,6 +1568,16 @@ fn windows_acl_runner_prefix(
         ),
         SandboxEnforcement::Partial,
     ))
+}
+
+/// `girder userns-run` is the entry the CLI installs ahead of `unshare`.
+///
+/// When the current executable cannot be resolved, the bare name is left for `PATH`.
+fn userns_launcher_prefix() -> Vec<String> {
+    match std::env::current_exe() {
+        Ok(path) => vec![path.to_string_lossy().into_owned(), "userns-run".to_owned()],
+        Err(_) => vec!["userns-run".to_owned()],
+    }
 }
 
 /// The executable prefix that reaches this build's Landlock launcher.
@@ -1843,6 +1865,11 @@ fn runner_prefix(
             let mut argv = landlock_launcher_prefix();
             argv.extend(landlock_profile_args(policy)?);
             Ok((argv, selected.enforcement))
+        }
+        Runner::Userns => {
+            let mut argv = userns_launcher_prefix();
+            argv.extend(bwrap_profile_args(policy)?);
+            Ok((argv, SandboxEnforcement::Full))
         }
         Runner::WindowsAcl => windows_acl_runner_prefix(policy),
     }

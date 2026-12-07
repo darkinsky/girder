@@ -1149,7 +1149,10 @@ fn the_escalation_codes_are_the_upstream_strings() {
 
 #[test]
 fn each_platform_has_its_chain_in_preference_order() {
-    assert_eq!(platform_chain("linux"), [Runner::Bwrap, Runner::Landlock]);
+    assert_eq!(
+        platform_chain("linux"),
+        [Runner::Bwrap, Runner::Landlock, Runner::Userns]
+    );
     assert_eq!(platform_chain("darwin"), [Runner::Seatbelt]);
     assert_eq!(platform_chain("win32"), [Runner::WindowsAcl]);
     // A platform with no chain fails closed at `confine`.
@@ -1203,7 +1206,12 @@ fn the_windows_rung_advertises_partial_enforcement() {
         static_enforcement(Runner::WindowsAcl),
         SandboxEnforcement::Partial
     );
-    for runner in [Runner::Bwrap, Runner::Landlock, Runner::Seatbelt] {
+    for runner in [
+        Runner::Bwrap,
+        Runner::Landlock,
+        Runner::Userns,
+        Runner::Seatbelt,
+    ] {
         assert_eq!(static_enforcement(runner), SandboxEnforcement::Full);
     }
 }
@@ -1307,6 +1315,7 @@ fn a_configured_runner_pairs_with_its_failure_signatures() {
 fn the_landlock_launcher_is_named_where_a_single_program_name_suffices() {
     assert_eq!(Runner::Bwrap.program(), Some("bwrap"));
     assert_eq!(Runner::Landlock.program(), Some("landlock-run"));
+    assert_eq!(Runner::Userns.program(), Some("userns-run"));
     assert_eq!(Runner::Seatbelt.program(), Some("sandbox-exec"));
     // The Windows invocation is a node process plus a resolved runner entry, so a single name would be a
     // lie.

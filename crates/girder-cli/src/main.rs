@@ -365,6 +365,12 @@ fn enter_landlock_launcher() {
             &args[2..],
         ));
     }
+    if args.get(1).and_then(|arg| arg.to_str()) == Some("userns-run") {
+        std::process::exit(girder_core::sandbox::userns::userns_run(&args[2..]));
+    }
+    if args.get(1).and_then(|arg| arg.to_str()) == Some("userns-inside") {
+        std::process::exit(girder_core::sandbox::userns::userns_inside(&args[2..]));
+    }
 }
 
 /// One function because the two facts belong in one line: a client reading the banner needs both the
@@ -3150,6 +3156,7 @@ fn workspace_write_rules() -> girder_core::ApprovalRules {
 }
 
 async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
+    eprintln!("{}", girder_core::sandbox_host_line());
     // Ctrl-C cancels the loop; every seam below takes the token explicitly.
     let cancel = CancellationToken::new();
     {

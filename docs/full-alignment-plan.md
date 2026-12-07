@@ -26,7 +26,7 @@
 - [x] `agent/request-error` 已接入重试路径；生产 `AgentRuntime` 配置 `RetryPolicy`，并写入 `llm/retry` / `llm/retry-started` 事件。
 - [x] 模型工具已补齐：`list_session`、`list_workspace`、`session_send_message`、`list_subagent_models`、`load_workspace_dependencies`、`plugin_manager`、`plugin_market`、`pwsh` 和 `run_code` 均已注册；缺少运行时的工具返回明确拒绝。
 - [x] 系统提示已包含 goal、schedule、PTC、plugin、Office、Platform 等已挂载工具的指引，并按实际工具表动态裁剪。
-- [ ] 让当前主机的 `workspace-write` 沙箱可用。没有可用后端时，启动横幅说明原因。
+- [x] 让当前主机的 `workspace-write` 沙箱可用。没有 bubblewrap 和 Landlock 时，Linux 使用用户命名空间把 `/` 重新挂载为只读，再把工作区绑定为可写；启动横幅说明实际后端。做不到时仍在启动时说明并拒绝执行。
 
 ### 2. 持久化
 
@@ -60,4 +60,4 @@
 
 ## 当前
 
-第 1 项中除当前主机沙箱后端外的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机未安装 bwrap，内核 Landlock 也不可用，因此 `workspace-write` 仍按设计 fail-closed。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。生产 HTTP 路由按 `WebRouter` 的策略准入：OAuth 回调保持匿名，其余已挂载 API 在挂载 peer directory 后要求身份，invoke 和 open-in-app 在处理函数读请求体之前拒绝。`webserver/authorize`、`webserver/request`、`webserver/upgrade` 和 `webserver/index-inject` 已在生产路径派发，监听器可以拒绝请求或向真实 index 添加行。mux 的连接准入仍在升级处理函数里完成一次。真实 subagent 通知、完整权限预设、Cordis host、连接器真实调用、`storage-domain`、`typert/loader`、`webserver/entry-url` 及部分未派发的宿主事件仍待实现。
+第 1 项的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机没有 bubblewrap，内核也没有 Landlock；`workspace-write` 由用户命名空间挂载后端执行，工作区可写，工作区外的普通文件系统只读，`/tmp` 是命名空间私有的。这个内核不允许用户命名空间把 tracefs 和 debugfs 改成只读，这两类内核接口仍留在命名空间里。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。生产 HTTP 路由按 `WebRouter` 的策略准入：OAuth 回调保持匿名，其余已挂载 API 在挂载 peer directory 后要求身份，invoke 和 open-in-app 在处理函数读请求体之前拒绝。`webserver/authorize`、`webserver/request`、`webserver/upgrade` 和 `webserver/index-inject` 已在生产路径派发，监听器可以拒绝请求或向真实 index 添加行。mux 的连接准入仍在升级处理函数里完成一次。真实 subagent 通知、完整权限预设、Cordis host、连接器真实调用、`storage-domain`、`typert/loader`、`webserver/entry-url` 及部分未派发的宿主事件仍待实现。

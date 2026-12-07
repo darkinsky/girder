@@ -769,7 +769,7 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 
 | # | 任务 |
 |---|---|
-| a | ~~PTC 执行座：`run_code` + Node worker + 隔离运行时 + 嵌套工具调用 + 子调用配额~~ **已接入**；仍待当前主机可用的 bwrap/Landlock 后端 |
+| a | ~~PTC 执行座：`run_code` + Node worker + 隔离运行时 + 嵌套工具调用 + 子调用配额~~ **已接入**。当前主机没有 bubblewrap 和 Landlock 时，由用户命名空间挂载后端执行 `workspace-write` |
 | b | T3 宿主建设（插件 loader / hmr / hook bridge / intercept stack） |
 | c | `storage-domain` 层、`typert/loader`、webserver 路由表与路由级鉴权 |
 | d | `acp`、`sdk`、`session-query` 完整包 |
