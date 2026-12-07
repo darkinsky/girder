@@ -116,6 +116,30 @@ pub fn serve_sdk_stdio_with_provider(
     serve_protocol(SdkServer::with_provider(provider, model))
 }
 
+/// Serves the SDK runtime on stdio and stores sessions in `catalog`.
+///
+/// A missing provider still only queues. Resume reads the sessions this catalog already has.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_sdk_stdio_persistent(catalog: Arc<dyn crate::SessionCatalog>) -> std::io::Result<()> {
+    serve_protocol(SdkServer::new().persist(catalog))
+}
+
+/// Serves the SDK runtime on stdio, runs prompts on `provider`, and stores sessions in `catalog`.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_sdk_stdio_with_provider_persistent(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+    catalog: Arc<dyn crate::SessionCatalog>,
+) -> std::io::Result<()> {
+    serve_protocol(SdkServer::with_provider(provider, model).persist(catalog))
+}
+
 fn register_table(
     registry: &mut RemoteRegistry,
     namespace: &str,

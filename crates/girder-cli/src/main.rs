@@ -242,15 +242,20 @@ async fn main() -> Result<()> {
         }
         Mode::Sdk => {
             let creds = local_credentials().ok();
+            let catalog = sdk_session_catalog();
             match girder_core::provider_from_environment_lookup(|name| {
                 lookup_credential(creds.as_deref(), name)
             }) {
                 Ok(provider) => {
-                    girder_core::bridge::serve_sdk_stdio_with_provider(provider, cli.model.clone())
-                        .context("sdk")?;
+                    girder_core::bridge::serve_sdk_stdio_with_provider_persistent(
+                        provider,
+                        cli.model.clone(),
+                        catalog,
+                    )
+                    .context("sdk")?;
                 }
                 Err(_) => {
-                    girder_core::bridge::serve_sdk_stdio().context("sdk")?;
+                    girder_core::bridge::serve_sdk_stdio_persistent(catalog).context("sdk")?;
                 }
             }
             return Ok(());
@@ -1169,6 +1174,16 @@ fn resolve_watched(watch: &[String]) -> Vec<&'static str> {
 /// default is how a search starts reading a directory nothing writes to.
 fn attachments_root() -> std::path::PathBuf {
     girder_core::attachment::file::environment_root()
+}
+
+/// The catalog `girder sdk` resumes. Stdout stays reserved for protocol frames, so this stays quiet.
+fn sdk_session_catalog() -> std::sync::Arc<dyn girder_core::SessionCatalog> {
+    if let Ok(path) = std::env::var("GIRDER_SESSION_SQLITE")
+        && let Ok(catalog) = girder_core::SqliteSessionCatalog::open(&path)
+    {
+        return std::sync::Arc::new(catalog);
+    }
+    std::sync::Arc::new(girder_core::DirectoryCatalog::new(sessions_root()))
 }
 
 fn sessions_root() -> std::path::PathBuf {

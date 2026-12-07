@@ -3,7 +3,10 @@
 //! `initialize` records the working directory and model route. `session/prompt` and `session/query`
 //! enqueue a text prompt and return its id immediately. When a provider is mounted, the prompt runs
 //! on that provider; `session/wait` returns after the session's queued turns finish. Without a
-//! provider the prompt stays queued and `session/wait` returns immediately.
+//! provider the prompt stays queued and `session/wait` returns immediately. A mounted session
+//! catalog writes that turn into the same store the rest of this build reads, and `session/resume`
+//! opens it again. A subagent session is refused. A permission override is refused until a
+//! permission-presets service is mounted.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,6 +24,8 @@ struct Session {
     cwd: PathBuf,
     queued: Vec<(String, String)>,
     lane: Option<Arc<Lane>>,
+    /// Durable log when a catalog is mounted. Absent only for an in-memory runtime.
+    log: Option<Arc<dyn crate::Session>>,
 }
 
 struct Runner {
@@ -31,7 +36,7 @@ struct Runner {
 struct Lane {
     gate: Mutex<Gate>,
     cv: Condvar,
-    log: Arc<crate::MemorySession>,
+    log: Arc<dyn crate::Session>,
     cancel: CancellationToken,
 }
 
@@ -57,6 +62,7 @@ pub struct Server {
     lanes: Mutex<Vec<Arc<Lane>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
+    catalog: Option<Arc<dyn crate::SessionCatalog>>,
 }
 
 impl Server {
@@ -73,7 +79,18 @@ impl Server {
             lanes: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
+            catalog: None,
         }
+    }
+
+    /// Stores prompts in `catalog`, the same session store a later process resumes.
+    ///
+    /// Without this, resume keeps answering that the session is not resumable: the turn lived only
+    /// in this process.
+    #[must_use]
+    pub fn persist(mut self, catalog: Arc<dyn crate::SessionCatalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
 
     /// A runtime whose prompts run on `provider`.
@@ -253,9 +270,70 @@ impl Server {
                 "SDK session is already open or opening: {session_id}"
             )));
         }
-        Err(Fault::internal(format!(
-            "session is not resumable: {session_id}"
-        )))
+        drop(sessions);
+        if params.get("permissionMode").is_some() {
+            return Err(Fault::internal(
+                "session/resume permissionMode requires the permission-presets service",
+            ));
+        }
+        self.restore(&session_id)
+    }
+
+    fn restore(&self, session_id: &str) -> Result<Value, Fault> {
+        let Some(catalog) = &self.catalog else {
+            return Err(Fault::internal(format!(
+                "session is not resumable: {session_id}"
+            )));
+        };
+        let Some(header) = catalog.session_header(session_id) else {
+            return Err(Fault::internal(format!(
+                "session is not resumable: {session_id}"
+            )));
+        };
+        if header.origin.as_deref() == Some("subagent") {
+            return Err(Fault::internal(format!(
+                "subagent session \"{session_id}\" cannot be resumed directly; resume its root session instead"
+            )));
+        }
+        let Some(log) = catalog.open(session_id) else {
+            return Err(Fault::internal(format!(
+                "session is not resumable: {session_id}"
+            )));
+        };
+        let cwd = header
+            .cwd
+            .as_deref()
+            .filter(|cwd| Path::new(cwd).is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                self.cwd
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+        let lane = self
+            .runner
+            .is_some()
+            .then(|| self.open_lane(session_id, Arc::clone(&log)));
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.contains_key(session_id) {
+            return Err(Fault::internal(format!(
+                "SDK session is already open or opening: {session_id}"
+            )));
+        }
+        sessions.insert(
+            session_id.to_owned(),
+            Session {
+                cwd,
+                queued: Vec::new(),
+                lane,
+                log: Some(log),
+            },
+        );
+        Ok(json!({}))
     }
 
     fn wait(&self, params: &Value) -> Result<Value, Fault> {
@@ -327,6 +405,7 @@ impl Server {
                     cwd,
                     queued: Vec::new(),
                     lane: None,
+                    log: None,
                 },
             );
         }
@@ -346,7 +425,10 @@ impl Server {
                     next.display()
                 )));
             }
-            session.cwd = next;
+            session.cwd = next.clone();
+            if let Some(catalog) = &self.catalog {
+                let _ = catalog.set_working_directory(&session_id, &next.display().to_string());
+            }
         }
         Ok(json!({ "cwd": session.cwd.display().to_string() }))
     }
@@ -362,12 +444,14 @@ impl Server {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            let log = self.durable_log(session_id, &cwd)?;
             sessions.insert(
                 session_id.to_owned(),
                 Session {
                     cwd,
                     queued: Vec::new(),
                     lane: None,
+                    log,
                 },
             );
         }
@@ -376,10 +460,12 @@ impl Server {
             .ok_or_else(|| Fault::internal("protocol"))?;
         session.queued.push((message_id, text.clone()));
         let existing = session.lane.clone();
+        let log = session.log.clone();
         drop(sessions);
         if self.runner.is_some() {
             let lane = existing.unwrap_or_else(|| {
-                let lane = self.open_lane(session_id);
+                let log = log.unwrap_or_else(|| Arc::new(crate::MemorySession::new()));
+                let lane = self.open_lane(session_id, log);
                 let mut sessions = self
                     .sessions
                     .lock()
@@ -402,14 +488,43 @@ impl Server {
         Ok(())
     }
 
-    fn open_lane(&self, session_id: &str) -> Arc<Lane> {
+    fn durable_log(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+    ) -> Result<Option<Arc<dyn crate::Session>>, Fault> {
+        let Some(catalog) = &self.catalog else {
+            return Ok(None);
+        };
+        if let Some(header) = catalog.session_header(session_id) {
+            if header.origin.as_deref() == Some("subagent") {
+                return Err(Fault::internal(format!(
+                    "subagent session \"{session_id}\" cannot be resumed directly; resume its root session instead"
+                )));
+            }
+        } else {
+            let header = crate::SessionHeaderMeta {
+                created_at: crate::now_millis(),
+                cwd: Some(cwd.display().to_string()),
+                ..crate::SessionHeaderMeta::default()
+            };
+            futures::executor::block_on(catalog.create_with_header(session_id, header))
+                .map_err(|error| Fault::internal(format!("session persistence failed: {error}")))?;
+        }
+        catalog
+            .open(session_id)
+            .map(Some)
+            .ok_or_else(|| Fault::internal("session persistence failed"))
+    }
+
+    fn open_lane(&self, session_id: &str, log: Arc<dyn crate::Session>) -> Arc<Lane> {
         let lane = Arc::new(Lane {
             gate: Mutex::new(Gate {
                 queue: VecDeque::new(),
                 phase: Phase::Idle,
             }),
             cv: Condvar::new(),
-            log: Arc::new(crate::MemorySession::new()),
+            log,
             cancel: CancellationToken::new(),
         });
         let Some(runner) = &self.runner else {
@@ -570,11 +685,10 @@ async fn run_sdk_prompt(
     provider: Arc<dyn crate::LlmProvider>,
     model: String,
     session_id: String,
-    session: Arc<crate::MemorySession>,
+    session: Arc<dyn crate::Session>,
     text: String,
     cancel: CancellationToken,
 ) -> Result<(), String> {
-    use crate::Session as _;
     use futures::StreamExt as _;
 
     let agent_id = crate::AgentId::new(session_id)
@@ -903,7 +1017,6 @@ mod tests {
             .build()
             .expect("runtime");
         let text = runtime.block_on(async {
-            use crate::Session as _;
             log.replay()
                 .await
                 .expect("replay")
@@ -949,6 +1062,148 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn resume_reopens_a_persisted_turn() {
+        let root = std::env::temp_dir().join(format!("girder-sdk-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let catalog = Arc::new(crate::DirectoryCatalog::new(&root));
+        let first = Server::with_provider(Arc::new(ScriptedProvider), "test-model")
+            .persist(Arc::clone(&catalog) as Arc<dyn crate::SessionCatalog>);
+        first
+            .handle(
+                "initialize",
+                &json!({ "cwd": root, "provider": "deepseek", "model": "test-model" }),
+            )
+            .expect("init");
+        first
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": "saved-turn", "contentBlocks": [{ "type": "text", "text": "remember" }] }),
+            )
+            .expect("prompt");
+        first
+            .handle("session/wait", &json!({ "sessionId": "saved-turn" }))
+            .expect("wait");
+        drop(first);
+
+        let second =
+            Server::with_provider(Arc::new(ScriptedProvider), "test-model").persist(catalog);
+        second
+            .handle(
+                "initialize",
+                &json!({ "cwd": root, "provider": "deepseek", "model": "test-model" }),
+            )
+            .expect("init");
+        second
+            .handle("session/resume", &json!({ "sessionId": "saved-turn" }))
+            .expect("resume");
+        let log = Arc::clone(
+            &second
+                .sessions
+                .lock()
+                .expect("sessions")
+                .get("saved-turn")
+                .expect("session")
+                .lane
+                .as_ref()
+                .expect("lane")
+                .log,
+        );
+        assert_eq!(assistant_text(&log), "answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_rejects_a_subagent_session_and_a_permission_override() {
+        let root =
+            std::env::temp_dir().join(format!("girder-sdk-resume-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let catalog = crate::DirectoryCatalog::new(&root);
+        use crate::SessionCatalog as _;
+        futures::executor::block_on(catalog.create_with_header(
+            "saved-child",
+            crate::SessionHeaderMeta {
+                created_at: 1,
+                cwd: Some(root.display().to_string()),
+                origin: Some("subagent".to_owned()),
+                parent_session: Some("creator".to_owned()),
+                ..crate::SessionHeaderMeta::default()
+            },
+        ))
+        .expect("child");
+        let server = Server::with_provider(Arc::new(ScriptedProvider), "test-model")
+            .persist(Arc::new(catalog));
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": root, "provider": "deepseek", "model": "test-model" }),
+            )
+            .expect("init");
+        let child = server
+            .handle("session/resume", &json!({ "sessionId": "saved-child" }))
+            .expect_err("subagent");
+        assert!(
+            child.message.contains("resume its root session instead"),
+            "{}",
+            child.message
+        );
+        assert!(
+            !server
+                .sessions
+                .lock()
+                .expect("sessions")
+                .contains_key("saved-child")
+        );
+        let mode = server
+            .handle(
+                "session/resume",
+                &json!({ "sessionId": "saved-turn", "permissionMode": "workspace-write" }),
+            )
+            .expect_err("permission");
+        assert!(
+            mode.message.contains("permission-presets service"),
+            "{}",
+            mode.message
+        );
+        assert!(
+            !server
+                .sessions
+                .lock()
+                .expect("sessions")
+                .contains_key("saved-turn")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn assistant_text(log: &Arc<dyn crate::Session>) -> String {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            log.replay()
+                .await
+                .expect("replay")
+                .into_iter()
+                .filter_map(|event| match event {
+                    crate::SessionEvent::AssistantMessage { message } => Some(
+                        message
+                            .content
+                            .into_iter()
+                            .filter_map(|block| match block {
+                                crate::ContentBlock::Text { text } => Some(text),
+                                _ => None,
+                            })
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
     }
 
     struct ScriptedProvider;
