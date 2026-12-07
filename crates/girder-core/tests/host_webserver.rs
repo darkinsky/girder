@@ -33,12 +33,12 @@ use host_gap::{
     BindAddress, BindAddressError, Compression, DEFAULT_COMPRESSION_LEVEL,
     DEFAULT_COMPRESSION_THRESHOLD_BYTES, FallbackError, IndexInjection, OCTET_STREAM_MIME,
     OriginError, Placement, READY_MARKUP, RESOURCE_METHODS, ResourceAnswer, ResourceResponse,
-    Responder, RouteKind, StaticConfig, StaticRequest, TlsConfig, TlsError, WebRouter,
-    WebServerConfig, accepts_gzip, apply_index_taps, base64url, bind_url_host,
-    escape_html_attribute, gzip_eligible, is_compressible, is_loopback_host, is_resource_method,
-    is_wildcard_host, listen_endpoint, load_tls_material, mime_for_path, normalize_bind_address,
-    parse_bind_address, pem_labels, render_index_injections, serve_static, sha1,
-    validate_bind_host, weak_etag,
+    Responder, RouteKind, StaticConfig, StaticRequest, TlsConfig, TlsError, WebAdmission,
+    WebAuthPolicy, WebAuthRule, WebAuthView, WebPeer, WebRouter, WebServerConfig, accepts_gzip,
+    apply_index_taps, base64url, bind_url_host, escape_html_attribute, gzip_eligible,
+    is_compressible, is_loopback_host, is_resource_method, is_wildcard_host, listen_endpoint,
+    load_tls_material, mime_for_path, normalize_bind_address, parse_bind_address, pem_labels,
+    render_index_injections, serve_static, sha1, validate_bind_host, weak_etag,
 };
 
 // ---- helpers ------------------------------------------------------------------------------------
@@ -695,6 +695,105 @@ fn answers_in_process_reads_with_the_method_fence_before_matching() {
         router.answer("HEAD", "/res", respond),
         ResourceAnswer::Found(ResourceResponse::ok("text/plain", Vec::new()))
     );
+}
+
+#[test]
+fn admits_by_route_policy_and_refuses_a_denied_resource_before_reading_it() {
+    let mut router: WebRouter<&'static str> = WebRouter::new();
+    router
+        .register_with_auth(
+            RouteKind::Prefix,
+            "/public",
+            resource("public"),
+            WebAuthRule::Fixed(WebAuthPolicy::Anonymous),
+        )
+        .expect("public");
+    router
+        .register_with_auth(
+            RouteKind::Exact,
+            "/public/secret",
+            resource("secret"),
+            WebAuthRule::Select(std::sync::Arc::new(|view| {
+                if view.query == "deny" {
+                    WebAuthPolicy::Deny
+                } else {
+                    WebAuthPolicy::Required
+                }
+            })),
+        )
+        .expect("secret");
+    router
+        .register_upgrade_with_auth("/events", "socket", WebAuthRule::Fixed(WebAuthPolicy::Deny))
+        .expect("upgrade");
+    router
+        .claim_fallback_with_auth(
+            resource("fallback"),
+            WebAuthRule::Fixed(WebAuthPolicy::Required),
+        )
+        .expect("fallback");
+
+    let view = |path, query| WebAuthView {
+        method: "GET",
+        path,
+        query,
+        authorization: None,
+    };
+    assert_eq!(
+        router.admit(&view("/public/file", ""), |_| None),
+        Some(WebAdmission::Allow { peer: None })
+    );
+    assert_eq!(
+        router.admit(&view("/public/secret", ""), |_| {
+            Some(WebAdmission::Allow { peer: None })
+        }),
+        Some(WebAdmission::Deny { status: 503 })
+    );
+    assert_eq!(
+        router.admit(&view("/public/secret", ""), |_| {
+            Some(WebAdmission::Allow {
+                peer: Some(WebPeer { aborted: false }),
+            })
+        }),
+        Some(WebAdmission::Allow {
+            peer: Some(WebPeer { aborted: false })
+        })
+    );
+    assert_eq!(
+        router.admit(&view("/public/secret", ""), |_| {
+            Some(WebAdmission::Allow {
+                peer: Some(WebPeer { aborted: true }),
+            })
+        }),
+        Some(WebAdmission::Deny { status: 401 })
+    );
+    let mut read = false;
+    assert_eq!(
+        router.answer_view(&view("/public/secret", "deny"), |_| {
+            read = true;
+            ResourceResponse::ok("text/plain", b"secret")
+        }),
+        ResourceAnswer::Forbidden
+    );
+    assert!(!read, "a denied resource is not read");
+    assert_eq!(
+        router.admit(&view("/anywhere", ""), |_| {
+            Some(WebAdmission::Allow {
+                peer: Some(WebPeer { aborted: false }),
+            })
+        }),
+        Some(WebAdmission::Allow {
+            peer: Some(WebPeer { aborted: false })
+        })
+    );
+    assert_eq!(
+        router.admit_upgrade(&view("/events", ""), |_| {
+            Some(WebAdmission::Allow {
+                peer: Some(WebPeer { aborted: false }),
+            })
+        }),
+        Some(WebAdmission::Deny { status: 403 })
+    );
+    assert_eq!(router.admit_upgrade(&view("/missing", ""), |_| None), None);
 }
 
 #[test]

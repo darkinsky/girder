@@ -70,6 +70,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -1238,6 +1239,119 @@ pub enum ResourceAnswer {
     NotFound,
     /// The resource's response, already stripped of its body for a HEAD read.
     Found(ResourceResponse),
+    /// The resource's policy resolved to deny. The body is not produced.
+    Forbidden,
+}
+
+/// Who may reach a route.
+///
+/// Upstream `WebAuthPolicy`. A route that names no policy is [`Self::Required`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebAuthPolicy {
+    /// The route answers without a peer.
+    Anonymous,
+    /// A live, unaborted peer is required. No admission provider means unavailable.
+    Required,
+    /// The route is refused even when a peer was already admitted.
+    Deny,
+}
+
+/// The request fields a route policy may inspect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebAuthView<'a> {
+    /// The HTTP method.
+    pub method: &'a str,
+    /// The pathname, without a query.
+    pub path: &'a str,
+    /// The raw query, without the leading `?`.
+    pub query: &'a str,
+    /// The `Authorization` header, when the caller presented one.
+    pub authorization: Option<&'a str>,
+}
+
+/// A peer an admission provider attached to an allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebPeer {
+    /// The peer's cancellation signal has already fired.
+    pub aborted: bool,
+}
+
+/// The admission decision for one matched route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebAdmission {
+    /// The request may continue. `peer` is absent for an anonymous allow.
+    Allow {
+        /// The admitted peer, when the provider named one.
+        peer: Option<WebPeer>,
+    },
+    /// The request stops. The status is `401`, `403`, or `503`.
+    Deny {
+        /// The HTTP status to write.
+        status: u16,
+    },
+}
+
+/// A route's authentication rule: a fixed policy, or a function of the request.
+#[derive(Clone)]
+pub enum WebAuthRule {
+    /// The same policy for every request.
+    Fixed(WebAuthPolicy),
+    /// Resolves the policy from the request, the way upstream's function rule does.
+    Select(Arc<dyn for<'a> Fn(&WebAuthView<'a>) -> WebAuthPolicy + Send + Sync>),
+}
+
+impl WebAuthRule {
+    fn fixed_required() -> Self {
+        Self::Fixed(WebAuthPolicy::Required)
+    }
+
+    fn resolve(&self, view: &WebAuthView<'_>) -> WebAuthPolicy {
+        match self {
+            Self::Fixed(policy) => *policy,
+            Self::Select(select) => select(view),
+        }
+    }
+}
+
+impl fmt::Debug for WebAuthRule {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(policy) => formatter.debug_tuple("Fixed").field(policy).finish(),
+            Self::Select(_) => formatter.write_str("Select(..)"),
+        }
+    }
+}
+
+fn auth_key(kind: RouteKind, path: &str) -> String {
+    format!("{}:{path}", kind.as_str())
+}
+
+fn settle_admission(policy: WebAuthPolicy, decision: Option<WebAdmission>) -> WebAdmission {
+    if policy == WebAuthPolicy::Deny {
+        return WebAdmission::Deny { status: 403 };
+    }
+    let admission = decision.unwrap_or(if policy == WebAuthPolicy::Anonymous {
+        WebAdmission::Allow { peer: None }
+    } else {
+        WebAdmission::Deny { status: 503 }
+    });
+    match admission {
+        WebAdmission::Deny { status } => WebAdmission::Deny {
+            status: match status {
+                401 | 403 | 503 => status,
+                _ => 403,
+            },
+        },
+        WebAdmission::Allow { peer } => {
+            if policy == WebAuthPolicy::Required && peer.is_none() {
+                WebAdmission::Deny { status: 503 }
+            } else if peer.is_some_and(|peer| peer.aborted) {
+                WebAdmission::Deny { status: 401 }
+            } else {
+                WebAdmission::Allow { peer }
+            }
+        }
+    }
 }
 
 /// The named route table plus the upgrade table and the single fallback seat.
@@ -1246,12 +1360,30 @@ pub enum ResourceAnswer {
 /// the Cordis service removed. Registration order does not affect requests: exact routes are matched
 /// before prefixes, and among prefixes the longest one wins. A request no named route matches is
 /// answered by the fallback seat once it is claimed, and 404 until then.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WebRouter<R> {
     exact: BTreeMap<String, Responder<R>>,
     prefixes: BTreeMap<String, Responder<R>>,
     upgrades: BTreeMap<String, R>,
     fallback: Option<Responder<R>>,
+    rules: BTreeMap<String, WebAuthRule>,
+    upgrade_rules: BTreeMap<String, WebAuthRule>,
+    fallback_rule: WebAuthRule,
+}
+
+impl<R: fmt::Debug> fmt::Debug for WebRouter<R> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebRouter")
+            .field("exact", &self.exact)
+            .field("prefixes", &self.prefixes)
+            .field("upgrades", &self.upgrades)
+            .field("fallback", &self.fallback)
+            .field("rules", &self.rules)
+            .field("upgrade_rules", &self.upgrade_rules)
+            .field("fallback_rule", &self.fallback_rule)
+            .finish()
+    }
 }
 
 impl<R> Default for WebRouter<R> {
@@ -1269,6 +1401,9 @@ impl<R> WebRouter<R> {
             prefixes: BTreeMap::new(),
             upgrades: BTreeMap::new(),
             fallback: None,
+            rules: BTreeMap::new(),
+            upgrade_rules: BTreeMap::new(),
+            fallback_rule: WebAuthRule::fixed_required(),
         }
     }
 
@@ -1295,7 +1430,28 @@ impl<R> WebRouter<R> {
         if table.contains_key(&path) {
             return Err(RouteError { kind, path });
         }
+        self.rules.remove(&auth_key(kind, &path));
         table.insert(path, responder);
+        Ok(())
+    }
+
+    /// Register a named route with an explicit authentication rule.
+    ///
+    /// Omitted rules stay [`WebAuthPolicy::Required`]. A function rule is resolved per request.
+    ///
+    /// # Errors
+    ///
+    /// [`RouteError`] when the same `(kind, path)` pair is already registered.
+    pub fn register_with_auth(
+        &mut self,
+        kind: RouteKind,
+        path: impl Into<String>,
+        responder: Responder<R>,
+        rule: WebAuthRule,
+    ) -> Result<(), RouteError> {
+        let path = path.into();
+        self.register(kind, path.clone(), responder)?;
+        self.rules.insert(auth_key(kind, &path), rule);
         Ok(())
     }
 
@@ -1307,6 +1463,7 @@ impl<R> WebRouter<R> {
             RouteKind::Exact => &mut self.exact,
             RouteKind::Prefix => &mut self.prefixes,
         };
+        self.rules.remove(&auth_key(kind, path));
         table.remove(path).is_some()
     }
 
@@ -1329,12 +1486,31 @@ impl<R> WebRouter<R> {
                 path,
             });
         }
+        self.upgrade_rules.remove(&path);
         self.upgrades.insert(path, value);
+        Ok(())
+    }
+
+    /// Register an upgrade route with an explicit authentication rule.
+    ///
+    /// # Errors
+    ///
+    /// [`RouteError`] when the path already has an upgrade owner.
+    pub fn register_upgrade_with_auth(
+        &mut self,
+        path: impl Into<String>,
+        value: R,
+        rule: WebAuthRule,
+    ) -> Result<(), RouteError> {
+        let path = path.into();
+        self.register_upgrade(path.clone(), value)?;
+        self.upgrade_rules.insert(path, rule);
         Ok(())
     }
 
     /// Remove one upgrade route.
     pub fn unregister_upgrade(&mut self, path: &str) -> bool {
+        self.upgrade_rules.remove(path);
         self.upgrades.remove(path).is_some()
     }
 
@@ -1358,6 +1534,22 @@ impl<R> WebRouter<R> {
             return Err(FallbackError);
         }
         self.fallback = Some(responder);
+        self.fallback_rule = WebAuthRule::fixed_required();
+        Ok(())
+    }
+
+    /// Claim the fallback seat with an explicit authentication rule.
+    ///
+    /// # Errors
+    ///
+    /// [`FallbackError`] when the seat is already claimed.
+    pub fn claim_fallback_with_auth(
+        &mut self,
+        responder: Responder<R>,
+        rule: WebAuthRule,
+    ) -> Result<(), FallbackError> {
+        self.claim_fallback(responder)?;
+        self.fallback_rule = rule;
         Ok(())
     }
 
@@ -1366,6 +1558,7 @@ impl<R> WebRouter<R> {
     /// Upstream's fallback disposer; disposal is what makes the seat claimable again, which a hot
     /// reload depends on.
     pub fn release_fallback(&mut self) -> Option<Responder<R>> {
+        self.fallback_rule = WebAuthRule::fixed_required();
         self.fallback.take()
     }
 
@@ -1427,13 +1620,36 @@ impl<R> WebRouter<R> {
         pathname: &str,
         respond: impl FnOnce(&R) -> ResourceResponse,
     ) -> ResourceAnswer {
-        if !is_resource_method(method) {
+        self.answer_view(
+            &WebAuthView {
+                method,
+                path: pathname,
+                query: "",
+                authorization: None,
+            },
+            respond,
+        )
+    }
+
+    /// Answer one resource read using the request view a dynamic policy inspects.
+    ///
+    /// A resolved deny policy is `403` and does not call `respond`, including when the caller has
+    /// already admitted a peer. A handler route stays `404`; deny is only meaningful for a resource.
+    pub fn answer_view(
+        &self,
+        view: &WebAuthView<'_>,
+        respond: impl FnOnce(&R) -> ResourceResponse,
+    ) -> ResourceAnswer {
+        if !is_resource_method(view.method) {
             return ResourceAnswer::MethodNotAllowed;
         }
-        match self.responder_for(pathname) {
+        match self.responder_for(view.path) {
             Some(Responder::Resource(resource)) => {
+                if self.policy_for_matched(view) == Some(WebAuthPolicy::Deny) {
+                    return ResourceAnswer::Forbidden;
+                }
                 let response = respond(resource);
-                if method.eq_ignore_ascii_case("HEAD") {
+                if view.method.eq_ignore_ascii_case("HEAD") {
                     ResourceAnswer::Found(response.head())
                 } else {
                     ResourceAnswer::Found(response)
@@ -1441,6 +1657,49 @@ impl<R> WebRouter<R> {
             }
             Some(Responder::Handler) | None => ResourceAnswer::NotFound,
         }
+    }
+
+    /// Admit one HTTP or upgrade request for its matched route.
+    ///
+    /// `decide` is the `webserver/authorize` listener. `None` means no listener answered: anonymous
+    /// routes are allowed without a peer, and required routes are unavailable. A deny policy is
+    /// `403` before the listener runs. No matched route returns `None`, which the caller writes as
+    /// `404`.
+    pub fn admit(
+        &self,
+        view: &WebAuthView<'_>,
+        decide: impl FnOnce(WebAuthPolicy) -> Option<WebAdmission>,
+    ) -> Option<WebAdmission> {
+        self.policy_for_matched(view)
+            .map(|policy| settle_admission(policy, decide(policy)))
+    }
+
+    /// Admit one exact upgrade route. An unknown path returns `None`.
+    pub fn admit_upgrade(
+        &self,
+        view: &WebAuthView<'_>,
+        decide: impl FnOnce(WebAuthPolicy) -> Option<WebAdmission>,
+    ) -> Option<WebAdmission> {
+        if !self.upgrades.contains_key(view.path) {
+            return None;
+        }
+        let policy = match self.upgrade_rules.get(view.path) {
+            Some(rule) => rule.resolve(view),
+            None => WebAuthPolicy::Required,
+        };
+        Some(settle_admission(policy, decide(policy)))
+    }
+
+    fn policy_for_matched(&self, view: &WebAuthView<'_>) -> Option<WebAuthPolicy> {
+        if let Some((path, kind, _)) = self.match_route(view.path) {
+            return Some(match self.rules.get(&auth_key(kind, path)) {
+                Some(rule) => rule.resolve(view),
+                None => WebAuthPolicy::Required,
+            });
+        }
+        self.fallback
+            .as_ref()
+            .map(|_| self.fallback_rule.resolve(view))
     }
 }
 
