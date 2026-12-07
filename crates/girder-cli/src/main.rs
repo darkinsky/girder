@@ -222,15 +222,20 @@ async fn main() -> Result<()> {
             // A missing key stays closed. The offline script answers a prompt by itself, and this
             // protocol must not report that invented turn as a model stop.
             let creds = local_credentials().ok();
+            let sessions = sessions_root().join("acp");
             match girder_core::provider_from_environment_lookup(|name| {
                 lookup_credential(creds.as_deref(), name)
             }) {
                 Ok(provider) => {
-                    girder_core::bridge::serve_acp_stdio_with_provider(provider, cli.model.clone())
-                        .context("acp")?;
+                    girder_core::bridge::serve_acp_stdio_with_provider_persistent(
+                        provider,
+                        cli.model.clone(),
+                        sessions,
+                    )
+                    .context("acp")?;
                 }
                 Err(_) => {
-                    girder_core::bridge::serve_acp_stdio().context("acp")?;
+                    girder_core::bridge::serve_acp_stdio_persistent(sessions).context("acp")?;
                 }
             }
             return Ok(());

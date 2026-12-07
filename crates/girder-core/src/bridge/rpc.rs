@@ -68,6 +68,30 @@ pub fn serve_acp_stdio_with_provider(
     serve_concurrent_protocol(Arc::new(AcpServer::with_provider(provider, model)))
 }
 
+/// Serves ACP on stdio and stores sessions under `root`.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_acp_stdio_persistent(root: impl Into<std::path::PathBuf>) -> std::io::Result<()> {
+    serve_concurrent_protocol(Arc::new(AcpServer::new().persist_under(root)))
+}
+
+/// Serves ACP on stdio with a provider and a durable session directory.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_acp_stdio_with_provider_persistent(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+    root: impl Into<std::path::PathBuf>,
+) -> std::io::Result<()> {
+    serve_concurrent_protocol(Arc::new(
+        AcpServer::with_provider(provider, model).persist_under(root),
+    ))
+}
+
 /// Serves the SDK runtime on stdio. Stdout receives protocol frames only.
 ///
 /// # Errors

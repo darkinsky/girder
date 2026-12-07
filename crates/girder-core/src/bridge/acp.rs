@@ -27,8 +27,20 @@ struct Record {
     cwd: String,
     created_at: u64,
     active: bool,
+    /// The model this session will request. Empty when no provider is mounted.
+    model: Option<String>,
     /// Durable log for prompts this session has actually run.
     log: Arc<crate::MemorySession>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSession {
+    id: String,
+    cwd: String,
+    #[serde(rename = "createdAt")]
+    created_at: u64,
+    model: Option<String>,
+    events: Vec<crate::SessionEvent>,
 }
 
 struct Runner {
@@ -42,6 +54,8 @@ pub struct Server {
     /// The turn currently inside `session/prompt`, keyed by session id.
     flights: Mutex<BTreeMap<String, CancellationToken>>,
     runner: Option<Runner>,
+    /// Directory of closed and resumable session files. Absent for an in-memory bridge.
+    root: Option<std::path::PathBuf>,
     notifications: Mutex<Option<mpsc::Sender<String>>>,
     /// How many known sessions have received `session/cancel`.
     cancelled: AtomicU64,
@@ -61,6 +75,7 @@ impl Server {
             records: Mutex::new(BTreeMap::new()),
             flights: Mutex::new(BTreeMap::new()),
             runner: None,
+            root: None,
             notifications: Mutex::new(None),
             cancelled: AtomicU64::new(0),
             clock: AtomicU64::new(1),
@@ -80,6 +95,27 @@ impl Server {
             model: model.into(),
         });
         server
+    }
+
+    /// Remembers sessions under `root` so a later bridge can list and resume them.
+    ///
+    /// The directory is created when it is missing. A session file is written at creation, after
+    /// every prompt, and when the session closes. Listing hides sessions this process still has
+    /// active; a restarted process therefore sees every session the previous process created.
+    #[must_use]
+    pub fn persist_under(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        let root = root.into();
+        let _ = std::fs::create_dir_all(&root);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if let Some(stored) = read_stored(&entry.path()) {
+                    self.clock
+                        .fetch_max(stored.created_at.saturating_add(1), Ordering::Relaxed);
+                }
+            }
+        }
+        self.root = Some(root);
+        self
     }
 
     /// Sends ACP `session/update` notifications to the transport when one is attached.
@@ -128,9 +164,10 @@ impl Server {
 
     fn new_session(&self, params: &Value) -> Result<Value, Fault> {
         let cwd = workspace_cwd(params)?;
-        reject_mcp(params)?;
+        validate_mcp(params)?;
         let id = uuid_v4()?;
         let created_at = self.clock.fetch_add(1, Ordering::Relaxed);
+        let model = self.runner.as_ref().map(|runner| runner.model.clone());
         self.records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -141,10 +178,12 @@ impl Server {
                     cwd,
                     created_at,
                     active: true,
+                    model: model.clone(),
                     log: Arc::new(crate::MemorySession::new()),
                 },
             );
-        Ok(json!({ "sessionId": id, "configOptions": [] }))
+        self.save_record(&id)?;
+        Ok(json!({ "sessionId": id, "configOptions": config_options(model.as_deref()) }))
     }
 
     fn list_sessions(&self, params: &Value) -> Result<Value, Fault> {
@@ -153,15 +192,34 @@ impl Server {
             Some(value) => Some(absolute_cwd(value.as_str())?),
         };
         let cursor = decode_cursor(params.get("cursor"))?;
-        let mut entries: Vec<_> = self
+        let records = self
             .records
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live: std::collections::BTreeSet<_> = records.keys().cloned().collect();
+        let mut entries: Vec<_> = records
             .values()
             .filter(|record| !record.active)
             .filter(|record| filter.as_ref().is_none_or(|cwd| record.cwd == *cwd))
             .map(|record| (record.created_at, record.id.clone(), record.cwd.clone()))
             .collect();
+        drop(records);
+        if let Some(root) = &self.root
+            && let Ok(dir) = std::fs::read_dir(root)
+        {
+            for entry in dir.flatten() {
+                let Some(stored) = read_stored(&entry.path()) else {
+                    continue;
+                };
+                if live.contains(&stored.id) {
+                    continue;
+                }
+                if filter.as_ref().is_some_and(|cwd| stored.cwd != *cwd) {
+                    continue;
+                }
+                entries.push((stored.created_at, stored.id, stored.cwd));
+            }
+        }
         entries.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
         let remaining: Vec<_> = entries
             .into_iter()
@@ -188,23 +246,55 @@ impl Server {
 
     fn resume_session(&self, params: &Value) -> Result<Value, Fault> {
         let cwd = workspace_cwd(params)?;
-        reject_mcp(params)?;
+        validate_mcp(params)?;
         let id = required_id(params, "sessionId")?;
         let mut records = self
             .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = records.get_mut(&id) else {
+        if let Some(record) = records.get_mut(&id) {
+            if record.active {
+                return Err(Fault::invalid(format!("session is already active: {id}")));
+            }
+            if record.cwd != cwd {
+                return Err(Fault::invalid(format!("session cwd does not match: {cwd}")));
+            }
+            record.active = true;
+            let model = record.model.clone();
+            drop(records);
+            self.save_record(&id)?;
+            return Ok(json!({ "configOptions": config_options(model.as_deref()) }));
+        }
+        drop(records);
+        let Some(stored) = self.stored_session(&id) else {
             return Err(Fault::invalid(format!("session is not resumable: {id}")));
         };
-        if record.active {
-            return Err(Fault::invalid(format!("session is already active: {id}")));
-        }
-        if record.cwd != cwd {
+        if stored.cwd != cwd {
             return Err(Fault::invalid(format!("session cwd does not match: {cwd}")));
         }
-        record.active = true;
-        Ok(json!({ "configOptions": [] }))
+        let log = Arc::new(crate::MemorySession::new());
+        for event in stored.events {
+            remember(&log, event);
+        }
+        let model = stored
+            .model
+            .or_else(|| self.runner.as_ref().map(|runner| runner.model.clone()));
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id.clone(),
+                Record {
+                    id: id.clone(),
+                    cwd: stored.cwd,
+                    created_at: stored.created_at,
+                    active: true,
+                    model: model.clone(),
+                    log,
+                },
+            );
+        self.save_record(&id)?;
+        Ok(json!({ "configOptions": config_options(model.as_deref()) }))
     }
 
     fn close_session(&self, params: &Value) -> Result<Value, Fault> {
@@ -220,26 +310,48 @@ impl Server {
             return Err(Fault::invalid(format!("unknown session: {id}")));
         }
         record.active = false;
+        drop(records);
+        self.save_record(&id)?;
         Ok(json!({}))
     }
 
     fn set_config(&self, params: &Value) -> Result<Value, Fault> {
         let id = required_id(params, "sessionId")?;
-        let records = self
+        let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+        let value = params.get("value").and_then(Value::as_str);
+        let mut records = self
             .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match records.get(&id) {
-            Some(record) if record.active => Err(Fault::invalid(
+        let Some(record) = records.get_mut(&id).filter(|record| record.active) else {
+            return Err(Fault::invalid(format!("unknown session: {id}")));
+        };
+        let Some(model) = record.model.clone() else {
+            return Err(Fault::invalid(
                 "ACP config options are not available in this deployment",
-            )),
-            _ => Err(Fault::invalid(format!("unknown session: {id}"))),
+            ));
+        };
+        if config_id != "model" {
+            return Err(Fault::invalid(format!(
+                "unknown session config option: {config_id}"
+            )));
         }
+        let Some(value) = value else {
+            return Err(Fault::invalid("model requires a select value"));
+        };
+        let expected = model_value(&model);
+        if value != expected {
+            return Err(Fault::invalid(format!("unknown model option: {value}")));
+        }
+        record.model = Some(model.clone());
+        drop(records);
+        self.save_record(&id)?;
+        Ok(json!({ "configOptions": config_options(Some(&model)) }))
     }
 
     fn prompt(&self, params: &Value) -> Result<Value, Fault> {
         let id = required_id(params, "sessionId")?;
-        let log = {
+        let (log, model) = {
             let records = self
                 .records
                 .lock()
@@ -250,7 +362,7 @@ impl Server {
             if !record.active {
                 return Err(Fault::invalid(format!("unknown session: {id}")));
             }
-            Arc::clone(&record.log)
+            (Arc::clone(&record.log), record.model.clone())
         };
         let admitted = admit_prompt(params.get("prompt").unwrap_or(&Value::Null))?;
         let Some(runner) = &self.runner else {
@@ -280,15 +392,20 @@ impl Server {
             flights: &self.flights,
             id: id.clone(),
         };
-        drive_turn(
+        let outcome = drive_turn(
             Arc::clone(&runner.provider),
-            runner.model.clone(),
-            id,
+            model.unwrap_or_else(|| runner.model.clone()),
+            id.clone(),
             log,
             admitted,
             cancel,
             notifications,
-        )
+        );
+        let saved = self.save_record(&id);
+        match outcome {
+            Ok(value) => saved.map(|()| value),
+            Err(error) => Err(error),
+        }
     }
 
     fn cancel(&self, params: &Value) {
@@ -625,10 +742,148 @@ fn admit_prompt(prompt: &Value) -> Result<String, Fault> {
     Ok(pending)
 }
 
-fn reject_mcp(params: &Value) -> Result<(), Fault> {
+fn remember(log: &crate::MemorySession, event: crate::SessionEvent) {
+    use crate::Session as _;
+    drop(log.append(event));
+}
+
+fn config_options(model: Option<&str>) -> Value {
+    let Some(model) = model else {
+        return json!([]);
+    };
+    let value = model_value(model);
+    json!([{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": value,
+        "options": [{
+            "group": "girder",
+            "name": "girder",
+            "options": [{ "value": value, "name": model }]
+        }]
+    }])
+}
+
+fn model_value(model: &str) -> String {
+    serde_json::to_string(&json!(["girder", model])).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn session_file(root: &Path, id: &str) -> std::path::PathBuf {
+    let safe = !id.is_empty()
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        });
+    let name = if safe {
+        id.to_owned()
+    } else {
+        format!("{:016x}", simple_id_hash(id))
+    };
+    root.join(format!("{name}.json"))
+}
+
+fn simple_id_hash(id: &str) -> u64 {
+    id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        hash.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(byte)
+    })
+}
+
+fn read_stored(path: &Path) -> Option<StoredSession> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl Server {
+    fn stored_session(&self, id: &str) -> Option<StoredSession> {
+        let root = self.root.as_ref()?;
+        read_stored(&session_file(root, id))
+    }
+
+    fn save_record(&self, id: &str) -> Result<(), Fault> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let records = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = records.get(id) else {
+            return Ok(());
+        };
+        let stored = StoredSession {
+            id: record.id.clone(),
+            cwd: record.cwd.clone(),
+            created_at: record.created_at,
+            model: record.model.clone(),
+            events: record.log.events(),
+        };
+        drop(records);
+        let _ = std::fs::create_dir_all(root);
+        let body = serde_json::to_vec(&stored)
+            .map_err(|_| Fault::internal("session persistence failed"))?;
+        let path = session_file(root, id);
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, body)
+            .map_err(|_| Fault::internal("session persistence failed"))?;
+        std::fs::rename(&temporary, &path)
+            .map_err(|_| Fault::internal("session persistence failed"))
+    }
+}
+
+/// Check an MCP declaration without launching it.
+///
+/// Empty and omitted lists are accepted. A well-formed stdio or HTTP server is still refused:
+/// this bridge has no MCP client runtime, so it does not start the declared command or URL.
+fn validate_mcp(params: &Value) -> Result<(), Fault> {
     match params.get("mcpServers") {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Array(entries)) if entries.is_empty() => Ok(()),
+        Some(Value::Array(entries)) => {
+            let mut names = std::collections::BTreeSet::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let Some(server) = entry.as_object() else {
+                    return Err(Fault::invalid(format!(
+                        "mcpServers[{index}] is not an object"
+                    )));
+                };
+                let name = server.get("name").and_then(Value::as_str).unwrap_or("");
+                if name.trim().is_empty() || name.chars().any(|character| character.is_control()) {
+                    return Err(Fault::invalid("mcpServers contains an invalid server name"));
+                }
+                if !names.insert(name.to_owned()) {
+                    return Err(Fault::invalid(format!(
+                        "mcpServers contains duplicate normalized name: {name}"
+                    )));
+                }
+                match server.get("type").and_then(Value::as_str) {
+                    None => {
+                        let command = server.get("command").and_then(Value::as_str).unwrap_or("");
+                        if command.is_empty() || !Path::new(command).is_absolute() {
+                            return Err(Fault::invalid(format!(
+                                "mcpServers[{index}].command must be an absolute path"
+                            )));
+                        }
+                    }
+                    Some("http") => {
+                        let url = server.get("url").and_then(Value::as_str).unwrap_or("");
+                        if !(url.starts_with("https://") || url.starts_with("http://")) {
+                            return Err(Fault::invalid(format!(
+                                "mcpServers[{index}].url must be an absolute http(s) URL"
+                            )));
+                        }
+                    }
+                    Some(transport) => {
+                        return Err(Fault::invalid(format!(
+                            "mcpServers[{index}] transport {transport} is not supported"
+                        )));
+                    }
+                }
+            }
+            Err(Fault::invalid(
+                "MCP servers are not served by this ACP bridge",
+            ))
+        }
         Some(_) => Err(Fault::invalid(
             "MCP servers are not served by this ACP bridge",
         )),
@@ -1178,6 +1433,94 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[test]
+    fn a_restarted_bridge_lists_resumes_and_keeps_the_model_selection() {
+        let root = std::env::temp_dir().join(format!(
+            "girder-acp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let provider = Arc::new(ScriptedProvider {
+            finish: crate::FinishReason::Stop,
+            fail: None,
+            users: Mutex::new(0),
+            last_user: Mutex::new(String::new()),
+        });
+        let server = Server::with_provider(provider, "test-model").persist_under(&root);
+        let created = server
+            .handle("session/new", &json!({ "cwd": "/tmp" }))
+            .expect("new");
+        let id = created["sessionId"].as_str().expect("id").to_owned();
+        assert_eq!(created["configOptions"][0]["id"], "model");
+        let selected = created["configOptions"][0]["currentValue"]
+            .as_str()
+            .expect("value")
+            .to_owned();
+        let updated = server
+            .handle(
+                "session/set_config_option",
+                &json!({ "sessionId": id, "configId": "model", "value": selected }),
+            )
+            .expect("config");
+        assert_eq!(updated["configOptions"][0]["currentValue"], selected);
+        assert!(
+            server
+                .handle(
+                    "session/set_config_option",
+                    &json!({ "sessionId": id, "configId": "model", "value": "missing" }),
+                )
+                .is_err()
+        );
+        server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": id, "prompt": [{ "type": "text", "text": "remember" }] }),
+            )
+            .expect("prompt");
+        server
+            .handle("session/close", &json!({ "sessionId": id }))
+            .expect("close");
+        drop(server);
+
+        let resumed_provider = Arc::new(ScriptedProvider {
+            finish: crate::FinishReason::Stop,
+            fail: None,
+            users: Mutex::new(0),
+            last_user: Mutex::new(String::new()),
+        });
+        let restarted = Server::with_provider(
+            Arc::clone(&resumed_provider) as Arc<dyn crate::LlmProvider>,
+            "test-model",
+        )
+        .persist_under(&root);
+        let listed = restarted.handle("session/list", &json!({})).expect("list");
+        assert_eq!(listed["sessions"][0]["sessionId"], id);
+        restarted
+            .handle("session/resume", &json!({ "sessionId": id, "cwd": "/tmp" }))
+            .expect("resume");
+        restarted
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": id, "prompt": [{ "type": "text", "text": "again" }] }),
+            )
+            .expect("again");
+        assert!(
+            *resumed_provider.users.lock().expect("users") >= 2,
+            "resume restores the persisted turn"
+        );
+        let relative = restarted
+            .handle(
+                "session/new",
+                &json!({ "cwd": "/tmp", "mcpServers": [{ "name": "local", "command": "tool" }] }),
+            )
+            .expect_err("relative command");
+        assert!(relative.message.contains("absolute path"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
