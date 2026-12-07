@@ -508,6 +508,12 @@ pub fn known_events() -> Vec<&'static str> {
         <girder_core::SessionAdded as girder_core::Event>::NAME,
         <girder_core::SessionRemoved as girder_core::Event>::NAME,
         <girder_core::SessionStatus as girder_core::Event>::NAME,
+        <girder_core::session::SessionCreated as girder_core::Event>::NAME,
+        <girder_core::session::SessionDisposed as girder_core::Event>::NAME,
+        <girder_core::session::SessionEventNotice as girder_core::Event>::NAME,
+        <girder_core::core::fs_events::FsObserved as girder_core::Event>::NAME,
+        <girder_core::ApprovalRequestEvent as girder_core::Event>::NAME,
+        <girder_core::UserQuestionRequest as girder_core::Event>::NAME,
     ]
 }
 
@@ -639,5 +645,18 @@ mod tests {
             "the discriminator values must be enumerable"
         );
         assert!(text.contains("waterfall"));
+    }
+
+    #[test]
+    fn known_events_include_real_session_and_filesystem_producers() {
+        let events = known_events();
+        for expected in [
+            "session/created",
+            "session/disposed",
+            "session/event",
+            "fs/observed",
+        ] {
+            assert!(events.contains(&expected), "missing {expected}: {events:?}");
+        }
     }
 }

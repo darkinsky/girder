@@ -56,7 +56,7 @@
 
 ### 6. 事件面收尾
 
-- [ ] 补齐仍未派发的 host 事件。优先会话、文件系统、模型和 workflow 这些已经有生产者的域。没有生产者的事件不造空派发。
+- [ ] 补齐仍未派发的 host 事件。`session/created`、`session/disposed`、`session/event` 和 `fs/observed` 已加入默认 watch 与可配置转发表；LLM retry 当前是会话日志事件而非 EventBus 事件，workflow 生命周期尚无真实 EventBus 生产者。剩余事件继续按真实生产者接入，不造空派发。
 
 ## 当前
 

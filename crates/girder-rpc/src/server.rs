@@ -1435,7 +1435,8 @@ async fn static_frontend(
         if_none_match,
     };
     let boot = server.client_boot.clone();
-    let rows = if is_static_index_path(config, request.uri().path()) && config.dist_index.is_file() {
+    let rows = if is_static_index_path(config, request.uri().path()) && config.dist_index.is_file()
+    {
         let initial_rows = boot
             .as_ref()
             .map(|boot| boot.injections().to_vec())

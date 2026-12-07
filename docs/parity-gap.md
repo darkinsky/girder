@@ -121,7 +121,7 @@ list_subagent_models  load_workspace_dependencies
 上游分层实测：host 侧 96 events / 37 domains；experimental 另加 4/3；client 侧另加 15/7。
 按本文口径基线为 **96 / 37**。
 
-girder 生产代码注册的 15 个：
+girder 生产代码注册的核心事件和可转发宿主事件包括：
 
 ```
 tools/pre-execute, tools/execute, tools/post-execute     core/tools.rs
@@ -136,8 +136,13 @@ user-questions/request                                   interaction/questions_r
 `agent/pre-step`、`agent/request` 与 `agent/request-error` 已进入每次模型步骤；生产路径会依据
 `RetryPolicy` 写入 `llm/retry` / `llm/retry-started`。其余尚未有生产者的 `agent/*` 钩子仍未派发。
 
-全部未实现的 domain：`agent/*` 其余钩子、`session/*`(4)、`fs/*`(4)、`llm*`(4)、`workflow/*`(6)、
-`subagent/*`(4)、`cordis/*`(6)、`plugin-manager/*`(5)、`webserver/*`(5)、`slash/*`(4)、
+`session/created`、`session/disposed`、`session/event` 和 `fs/observed` 已有真实生产者，并加入
+RPC 默认 watch 与可配置事件表；`llm/retry` 当前是持久化 session event，不是 EventBus 事件。
+workflow 生命周期当前只有状态 registry，没有真实 EventBus 生产者，因此不造空派发。
+
+仍未接线或未完整覆盖的 domain：`agent/*` 其余钩子、`fs/*` intent waterfalls、`llm*` 的远程 EventBus
+面、`workflow/*`(6)、`subagent/*`(4)、`cordis/*`(6)、`plugin-manager/*`(5)、`webserver/entry-url`、
+`slash/*`(4)、
 `system-prompt/*`(2)。
 
 `EventBus` 机制本身是真的，有五种模式（`core/events.rs:43-118`），比上游多一个 `Bail`。
