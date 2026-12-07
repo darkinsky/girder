@@ -240,10 +240,9 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 ### 会话持久化
 
 - JSONL + zstd + 跨进程写租约：**真实**（`session/mod.rs:684-686, 880-885`）
-- SQLite 后端：**不存在**，`Backend` 枚举只有 `Directory`/`Memory`
-- v0→v4 迁移链：v1→v2、v2→v3 标记 `Unsupported`（`migration.rs:27-28`），v3→v4 "minus its
-  insertions"；整条链在生产读路径上**从不被调用**（唯一调用者 `tests/session_migration.rs`）
-- `format_catalog.rs`（40KB）：未在 `lib.rs` re-export
+- SQLite 后端：**已接入生产读路径**；目录 JSONL 仍保留为回退后端，SQLite 同时承载会话、定时任务和投递记录
+- v1→v4 迁移链：**已接入打开旧会话的生产路径**，并有迁移回归测试
+- `format_catalog.rs`：格式目录已用于持久化打开和恢复路径
 - `projection_cache.rs`、`projection_host.rs`：**已接入** `session.state` / `session.follow`（2026-12-02）。缓存只在与 host 折叠一致时写回
 
 ### webserver
@@ -759,10 +758,10 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 
 | # | 任务 |
 |---|---|
-| a | 事件层补齐，优先 `agent/*` 的 12 个扩展钩子（解锁 T2 的 `retry_event`） |
+| a | 事件层补齐：仍待 `agent/*` 其余钩子、`fs/*` intent waterfalls、LLM 远程 EventBus 面、workflow/subagent/Cordis/plugin-manager/slash/system-prompt 的真实生产者 |
 | b | ~~`ProjectionHost` 接线 → 解锁 `window` + `projection_cache`~~ **已接入**（2026-12-02）：host 折叠 + 一致才写回的缓存 + 历史页窗口。线值不变 |
-| c | 19 个缺失工具（`schedule`×4、`office`×3 底层已有，成本低） |
-| d | SQLite 全栈 + 迁移链 v1→v2 / v2→v3，并接入生产读路径 |
+| c | ~~19 个缺失工具~~ **已接入稳定区生产工具表**：包括 schedule、office、PTC、插件和会话工具；仍缺 Cordis 运行时工具 |
+| d | ~~SQLite 全栈 + 迁移链 v1→v2 / v2→v3，并接入生产读路径~~ **已完成** |
 | e | ~~`uplinkWindow` / `$events` cancel / mux 网关错误码 / `MethodAccessResolver`~~ **已接入**（2026-12-02）。资源解析默认不改变现有准入结果 |
 | f | ~~`turn/end` 写入 `Aborted`/`Blocked`/`Budget`；max-tokens 黏性~~ **已写入**（2026-12-02）。取消仍无 `turn/end`。输出上限记为 `Failed/MAX_TOKENS` 并在回合内粘滞 |
 
@@ -770,7 +769,7 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 
 | # | 任务 |
 |---|---|
-| a | PTC 执行座：`run_code` + 隔离运行时 + SDK 嵌套调用桥 + 子调用配额 + `tools/ptc-dispatch-log` |
+| a | ~~PTC 执行座：`run_code` + Node worker + 隔离运行时 + 嵌套工具调用 + 子调用配额~~ **已接入**；仍待当前主机可用的 bwrap/Landlock 后端 |
 | b | T3 宿主建设（插件 loader / hmr / hook bridge / intercept stack） |
 | c | `storage-domain` 层、`typert/loader`、webserver 路由表与路由级鉴权 |
 | d | `acp`、`sdk`、`session-query` 完整包 |
