@@ -133,7 +133,8 @@ approval/request                                         interaction/approval.rs
 user-questions/request                                   interaction/questions_rpc.rs
 ```
 
-`agent/pre-step` 与 `agent/request` 已进入每次模型步骤。`agent/request-error` 和其余 `agent/*` 钩子仍未派发。
+`agent/pre-step`、`agent/request` 与 `agent/request-error` 已进入每次模型步骤；生产路径会依据
+`RetryPolicy` 写入 `llm/retry` / `llm/retry-started`。其余尚未有生产者的 `agent/*` 钩子仍未派发。
 
 全部未实现的 domain：`agent/*` 其余钩子、`session/*`(4)、`fs/*`(4)、`llm*`(4)、`workflow/*`(6)、
 `subagent/*`(4)、`cordis/*`(6)、`plugin-manager/*`(5)、`webserver/*`(5)、`slash/*`(4)、
@@ -175,21 +176,19 @@ girder 实际发给模型的只有 3 段，原先在 `agent_loop.rs:1811-1829` �
 > 序数表齐了不等于每段的正文齐了，`HARNESS_IDENTITY`、各 `TOOL_*` 使用说明等仍需逐段撰写，
 > 这一条因此仍是最大单因子。
 >
-> **2026-12-02 更新**：身份段和本构建已挂载工具的上游指引已进入每次模型请求
-> （`system_prompt::contribute_mounted`）。上下文快照（工作目录 / 沙箱 / 审批）也已接入
-> `agent_loop` 的请求组装；名字对不上的 `goal` 段仍未写。执行顺序见
-> `docs/completion-plan.md`。
+> **2026-12-07 更新**：身份段、已挂载工具的上游指引和 goal/schedule/PTC/plugin/Office/Platform
+> 段已进入每次模型请求；上下文快照（工作目录 / 沙箱 / 审批）也已接入 `agent_loop` 的请求组装。
 
-### PTC：本质缺席
+### PTC：Node worker 已接入，完整隔离仍受主机能力影响
 
 上游是真执行引擎：`run_code` 为唯一可直调工具（`tool-executor-ptc/src/index.ts:33-42`），
 嵌套调用走同一条受控管线（`run-code.ts:26-30`），限额 `maxSubCallsPerMinute`(1024)/
 `maxParallelSubCalls`(10)（`config.ts:5-16`），执行座在 `ptc-runtime-node`——Node 子进程 + birpc(NDJSON)、
 三种 evaluator、acorn 作用域扫描、top-level await 改写、全套配额。
 
-girder `src/ptc/` 仅 2 个文件：`sdk.rs`（JSON Schema → Python/TS 文本投影，模块头
-"Nothing here executes model code"）、`policy.rs`（准入算术，"There is no isolation here, and none
-is implied"）。全仓 `run_code` 只命中保留名常量与提示文案。
+girder `src/ptc/` 已包含 `run_code` 注册、Node worker、NDJSON 风格的嵌套工具调用、递归调用拒绝和
+16 次子调用配额；`sdk.rs` 继续负责 JSON Schema → Python/TS 文本投影，`policy.rs` 负责准入算术。
+Node 通过统一的 shell launcher 请求 workspace sandbox；没有可用后端时按设计拒绝执行。
 
 其中 `maxParallelSubCalls` 对应的是上游**第二套**工具调度器（`tool-executor-ptc/src/ptc.ts:342-380,
 542`，注释称「follows the same concurrency rules as the native loop」，分类同样走
@@ -205,7 +204,7 @@ is implied"）。全仓 `run_code` 只命中保留名常量与提示文案。
 | `turn/end` 的 `Aborted`/`Blocked`/`Budget` 写入 | **已写入**（2026-12-02）。取消时仍不写 `turn/end` |
 | max-tokens 黏性（`agent.ts:369`） | 缺失 |
 | step 级停止钩子 `agent/pre-step`、`agent/turn-stopping` | 缺失；`run_steps`（`agent_loop.rs:1355-1413`）是无界 `loop`，唯一出口是「这一步没有工具调用」 |
-| `agent/request`、`agent/request-error`(retry)、`agent/status`、`agent/error`、`agent/assistant-stream` | 缺失 |
+| `agent/request`、`agent/request-error`(retry)、`agent/status`、`agent/error`、`agent/assistant-stream` | `agent/request-error`、`agent/status`、`agent/error` 已接入；其余未有生产者的事件仍缺失 |
 | 崩溃恢复：为未应答 `tool_use` 合成结果 | **已实现但零调用点**，见 P0-a |
 | `RuntimeContextProjection`（`<system-reminder>` 快照+去重+supersession） | 缺失 |
 | 工具结果 `additionalContexts` 回注 | 数据结构存在；真实 `PostToolDecision` 只有 `Accept/Replace/Block` |

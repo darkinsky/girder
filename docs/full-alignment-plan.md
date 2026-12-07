@@ -22,29 +22,30 @@
 ### 1. 已经有模块、但还没进入运行路径的行为
 
 - [x] 定时任务投递到已有会话。`LiveScheduleStore` 只武装带 `session` 的任务；`girder serve` 启动循环，到期后把 prompt 写入该会话并开始回合。存储仍是进程内存，重启丢失。没有会话的任务只存储，`armed` 为 false。
-- [ ] 定时任务的另外两种目的地：第一次到期新建一个会话，以及每次到期新建会话。补投递记录和重启后的持久化。忙碌会话排队，而不是把这次发生算作失败后跳到下一次。
-- [ ] `agent/request-error` 接入重试路径，并让已有的 `llm/retry_event.rs` 被生产代码调用。
-- [ ] 补齐仍缺的模型工具：`list_session`、`list_workspace`、`session_send_message`、`list_subagent_models`、`load_workspace_dependencies`、`plugin_manager`、`plugin_market`、`pwsh`。`cordis_inspect` 和 `run_code` 留到各自的运行时落地。
-- [ ] 系统提示补上仍缺的上游段落，先补 goal 段和剩余已挂载工具的指引。
+- [x] 定时任务的另外两种目的地：第一次到期新建一个会话，以及每次到期新建会话。`ScheduleTarget`、投递记录、JSON/SQLite 恢复、忙碌会话入队都已接入。
+- [x] `agent/request-error` 已接入重试路径；生产 `AgentRuntime` 配置 `RetryPolicy`，并写入 `llm/retry` / `llm/retry-started` 事件。
+- [x] 模型工具已补齐：`list_session`、`list_workspace`、`session_send_message`、`list_subagent_models`、`load_workspace_dependencies`、`plugin_manager`、`plugin_market`、`pwsh` 和 `run_code` 均已注册；缺少运行时的工具返回明确拒绝。
+- [x] 系统提示已包含 goal、schedule、PTC、plugin、Office、Platform 等已挂载工具的指引，并按实际工具表动态裁剪。
 - [ ] 让当前主机的 `workspace-write` 沙箱可用。没有可用后端时，启动横幅说明原因。
 
 ### 2. 持久化
 
-- [ ] 会话 SQLite 后端，并接入生产读路径。
-- [ ] v1 到 v4 的迁移链在打开旧会话时真正运行。
-- [ ] 定时任务和投递记录写入同一持久化后端，重启后继续触发。
+- [x] 会话 SQLite 后端已接入生产读路径，目录 JSONL 保留为回退后端。
+- [x] v1 到 v4 的迁移链在打开旧会话时运行，并有迁移回归测试。
+- [x] 定时任务和投递记录可写入同一 SQLite 后端，重启后恢复调度状态。
 
 ### 3. 外部能力
 
-- [ ] Office 转换和渲染。没有引擎时继续返回 `no_renderer`，有引擎时 `office_render` 返回真实产物。
-- [ ] 插件安装器。`pluginManager.installBundle` 能安装一个本地包；没有安装器时保持现在的 `no_installer` 失败。
-- [ ] Platform 账号。配置了端点后 `startSignIn` 能发起登录；没配置时保持现在的登录失败对话框。
+- [x] Office 转换和渲染已接入 `libreoffice-kit` worker；没有引擎时返回 `no_renderer`，有引擎时返回真实产物。
+- [x] 插件安装器已支持本地目录、tarball、git 和精确 registry spec；不可用时保持明确的 `no_installer` 失败。
+- [x] Platform 账号已接入配置端点、token 校验和登录/登出/账户读取；没配置时保持明确的 `no_platform` 失败。
 
 ### 4. 执行引擎和插件运行时
 
-- [ ] PTC：`run_code`、隔离运行时、嵌套工具调用和子调用配额。
+- [x] PTC：`run_code`、Node worker、沙箱启动、嵌套工具调用和 16 次子调用配额。
 - [ ] Cordis host runner 和 `tool-cordis` 的手写部分。生成 catalog 用上游脚本产物，不手写。
-- [ ] ACP 与 SDK server。
+- [x] ACP：session 持久化、model/reasoning 配置、图片/资源 prompt、stdio/HTTP MCP 和 permission response 路由已接入。
+- [ ] SDK server。
 
 ### 5. 连接器和其余宿主包
 
@@ -58,4 +59,4 @@
 
 ## 当前
 
-第 1 项的第一块已经进入 `girder serve`：带会话 id 的定时任务会到期投递。新建会话、每次新建、持久化、忙碌排队和重启恢复还没做。
+第 1 项中除当前主机沙箱后端外的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机未安装 bwrap，内核 Landlock 也不可用，因此 `workspace-write` 仍按设计 fail-closed；Cordis host、SDK server、连接器及部分未派发的宿主事件仍待实现。
