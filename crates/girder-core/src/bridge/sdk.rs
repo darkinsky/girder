@@ -6,12 +6,14 @@
 //! provider the prompt stays queued and `session/wait` returns immediately. A mounted session
 //! catalog writes that turn into the same store the rest of this build reads, and `session/resume`
 //! opens it again. A subagent session is refused. A permission override is refused until a
-//! permission-presets service is mounted.
+//! permission-presets service is mounted. When the stdio transport is attached, completed turn
+//! events are emitted as `session.event` notifications and approval requests use JSON-RPC
+//! `approval/request` with a correlated response.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
@@ -63,6 +65,14 @@ pub struct Server {
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
     catalog: Option<Arc<dyn crate::SessionCatalog>>,
+    approval_requests: AtomicBool,
+    notifications: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    permission_waiters: Arc<
+        Mutex<
+            BTreeMap<String, tokio::sync::oneshot::Sender<crate::interaction::approval::Decision>>,
+        >,
+    >,
+    permission_ids: Arc<AtomicU64>,
 }
 
 impl Server {
@@ -80,6 +90,10 @@ impl Server {
             workers: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             catalog: None,
+            approval_requests: AtomicBool::new(false),
+            notifications: Arc::new(Mutex::new(None)),
+            permission_waiters: Arc::new(Mutex::new(BTreeMap::new())),
+            permission_ids: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -169,12 +183,60 @@ impl Server {
         let cwd = resolve_directory(&cwd)?;
         let _provider = required_string(params, "provider")?;
         let _model = required_string(params, "model")?;
+        self.approval_requests.store(
+            params
+                .get("approvalRequests")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
         *self
             .cwd
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cwd;
         self.initialized.store(true, Ordering::Relaxed);
         Ok(json!({ "serverInfo": { "name": "deepseek-harness-sdk-runtime", "version": "0.0.1" } }))
+    }
+
+    pub(crate) fn attach_notification_sink(&self, sink: mpsc::Sender<String>) {
+        *self
+            .notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    pub(crate) fn resolve_response(
+        &self,
+        id: &Value,
+        result: Option<&Value>,
+        _error: Option<&Value>,
+    ) {
+        let Some(id) = id.as_str() else {
+            return;
+        };
+        let outcome = result
+            .and_then(|value| value.get("outcome").or(Some(value)))
+            .and_then(Value::as_str);
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let decision = match outcome {
+            "allowed-once" | "allowed_once" | "allow" | "approved" => {
+                crate::interaction::approval::Decision::approved()
+            }
+            "rejected" | "denied" | "cancelled" | "canceled" => {
+                crate::interaction::approval::Decision::denied()
+            }
+            _ => return,
+        };
+        if let Some(sender) = self
+            .permission_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
+        {
+            let _ = sender.send(decision);
+        }
     }
 
     fn prompt(&self, params: &Value) -> Result<Value, Fault> {
@@ -535,9 +597,27 @@ impl Server {
         let model = runner.model.clone();
         let stop = Arc::clone(&self.stop);
         let owned_session = session_id.to_owned();
+        let approver = self.approval_requests.load(Ordering::Relaxed).then(|| {
+            Arc::new(SdkApprover {
+                sink: Arc::clone(&self.notifications),
+                waiters: Arc::clone(&self.permission_waiters),
+                ids: Arc::clone(&self.permission_ids),
+            })
+        });
+        let notifications = Arc::clone(&self.notifications);
         let worker = std::thread::Builder::new()
             .name(format!("sdk-{owned_session}"))
-            .spawn(move || drive_lane(worker_lane, provider, model, owned_session, stop))
+            .spawn(move || {
+                drive_lane(
+                    worker_lane,
+                    provider,
+                    model,
+                    owned_session,
+                    stop,
+                    approver,
+                    notifications,
+                )
+            })
             .ok();
         self.lanes
             .lock()
@@ -605,6 +685,8 @@ fn drive_lane(
     model: String,
     session_id: String,
     stop: Arc<AtomicBool>,
+    approver: Option<Arc<SdkApprover>>,
+    notifications: Arc<Mutex<Option<mpsc::Sender<String>>>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -660,6 +742,8 @@ fn drive_lane(
             Arc::clone(&lane.log),
             text,
             lane.cancel.clone(),
+            approver.clone(),
+            notifications.clone(),
         ));
         if lane.cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
             let mut gate = lane
@@ -688,20 +772,33 @@ async fn run_sdk_prompt(
     session: Arc<dyn crate::Session>,
     text: String,
     cancel: CancellationToken,
+    approver: Option<Arc<SdkApprover>>,
+    notifications: Arc<Mutex<Option<mpsc::Sender<String>>>>,
 ) -> Result<(), String> {
     use futures::StreamExt as _;
 
-    let agent_id = crate::AgentId::new(session_id)
+    let before = session
+        .replay()
+        .await
+        .map_err(|error| format!("turn failed: {error}"))?
+        .len();
+    let agent_id = crate::AgentId::new(session_id.clone())
         .map_err(|_| "turn failed: the session id cannot name an agent".to_owned())?;
     let tools = Arc::new(crate::ToolRegistry::new());
-    let context = Arc::new(crate::LoopContext::new(
+    let mut loop_context = crate::LoopContext::new(
         provider,
         tools,
         Arc::clone(&session) as Arc<dyn crate::Session>,
         Arc::new(crate::EventBus::new()),
         model.clone(),
         agent_id,
-    ));
+    );
+    if let Some(approver) = approver {
+        loop_context = loop_context
+            .with_approver(approver)
+            .with_approval_rules(crate::interaction::approval_rules::Rules::new());
+    }
+    let context = Arc::new(loop_context);
     session
         .append(crate::SessionEvent::model_selection(
             crate::core::agent::ModelSelection::new("sdk", model),
@@ -725,9 +822,115 @@ async fn run_sdk_prompt(
         return Ok(());
     }
     if let Some(message) = failure {
+        emit_new_session_events(&session, &session_id, before, &notifications).await;
         return Err(format!("turn failed: {message}"));
     }
+    emit_new_session_events(&session, &session_id, before, &notifications).await;
     Ok(())
+}
+
+async fn emit_new_session_events(
+    session: &Arc<dyn crate::Session>,
+    session_id: &str,
+    before: usize,
+    notifications: &Arc<Mutex<Option<mpsc::Sender<String>>>>,
+) {
+    let Ok(events) = session.replay().await else {
+        return;
+    };
+    let sink = notifications
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(sink) = sink else {
+        return;
+    };
+    for event in events.into_iter().skip(before) {
+        let Ok(event) = serde_json::to_value(event) else {
+            continue;
+        };
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "session.event",
+            "params": { "sessionId": session_id, "event": event },
+        });
+        let _ = sink.send(format!("{frame}\n"));
+    }
+}
+
+struct SdkApprover {
+    sink: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    waiters: Arc<
+        Mutex<
+            BTreeMap<String, tokio::sync::oneshot::Sender<crate::interaction::approval::Decision>>,
+        >,
+    >,
+    ids: Arc<AtomicU64>,
+}
+
+impl crate::interaction::approval::Approver for SdkApprover {
+    fn ask(
+        &self,
+        request: crate::interaction::approval::Request,
+    ) -> crate::core::scope::BoxFut<
+        Result<crate::interaction::approval::Decision, crate::interaction::approval::ApprovalError>,
+    > {
+        let sink = self
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(sink) = sink else {
+            return Box::pin(async {
+                Err(crate::interaction::approval::ApprovalError::NoApprover)
+            });
+        };
+        let id = format!("sdk-approval-{}", self.ids.fetch_add(1, Ordering::Relaxed));
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone(), sender);
+        let params = json!({
+            "sessionId": request.session_id,
+            "toolName": request.action,
+            "callId": request.call_id,
+            "reason": request.detail.or(Some(request.description)),
+        });
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "approval/request",
+            "params": params,
+        });
+        if sink.send(format!("{frame}\n")).is_err() {
+            let _ = self
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return Box::pin(async {
+                Err(crate::interaction::approval::ApprovalError::NoApprover)
+            });
+        }
+        let waiters = Arc::clone(&self.waiters);
+        let timeout = request.timeout;
+        Box::pin(async move {
+            match tokio::time::timeout(timeout, receiver).await {
+                Ok(Ok(decision)) => Ok(decision),
+                Ok(Err(_)) => Err(crate::interaction::approval::ApprovalError::NoApprover),
+                Err(_) => {
+                    let _ = waiters
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id);
+                    Ok(crate::interaction::approval::Decision::denied_because(
+                        "the approval prompt timed out",
+                    ))
+                }
+            }
+        })
+    }
 }
 
 fn required_string(params: &Value, name: &str) -> Result<String, Fault> {
@@ -1037,6 +1240,63 @@ mod tests {
                 .collect::<String>()
         });
         assert_eq!(text, "answer");
+    }
+
+    #[test]
+    fn a_mounted_provider_publishes_session_events() {
+        let server = Server::with_provider(Arc::new(ScriptedProvider), "test-model");
+        let (sender, receiver) = mpsc::channel();
+        server.attach_notification_sink(sender);
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test-model" }),
+            )
+            .expect("init");
+        server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": "s1", "contentBlocks": [{ "type": "text", "text": "hello" }] }),
+            )
+            .expect("prompt");
+        server
+            .handle("session/wait", &json!({ "sessionId": "s1" }))
+            .expect("wait");
+        let mut saw_session_event = false;
+        for _ in 0..8 {
+            let Ok(line) = receiver.recv_timeout(std::time::Duration::from_secs(1)) else {
+                break;
+            };
+            let frame: Value = serde_json::from_str(line.trim()).expect("notification");
+            if frame["method"] == "session.event" && frame["params"]["sessionId"] == "s1" {
+                saw_session_event = true;
+                break;
+            }
+        }
+        assert!(saw_session_event);
+    }
+
+    #[test]
+    fn an_sdk_approval_response_settles_its_waiter() {
+        let server = Server::new();
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        server
+            .permission_waiters
+            .lock()
+            .expect("waiters")
+            .insert("sdk-approval-1".to_owned(), sender);
+        server.resolve_response(
+            &json!("sdk-approval-1"),
+            Some(&json!({ "outcome": "allowed-once" })),
+            None,
+        );
+        assert!(
+            server
+                .permission_waiters
+                .lock()
+                .expect("waiters")
+                .is_empty()
+        );
     }
 
     #[test]

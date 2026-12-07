@@ -45,7 +45,7 @@
 - [x] PTC：`run_code`、Node worker、沙箱启动、嵌套工具调用和 16 次子调用配额。
 - [ ] Cordis host runner 和 `tool-cordis` 的手写部分。生成 catalog 用上游脚本产物，不手写。
 - [x] ACP：session 持久化、model/reasoning 配置、图片/资源 prompt、stdio/HTTP MCP 和 permission response 路由已接入。
-- [ ] SDK server。`session/prompt` 在挂载 provider 后会执行回合，`session/wait` 等到该回合结束；没有 provider 时仍只排队。挂载会话目录后，`session/resume` 会重新打开已保存的会话，并拒绝子代理会话；没有权限预设服务时拒绝 `permissionMode`。审批请求和 subagent 通知还没有。
+- [ ] SDK server。`session/prompt` 在挂载 provider 后会执行回合，`session/wait` 等到该回合结束；没有 provider 时仍只排队。挂载会话目录后，`session/resume` 会重新打开已保存的会话，并拒绝子代理会话；没有权限预设服务时拒绝 `permissionMode`。stdio 已支持 `session.event` 通知和 `approval/request` 往返；真实 subagent 生命周期通知、完整权限预设和图片 attachment 仍没有。
 
 ### 5. 连接器和其余宿主包
 
@@ -59,4 +59,4 @@
 
 ## 当前
 
-第 1 项中除当前主机沙箱后端外的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机未安装 bwrap，内核 Landlock 也不可用，因此 `workspace-write` 仍按设计 fail-closed。SDK 已能在挂载 provider 时执行 prompt 并等待结果，并能从会话目录恢复已保存的会话。审批请求、subagent 通知、Cordis host、连接器真实调用及部分未派发的宿主事件仍待实现。
+第 1 项中除当前主机沙箱后端外的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机未安装 bwrap，内核 Landlock 也不可用，因此 `workspace-write` 仍按设计 fail-closed。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。真实 subagent 通知、完整权限预设、Cordis host、连接器真实调用及部分未派发的宿主事件仍待实现。

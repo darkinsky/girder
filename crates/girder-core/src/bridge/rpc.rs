@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
 
 use super::acp::Server as AcpServer;
-use super::jsonrpc::{Fault, Frame, decode_line, error_line, result_line, serve_lines};
+use super::jsonrpc::{Fault, Frame, decode_line, error_line, result_line};
 use super::sdk::Server as SdkServer;
 
 const ACP_METHODS: &[(&str, &str)] = &[
@@ -98,7 +98,7 @@ pub fn serve_acp_stdio_with_provider_persistent(
 ///
 /// Returns the first read or write error.
 pub fn serve_sdk_stdio() -> std::io::Result<()> {
-    serve_protocol(SdkServer::new())
+    serve_concurrent_protocol(Arc::new(SdkServer::new()))
 }
 
 /// Serves the SDK runtime on stdio and runs admitted prompts on `provider`.
@@ -113,7 +113,7 @@ pub fn serve_sdk_stdio_with_provider(
     provider: Arc<dyn crate::LlmProvider>,
     model: impl Into<String>,
 ) -> std::io::Result<()> {
-    serve_protocol(SdkServer::with_provider(provider, model))
+    serve_concurrent_protocol(Arc::new(SdkServer::with_provider(provider, model)))
 }
 
 /// Serves the SDK runtime on stdio and stores sessions in `catalog`.
@@ -124,7 +124,7 @@ pub fn serve_sdk_stdio_with_provider(
 ///
 /// Returns the first read or write error.
 pub fn serve_sdk_stdio_persistent(catalog: Arc<dyn crate::SessionCatalog>) -> std::io::Result<()> {
-    serve_protocol(SdkServer::new().persist(catalog))
+    serve_concurrent_protocol(Arc::new(SdkServer::new().persist(catalog)))
 }
 
 /// Serves the SDK runtime on stdio, runs prompts on `provider`, and stores sessions in `catalog`.
@@ -137,7 +137,9 @@ pub fn serve_sdk_stdio_with_provider_persistent(
     model: impl Into<String>,
     catalog: Arc<dyn crate::SessionCatalog>,
 ) -> std::io::Result<()> {
-    serve_protocol(SdkServer::with_provider(provider, model).persist(catalog))
+    serve_concurrent_protocol(Arc::new(
+        SdkServer::with_provider(provider, model).persist(catalog),
+    ))
 }
 
 fn register_table(
@@ -171,14 +173,6 @@ fn register_table(
             })
         });
     }
-}
-
-fn serve_protocol(server: impl Protocol) -> std::io::Result<()> {
-    let input = BufReader::new(std::io::stdin());
-    let output = std::io::stdout();
-    serve_lines(input, output, move |method, params| {
-        server.dispatch(method, params)
-    })
 }
 
 /// Serves a protocol whose requests may contain a long-running prompt.
@@ -300,11 +294,20 @@ impl Protocol for SdkServer {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault> {
         self.handle(method, params)
     }
+
+    fn set_notification_sink(&self, sink: mpsc::Sender<String>) {
+        self.attach_notification_sink(sink);
+    }
+
+    fn resolve_response(&self, id: &Value, result: Option<&Value>, error: Option<&Value>) {
+        self.resolve_response(id, result, error);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::jsonrpc::serve_lines;
     use std::io::Cursor;
 
     struct SharedOutput(Arc<std::sync::Mutex<Vec<u8>>>);

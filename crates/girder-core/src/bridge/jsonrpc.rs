@@ -130,6 +130,10 @@ pub fn error_line(id: &Value, code: i64, message: &str) -> String {
 }
 
 /// Answers one line. Notifications are handled and produce no output.
+#[allow(
+    dead_code,
+    reason = "kept as the deterministic single-thread protocol test seam"
+)]
 pub fn respond_line(
     line: &str,
     mut handle: impl FnMut(&str, &Value) -> Result<Value, Fault>,
@@ -153,6 +157,10 @@ pub fn respond_line(
 /// # Errors
 ///
 /// Returns the first I/O error from the reader or the writer.
+#[allow(
+    dead_code,
+    reason = "kept as the deterministic single-thread protocol test seam"
+)]
 pub fn serve_lines<R, W, F>(input: R, mut output: W, mut handle: F) -> std::io::Result<()>
 where
     R: std::io::BufRead,
