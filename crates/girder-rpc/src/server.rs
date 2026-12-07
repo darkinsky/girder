@@ -33,8 +33,9 @@ use girder_core::EventBus;
 use girder_core::api::gateway::{
     Connection, ConnectionOutcome, Credential, EventStreams, Peer, PeerDirectory, Rejection,
 };
+use girder_core::host::authorize::{WebAuthorizeRequest, WebserverAuthorize};
 use girder_core::host::webserver::{
-    Responder, RouteKind, WebAuthPolicy, WebAuthRule, WebAuthView, WebRouter,
+    Responder, RouteKind, WebAdmission, WebAuthPolicy, WebAuthRule, WebAuthView, WebRouter,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -1806,12 +1807,69 @@ async fn admit_http(
     let matched = routes
         .match_route(&path)
         .map(|(matched, _, _)| matched.to_owned());
+    if let Some(policy) = policy.filter(|policy| *policy != WebAuthPolicy::Deny) {
+        if let Some(response) = authorize_listener(
+            &server,
+            WebAuthorizeRequest {
+                method,
+                path,
+                query,
+                authorization,
+                policy,
+            },
+        ) {
+            return response;
+        }
+    }
     if let Some(response) =
         refusal_before_handler(&server, request.headers(), policy, matched.as_deref())
     {
         return response;
     }
     next.run(request).await
+}
+
+/// Asks `webserver/authorize` listeners for a decision before the handler runs.
+///
+/// A deny policy never reaches this function. The first listener that returns a decision wins. No
+/// decision leaves directory admission and the legacy open path unchanged. An allow that names no
+/// peer on a required route is unavailable, matching upstream; an allow that names a peer still
+/// passes through the directory, so a listener cannot mint an identity.
+fn authorize_listener(server: &RpcServer, request: WebAuthorizeRequest) -> Option<Response> {
+    let policy = request.policy;
+    let admission = server.bus.bail::<WebserverAuthorize>(request)?;
+    match admission {
+        WebAdmission::Deny { status } => Some(authorize_denial(status)),
+        WebAdmission::Allow { peer } => {
+            if policy == WebAuthPolicy::Required && peer.is_none() {
+                Some(authorize_denial(503))
+            } else if peer.is_some_and(|peer| peer.aborted) {
+                Some(authorize_denial(401))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The plain refusal upstream writes when `webserver/authorize` stops a request.
+fn authorize_denial(status: u16) -> Response {
+    let status = match status {
+        401 | 503 => status,
+        _ => 403,
+    };
+    let body = match status {
+        401 => "unauthorized",
+        503 => "authentication unavailable",
+        _ => "forbidden",
+    };
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 /// The admission refusal to write before a handler runs, when this route has one.

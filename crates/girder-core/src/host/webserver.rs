@@ -72,6 +72,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Serialize;
 use serde_json::Value;
 
 // -------------------------------------------------------------------------------------------------
@@ -1246,7 +1247,8 @@ pub enum ResourceAnswer {
 /// Who may reach a route.
 ///
 /// Upstream `WebAuthPolicy`. A route that names no policy is [`Self::Required`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WebAuthPolicy {
     /// The route answers without a peer.
     Anonymous,

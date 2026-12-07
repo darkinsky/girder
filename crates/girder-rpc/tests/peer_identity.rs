@@ -88,13 +88,16 @@ impl Server {
 }
 
 async fn start(build: impl FnOnce(RpcServer) -> RpcServer) -> Server {
+    start_on(Arc::new(EventBus::new()), build).await
+}
+
+async fn start_on(bus: Arc<EventBus>, build: impl FnOnce(RpcServer) -> RpcServer) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let calls = Arc::new(AtomicUsize::new(0));
-    let server =
-        build(RpcServer::new(Arc::new(EventBus::new())).with_remote(registry(Arc::clone(&calls))));
+    let server = build(RpcServer::new(bus).with_remote(registry(Arc::clone(&calls))));
     tokio::spawn(async move {
         let _ = axum::serve(listener, server.router())
             .with_graceful_shutdown(async move { token.cancelled().await })
@@ -269,6 +272,38 @@ async fn oauth_callback_stays_anonymous_when_a_directory_is_mounted() {
 
     let response = get(&server, "/oauth/callback").await;
     assert_eq!(response.status, 400, "{}", response.body);
+}
+
+/// `webserver/authorize` can refuse a credentialed invoke before the handler reads it.
+///
+/// The listener returns deny for the invoke path only. A valid credential and a valid body would
+/// otherwise run the method; the hook stops that, and the OAuth callback still reaches its handler.
+#[tokio::test]
+async fn webserver_authorize_refuses_invoke_before_the_handler() {
+    let bus = Arc::new(EventBus::new());
+    bus.on_bail::<girder_core::host::authorize::WebserverAuthorize, _>(
+        "test",
+        girder_core::Order::Append,
+        |request| {
+            (request.path == INVOKE_PATH)
+                .then_some(girder_core::host::webserver::WebAdmission::Deny { status: 403 })
+        },
+    );
+    let (directory, credential) = directory_with_operator();
+    let server = start_on(bus, |server| server.with_peer_directory(directory)).await;
+
+    let response = post(
+        &server,
+        &[(PEER_HEADER, credential.as_str())],
+        &invoke_body(&credential),
+    )
+    .await;
+    assert_eq!(response.status, 403, "{}", response.body);
+    assert_eq!(response.body, "forbidden");
+    assert_eq!(server.calls(), 0);
+
+    let callback = get(&server, "/oauth/callback").await;
+    assert_eq!(callback.status, 400, "{}", callback.body);
 }
 
 /// A strict server refuses a request carrying no credential at all.
