@@ -50,7 +50,8 @@
 ### 5. 连接器和其余宿主包
 
 - [ ] 飞书、钉钉、企微、Notion、Linear、腾讯文档、腾讯会议。未配置的连接器返回明确拒绝。
-- [ ] `lsp-stdio`、`storage-domain`、`typert/loader`、webserver 路由表和路由级鉴权。
+- [x] `lsp-stdio` 已接入 CLI 的 capability tool；按 PATH 发现语言服务器，缺少后端时返回明确的 `NoProvider` 工具错误。
+- [ ] `storage-domain`、`typert/loader`、webserver 路由表和路由级鉴权。
 - [ ] `sandbox-windows-acl` 只在 Windows 构建启用。
 
 ### 6. 事件面收尾
