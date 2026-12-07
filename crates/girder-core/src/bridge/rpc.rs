@@ -52,6 +52,21 @@ pub fn serve_acp_stdio() -> std::io::Result<()> {
     serve_protocol(AcpServer::new())
 }
 
+/// Serves ACP on stdio, running each admitted prompt on `provider`.
+///
+/// Stdout receives protocol frames only. A provider that cannot be built stays on
+/// [`serve_acp_stdio`], which refuses the prompt instead of inventing a turn.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_acp_stdio_with_provider(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+) -> std::io::Result<()> {
+    serve_protocol(AcpServer::with_provider(provider, model))
+}
+
 /// Serves the SDK runtime on stdio. Stdout receives protocol frames only.
 ///
 /// # Errors

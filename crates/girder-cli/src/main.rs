@@ -219,7 +219,20 @@ async fn main() -> Result<()> {
     // ACP and SDK own stdout. Boot logs would corrupt the protocol stream, so they run first.
     match &mode {
         Mode::Acp => {
-            girder_core::bridge::serve_acp_stdio().context("acp")?;
+            // A missing key stays closed. The offline script answers a prompt by itself, and this
+            // protocol must not report that invented turn as a model stop.
+            let creds = local_credentials().ok();
+            match girder_core::provider_from_environment_lookup(|name| {
+                lookup_credential(creds.as_deref(), name)
+            }) {
+                Ok(provider) => {
+                    girder_core::bridge::serve_acp_stdio_with_provider(provider, cli.model.clone())
+                        .context("acp")?;
+                }
+                Err(_) => {
+                    girder_core::bridge::serve_acp_stdio().context("acp")?;
+                }
+            }
             return Ok(());
         }
         Mode::Sdk => {

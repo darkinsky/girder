@@ -1,14 +1,17 @@
 //! Automation-only Agent Client Protocol methods.
 //!
 //! The session table is real: create, list, resume, close, and cancel update it. A prompt is admitted
-//! with the upstream content rules first. This deployment has no ACP agent runner, so an admitted
-//! prompt still refuses instead of inventing a model turn.
+//! with the upstream content rules first. A mounted provider then runs one agent turn on that
+//! session's log and returns its stop reason. Without a provider the admitted prompt still refuses,
+//! and no turn is invented.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio_util::sync::CancellationToken;
 
 use serde_json::{Value, json};
 
@@ -24,12 +27,22 @@ struct Record {
     cwd: String,
     created_at: u64,
     active: bool,
+    /// Durable log for prompts this session has actually run.
+    log: Arc<crate::MemorySession>,
+}
+
+struct Runner {
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
 }
 
 /// In-process ACP session table.
 pub struct Server {
     records: Mutex<BTreeMap<String, Record>>,
-    /// How many known sessions have received `session/cancel`. There is no running turn to stop.
+    /// The turn currently inside `session/prompt`, keyed by session id.
+    flights: Mutex<BTreeMap<String, CancellationToken>>,
+    runner: Option<Runner>,
+    /// How many known sessions have received `session/cancel`.
     cancelled: AtomicU64,
     clock: AtomicU64,
     page_size: usize,
@@ -45,17 +58,33 @@ impl Server {
     fn with_page_size(page_size: usize) -> Self {
         Self {
             records: Mutex::new(BTreeMap::new()),
+            flights: Mutex::new(BTreeMap::new()),
+            runner: None,
             cancelled: AtomicU64::new(0),
             clock: AtomicU64::new(1),
             page_size: page_size.max(1),
         }
     }
 
+    /// A bridge whose admitted prompts run on `provider`.
+    ///
+    /// A missing provider stays on [`Self::new`]: this constructor is the only way a prompt becomes
+    /// a turn. `model` is the id sent with each request.
+    #[must_use]
+    pub fn with_provider(provider: Arc<dyn crate::LlmProvider>, model: impl Into<String>) -> Self {
+        let mut server = Self::new();
+        server.runner = Some(Runner {
+            provider,
+            model: model.into(),
+        });
+        server
+    }
+
     /// Dispatches one ACP method.
     ///
     /// # Errors
     ///
-    /// Invalid parameters are `-32602`. A missing agent runner is `-32603`.
+    /// Invalid parameters are `-32602`. A missing agent runner, or a turn that fails, is `-32603`.
     pub fn handle(&self, method: &str, params: &Value) -> Result<Value, Fault> {
         match method {
             "initialize" => Ok(self.initialize()),
@@ -102,6 +131,7 @@ impl Server {
                     cwd,
                     created_at,
                     active: true,
+                    log: Arc::new(crate::MemorySession::new()),
                 },
             );
         Ok(json!({ "sessionId": id, "configOptions": [] }))
@@ -199,23 +229,50 @@ impl Server {
 
     fn prompt(&self, params: &Value) -> Result<Value, Fault> {
         let id = required_id(params, "sessionId")?;
-        let records = self
-            .records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = records.get(&id) else {
-            return Err(Fault::invalid(format!("unknown session: {id}")));
+        let log = {
+            let records = self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(record) = records.get(&id) else {
+                return Err(Fault::invalid(format!("unknown session: {id}")));
+            };
+            if !record.active {
+                return Err(Fault::invalid(format!("unknown session: {id}")));
+            }
+            Arc::clone(&record.log)
         };
-        if !record.active {
-            return Err(Fault::invalid(format!("unknown session: {id}")));
+        let admitted = admit_prompt(params.get("prompt").unwrap_or(&Value::Null))?;
+        let Some(runner) = &self.runner else {
+            return Err(Fault::internal(
+                "ACP prompt needs an agent runner; this deployment does not run a model turn",
+            ));
+        };
+        let cancel = CancellationToken::new();
+        {
+            let mut flights = self
+                .flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flights.contains_key(&id) {
+                return Err(Fault::invalid(
+                    "a prompt is already in flight for this session",
+                ));
+            }
+            flights.insert(id.clone(), cancel.clone());
         }
-        // Admission is the whole check. The text is what a runner would queue; dropping it here is
-        // the refusal, not a turn that ended.
-        let _admitted = admit_prompt(params.get("prompt").unwrap_or(&Value::Null))?;
-        let _acks = self.cancelled.load(Ordering::Relaxed);
-        Err(Fault::internal(
-            "ACP prompt needs an agent runner; this deployment does not run a model turn",
-        ))
+        let _flight = FlightGuard {
+            flights: &self.flights,
+            id: id.clone(),
+        };
+        drive_turn(
+            Arc::clone(&runner.provider),
+            runner.model.clone(),
+            id,
+            log,
+            admitted,
+            cancel,
+        )
     }
 
     fn cancel(&self, params: &Value) {
@@ -229,13 +286,149 @@ impl Server {
             .contains_key(id);
         if known {
             self.cancelled.fetch_add(1, Ordering::Relaxed);
+            if let Some(cancel) = self
+                .flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+            {
+                cancel.cancel();
+            }
         }
+    }
+}
+
+/// Removes the in-flight mark however the prompt returns, including a panic in the caller.
+struct FlightGuard<'a> {
+    flights: &'a Mutex<BTreeMap<String, CancellationToken>>,
+    id: String,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 
 impl Default for Server {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn drive_turn(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
+    session_id: String,
+    session: Arc<crate::MemorySession>,
+    admitted: String,
+    cancel: CancellationToken,
+) -> Result<Value, Fault> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("acp-prompt".to_owned())
+        .spawn(move || {
+            let _ = sender.send(run_turn_blocking(
+                provider, model, session_id, session, admitted, cancel,
+            ));
+        })
+        .map_err(|_| Fault::internal("turn failed: the agent runner could not start"))?;
+    receiver
+        .recv()
+        .unwrap_or_else(|_| Err(Fault::internal("turn failed: the agent runner stopped")))
+}
+
+fn run_turn_blocking(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
+    session_id: String,
+    session: Arc<crate::MemorySession>,
+    admitted: String,
+    cancel: CancellationToken,
+) -> Result<Value, Fault> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Fault::internal("turn failed: the agent runner could not start"))?;
+    runtime.block_on(finish_turn(
+        provider, model, session_id, session, admitted, cancel,
+    ))
+}
+
+async fn finish_turn(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
+    session_id: String,
+    session: Arc<crate::MemorySession>,
+    admitted: String,
+    cancel: CancellationToken,
+) -> Result<Value, Fault> {
+    use crate::Session as _;
+    use futures::StreamExt as _;
+
+    let agent_id = crate::AgentId::new(session_id)
+        .map_err(|_| Fault::internal("turn failed: the session id cannot name an agent"))?;
+    let tools: Arc<dyn crate::ToolRegistryView> = Arc::new(crate::ToolRegistry::new());
+    let context = Arc::new(crate::LoopContext::new(
+        provider,
+        tools,
+        Arc::clone(&session) as Arc<dyn crate::Session>,
+        Arc::new(crate::EventBus::new()),
+        model,
+        agent_id,
+    ));
+    let mut saw_cancel = cancel.is_cancelled();
+    let mut failure: Option<String> = None;
+    let mut stream = std::pin::pin!(crate::run(context, admitted, cancel.clone()));
+    while let Some(step) = stream.next().await {
+        match step {
+            Ok(_) => {}
+            Err(crate::LoopError::Cancelled)
+            | Err(crate::LoopError::Llm(crate::LlmError::Cancelled)) => {
+                saw_cancel = true;
+            }
+            Err(error) => {
+                if failure.is_none() {
+                    failure = Some(error.to_string());
+                }
+            }
+        }
+    }
+    if cancel.is_cancelled() || saw_cancel {
+        return Ok(json!({ "stopReason": "cancelled" }));
+    }
+    if let Some(message) = failure {
+        return Err(Fault::internal(format!("turn failed: {message}")));
+    }
+    let events = session.replay().await.unwrap_or_default();
+    let reason = events.iter().rev().find_map(|event| match event {
+        crate::SessionEvent::TurnEnd { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    match reason {
+        None => Ok(json!({ "stopReason": "cancelled" })),
+        Some(crate::TurnEndReason::Failed { message, code }) if code != "MAX_TOKENS" => {
+            Err(Fault::internal(format!("turn failed: {message}")))
+        }
+        Some(reason) => Ok(json!({ "stopReason": stop_reason(&reason) })),
+    }
+}
+
+/// Upstream `turnEndToStopReason`, for the endings this loop actually records.
+///
+/// `cancelled` is not produced here. Explicit `session/cancel` settles that reason before the
+/// durable ending is read. A failed turn other than the output ceiling is rejected by the caller.
+fn stop_reason(reason: &crate::TurnEndReason) -> &'static str {
+    match reason {
+        crate::TurnEndReason::Failed { code, .. } if code == "MAX_TOKENS" => "max_tokens",
+        crate::TurnEndReason::Completed
+        | crate::TurnEndReason::Aborted { .. }
+        | crate::TurnEndReason::Blocked
+        | crate::TurnEndReason::Budget
+        | crate::TurnEndReason::Failed { .. } => "end_turn",
     }
 }
 
@@ -623,6 +816,223 @@ mod tests {
                 "{} does not contain {message}",
                 error.message
             );
+        }
+    }
+
+    #[test]
+    fn a_mounted_provider_returns_the_turn_stop_reason_and_cancel_wins() {
+        let answered = Arc::new(ScriptedProvider {
+            finish: crate::FinishReason::Stop,
+            fail: None,
+            users: Mutex::new(0),
+            last_user: Mutex::new(String::new()),
+        });
+        let server = Server::with_provider(
+            Arc::clone(&answered) as Arc<dyn crate::LlmProvider>,
+            "test-model",
+        );
+        let id = session_id(&server);
+        let result = server
+        .handle(
+            "session/prompt",
+            &json!({
+                "sessionId": id,
+                "prompt": [
+                    { "type": "text", "text": "before" },
+                    { "type": "resource_link", "name": "Guide", "uri": "https://example.test/guide" },
+                    { "type": "text", "text": "after" }
+                ]
+            }),
+        )
+        .expect("prompt");
+        assert_eq!(result["stopReason"], "end_turn");
+        assert!(
+            answered
+                .last_user
+                .lock()
+                .expect("user")
+                .contains("[resource_link name=\"Guide\" uri=\"https://example.test/guide\"]")
+        );
+        server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": id, "prompt": [{ "type": "text", "text": "second" }] }),
+            )
+            .expect("second");
+        assert!(
+            *answered.users.lock().expect("users") >= 2,
+            "the second prompt continues the same session log"
+        );
+
+        let limited = Server::with_provider(
+            Arc::new(ScriptedProvider {
+                finish: crate::FinishReason::Length,
+                fail: None,
+                users: Mutex::new(0),
+                last_user: Mutex::new(String::new()),
+            }),
+            "test-model",
+        );
+        let limited_id = session_id(&limited);
+        let ceiling = limited
+        .handle(
+            "session/prompt",
+            &json!({ "sessionId": limited_id, "prompt": [{ "type": "text", "text": "bound" }] }),
+        )
+        .expect("ceiling");
+        assert_eq!(ceiling["stopReason"], "max_tokens");
+
+        let broken = Server::with_provider(
+            Arc::new(ScriptedProvider {
+                finish: crate::FinishReason::Stop,
+                fail: Some("boom".to_owned()),
+                users: Mutex::new(0),
+                last_user: Mutex::new(String::new()),
+            }),
+            "test-model",
+        );
+        let broken_id = session_id(&broken);
+        let failed = broken
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": broken_id, "prompt": [{ "type": "text", "text": "fail" }] }),
+            )
+            .expect_err("provider");
+        assert_eq!(failed.code, -32603);
+        assert!(failed.message.contains("boom"), "{}", failed.message);
+
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holding = Server::with_provider(
+            Arc::new(HoldingProvider {
+                started: Arc::clone(&started),
+            }),
+            "test-model",
+        );
+        let holding = Arc::new(holding);
+        let holding_id = session_id(&holding);
+        let worker = {
+            let holding = Arc::clone(&holding);
+            let holding_id = holding_id.clone();
+            std::thread::spawn(move || {
+                holding.handle(
+                "session/prompt",
+                &json!({ "sessionId": holding_id, "prompt": [{ "type": "text", "text": "hold" }] }),
+            )
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the provider never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let occupied = holding
+        .handle(
+            "session/prompt",
+            &json!({ "sessionId": holding_id, "prompt": [{ "type": "text", "text": "again" }] }),
+        )
+        .expect_err("occupied");
+        assert_eq!(occupied.code, -32602);
+        assert!(occupied.message.contains("already in flight"));
+        holding
+            .handle("session/cancel", &json!({ "sessionId": holding_id }))
+            .expect("cancel");
+        let cancelled = worker.join().expect("worker").expect("cancelled prompt");
+        assert_eq!(cancelled["stopReason"], "cancelled");
+    }
+
+    fn session_id(server: &Server) -> String {
+        server
+            .handle("session/new", &json!({ "cwd": "/tmp" }))
+            .expect("new")["sessionId"]
+            .as_str()
+            .expect("id")
+            .to_owned()
+    }
+
+    struct ScriptedProvider {
+        finish: crate::FinishReason,
+        fail: Option<String>,
+        users: Mutex<usize>,
+        last_user: Mutex<String>,
+    }
+
+    impl crate::LlmProvider for ScriptedProvider {
+        fn stream(
+            &self,
+            request: crate::LlmRequest,
+            _cancel: CancellationToken,
+        ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
+            let mut users = 0;
+            let mut last = String::new();
+            for message in &request.messages {
+                if message.role != crate::Role::User {
+                    continue;
+                }
+                users += 1;
+                for block in &message.content {
+                    if let crate::ContentBlock::Text { text } = block {
+                        last.push_str(text);
+                    }
+                }
+            }
+            *self.users.lock().expect("users") = users;
+            *self.last_user.lock().expect("last") = last;
+            if let Some(message) = self.fail.clone() {
+                return Box::pin(async move { Err(crate::LlmError::Provider(message)) });
+            }
+            let finish = self.finish.clone();
+            Box::pin(async move {
+                let chunks = vec![
+                    crate::StreamChunk::BlockStart {
+                        index: 0,
+                        block_type: "text".to_owned(),
+                    },
+                    crate::StreamChunk::TextDelta {
+                        index: 0,
+                        text: "answer".to_owned(),
+                    },
+                    crate::StreamChunk::BlockEnd {
+                        index: 0,
+                        block: crate::ContentBlock::Text {
+                            text: "answer".to_owned(),
+                        },
+                    },
+                    crate::StreamChunk::Finish { reason: finish },
+                ];
+                Ok(Box::pin(futures::stream::iter(chunks)) as crate::ChunkStream)
+            })
+        }
+    }
+
+    struct HoldingProvider {
+        started: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::LlmProvider for HoldingProvider {
+        fn stream(
+            &self,
+            _request: crate::LlmRequest,
+            cancel: CancellationToken,
+        ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                started.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(crate::LlmError::Cancelled);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(crate::LlmError::Provider(
+                            "cancel was not observed".to_owned(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
         }
     }
 
