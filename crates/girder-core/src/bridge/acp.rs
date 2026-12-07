@@ -1,7 +1,8 @@
 //! Automation-only Agent Client Protocol methods.
 //!
-//! The session table is real: create, list, resume, close, and cancel update it. A prompt does not
-//! invent a model turn. This deployment has no ACP agent runner, so `session/prompt` refuses.
+//! The session table is real: create, list, resume, close, and cancel update it. A prompt is admitted
+//! with the upstream content rules first. This deployment has no ACP agent runner, so an admitted
+//! prompt still refuses instead of inventing a model turn.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -208,9 +209,9 @@ impl Server {
         if !record.active {
             return Err(Fault::invalid(format!("unknown session: {id}")));
         }
-        if !params.get("prompt").is_some_and(Value::is_array) {
-            return Err(Fault::invalid("prompt must be an array"));
-        }
+        // Admission is the whole check. The text is what a runner would queue; dropping it here is
+        // the refusal, not a turn that ended.
+        let _admitted = admit_prompt(params.get("prompt").unwrap_or(&Value::Null))?;
         let _acks = self.cancelled.load(Ordering::Relaxed);
         Err(Fault::internal(
             "ACP prompt needs an agent runner; this deployment does not run a model turn",
@@ -246,6 +247,59 @@ fn workspace_cwd(params: &Value) -> Result<String, Fault> {
         Some(Value::Array(_)) => Err(Fault::invalid("additionalDirectories is not supported")),
         Some(_) => Err(Fault::invalid("additionalDirectories is not supported")),
     }
+}
+
+/// Admit one ACP prompt into the single text block a runner would queue.
+///
+/// Upstream `admitAcpPrompt` for the baseline this bridge can actually check: adjacent text is
+/// concatenated, a resource link becomes the bracketed reference, and audio, embedded resources,
+/// images, and unknown blocks are invalid parameters. Images stay refused because `initialize`
+/// advertises `promptCapabilities.image: false` and no attachment store is mounted. An admitted
+/// body that is only whitespace is `empty prompt`.
+fn admit_prompt(prompt: &Value) -> Result<String, Fault> {
+    let Some(blocks) = prompt.as_array() else {
+        return Err(Fault::invalid("prompt must be an array"));
+    };
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") if block.get("text").is_some_and(Value::is_string) => {}
+            Some("resource_link")
+                if block.get("name").is_some_and(Value::is_string)
+                    && block.get("uri").is_some_and(Value::is_string) => {}
+            Some("image") => {
+                return Err(Fault::invalid(
+                    "inline image prompts were not advertised by this connection",
+                ));
+            }
+            Some("audio") => {
+                return Err(Fault::invalid("audio prompt content is not supported"));
+            }
+            Some("resource") => {
+                return Err(Fault::invalid(
+                    "embedded resource prompt content is not supported",
+                ));
+            }
+            _ => return Err(Fault::invalid("unsupported ACP prompt content")),
+        }
+    }
+    let mut pending = String::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => pending.push_str(block["text"].as_str().unwrap_or("")),
+            Some("resource_link") => {
+                let name = serde_json::to_string(block["name"].as_str().unwrap_or(""))
+                    .unwrap_or_else(|_| "\"\"".to_owned());
+                let uri = serde_json::to_string(block["uri"].as_str().unwrap_or(""))
+                    .unwrap_or_else(|_| "\"\"".to_owned());
+                pending.push_str(&format!("\n[resource_link name={name} uri={uri}]\n"));
+            }
+            _ => {}
+        }
+    }
+    if pending.trim().is_empty() {
+        return Err(Fault::invalid("empty prompt"));
+    }
+    Ok(pending)
 }
 
 fn reject_mcp(params: &Value) -> Result<(), Fault> {
@@ -488,6 +542,22 @@ mod tests {
             .expect_err("prompt");
         assert!(prompt.message.contains("agent runner"));
         assert_eq!(prompt.code, -32603);
+        let audio = server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": id, "prompt": [{ "type": "audio", "data": "AQ==" }] }),
+            )
+            .expect_err("audio");
+        assert_eq!(audio.code, -32602);
+        assert!(audio.message.contains("audio prompt"));
+        let empty = server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": id, "prompt": [{ "type": "text", "text": " \n " }] }),
+            )
+            .expect_err("empty");
+        assert_eq!(empty.code, -32602);
+        assert_eq!(empty.message, "empty prompt");
         server
             .handle("session/cancel", &json!({ "sessionId": id }))
             .expect("cancel");
@@ -509,6 +579,51 @@ mod tests {
                 .handle("session/list", &json!({ "cursor": "not a cursor" }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn admits_text_and_resource_links_before_refusing_to_run_a_turn() {
+        let admitted = admit_prompt(&json!([
+            { "type": "text", "text": "before" },
+            { "type": "resource_link", "name": "Guide", "uri": "https://example.test/guide" },
+            { "type": "text", "text": "after" }
+        ]))
+        .expect("admit");
+        assert_eq!(
+            admitted,
+            "before\n[resource_link name=\"Guide\" uri=\"https://example.test/guide\"]\nafter"
+        );
+        let quoted = admit_prompt(&json!([
+            { "type": "resource_link", "name": "a\"b", "uri": "file:///tmp/a b" }
+        ]))
+        .expect("quoted");
+        assert_eq!(
+            quoted,
+            "\n[resource_link name=\"a\\\"b\" uri=\"file:///tmp/a b\"]\n"
+        );
+        for (prompt, message) in [
+            (
+                json!([{ "type": "image", "data": "AQ==", "mimeType": "image/png" }]),
+                "not advertised",
+            ),
+            (
+                json!([{ "type": "resource", "resource": { "text": "a" } }]),
+                "embedded resource",
+            ),
+            (
+                json!([{ "type": "thought", "text": "hidden" }]),
+                "unsupported",
+            ),
+            (json!("hello"), "prompt must be an array"),
+        ] {
+            let error = admit_prompt(&prompt).expect_err("rejected");
+            assert_eq!(error.code, -32602);
+            assert!(
+                error.message.contains(message),
+                "{} does not contain {message}",
+                error.message
+            );
+        }
     }
 
     #[test]
