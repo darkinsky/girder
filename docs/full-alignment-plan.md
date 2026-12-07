@@ -51,7 +51,7 @@
 
 - [ ] 飞书、钉钉、企微、Notion、Linear、腾讯文档、腾讯会议。未配置的连接器返回明确拒绝。
 - [x] `lsp-stdio` 已接入 CLI 的 capability tool；按 PATH 发现语言服务器，缺少后端时返回明确的 `NoProvider` 工具错误。
-- [ ] `storage-domain`、`typert/loader` 仍未进入生产路径。webserver 路由表已接入生产 HTTP：`/oauth/callback` 为 anonymous，其余已挂载 API 为 required；挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前拒绝未授权请求。`webserver/authorize` 在非 deny 路由上先于 handler 派发，监听器的拒绝优先生效。mux 仍由升级处理函数做唯一一次连接准入。`webserver/request` 和 `webserver/upgrade` 仍未接线。
+- [ ] `storage-domain`、`typert/loader` 仍未进入生产路径。webserver 路由表已接入生产 HTTP：`/oauth/callback` 为 anonymous，其余已挂载 API 为 required；挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前拒绝未授权请求。`webserver/authorize`、`webserver/request` 和 `webserver/upgrade` 已接入，监听器可以在 handler 或 mux 接管前拒绝请求。mux 仍由升级处理函数做唯一一次连接准入。`webserver/entry-url` 和 `webserver/index-inject` 仍未接线。
 - [ ] `sandbox-windows-acl` 只在 Windows 构建启用。
 
 ### 6. 事件面收尾
@@ -60,4 +60,4 @@
 
 ## 当前
 
-第 1 项中除当前主机沙箱后端外的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机未安装 bwrap，内核 Landlock 也不可用，因此 `workspace-write` 仍按设计 fail-closed。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。生产 HTTP 路由按 `WebRouter` 的策略准入：OAuth 回调保持匿名，其余已挂载 API 在挂载 peer directory 后要求身份，invoke 和 open-in-app 在处理函数读请求体之前拒绝。`webserver/authorize` 会在这些路由上先派发，监听器可以拒绝请求。mux 的连接准入仍在升级处理函数里完成一次。真实 subagent 通知、完整权限预设、Cordis host、连接器真实调用、`storage-domain`、`typert/loader`、`webserver/request`、`webserver/upgrade` 及部分未派发的宿主事件仍待实现。
+第 1 项中除当前主机沙箱后端外的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机未安装 bwrap，内核 Landlock 也不可用，因此 `workspace-write` 仍按设计 fail-closed。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。生产 HTTP 路由按 `WebRouter` 的策略准入：OAuth 回调保持匿名，其余已挂载 API 在挂载 peer directory 后要求身份，invoke 和 open-in-app 在处理函数读请求体之前拒绝。`webserver/authorize`、`webserver/request` 和 `webserver/upgrade` 已在生产路径派发，监听器可以拒绝请求。mux 的连接准入仍在升级处理函数里完成一次。真实 subagent 通知、完整权限预设、Cordis host、连接器真实调用、`storage-domain`、`typert/loader`、`webserver/entry-url`、`webserver/index-inject` 及部分未派发的宿主事件仍待实现。

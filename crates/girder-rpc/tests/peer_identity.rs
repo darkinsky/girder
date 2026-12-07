@@ -306,6 +306,40 @@ async fn webserver_authorize_refuses_invoke_before_the_handler() {
     assert_eq!(callback.status, 400, "{}", callback.body);
 }
 
+/// `webserver/request` can short-circuit a real HTTP request before the RPC handler runs.
+#[tokio::test]
+async fn webserver_request_can_short_circuit_before_the_handler() {
+    let bus = Arc::new(EventBus::new());
+    bus.on_waterfall::<girder_core::host::authorize::WebserverRequest, _>(
+        "test",
+        girder_core::Order::Append,
+        |request, _next| {
+            Box::pin(async move {
+                if request.path == INVOKE_PATH {
+                    girder_core::host::authorize::WebserverDecision::Respond {
+                        status: 418,
+                        body: "request middleware".to_owned(),
+                    }
+                } else {
+                    girder_core::host::authorize::WebserverDecision::Continue
+                }
+            })
+        },
+    );
+    let (directory, credential) = directory_with_operator();
+    let server = start_on(bus, |server| server.with_peer_directory(directory)).await;
+
+    let response = post(
+        &server,
+        &[(PEER_HEADER, credential.as_str())],
+        &invoke_body(&credential),
+    )
+    .await;
+    assert_eq!(response.status, 418, "{}", response.body);
+    assert_eq!(response.body, "request middleware");
+    assert_eq!(server.calls(), 0);
+}
+
 /// A strict server refuses a request carrying no credential at all.
 ///
 /// 401 rather than 403: the Host/Origin fence passed (no `Origin` means not a page), and what is
@@ -541,6 +575,42 @@ async fn strict_mode_refuses_an_uncredentialed_socket() {
 
     let result = tokio_tungstenite::connect_async(server.mux()).await;
     assert!(result.is_err(), "an unadmitted socket must not be upgraded");
+}
+
+/// `webserver/upgrade` can stop an admitted upgrade before the mux owns the socket.
+#[tokio::test]
+async fn webserver_upgrade_can_short_circuit_before_the_mux() {
+    let bus = Arc::new(EventBus::new());
+    bus.on_waterfall::<girder_core::host::authorize::WebserverUpgrade, _>(
+        "test",
+        girder_core::Order::Append,
+        |request, _next| {
+            Box::pin(async move {
+                if request.path == "/api/remote.mux" {
+                    girder_core::host::authorize::WebserverDecision::Respond {
+                        status: 418,
+                        body: "upgrade middleware".to_owned(),
+                    }
+                } else {
+                    girder_core::host::authorize::WebserverDecision::Continue
+                }
+            })
+        },
+    );
+    let (directory, credential) = directory_with_operator();
+    let server = start_on(bus, |server| server.with_peer_directory(directory)).await;
+
+    let request = ClientRequestBuilder::new(server.mux().parse().unwrap())
+        .with_header(PEER_HEADER, credential.as_str());
+    let error = tokio_tungstenite::connect_async(request)
+        .await
+        .expect_err("upgrade middleware must refuse the socket");
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), 418);
+        }
+        other => panic!("expected HTTP refusal, got {other:?}"),
+    }
 }
 
 /// A subscription on an admitted socket speaks for the connection's Peer.

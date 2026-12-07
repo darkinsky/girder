@@ -33,7 +33,10 @@ use girder_core::EventBus;
 use girder_core::api::gateway::{
     Connection, ConnectionOutcome, Credential, EventStreams, Peer, PeerDirectory, Rejection,
 };
-use girder_core::host::authorize::{WebAuthorizeRequest, WebserverAuthorize};
+use girder_core::host::authorize::{
+    WebAuthorizeRequest, WebRequestArgs, WebUpgradeArgs, WebserverAuthorize, WebserverDecision,
+    WebserverRequest, WebserverUpgrade,
+};
 use girder_core::host::webserver::{
     Responder, RouteKind, WebAdmission, WebAuthPolicy, WebAuthRule, WebAuthView, WebRouter,
 };
@@ -1811,10 +1814,10 @@ async fn admit_http(
         if let Some(response) = authorize_listener(
             &server,
             WebAuthorizeRequest {
-                method,
-                path,
-                query,
-                authorization,
+                method: method.clone(),
+                path: path.clone(),
+                query: query.clone(),
+                authorization: authorization.clone(),
                 policy,
             },
         ) {
@@ -1826,7 +1829,22 @@ async fn admit_http(
     {
         return response;
     }
-    next.run(request).await
+    let decision = server
+        .bus
+        .waterfall::<WebserverRequest, _>(
+            WebRequestArgs {
+                method: method.clone(),
+                path: path.clone(),
+                query: query.clone(),
+                authorization: authorization.clone(),
+            },
+            move |_| Box::pin(async move { WebserverDecision::Continue }),
+        )
+        .await;
+    match decision {
+        WebserverDecision::Continue => next.run(request).await,
+        WebserverDecision::Respond { status, body } => plain_webserver_response(status, body),
+    }
 }
 
 /// Asks `webserver/authorize` listeners for a decision before the handler runs.
@@ -1868,6 +1886,20 @@ fn authorize_denial(status: u16) -> Response {
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn plain_webserver_response(status: u16, body: String) -> Response {
+    let mut response = Response::new(axum::body::Body::from(body));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
 }
@@ -2103,6 +2135,27 @@ async fn upgrade(
         Ok(connection) => connection,
         Err(status) => return status.into_response(),
     };
+    let request = WebUpgradeArgs {
+        method: "GET".to_owned(),
+        path: uri.path().to_owned(),
+        query: uri.query().unwrap_or("").to_owned(),
+        authorization: headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        peer: connection
+            .as_ref()
+            .map(|connection| connection.peer().id().as_str().to_owned()),
+    };
+    let decision = server
+        .bus
+        .waterfall::<WebserverUpgrade, _>(request, |_| {
+            Box::pin(async { WebserverDecision::Continue })
+        })
+        .await;
+    if let WebserverDecision::Respond { status, body } = decision {
+        return plain_webserver_response(status, body);
+    }
     // The upstream stream mux is the protocol on this path. The old event generation remains
     // available only for callers that explicitly opt into it while local compatibility consumers
     // migrate; browser, Node, and other clients all get the standard mux by default.

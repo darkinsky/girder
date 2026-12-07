@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::webserver::{WebAdmission, WebAuthPolicy};
 use crate::Bail;
+use crate::Waterfall;
 
 /// The request a `webserver/authorize` listener sees.
 ///
@@ -37,4 +38,70 @@ impl Bail for WebserverAuthorize {
     const NAME: &'static str = "webserver/authorize";
     type Args = WebAuthorizeRequest;
     type Out = WebAdmission;
+}
+
+/// The transport-neutral result of a webserver middleware waterfall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebserverDecision {
+    /// Continue to the matched handler.
+    Continue,
+    /// Stop before the matched handler and write this response.
+    Respond {
+        /// HTTP status.
+        status: u16,
+        /// Plain-text response body.
+        body: String,
+    },
+}
+
+/// Metadata passed to `webserver/request` listeners.
+///
+/// The transport keeps ownership of the live HTTP request and response. Listeners can inspect the
+/// stable request metadata and either call `next` or return a response from the waterfall.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebRequestArgs {
+    /// The HTTP method.
+    pub method: String,
+    /// The pathname, without a query.
+    pub path: String,
+    /// The raw query, without the leading `?`.
+    pub query: String,
+    /// The `Authorization` header, when the caller presented one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<String>,
+}
+
+/// The `webserver/request` waterfall.
+pub struct WebserverRequest;
+
+impl Waterfall for WebserverRequest {
+    const NAME: &'static str = "webserver/request";
+    type Args = WebRequestArgs;
+    type Out = WebserverDecision;
+}
+
+/// Metadata passed to `webserver/upgrade` listeners.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebUpgradeArgs {
+    /// The HTTP method used for the upgrade.
+    pub method: String,
+    /// The pathname, without a query.
+    pub path: String,
+    /// The raw query, without the leading `?`.
+    pub query: String,
+    /// The `Authorization` header, when the caller presented one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<String>,
+    /// The admitted peer id, when this server verifies identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
+/// The `webserver/upgrade` waterfall.
+pub struct WebserverUpgrade;
+
+impl Waterfall for WebserverUpgrade {
+    const NAME: &'static str = "webserver/upgrade";
+    type Args = WebUpgradeArgs;
+    type Out = WebserverDecision;
 }
