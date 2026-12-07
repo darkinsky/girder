@@ -1,16 +1,18 @@
 //! DeepSeek Harness SDK JSON-RPC methods.
 //!
 //! `initialize` records the working directory and model route. `session/prompt` and `session/query`
-//! enqueue a text prompt and return its id. They do not emit an assistant message. `session/wait`
-//! returns when the session has no running turn, which is immediate because this bridge does not
-//! start one.
+//! enqueue a text prompt and return its id immediately. When a provider is mounted, the prompt runs
+//! on that provider; `session/wait` returns after the session's queued turns finish. Without a
+//! provider the prompt stays queued and `session/wait` returns immediately.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::jsonrpc::Fault;
 use crate::api::remote::canonical_client_time_zone;
@@ -18,6 +20,30 @@ use crate::api::remote::canonical_client_time_zone;
 struct Session {
     cwd: PathBuf,
     queued: Vec<(String, String)>,
+    lane: Option<Arc<Lane>>,
+}
+
+struct Runner {
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
+}
+
+struct Lane {
+    gate: Mutex<Gate>,
+    cv: Condvar,
+    log: Arc<crate::MemorySession>,
+    cancel: CancellationToken,
+}
+
+struct Gate {
+    queue: VecDeque<String>,
+    phase: Phase,
+}
+
+enum Phase {
+    Idle,
+    Running,
+    Failed(String),
 }
 
 /// One SDK runtime.
@@ -27,6 +53,10 @@ pub struct Server {
     cwd: Mutex<PathBuf>,
     sessions: Mutex<BTreeMap<String, Session>>,
     messages: AtomicU64,
+    runner: Option<Runner>,
+    lanes: Mutex<Vec<Arc<Lane>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -39,7 +69,26 @@ impl Server {
             cwd: Mutex::new(PathBuf::new()),
             sessions: Mutex::new(BTreeMap::new()),
             messages: AtomicU64::new(1),
+            runner: None,
+            lanes: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
+            stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A runtime whose prompts run on `provider`.
+    ///
+    /// `session/prompt` still returns as soon as the message is queued. `session/wait` is what
+    /// observes the turn. A server without this constructor keeps the prompt queued and does not
+    /// invent an assistant message.
+    #[must_use]
+    pub fn with_provider(provider: Arc<dyn crate::LlmProvider>, model: impl Into<String>) -> Self {
+        let mut server = Self::new();
+        server.runner = Some(Runner {
+            provider,
+            model: model.into(),
+        });
+        server
     }
 
     /// Dispatches one SDK method.
@@ -66,6 +115,7 @@ impl Server {
             }
             "shutdown" => {
                 self.shut_down.store(true, Ordering::Relaxed);
+                self.finish();
                 Ok(json!({}))
             }
             _ => Err(Fault::internal(format!(
@@ -223,8 +273,30 @@ impl Server {
                 "unknown SDK session: {session_id}"
             )));
         };
-        let _queued = session.queued.len();
-        Ok(json!({}))
+        let lane = session.lane.clone();
+        drop(sessions);
+        let Some(lane) = lane else {
+            return Ok(json!({}));
+        };
+        let mut gate = lane
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Phase::Failed(message) = &gate.phase {
+                let message = message.clone();
+                gate.phase = Phase::Idle;
+                lane.cv.notify_all();
+                return Err(Fault::internal(message));
+            }
+            if matches!(gate.phase, Phase::Idle) && gate.queue.is_empty() {
+                return Ok(json!({}));
+            }
+            gate = lane
+                .cv
+                .wait(gate)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     fn working_directory(&self, params: &Value, path: Option<&str>) -> Result<Value, Fault> {
@@ -254,6 +326,7 @@ impl Server {
                 Session {
                     cwd,
                     queued: Vec::new(),
+                    lane: None,
                 },
             );
         }
@@ -294,14 +367,100 @@ impl Server {
                 Session {
                     cwd,
                     queued: Vec::new(),
+                    lane: None,
                 },
             );
         }
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| Fault::internal("protocol"))?;
-        session.queued.push((message_id, text));
+        session.queued.push((message_id, text.clone()));
+        let existing = session.lane.clone();
+        drop(sessions);
+        if self.runner.is_some() {
+            let lane = existing.unwrap_or_else(|| {
+                let lane = self.open_lane(session_id);
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = sessions.get_mut(session_id) {
+                    if let Some(existing) = session.lane.clone() {
+                        return existing;
+                    }
+                    session.lane = Some(Arc::clone(&lane));
+                }
+                lane
+            });
+            lane.gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queue
+                .push_back(text);
+            lane.cv.notify_all();
+        }
         Ok(())
+    }
+
+    fn open_lane(&self, session_id: &str) -> Arc<Lane> {
+        let lane = Arc::new(Lane {
+            gate: Mutex::new(Gate {
+                queue: VecDeque::new(),
+                phase: Phase::Idle,
+            }),
+            cv: Condvar::new(),
+            log: Arc::new(crate::MemorySession::new()),
+            cancel: CancellationToken::new(),
+        });
+        let Some(runner) = &self.runner else {
+            return lane;
+        };
+        let worker_lane = Arc::clone(&lane);
+        let provider = Arc::clone(&runner.provider);
+        let model = runner.model.clone();
+        let stop = Arc::clone(&self.stop);
+        let owned_session = session_id.to_owned();
+        let worker = std::thread::Builder::new()
+            .name(format!("sdk-{owned_session}"))
+            .spawn(move || drive_lane(worker_lane, provider, model, owned_session, stop))
+            .ok();
+        self.lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::clone(&lane));
+        if let Some(worker) = worker {
+            self.workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(worker);
+        }
+        lane
+    }
+
+    fn finish(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let lanes = self
+            .lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for lane in lanes {
+            lane.cancel.cancel();
+            let _gate = lane
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lane.cv.notify_all();
+        }
+        let workers = std::mem::take(
+            &mut *self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for worker in workers {
+            let _ = worker.join();
+        }
     }
 
     fn ensure_ready(&self) -> Result<(), Fault> {
@@ -317,6 +476,144 @@ impl Default for Server {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn drive_lane(
+    lane: Arc<Lane>,
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
+    session_id: String,
+    stop: Arc<AtomicBool>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            let mut gate = lane
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.phase = Phase::Failed("turn failed: the agent runner could not start".to_owned());
+            lane.cv.notify_all();
+            return;
+        }
+    };
+    loop {
+        let text = {
+            let mut gate = lane
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                let stopping = stop.load(Ordering::SeqCst) || lane.cancel.is_cancelled();
+                if stopping {
+                    gate.phase = Phase::Idle;
+                    lane.cv.notify_all();
+                    return;
+                }
+                if matches!(gate.phase, Phase::Failed(_)) {
+                    gate = lane
+                        .cv
+                        .wait(gate)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                if let Some(text) = gate.queue.pop_front() {
+                    gate.phase = Phase::Running;
+                    break text;
+                }
+                gate.phase = Phase::Idle;
+                lane.cv.notify_all();
+                gate = lane
+                    .cv
+                    .wait(gate)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        let result = runtime.block_on(run_sdk_prompt(
+            Arc::clone(&provider),
+            model.clone(),
+            session_id.clone(),
+            Arc::clone(&lane.log),
+            text,
+            lane.cancel.clone(),
+        ));
+        if lane.cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
+            let mut gate = lane
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.phase = Phase::Idle;
+            lane.cv.notify_all();
+            return;
+        }
+        if let Err(error) = result {
+            let mut gate = lane
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.phase = Phase::Failed(error);
+            lane.cv.notify_all();
+        }
+    }
+}
+
+async fn run_sdk_prompt(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: String,
+    session_id: String,
+    session: Arc<crate::MemorySession>,
+    text: String,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    use crate::Session as _;
+    use futures::StreamExt as _;
+
+    let agent_id = crate::AgentId::new(session_id)
+        .map_err(|_| "turn failed: the session id cannot name an agent".to_owned())?;
+    let tools = Arc::new(crate::ToolRegistry::new());
+    let context = Arc::new(crate::LoopContext::new(
+        provider,
+        tools,
+        Arc::clone(&session) as Arc<dyn crate::Session>,
+        Arc::new(crate::EventBus::new()),
+        model.clone(),
+        agent_id,
+    ));
+    session
+        .append(crate::SessionEvent::model_selection(
+            crate::core::agent::ModelSelection::new("sdk", model),
+        ))
+        .await
+        .map_err(|error| format!("turn failed: {error}"))?;
+    let mut failure = None;
+    let mut stream = std::pin::pin!(crate::core::agent_loop::run(context, text, cancel.clone()));
+    while let Some(step) = stream.next().await {
+        if let Err(error) = step
+            && !matches!(
+                error,
+                crate::LoopError::Cancelled | crate::LoopError::Llm(crate::LlmError::Cancelled)
+            )
+            && failure.is_none()
+        {
+            failure = Some(error.to_string());
+        }
+    }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    if let Some(message) = failure {
+        return Err(format!("turn failed: {message}"));
+    }
+    Ok(())
 }
 
 fn required_string(params: &Value, name: &str) -> Result<String, Fault> {
@@ -563,5 +860,139 @@ mod tests {
                 .handle("session/wait", &json!({ "sessionId": "s1" }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_mounted_provider_answers_before_wait_returns() {
+        let server = Server::with_provider(Arc::new(ScriptedProvider), "test-model");
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test-model" }),
+            )
+            .expect("init");
+        let receipt = server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": "s1", "contentBlocks": [{ "type": "text", "text": "hello" }] }),
+            )
+            .expect("prompt");
+        assert!(
+            receipt["messageId"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("msg-")
+        );
+        server
+            .handle("session/wait", &json!({ "sessionId": "s1" }))
+            .expect("wait");
+        let log = Arc::clone(
+            &server
+                .sessions
+                .lock()
+                .expect("sessions")
+                .get("s1")
+                .expect("session")
+                .lane
+                .as_ref()
+                .expect("lane")
+                .log,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let text = runtime.block_on(async {
+            use crate::Session as _;
+            log.replay()
+                .await
+                .expect("replay")
+                .into_iter()
+                .filter_map(|event| match event {
+                    crate::SessionEvent::AssistantMessage { message } => Some(
+                        message
+                            .content
+                            .into_iter()
+                            .filter_map(|block| match block {
+                                crate::ContentBlock::Text { text } => Some(text),
+                                _ => None,
+                            })
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect::<String>()
+        });
+        assert_eq!(text, "answer");
+    }
+
+    #[test]
+    fn wait_reports_a_provider_failure() {
+        let server = Server::with_provider(Arc::new(FailingProvider), "test-model");
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test-model" }),
+            )
+            .expect("init");
+        server
+            .handle(
+                "session/prompt",
+                &json!({ "sessionId": "s1", "contentBlocks": [{ "type": "text", "text": "hello" }] }),
+            )
+            .expect("prompt");
+        let error = server
+            .handle("session/wait", &json!({ "sessionId": "s1" }))
+            .expect_err("failure");
+        assert!(
+            error.message.contains("provider failed"),
+            "{}",
+            error.message
+        );
+    }
+
+    struct ScriptedProvider;
+
+    impl crate::LlmProvider for ScriptedProvider {
+        fn stream(
+            &self,
+            _request: crate::LlmRequest,
+            _cancel: CancellationToken,
+        ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
+            Box::pin(async move {
+                let chunks = vec![
+                    crate::StreamChunk::BlockStart {
+                        index: 0,
+                        block_type: "text".to_owned(),
+                    },
+                    crate::StreamChunk::TextDelta {
+                        index: 0,
+                        text: "answer".to_owned(),
+                    },
+                    crate::StreamChunk::BlockEnd {
+                        index: 0,
+                        block: crate::ContentBlock::Text {
+                            text: "answer".to_owned(),
+                        },
+                    },
+                    crate::StreamChunk::Finish {
+                        reason: crate::FinishReason::Stop,
+                    },
+                ];
+                Ok(Box::pin(futures::stream::iter(chunks)) as crate::ChunkStream)
+            })
+        }
+    }
+
+    struct FailingProvider;
+
+    impl crate::LlmProvider for FailingProvider {
+        fn stream(
+            &self,
+            _request: crate::LlmRequest,
+            _cancel: CancellationToken,
+        ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
+            Box::pin(async { Err(crate::LlmError::Provider("provider failed".to_owned())) })
+        }
     }
 }

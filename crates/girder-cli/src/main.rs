@@ -241,7 +241,18 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Mode::Sdk => {
-            girder_core::bridge::serve_sdk_stdio().context("sdk")?;
+            let creds = local_credentials().ok();
+            match girder_core::provider_from_environment_lookup(|name| {
+                lookup_credential(creds.as_deref(), name)
+            }) {
+                Ok(provider) => {
+                    girder_core::bridge::serve_sdk_stdio_with_provider(provider, cli.model.clone())
+                        .context("sdk")?;
+                }
+                Err(_) => {
+                    girder_core::bridge::serve_sdk_stdio().context("sdk")?;
+                }
+            }
             return Ok(());
         }
         Mode::Prompt(_)

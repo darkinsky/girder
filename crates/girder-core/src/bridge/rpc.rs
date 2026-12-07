@@ -101,6 +101,21 @@ pub fn serve_sdk_stdio() -> std::io::Result<()> {
     serve_protocol(SdkServer::new())
 }
 
+/// Serves the SDK runtime on stdio and runs admitted prompts on `provider`.
+///
+/// Stdout receives protocol frames only. A missing provider stays on [`serve_sdk_stdio`], which
+/// queues the prompt and does not invent a turn.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_sdk_stdio_with_provider(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+) -> std::io::Result<()> {
+    serve_protocol(SdkServer::with_provider(provider, model))
+}
+
 fn register_table(
     registry: &mut RemoteRegistry,
     namespace: &str,
