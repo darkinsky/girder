@@ -57,6 +57,15 @@ pub enum Frame {
         /// Parameters object.
         params: Value,
     },
+    /// A response to a request sent by this process.
+    Response {
+        /// The JSON-RPC id, preserved verbatim.
+        id: Value,
+        /// The successful result, when present.
+        result: Option<Value>,
+        /// The error object, when present.
+        error: Option<Value>,
+    },
     /// A response to a request this process did not send, or a frame with nothing to do.
     Ignore,
 }
@@ -88,6 +97,16 @@ pub fn decode_line(line: &str) -> Frame {
             method: method.to_owned(),
             params,
         },
+        (Some(id), None)
+            if (id.is_string() || id.is_number())
+                && (object.contains_key("result") || object.contains_key("error")) =>
+        {
+            Frame::Response {
+                id: id.clone(),
+                result: object.get("result").cloned(),
+                error: object.get("error").cloned(),
+            }
+        }
         _ => Frame::Ignore,
     }
 }
@@ -124,6 +143,7 @@ pub fn respond_line(
             let _ = handle(&method, &params);
             None
         }
+        Frame::Response { .. } => None,
         Frame::Ignore => None,
     }
 }

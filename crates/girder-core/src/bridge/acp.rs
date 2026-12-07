@@ -55,6 +55,19 @@ struct Runner {
     model: String,
 }
 
+struct PermissionReply {
+    approved: bool,
+}
+
+type PermissionWaiters =
+    Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<PermissionReply>>>>;
+
+struct AcpApprover {
+    sink: mpsc::Sender<String>,
+    waiters: PermissionWaiters,
+    ids: Arc<AtomicU64>,
+}
+
 /// In-process ACP session table.
 pub struct Server {
     records: Mutex<BTreeMap<String, Record>>,
@@ -65,6 +78,8 @@ pub struct Server {
     root: Option<std::path::PathBuf>,
     image_store: Option<Arc<crate::attachment::FileStore>>,
     notifications: Mutex<Option<mpsc::Sender<String>>>,
+    permission_waiters: PermissionWaiters,
+    permission_ids: Arc<AtomicU64>,
     /// How many known sessions have received `session/cancel`.
     cancelled: AtomicU64,
     clock: AtomicU64,
@@ -86,6 +101,8 @@ impl Server {
             root: None,
             image_store: None,
             notifications: Mutex::new(None),
+            permission_waiters: Arc::new(Mutex::new(BTreeMap::new())),
+            permission_ids: Arc::new(AtomicU64::new(1)),
             cancelled: AtomicU64::new(0),
             clock: AtomicU64::new(1),
             page_size: page_size.max(1),
@@ -137,6 +154,38 @@ impl Server {
             .notifications
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    pub(crate) fn resolve_permission(
+        &self,
+        id: &Value,
+        result: Option<&Value>,
+        _error: Option<&Value>,
+    ) {
+        let Some(id) = id.as_str() else {
+            return;
+        };
+        let sender = self
+            .permission_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        let Some(sender) = sender else {
+            return;
+        };
+        let option_id = result
+            .and_then(|value| value.get("outcome"))
+            .and_then(|value| value.get("optionId").or_else(|| value.get("optionID")))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let approved = matches!(
+            option_id,
+            "allow_once" | "allow_always" | "approve" | "approved"
+        ) || result
+            .and_then(|value| value.get("outcome"))
+            .and_then(Value::as_str)
+            .is_some_and(|outcome| matches!(outcome, "approved" | "allow"));
+        let _ = sender.send(PermissionReply { approved });
     }
 
     /// Dispatches one ACP method.
@@ -474,6 +523,8 @@ impl Server {
             mcp,
             self.image_store.clone(),
             reasoning_effort,
+            Arc::clone(&self.permission_waiters),
+            Arc::clone(&self.permission_ids),
         );
         let saved = self.save_record(&id);
         match outcome {
@@ -526,6 +577,81 @@ impl Default for Server {
     }
 }
 
+impl crate::interaction::approval::Approver for AcpApprover {
+    fn ask(
+        &self,
+        request: crate::interaction::approval::Request,
+    ) -> crate::core::scope::BoxFut<
+        Result<crate::interaction::approval::Decision, crate::interaction::approval::ApprovalError>,
+    > {
+        let sink = self.sink.clone();
+        let waiters = Arc::clone(&self.waiters);
+        let id = format!(
+            "acp-permission-{}",
+            self.ids.fetch_add(1, Ordering::Relaxed)
+        );
+        Box::pin(async move {
+            let Some(session_id) = request.session_id.filter(|id| !id.trim().is_empty()) else {
+                return Err(crate::interaction::approval::ApprovalError::NoApprover);
+            };
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone(), sender);
+            let sent = sink
+                .send(format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id.clone(),
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": request.call_id,
+                                "title": request.description,
+                                "kind": "execute",
+                                "status": "pending",
+                                "rawInput": request.detail
+                            },
+                            "options": [
+                                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "allow_always", "name": "Allow always", "kind": "allow_always" },
+                                { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                            ]
+                        }
+                    })
+                ))
+                .is_ok();
+            if !sent {
+                waiters
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                return Err(crate::interaction::approval::ApprovalError::NoApprover);
+            }
+            match tokio::time::timeout(request.timeout, receiver).await {
+                Ok(Ok(reply)) if reply.approved => {
+                    Ok(crate::interaction::approval::Decision::approved())
+                }
+                Ok(Ok(_)) => Ok(crate::interaction::approval::Decision::denied()),
+                Ok(Err(_)) => Err(crate::interaction::approval::ApprovalError::NoApprover),
+                Err(_) => {
+                    waiters
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id);
+                    Ok(crate::interaction::approval::Decision::Denied {
+                        by: crate::interaction::approval::DecidedBy::TimedOut,
+                        reason: Some("the ACP permission request timed out".to_owned()),
+                    })
+                }
+            }
+        })
+    }
+}
+
 fn drive_turn(
     provider: Arc<dyn crate::LlmProvider>,
     model: String,
@@ -537,6 +663,8 @@ fn drive_turn(
     mcp: Option<Arc<crate::McpRegistry>>,
     image_store: Option<Arc<crate::attachment::FileStore>>,
     reasoning_effort: Option<String>,
+    permission_waiters: PermissionWaiters,
+    permission_ids: Arc<AtomicU64>,
 ) -> Result<Value, Fault> {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -553,6 +681,8 @@ fn drive_turn(
                 mcp,
                 image_store,
                 reasoning_effort,
+                permission_waiters,
+                permission_ids,
             ));
         })
         .map_err(|_| Fault::internal("turn failed: the agent runner could not start"))?;
@@ -572,6 +702,8 @@ fn run_turn_blocking(
     mcp: Option<Arc<crate::McpRegistry>>,
     image_store: Option<Arc<crate::attachment::FileStore>>,
     reasoning_effort: Option<String>,
+    permission_waiters: PermissionWaiters,
+    permission_ids: Arc<AtomicU64>,
 ) -> Result<Value, Fault> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -588,6 +720,8 @@ fn run_turn_blocking(
         mcp,
         image_store,
         reasoning_effort,
+        permission_waiters,
+        permission_ids,
     ))
 }
 
@@ -602,6 +736,8 @@ async fn finish_turn(
     mcp: Option<Arc<crate::McpRegistry>>,
     image_store: Option<Arc<crate::attachment::FileStore>>,
     reasoning_effort: Option<String>,
+    permission_waiters: PermissionWaiters,
+    permission_ids: Arc<AtomicU64>,
 ) -> Result<Value, Fault> {
     use crate::Session as _;
     use futures::StreamExt as _;
@@ -626,6 +762,16 @@ async fn finish_turn(
     );
     loop_context.accepts_images = image_store.is_some();
     loop_context.attachments = image_store;
+    if let Some(sink) = notifications.clone() {
+        let approver = Arc::new(AcpApprover {
+            sink,
+            waiters: permission_waiters,
+            ids: permission_ids,
+        });
+        loop_context = loop_context
+            .with_approver(approver)
+            .with_approval_rules(crate::interaction::approval_rules::Rules::new());
+    }
     let context = Arc::new(loop_context);
     let selection = crate::core::agent::ModelSelection::new("acp", selected_model);
     let selection = reasoning_effort

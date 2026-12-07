@@ -205,6 +205,9 @@ where
             Frame::Notification { method, params } => {
                 let _ = server.dispatch(&method, &params);
             }
+            Frame::Response { id, result, error } => {
+                server.resolve_response(&id, result.as_ref(), error.as_ref());
+            }
             Frame::Ignore => {}
         }
     }
@@ -236,6 +239,8 @@ trait Protocol: Send + Sync {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault>;
 
     fn set_notification_sink(&self, _: mpsc::Sender<String>) {}
+
+    fn resolve_response(&self, _: &Value, _: Option<&Value>, _: Option<&Value>) {}
 }
 
 impl Protocol for AcpServer {
@@ -245,6 +250,10 @@ impl Protocol for AcpServer {
 
     fn set_notification_sink(&self, sink: mpsc::Sender<String>) {
         self.attach_notification_sink(sink);
+    }
+
+    fn resolve_response(&self, id: &Value, result: Option<&Value>, error: Option<&Value>) {
+        self.resolve_permission(id, result, error);
     }
 }
 
