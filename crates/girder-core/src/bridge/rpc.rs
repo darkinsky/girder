@@ -3,15 +3,16 @@
 //! Each registration owns its own session table. A test registry and `girder serve` do not share
 //! sessions, and neither shares them with `girder acp` or `girder sdk`.
 
-use std::io::BufReader;
-use std::sync::Arc;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use serde_json::{Value, json};
 
 use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
 
 use super::acp::Server as AcpServer;
-use super::jsonrpc::{Fault, serve_lines};
+use super::jsonrpc::{Fault, Frame, decode_line, error_line, result_line, serve_lines};
 use super::sdk::Server as SdkServer;
 
 const ACP_METHODS: &[(&str, &str)] = &[
@@ -49,7 +50,7 @@ pub fn register_bridge_methods(registry: &mut RemoteRegistry) {
 ///
 /// Returns the first read or write error.
 pub fn serve_acp_stdio() -> std::io::Result<()> {
-    serve_protocol(AcpServer::new())
+    serve_concurrent_protocol(Arc::new(AcpServer::new()))
 }
 
 /// Serves ACP on stdio, running each admitted prompt on `provider`.
@@ -64,7 +65,7 @@ pub fn serve_acp_stdio_with_provider(
     provider: Arc<dyn crate::LlmProvider>,
     model: impl Into<String>,
 ) -> std::io::Result<()> {
-    serve_protocol(AcpServer::with_provider(provider, model))
+    serve_concurrent_protocol(Arc::new(AcpServer::with_provider(provider, model)))
 }
 
 /// Serves the SDK runtime on stdio. Stdout receives protocol frames only.
@@ -117,6 +118,82 @@ fn serve_protocol(server: impl Protocol) -> std::io::Result<()> {
     })
 }
 
+/// Serves a protocol whose requests may contain a long-running prompt.
+///
+/// Notifications are dispatched while request workers are running, so an ACP
+/// `session/cancel` can reach the owning session before its prompt returns.
+/// Responses are flushed as soon as each worker finishes and may therefore
+/// arrive out of request order, as permitted by JSON-RPC.
+fn serve_concurrent_protocol(server: Arc<dyn Protocol>) -> std::io::Result<()> {
+    let input = BufReader::new(std::io::stdin());
+    let output = BufWriter::new(std::io::stdout());
+    serve_concurrent_lines(input, output, server)
+}
+
+fn serve_concurrent_lines<R, W>(
+    input: R,
+    output: W,
+    server: Arc<dyn Protocol>,
+) -> std::io::Result<()>
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+{
+    let (responses, received) = mpsc::channel::<String>();
+    let writer = thread::Builder::new()
+        .name("jsonrpc-writer".to_owned())
+        .spawn(move || {
+            let mut output = output;
+            for response in received {
+                output.write_all(response.as_bytes())?;
+                output.flush()?;
+            }
+            output.flush()
+        })?;
+
+    let mut workers = Vec::new();
+    let mut input_error = None;
+    for line in input.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                input_error = Some(error);
+                break;
+            }
+        };
+        match decode_line(&line) {
+            Frame::Request { id, method, params } => {
+                let server = Arc::clone(&server);
+                let responses = responses.clone();
+                workers.push(
+                    thread::Builder::new()
+                        .name("jsonrpc-request".to_owned())
+                        .spawn(move || {
+                            let response = match server.dispatch(&method, &params) {
+                                Ok(result) => result_line(&id, &result),
+                                Err(fault) => error_line(&id, fault.code, &fault.message),
+                            };
+                            let _ = responses.send(response);
+                        })?,
+                );
+            }
+            Frame::Notification { method, params } => {
+                let _ = server.dispatch(&method, &params);
+            }
+            Frame::Ignore => {}
+        }
+    }
+
+    drop(responses);
+    for worker in workers {
+        let _ = worker.join();
+    }
+    writer
+        .join()
+        .map_err(|_| std::io::Error::other("JSON-RPC writer thread panicked"))??;
+    input_error.map_or(Ok(()), Err)
+}
+
 fn arguments(args: &Value) -> Value {
     args.get("0")
         .filter(|value| value.is_object())
@@ -149,6 +226,69 @@ impl Protocol for SdkServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    struct SharedOutput(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CancellationProbe {
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Protocol for CancellationProbe {
+        fn dispatch(&self, method: &str, _: &Value) -> Result<Value, Fault> {
+            match method {
+                "prompt" => {
+                    while !self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Ok(json!({ "stopReason": "cancelled" }))
+                }
+                "cancel" => {
+                    self.cancelled
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Value::Null)
+                }
+                _ => Err(Fault::internal("unexpected method")),
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_stdio_dispatch_allows_cancel_while_prompt_is_running() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let input = Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompt\"}\n\
+{\"jsonrpc\":\"2.0\",\"method\":\"cancel\"}\n"
+                .as_slice(),
+        );
+        serve_concurrent_lines(
+            input,
+            SharedOutput(Arc::clone(&output)),
+            Arc::new(CancellationProbe {
+                cancelled: Arc::clone(&cancelled),
+            }),
+        )
+        .expect("stdio");
+        let text = String::from_utf8(output.lock().expect("output").clone()).expect("utf8");
+        let response: Value = serde_json::from_str(text.trim()).expect("response");
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["stopReason"], "cancelled");
+    }
 
     #[tokio::test]
     async fn remote_methods_share_the_stdio_handlers() {
