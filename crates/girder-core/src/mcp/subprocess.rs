@@ -18,6 +18,8 @@
 //! different things: a timeout says the server is alive and slow, and a disconnect says it is gone. Treating one as the
 //! other sends an operator to look at the wrong thing.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +35,8 @@ pub struct Subprocess {
     program: String,
     /// Its arguments.
     arguments: Vec<String>,
+    environment: BTreeMap<String, String>,
+    current_dir: Option<PathBuf>,
     /// The running child, once started.
     ///
     /// In an `Arc` because `Transport` returns `'static` futures: a method that borrowed `&self` could not be boxed that
@@ -52,6 +56,8 @@ impl Subprocess {
         Self {
             program: program.into(),
             arguments,
+            environment: BTreeMap::new(),
+            current_dir: None,
             child: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
@@ -61,6 +67,20 @@ impl Subprocess {
     #[must_use]
     pub fn program(&self) -> &str {
         &self.program
+    }
+
+    /// Adds an environment inherited by the child.
+    #[must_use]
+    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    /// Sets the child's working directory.
+    #[must_use]
+    pub fn with_current_dir(mut self, current_dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(current_dir.into());
+        self
     }
 
     /// Sends one request and reads the reply with that id.
@@ -239,19 +259,27 @@ impl Transport for Subprocess {
     fn start(&self) -> BoxFut<Result<Catalogue, McpError>> {
         let program = self.program.clone();
         let arguments = self.arguments.clone();
+        let environment = self.environment.clone();
+        let current_dir = self.current_dir.clone();
         let child_slot = std::sync::Arc::clone(&self.child);
         let next_id = std::sync::Arc::clone(&self.next_id);
         Box::pin(async move {
-            let mut child = Command::new(&program)
+            let mut command = Command::new(&program);
+            command
                 .args(&arguments)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| McpError::Transport {
-                    name: program.clone(),
-                    reason: format!("the server could not be started: {error}"),
-                })?;
+                .stderr(Stdio::null());
+            if !environment.is_empty() {
+                command.envs(&environment);
+            }
+            if let Some(current_dir) = current_dir {
+                command.current_dir(current_dir);
+            }
+            let mut child = command.spawn().map_err(|error| McpError::Transport {
+                name: program.clone(),
+                reason: format!("the server could not be started: {error}"),
+            })?;
             // The handshake runs before the child is stored, so a server that starts and never answers is reported as a
             // start failure rather than as a working server whose first call hangs.
             let catalogue = match handshake(&program, &mut child, &next_id) {

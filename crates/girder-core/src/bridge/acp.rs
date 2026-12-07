@@ -29,6 +29,9 @@ struct Record {
     active: bool,
     /// The model this session will request. Empty when no provider is mounted.
     model: Option<String>,
+    reasoning_effort: Option<String>,
+    mcp_servers: Value,
+    mcp: Option<Arc<crate::McpRegistry>>,
     /// Durable log for prompts this session has actually run.
     log: Arc<crate::MemorySession>,
 }
@@ -40,6 +43,10 @@ struct StoredSession {
     #[serde(rename = "createdAt")]
     created_at: u64,
     model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    mcp_servers: Value,
     events: Vec<crate::SessionEvent>,
 }
 
@@ -56,6 +63,7 @@ pub struct Server {
     runner: Option<Runner>,
     /// Directory of closed and resumable session files. Absent for an in-memory bridge.
     root: Option<std::path::PathBuf>,
+    image_store: Option<Arc<crate::attachment::FileStore>>,
     notifications: Mutex<Option<mpsc::Sender<String>>>,
     /// How many known sessions have received `session/cancel`.
     cancelled: AtomicU64,
@@ -76,6 +84,7 @@ impl Server {
             flights: Mutex::new(BTreeMap::new()),
             runner: None,
             root: None,
+            image_store: None,
             notifications: Mutex::new(None),
             cancelled: AtomicU64::new(0),
             clock: AtomicU64::new(1),
@@ -115,6 +124,10 @@ impl Server {
             }
         }
         self.root = Some(root);
+        self.image_store =
+            crate::attachment::FileStore::open(crate::attachment::file::environment_root())
+                .ok()
+                .map(Arc::new);
         self
     }
 
@@ -155,7 +168,11 @@ impl Server {
             "agentInfo": { "name": "deepseek-harness-acp", "version": "0.0.1" },
             "agentCapabilities": {
                 "mcpCapabilities": { "http": false },
-                "promptCapabilities": { "image": false, "audio": false, "embeddedContext": false },
+                "promptCapabilities": {
+                    "image": self.runner.is_some() && self.image_store.is_some(),
+                    "audio": false,
+                    "embeddedContext": false
+                },
                 "sessionCapabilities": { "close": {}, "list": {}, "resume": {} }
             },
             "authMethods": []
@@ -164,10 +181,18 @@ impl Server {
 
     fn new_session(&self, params: &Value) -> Result<Value, Fault> {
         let cwd = workspace_cwd(params)?;
-        validate_mcp(params)?;
+        let mcp_servers = params
+            .get("mcpServers")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mcp = start_mcp(&mcp_servers, &cwd)?;
         let id = uuid_v4()?;
         let created_at = self.clock.fetch_add(1, Ordering::Relaxed);
         let model = self.runner.as_ref().map(|runner| runner.model.clone());
+        let reasoning_effort = model
+            .as_deref()
+            .and_then(default_reasoning_effort)
+            .map(str::to_owned);
         self.records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -179,11 +204,17 @@ impl Server {
                     created_at,
                     active: true,
                     model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    mcp_servers,
+                    mcp,
                     log: Arc::new(crate::MemorySession::new()),
                 },
             );
         self.save_record(&id)?;
-        Ok(json!({ "sessionId": id, "configOptions": config_options(model.as_deref()) }))
+        Ok(json!({
+            "sessionId": id,
+            "configOptions": config_options(model.as_deref(), reasoning_effort.as_deref())
+        }))
     }
 
     fn list_sessions(&self, params: &Value) -> Result<Value, Fault> {
@@ -246,7 +277,6 @@ impl Server {
 
     fn resume_session(&self, params: &Value) -> Result<Value, Fault> {
         let cwd = workspace_cwd(params)?;
-        validate_mcp(params)?;
         let id = required_id(params, "sessionId")?;
         let mut records = self
             .records
@@ -261,9 +291,12 @@ impl Server {
             }
             record.active = true;
             let model = record.model.clone();
+            let reasoning_effort = record.reasoning_effort.clone();
             drop(records);
             self.save_record(&id)?;
-            return Ok(json!({ "configOptions": config_options(model.as_deref()) }));
+            return Ok(json!({
+                "configOptions": config_options(model.as_deref(), reasoning_effort.as_deref())
+            }));
         }
         drop(records);
         let Some(stored) = self.stored_session(&id) else {
@@ -272,6 +305,11 @@ impl Server {
         if stored.cwd != cwd {
             return Err(Fault::invalid(format!("session cwd does not match: {cwd}")));
         }
+        let mcp_servers = params
+            .get("mcpServers")
+            .cloned()
+            .unwrap_or_else(|| stored.mcp_servers.clone());
+        let mcp = start_mcp(&mcp_servers, &stored.cwd)?;
         let log = Arc::new(crate::MemorySession::new());
         for event in stored.events {
             remember(&log, event);
@@ -279,6 +317,12 @@ impl Server {
         let model = stored
             .model
             .or_else(|| self.runner.as_ref().map(|runner| runner.model.clone()));
+        let reasoning_effort = stored.reasoning_effort.or_else(|| {
+            model
+                .as_deref()
+                .and_then(default_reasoning_effort)
+                .map(str::to_owned)
+        });
         self.records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -290,11 +334,16 @@ impl Server {
                     created_at: stored.created_at,
                     active: true,
                     model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    mcp_servers,
+                    mcp,
                     log,
                 },
             );
         self.save_record(&id)?;
-        Ok(json!({ "configOptions": config_options(model.as_deref()) }))
+        Ok(json!({
+            "configOptions": config_options(model.as_deref(), reasoning_effort.as_deref())
+        }))
     }
 
     fn close_session(&self, params: &Value) -> Result<Value, Fault> {
@@ -331,27 +380,41 @@ impl Server {
                 "ACP config options are not available in this deployment",
             ));
         };
-        if config_id != "model" {
-            return Err(Fault::invalid(format!(
-                "unknown session config option: {config_id}"
-            )));
-        }
         let Some(value) = value else {
-            return Err(Fault::invalid("model requires a select value"));
+            return Err(Fault::invalid(format!(
+                "{config_id} requires a select value"
+            )));
         };
-        let expected = model_value(&model);
-        if value != expected {
-            return Err(Fault::invalid(format!("unknown model option: {value}")));
+        match config_id {
+            "model" => {
+                let expected = model_value(&model);
+                if value != expected {
+                    return Err(Fault::invalid(format!("unknown model option: {value}")));
+                }
+            }
+            "reasoning_effort" => {
+                if !reasoning_efforts().iter().any(|(id, _)| *id == value) {
+                    return Err(Fault::invalid(format!("unknown reasoning effort: {value}")));
+                }
+                record.reasoning_effort = Some(value.to_owned());
+            }
+            _ => {
+                return Err(Fault::invalid(format!(
+                    "unknown session config option: {config_id}"
+                )));
+            }
         }
-        record.model = Some(model.clone());
+        let reasoning_effort = record.reasoning_effort.clone();
         drop(records);
         self.save_record(&id)?;
-        Ok(json!({ "configOptions": config_options(Some(&model)) }))
+        Ok(json!({
+            "configOptions": config_options(Some(&model), reasoning_effort.as_deref())
+        }))
     }
 
     fn prompt(&self, params: &Value) -> Result<Value, Fault> {
         let id = required_id(params, "sessionId")?;
-        let (log, model) = {
+        let (log, model, reasoning_effort, mcp) = {
             let records = self
                 .records
                 .lock()
@@ -362,9 +425,17 @@ impl Server {
             if !record.active {
                 return Err(Fault::invalid(format!("unknown session: {id}")));
             }
-            (Arc::clone(&record.log), record.model.clone())
+            (
+                Arc::clone(&record.log),
+                record.model.clone(),
+                record.reasoning_effort.clone(),
+                record.mcp.clone(),
+            )
         };
-        let admitted = admit_prompt(params.get("prompt").unwrap_or(&Value::Null))?;
+        let admitted = admit_prompt_blocks(
+            params.get("prompt").unwrap_or(&Value::Null),
+            self.image_store.as_deref(),
+        )?;
         let Some(runner) = &self.runner else {
             return Err(Fault::internal(
                 "ACP prompt needs an agent runner; this deployment does not run a model turn",
@@ -400,6 +471,9 @@ impl Server {
             admitted,
             cancel,
             notifications,
+            mcp,
+            self.image_store.clone(),
+            reasoning_effort,
         );
         let saved = self.save_record(&id);
         match outcome {
@@ -457,9 +531,12 @@ fn drive_turn(
     model: String,
     session_id: String,
     session: Arc<crate::MemorySession>,
-    admitted: String,
+    admitted: Vec<crate::ContentBlock>,
     cancel: CancellationToken,
     notifications: Option<mpsc::Sender<String>>,
+    mcp: Option<Arc<crate::McpRegistry>>,
+    image_store: Option<Arc<crate::attachment::FileStore>>,
+    reasoning_effort: Option<String>,
 ) -> Result<Value, Fault> {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -473,6 +550,9 @@ fn drive_turn(
                 admitted,
                 cancel,
                 notifications,
+                mcp,
+                image_store,
+                reasoning_effort,
             ));
         })
         .map_err(|_| Fault::internal("turn failed: the agent runner could not start"))?;
@@ -486,9 +566,12 @@ fn run_turn_blocking(
     model: String,
     session_id: String,
     session: Arc<crate::MemorySession>,
-    admitted: String,
+    admitted: Vec<crate::ContentBlock>,
     cancel: CancellationToken,
     notifications: Option<mpsc::Sender<String>>,
+    mcp: Option<Arc<crate::McpRegistry>>,
+    image_store: Option<Arc<crate::attachment::FileStore>>,
+    reasoning_effort: Option<String>,
 ) -> Result<Value, Fault> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -502,6 +585,9 @@ fn run_turn_blocking(
         admitted,
         cancel,
         notifications,
+        mcp,
+        image_store,
+        reasoning_effort,
     ))
 }
 
@@ -510,27 +596,52 @@ async fn finish_turn(
     model: String,
     session_id: String,
     session: Arc<crate::MemorySession>,
-    admitted: String,
+    admitted: Vec<crate::ContentBlock>,
     cancel: CancellationToken,
     notifications: Option<mpsc::Sender<String>>,
+    mcp: Option<Arc<crate::McpRegistry>>,
+    image_store: Option<Arc<crate::attachment::FileStore>>,
+    reasoning_effort: Option<String>,
 ) -> Result<Value, Fault> {
     use crate::Session as _;
     use futures::StreamExt as _;
 
     let agent_id = crate::AgentId::new(session_id.clone())
         .map_err(|_| Fault::internal("turn failed: the session id cannot name an agent"))?;
-    let tools: Arc<dyn crate::ToolRegistryView> = Arc::new(crate::ToolRegistry::new());
-    let context = Arc::new(crate::LoopContext::new(
+    let local_tools = Arc::new(crate::ToolRegistry::new());
+    if let Some(mcp) = &mcp {
+        crate::register_mcp_tools(&local_tools, mcp);
+        crate::register_mcp_load_tools(&local_tools, mcp);
+        crate::register_mcp_resource_tools(&local_tools, mcp);
+    }
+    let tools: Arc<dyn crate::ToolRegistryView> = local_tools;
+    let selected_model = model.clone();
+    let mut loop_context = crate::LoopContext::new(
         provider,
         tools,
         Arc::clone(&session) as Arc<dyn crate::Session>,
         Arc::new(crate::EventBus::new()),
         model,
         agent_id,
-    ));
+    );
+    loop_context.accepts_images = image_store.is_some();
+    loop_context.attachments = image_store;
+    let context = Arc::new(loop_context);
+    let selection = crate::core::agent::ModelSelection::new("acp", selected_model);
+    let selection = reasoning_effort
+        .as_deref()
+        .map_or(selection.clone(), |effort| selection.with_reasoning(effort));
+    session
+        .append(crate::SessionEvent::model_selection(selection))
+        .await
+        .map_err(|error| Fault::internal(format!("turn failed: {error}")))?;
     let mut saw_cancel = cancel.is_cancelled();
     let mut failure: Option<String> = None;
-    let mut stream = std::pin::pin!(crate::run(context, admitted, cancel.clone()));
+    let mut stream = std::pin::pin!(crate::core::agent_loop::run_blocks(
+        context,
+        admitted,
+        cancel.clone()
+    ));
     while let Some(step) = stream.next().await {
         match step {
             Ok(step) => {
@@ -696,6 +807,7 @@ fn workspace_cwd(params: &Value) -> Result<String, Fault> {
 /// images, and unknown blocks are invalid parameters. Images stay refused because `initialize`
 /// advertises `promptCapabilities.image: false` and no attachment store is mounted. An admitted
 /// body that is only whitespace is `empty prompt`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn admit_prompt(prompt: &Value) -> Result<String, Fault> {
     let Some(blocks) = prompt.as_array() else {
         return Err(Fault::invalid("prompt must be an array"));
@@ -742,17 +854,129 @@ fn admit_prompt(prompt: &Value) -> Result<String, Fault> {
     Ok(pending)
 }
 
+/// Admit ACP text, resource links, and inline images into model-facing core blocks.
+///
+/// Every image is decoded and checked before the first one is stored. The durable log receives
+/// only content-addressed references, never the wire's base64 bytes.
+fn admit_prompt_blocks(
+    prompt: &Value,
+    store: Option<&crate::attachment::FileStore>,
+) -> Result<Vec<crate::ContentBlock>, Fault> {
+    use crate::attachment::ImageShelf as _;
+
+    let Some(blocks) = prompt.as_array() else {
+        return Err(Fault::invalid("prompt must be an array"));
+    };
+    let mut images = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") if block.get("text").is_some_and(Value::is_string) => {
+                images.push(None);
+            }
+            Some("resource_link")
+                if block.get("name").is_some_and(Value::is_string)
+                    && block.get("uri").is_some_and(Value::is_string) =>
+            {
+                images.push(None);
+            }
+            Some("image") => {
+                let Some(store) = store else {
+                    return Err(Fault::invalid(
+                        "inline image prompts were not advertised by this connection",
+                    ));
+                };
+                let data = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Fault::invalid("image data must be canonical base64"))?;
+                let mime_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Fault::invalid("image mimeType must be a string"))?;
+                let image = crate::attachment::EncodedImage {
+                    data: data.to_owned(),
+                    media_type: mime_type.to_owned(),
+                    name: block.get("name").and_then(Value::as_str).map(str::to_owned),
+                };
+                let decoded =
+                    crate::attachment::admit_image(&image, &crate::attachment::Limits::default())
+                        .map_err(|error| Fault::invalid(error.to_string()))?;
+                let _ = store;
+                images.push(Some(decoded));
+            }
+            Some("audio") => {
+                return Err(Fault::invalid("audio prompt content is not supported"));
+            }
+            Some("resource") => {
+                return Err(Fault::invalid(
+                    "embedded resource prompt content is not supported",
+                ));
+            }
+            _ => return Err(Fault::invalid("unsupported ACP prompt content")),
+        }
+    }
+
+    let mut output = Vec::new();
+    let mut pending = String::new();
+    let flush = |output: &mut Vec<crate::ContentBlock>, pending: &mut String| {
+        if !pending.is_empty() {
+            output.push(crate::ContentBlock::Text {
+                text: std::mem::take(pending),
+            });
+        }
+    };
+    for (index, block) in blocks.iter().enumerate() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => pending.push_str(block["text"].as_str().unwrap_or("")),
+            Some("resource_link") => {
+                let name = serde_json::to_string(block["name"].as_str().unwrap_or(""))
+                    .unwrap_or_else(|_| "\"\"".to_owned());
+                let uri = serde_json::to_string(block["uri"].as_str().unwrap_or(""))
+                    .unwrap_or_else(|_| "\"\"".to_owned());
+                pending.push_str(&format!("\n[resource_link name={name} uri={uri}]\n"));
+            }
+            Some("image") => {
+                flush(&mut output, &mut pending);
+                let Some(store) = store else {
+                    return Err(Fault::invalid(
+                        "inline image prompts were not advertised by this connection",
+                    ));
+                };
+                let decoded = images[index]
+                    .take()
+                    .ok_or_else(|| Fault::internal("image admission lost its decoded payload"))?;
+                let reference = store.insert("", decoded).map_err(|error| {
+                    Fault::internal(format!("image persistence failed: {error}"))
+                })?;
+                output.push(crate::ContentBlock::Image {
+                    attachment: reference.id,
+                });
+            }
+            _ => {}
+        }
+    }
+    flush(&mut output, &mut pending);
+    if !output.iter().any(|block| match block {
+        crate::ContentBlock::Text { text } => !text.trim().is_empty(),
+        crate::ContentBlock::Image { .. } => true,
+        _ => false,
+    }) {
+        return Err(Fault::invalid("empty prompt"));
+    }
+    Ok(output)
+}
+
 fn remember(log: &crate::MemorySession, event: crate::SessionEvent) {
     use crate::Session as _;
     drop(log.append(event));
 }
 
-fn config_options(model: Option<&str>) -> Value {
+fn config_options(model: Option<&str>, reasoning_effort: Option<&str>) -> Value {
     let Some(model) = model else {
         return json!([]);
     };
     let value = model_value(model);
-    json!([{
+    let mut options = vec![json!({
         "id": "model",
         "name": "Model",
         "category": "model",
@@ -763,7 +987,33 @@ fn config_options(model: Option<&str>) -> Value {
             "name": "girder",
             "options": [{ "value": value, "name": model }]
         }]
-    }])
+    })];
+    if let Some(reasoning_effort) = reasoning_effort {
+        options.push(json!({
+            "id": "reasoning_effort",
+            "name": "Reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": reasoning_effort,
+            "options": reasoning_efforts().into_iter().map(|(id, name)| {
+                json!({ "value": id, "name": name })
+            }).collect::<Vec<_>>()
+        }));
+    }
+    Value::Array(options)
+}
+
+fn reasoning_efforts() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("off", "Off"),
+        ("low", "Low"),
+        ("high", "High"),
+        ("max", "Max"),
+    ]
+}
+
+fn default_reasoning_effort(model: &str) -> Option<&'static str> {
+    model.contains("deepseek").then_some("high")
 }
 
 fn model_value(model: &str) -> String {
@@ -816,6 +1066,8 @@ impl Server {
             cwd: record.cwd.clone(),
             created_at: record.created_at,
             model: record.model.clone(),
+            reasoning_effort: record.reasoning_effort.clone(),
+            mcp_servers: record.mcp_servers.clone(),
             events: record.log.events(),
         };
         drop(records);
@@ -831,62 +1083,132 @@ impl Server {
     }
 }
 
-/// Check an MCP declaration without launching it.
+/// Validate and start the MCP servers attached to one ACP session.
 ///
-/// Empty and omitted lists are accepted. A well-formed stdio or HTTP server is still refused:
-/// this bridge has no MCP client runtime, so it does not start the declared command or URL.
-fn validate_mcp(params: &Value) -> Result<(), Fault> {
-    match params.get("mcpServers") {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::Array(entries)) if entries.is_empty() => Ok(()),
-        Some(Value::Array(entries)) => {
-            let mut names = std::collections::BTreeSet::new();
-            for (index, entry) in entries.iter().enumerate() {
-                let Some(server) = entry.as_object() else {
-                    return Err(Fault::invalid(format!(
-                        "mcpServers[{index}] is not an object"
-                    )));
-                };
-                let name = server.get("name").and_then(Value::as_str).unwrap_or("");
-                if name.trim().is_empty() || name.chars().any(|character| character.is_control()) {
-                    return Err(Fault::invalid("mcpServers contains an invalid server name"));
-                }
-                if !names.insert(name.to_owned()) {
-                    return Err(Fault::invalid(format!(
-                        "mcpServers contains duplicate normalized name: {name}"
-                    )));
-                }
-                match server.get("type").and_then(Value::as_str) {
-                    None => {
-                        let command = server.get("command").and_then(Value::as_str).unwrap_or("");
-                        if command.is_empty() || !Path::new(command).is_absolute() {
-                            return Err(Fault::invalid(format!(
-                                "mcpServers[{index}].command must be an absolute path"
-                            )));
-                        }
-                    }
-                    Some("http") => {
-                        let url = server.get("url").and_then(Value::as_str).unwrap_or("");
-                        if !(url.starts_with("https://") || url.starts_with("http://")) {
-                            return Err(Fault::invalid(format!(
-                                "mcpServers[{index}].url must be an absolute http(s) URL"
-                            )));
-                        }
-                    }
-                    Some(transport) => {
+/// The existing MCP subprocess transport owns the JSON-RPC handshake and tool catalogue. HTTP
+/// remains explicitly refused because this build has no HTTP transport implementation; claiming
+/// readiness for it would be less safe than rejecting the session.
+fn start_mcp(value: &Value, session_cwd: &str) -> Result<Option<Arc<crate::McpRegistry>>, Fault> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(entries) = value.as_array() else {
+        return Err(Fault::invalid("mcpServers must be an array"));
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    {
+        let mut names = std::collections::BTreeSet::new();
+        let registry = Arc::new(crate::McpRegistry::new());
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(server) = entry.as_object() else {
+                return Err(Fault::invalid(format!(
+                    "mcpServers[{index}] is not an object"
+                )));
+            };
+            let name = server.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.trim().is_empty() || name.chars().any(|character| character.is_control()) {
+                return Err(Fault::invalid("mcpServers contains an invalid server name"));
+            }
+            if !names.insert(name.to_owned()) {
+                return Err(Fault::invalid(format!(
+                    "mcpServers contains duplicate normalized name: {name}"
+                )));
+            }
+            match server.get("type").and_then(Value::as_str) {
+                None => {
+                    let command = server.get("command").and_then(Value::as_str).unwrap_or("");
+                    if command.is_empty() || !Path::new(command).is_absolute() {
                         return Err(Fault::invalid(format!(
-                            "mcpServers[{index}] transport {transport} is not supported"
+                            "mcpServers[{index}].command must be an absolute path"
                         )));
                     }
+                    let args = match server.get("args") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(args)) => args
+                            .iter()
+                            .map(|arg| {
+                                arg.as_str().map(str::to_owned).ok_or_else(|| {
+                                    Fault::invalid(format!(
+                                        "mcpServers[{index}].args must contain only strings"
+                                    ))
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        Some(_) => {
+                            return Err(Fault::invalid(format!(
+                                "mcpServers[{index}].args must be an array"
+                            )));
+                        }
+                    };
+                    let environment = match server.get("env") {
+                        None | Some(Value::Null) => std::collections::BTreeMap::new(),
+                        Some(Value::Array(entries)) => {
+                            let mut environment = std::collections::BTreeMap::new();
+                            for entry in entries {
+                                let Some(entry) = entry.as_object() else {
+                                    return Err(Fault::invalid(format!(
+                                        "mcpServers[{index}].env must contain name/value entries"
+                                    )));
+                                };
+                                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                                let value =
+                                    entry.get("value").and_then(Value::as_str).unwrap_or("");
+                                if name.is_empty()
+                                    || name.contains('=')
+                                    || name.contains('\0')
+                                    || value.contains('\0')
+                                    || environment
+                                        .insert(name.to_owned(), value.to_owned())
+                                        .is_some()
+                                {
+                                    return Err(Fault::invalid(format!(
+                                        "mcpServers[{index}].env contains an invalid or duplicate entry"
+                                    )));
+                                }
+                            }
+                            environment
+                        }
+                        Some(_) => {
+                            return Err(Fault::invalid(format!(
+                                "mcpServers[{index}].env must be an array"
+                            )));
+                        }
+                    };
+                    registry
+                        .add(
+                            name.to_owned(),
+                            Arc::new(
+                                crate::McpSubprocess::new(command, args)
+                                    .with_environment(environment)
+                                    .with_current_dir(session_cwd),
+                            ),
+                        )
+                        .map_err(|_| {
+                            Fault::invalid(format!(
+                                "mcpServers contains duplicate normalized name: {name}"
+                            ))
+                        })?;
+                }
+                Some("http") => {
+                    return Err(Fault::invalid(
+                        "HTTP MCP transport is not available in this deployment",
+                    ));
+                }
+                Some(transport) => {
+                    return Err(Fault::invalid(format!(
+                        "mcpServers[{index}] transport {transport} is not supported"
+                    )));
                 }
             }
-            Err(Fault::invalid(
-                "MCP servers are not served by this ACP bridge",
-            ))
         }
-        Some(_) => Err(Fault::invalid(
-            "MCP servers are not served by this ACP bridge",
-        )),
+        for name in names {
+            futures::executor::block_on(registry.start(&name)).map_err(|error| {
+                Fault::internal(format!("MCP server `{name}` failed to start: {error}"))
+            })?;
+        }
+        Ok(Some(registry))
     }
 }
 
@@ -1202,6 +1524,27 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn admits_an_inline_image_into_the_content_addressed_store() {
+        let root = std::env::temp_dir().join(format!("girder-acp-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = crate::attachment::FileStore::open(&root).expect("store");
+        let blocks = admit_prompt_blocks(
+            &json!([{
+                "type": "image",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                "mimeType": "image/png"
+            }]),
+            Some(&store),
+        )
+        .expect("image");
+        assert!(matches!(
+            blocks.as_slice(),
+            [crate::ContentBlock::Image { attachment }] if attachment.starts_with("sha256:")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

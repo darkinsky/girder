@@ -641,6 +641,12 @@ pub enum SessionEvent {
 }
 
 impl SessionEvent {
+    /// Builds the durable model selection event used by adapters that own a session's route.
+    #[must_use]
+    pub fn model_selection(selection: crate::core::agent::ModelSelection) -> Self {
+        Self::ModelSelection { selection }
+    }
+
     /// The event's `type` tag, for diagnostics and filtering.
     #[must_use]
     pub fn type_name(&self) -> &'static str {
