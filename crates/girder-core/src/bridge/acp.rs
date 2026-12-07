@@ -216,7 +216,7 @@ impl Server {
             "protocolVersion": PROTOCOL_VERSION,
             "agentInfo": { "name": "deepseek-harness-acp", "version": "0.0.1" },
             "agentCapabilities": {
-                "mcpCapabilities": { "http": false },
+                "mcpCapabilities": { "http": true },
                 "promptCapabilities": {
                     "image": self.runner.is_some() && self.image_store.is_some(),
                     "audio": false,
@@ -436,10 +436,16 @@ impl Server {
         };
         match config_id {
             "model" => {
-                let expected = model_value(&model);
-                if value != expected {
+                let Some(selected) = parse_model_option(value) else {
+                    return Err(Fault::invalid(format!("unknown model option: {value}")));
+                };
+                if !offered_models(&model)
+                    .iter()
+                    .any(|model| model == &selected)
+                {
                     return Err(Fault::invalid(format!("unknown model option: {value}")));
                 }
+                record.model = Some(selected);
             }
             "reasoning_effort" => {
                 if !reasoning_efforts().iter().any(|(id, _)| *id == value) {
@@ -453,6 +459,7 @@ impl Server {
                 )));
             }
         }
+        let model = record.model.clone().unwrap_or(model);
         let reasoning_effort = record.reasoning_effort.clone();
         drop(records);
         self.save_record(&id)?;
@@ -1131,7 +1138,10 @@ fn config_options(model: Option<&str>, reasoning_effort: Option<&str>) -> Value 
         "options": [{
             "group": "girder",
             "name": "girder",
-            "options": [{ "value": value, "name": model }]
+            "options": offered_models(model).into_iter().map(|name| json!({
+                "value": model_value(&name),
+                "name": name
+            })).collect::<Vec<_>>()
         }]
     })];
     if let Some(reasoning_effort) = reasoning_effort {
@@ -1164,6 +1174,35 @@ fn default_reasoning_effort(model: &str) -> Option<&'static str> {
 
 fn model_value(model: &str) -> String {
     serde_json::to_string(&json!(["girder", model])).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Models the ACP selector may name.
+///
+/// The mounted model is always offered. A DeepSeek deployment also offers the two stable model ids,
+/// because those are the ids this build's provider actually sends. Other providers stay on the
+/// mounted id until a live provider catalogue is attached.
+fn offered_models(model: &str) -> Vec<String> {
+    let mut models = vec![model.to_owned()];
+    if model.to_ascii_lowercase().contains("deepseek") {
+        for extra in ["deepseek-chat", "deepseek-reasoner"] {
+            if !models.iter().any(|known| known == extra) {
+                models.push(extra.to_owned());
+            }
+        }
+    }
+    models
+}
+
+fn parse_model_option(value: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(value).ok()?;
+    let pair = parsed.as_array()?;
+    if pair.len() != 2 || pair.first().and_then(Value::as_str) != Some("girder") {
+        return None;
+    }
+    pair.get(1)
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
 }
 
 fn session_file(root: &Path, id: &str) -> std::path::PathBuf {
@@ -1231,9 +1270,37 @@ impl Server {
 
 /// Validate and start the MCP servers attached to one ACP session.
 ///
-/// The existing MCP subprocess transport owns the JSON-RPC handshake and tool catalogue. HTTP
-/// remains explicitly refused because this build has no HTTP transport implementation; claiming
-/// readiness for it would be less safe than rejecting the session.
+/// Stdio servers run through [`crate::McpSubprocess`]. HTTP servers run through [`crate::McpHttp`].
+fn http_headers(
+    value: Option<&Value>,
+    index: usize,
+) -> Result<std::collections::BTreeMap<String, String>, Fault> {
+    match value {
+        None | Some(Value::Null) => Ok(std::collections::BTreeMap::new()),
+        Some(Value::Array(entries)) => {
+            let mut headers = std::collections::BTreeMap::new();
+            for entry in entries {
+                let Some(entry) = entry.as_object() else {
+                    return Err(Fault::invalid(format!(
+                        "mcpServers[{index}].headers must contain name/value entries"
+                    )));
+                };
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                let value = entry.get("value").and_then(Value::as_str).unwrap_or("");
+                if headers.insert(name.to_owned(), value.to_owned()).is_some() {
+                    return Err(Fault::invalid(format!(
+                        "mcpServers[{index}].headers contains a duplicate entry"
+                    )));
+                }
+            }
+            Ok(headers)
+        }
+        Some(_) => Err(Fault::invalid(format!(
+            "mcpServers[{index}].headers must be an array"
+        ))),
+    }
+}
+
 fn start_mcp(value: &Value, session_cwd: &str) -> Result<Option<Arc<crate::McpRegistry>>, Fault> {
     if value.is_null() {
         return Ok(None);
@@ -1337,10 +1404,19 @@ fn start_mcp(value: &Value, session_cwd: &str) -> Result<Option<Arc<crate::McpRe
                             ))
                         })?;
                 }
-                Some("http") => {
-                    return Err(Fault::invalid(
-                        "HTTP MCP transport is not available in this deployment",
-                    ));
+                Some("http" | "streamable-http") => {
+                    let url = server.get("url").and_then(Value::as_str).unwrap_or("");
+                    let headers = http_headers(server.get("headers"), index)?;
+                    let transport = crate::McpHttp::new(name, url, headers).map_err(|error| {
+                        Fault::invalid(format!("mcpServers[{index}].url is not usable: {error}"))
+                    })?;
+                    registry
+                        .add(name.to_owned(), Arc::new(transport))
+                        .map_err(|_| {
+                            Fault::invalid(format!(
+                                "mcpServers contains duplicate normalized name: {name}"
+                            ))
+                        })?;
                 }
                 Some(transport) => {
                     return Err(Fault::invalid(format!(
@@ -1549,7 +1625,7 @@ mod tests {
         assert_eq!(response["agentInfo"]["name"], "deepseek-harness-acp");
         assert_eq!(
             response["agentCapabilities"]["mcpCapabilities"]["http"],
-            false
+            true
         );
         assert_eq!(
             response["agentCapabilities"]["promptCapabilities"]["image"],

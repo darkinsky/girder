@@ -537,6 +537,7 @@ pub use mcp::config::{
     StartedServer as StartedMcpServer, parse_config as parse_mcp_config,
     start_all as start_mcp_servers,
 };
+pub use mcp::http::Http as McpHttp;
 pub use mcp::process::{
     ExitReason, Fleet as McpFleet, FleetError as McpFleetError, Lifecycle, State as McpState,
 };
