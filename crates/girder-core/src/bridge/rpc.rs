@@ -140,6 +140,7 @@ where
     W: Write + Send + 'static,
 {
     let (responses, received) = mpsc::channel::<String>();
+    server.set_notification_sink(responses.clone());
     let writer = thread::Builder::new()
         .name("jsonrpc-writer".to_owned())
         .spawn(move || {
@@ -209,11 +210,17 @@ fn arguments(args: &Value) -> Value {
 
 trait Protocol: Send + Sync {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault>;
+
+    fn set_notification_sink(&self, _: mpsc::Sender<String>) {}
 }
 
 impl Protocol for AcpServer {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault> {
         self.handle(method, params)
+    }
+
+    fn set_notification_sink(&self, sink: mpsc::Sender<String>) {
+        self.attach_notification_sink(sink);
     }
 }
 

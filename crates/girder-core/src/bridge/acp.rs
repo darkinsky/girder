@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +42,7 @@ pub struct Server {
     /// The turn currently inside `session/prompt`, keyed by session id.
     flights: Mutex<BTreeMap<String, CancellationToken>>,
     runner: Option<Runner>,
+    notifications: Mutex<Option<mpsc::Sender<String>>>,
     /// How many known sessions have received `session/cancel`.
     cancelled: AtomicU64,
     clock: AtomicU64,
@@ -60,6 +61,7 @@ impl Server {
             records: Mutex::new(BTreeMap::new()),
             flights: Mutex::new(BTreeMap::new()),
             runner: None,
+            notifications: Mutex::new(None),
             cancelled: AtomicU64::new(0),
             clock: AtomicU64::new(1),
             page_size: page_size.max(1),
@@ -78,6 +80,14 @@ impl Server {
             model: model.into(),
         });
         server
+    }
+
+    /// Sends ACP `session/update` notifications to the transport when one is attached.
+    pub(crate) fn attach_notification_sink(&self, sink: mpsc::Sender<String>) {
+        *self
+            .notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
     /// Dispatches one ACP method.
@@ -249,6 +259,11 @@ impl Server {
             ));
         };
         let cancel = CancellationToken::new();
+        let notifications = self
+            .notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         {
             let mut flights = self
                 .flights
@@ -272,6 +287,7 @@ impl Server {
             log,
             admitted,
             cancel,
+            notifications,
         )
     }
 
@@ -326,13 +342,20 @@ fn drive_turn(
     session: Arc<crate::MemorySession>,
     admitted: String,
     cancel: CancellationToken,
+    notifications: Option<mpsc::Sender<String>>,
 ) -> Result<Value, Fault> {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("acp-prompt".to_owned())
         .spawn(move || {
             let _ = sender.send(run_turn_blocking(
-                provider, model, session_id, session, admitted, cancel,
+                provider,
+                model,
+                session_id,
+                session,
+                admitted,
+                cancel,
+                notifications,
             ));
         })
         .map_err(|_| Fault::internal("turn failed: the agent runner could not start"))?;
@@ -348,13 +371,20 @@ fn run_turn_blocking(
     session: Arc<crate::MemorySession>,
     admitted: String,
     cancel: CancellationToken,
+    notifications: Option<mpsc::Sender<String>>,
 ) -> Result<Value, Fault> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| Fault::internal("turn failed: the agent runner could not start"))?;
     runtime.block_on(finish_turn(
-        provider, model, session_id, session, admitted, cancel,
+        provider,
+        model,
+        session_id,
+        session,
+        admitted,
+        cancel,
+        notifications,
     ))
 }
 
@@ -365,11 +395,12 @@ async fn finish_turn(
     session: Arc<crate::MemorySession>,
     admitted: String,
     cancel: CancellationToken,
+    notifications: Option<mpsc::Sender<String>>,
 ) -> Result<Value, Fault> {
     use crate::Session as _;
     use futures::StreamExt as _;
 
-    let agent_id = crate::AgentId::new(session_id)
+    let agent_id = crate::AgentId::new(session_id.clone())
         .map_err(|_| Fault::internal("turn failed: the session id cannot name an agent"))?;
     let tools: Arc<dyn crate::ToolRegistryView> = Arc::new(crate::ToolRegistry::new());
     let context = Arc::new(crate::LoopContext::new(
@@ -385,7 +416,9 @@ async fn finish_turn(
     let mut stream = std::pin::pin!(crate::run(context, admitted, cancel.clone()));
     while let Some(step) = stream.next().await {
         match step {
-            Ok(_) => {}
+            Ok(step) => {
+                emit_step_update(notifications.as_ref(), &session_id, &session, &step).await;
+            }
             Err(crate::LoopError::Cancelled)
             | Err(crate::LoopError::Llm(crate::LlmError::Cancelled)) => {
                 saw_cancel = true;
@@ -414,6 +447,103 @@ async fn finish_turn(
             Err(Fault::internal(format!("turn failed: {message}")))
         }
         Some(reason) => Ok(json!({ "stopReason": stop_reason(&reason) })),
+    }
+}
+
+async fn emit_step_update(
+    sink: Option<&mpsc::Sender<String>>,
+    session_id: &str,
+    session: &crate::MemorySession,
+    step: &crate::LoopStep,
+) {
+    use crate::Session as _;
+
+    let Some(sink) = sink else {
+        return;
+    };
+    let update = match step {
+        crate::LoopStep::AssistantMessage(message) => {
+            let message_id = session
+                .replay()
+                .await
+                .ok()
+                .and_then(|events| {
+                    events.into_iter().rev().find_map(|event| match event {
+                        crate::SessionEvent::AssistantMessage { message } => {
+                            Some(message.id.to_string())
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| "assistant-message".to_owned());
+            let mut updates = Vec::new();
+            for block in &message.content {
+                let Some((kind, text)) = (match block {
+                    crate::ContentBlock::Text { text } if !text.is_empty() => {
+                        Some(("agent_message_chunk", text.clone()))
+                    }
+                    crate::ContentBlock::Reasoning { text } if !text.is_empty() => {
+                        Some(("agent_thought_chunk", text.clone()))
+                    }
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                updates.push(json!({
+                    "sessionUpdate": kind,
+                    "messageId": message_id,
+                    "content": { "type": "text", "text": text },
+                }));
+            }
+            send_updates(sink, session_id, updates);
+            return;
+        }
+        crate::LoopStep::ToolStarted { id, name } => json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": name,
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": null,
+        }),
+        crate::LoopStep::ToolFinished {
+            id,
+            is_error,
+            content,
+        } => {
+            let content = content
+                .iter()
+                .filter_map(|block| match block {
+                    crate::ContentBlock::Text { text } => Some(json!({
+                        "type": "content",
+                        "content": { "type": "text", "text": text },
+                    })),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "status": if *is_error { "failed" } else { "completed" },
+                "content": content,
+            })
+        }
+        _ => return,
+    };
+    send_updates(sink, session_id, vec![update]);
+}
+
+fn send_updates(sink: &mpsc::Sender<String>, session_id: &str, updates: Vec<Value>) {
+    for update in updates {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update,
+            },
+        });
+        let _ = sink.send(format!("{line}\n"));
     }
 }
 
@@ -831,6 +961,8 @@ mod tests {
             Arc::clone(&answered) as Arc<dyn crate::LlmProvider>,
             "test-model",
         );
+        let (updates, received) = mpsc::channel();
+        server.attach_notification_sink(updates);
         let id = session_id(&server);
         let result = server
         .handle(
@@ -846,6 +978,18 @@ mod tests {
         )
         .expect("prompt");
         assert_eq!(result["stopReason"], "end_turn");
+        let update: Value = serde_json::from_str(
+            &received
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("session update"),
+        )
+        .expect("update json");
+        assert_eq!(update["method"], "session/update");
+        assert_eq!(update["params"]["sessionId"], id);
+        assert_eq!(
+            update["params"]["update"]["sessionUpdate"],
+            "agent_message_chunk"
+        );
         assert!(
             answered
                 .last_user
