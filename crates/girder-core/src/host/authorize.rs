@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 
-use super::webserver::{WebAdmission, WebAuthPolicy};
+use super::webserver::{IndexInjection, WebAdmission, WebAuthPolicy};
 use crate::Bail;
 use crate::Waterfall;
 
@@ -104,4 +104,26 @@ impl Waterfall for WebserverUpgrade {
     const NAME: &'static str = "webserver/upgrade";
     type Args = WebUpgradeArgs;
     type Out = WebserverDecision;
+}
+
+/// Metadata passed to `webserver/index-inject` listeners for one index render.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebIndexInjectArgs {
+    /// The request pathname that selected the index.
+    pub path: String,
+    /// The admitted peer id, when one is known to the transport.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
+/// The `webserver/index-inject` waterfall.
+///
+/// The terminal returns the host's discovered rows. A listener can call `next` and append or
+/// replace rows before the renderer consumes them.
+pub struct WebserverIndexInject;
+
+impl Waterfall for WebserverIndexInject {
+    const NAME: &'static str = "webserver/index-inject";
+    type Args = WebIndexInjectArgs;
+    type Out = Vec<IndexInjection>;
 }

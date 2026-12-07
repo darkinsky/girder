@@ -34,8 +34,8 @@ use girder_core::api::gateway::{
     Connection, ConnectionOutcome, Credential, EventStreams, Peer, PeerDirectory, Rejection,
 };
 use girder_core::host::authorize::{
-    WebAuthorizeRequest, WebRequestArgs, WebUpgradeArgs, WebserverAuthorize, WebserverDecision,
-    WebserverRequest, WebserverUpgrade,
+    WebAuthorizeRequest, WebIndexInjectArgs, WebRequestArgs, WebUpgradeArgs, WebserverAuthorize,
+    WebserverDecision, WebserverIndexInject, WebserverRequest, WebserverUpgrade,
 };
 use girder_core::host::webserver::{
     Responder, RouteKind, WebAdmission, WebAuthPolicy, WebAuthRule, WebAuthView, WebRouter,
@@ -1435,9 +1435,31 @@ async fn static_frontend(
         if_none_match,
     };
     let boot = server.client_boot.clone();
+    let rows = if is_static_index_path(config, request.uri().path()) && config.dist_index.is_file() {
+        let initial_rows = boot
+            .as_ref()
+            .map(|boot| boot.injections().to_vec())
+            .unwrap_or_default();
+        server
+            .bus
+            .waterfall::<WebserverIndexInject, _>(
+                WebIndexInjectArgs {
+                    path: request.uri().path().to_owned(),
+                    peer: None,
+                },
+                move |_| {
+                    let rows = initial_rows.clone();
+                    Box::pin(async move { rows })
+                },
+            )
+            .await
+    } else {
+        boot.as_ref()
+            .map(|boot| boot.injections().to_vec())
+            .unwrap_or_default()
+    };
     let render_index = move |html: &str| {
-        let rows = boot.as_ref().map(|boot| boot.injections()).unwrap_or(&[]);
-        let rendered = girder_core::host::webserver::render_index_injections(html, rows);
+        let rendered = girder_core::host::webserver::render_index_injections(html, &rows);
         rendered.replacen("<head>", "<head><base href=\"./\">", 1)
     };
     match girder_core::host::webserver::serve_static(&static_request, config, &render_index) {

@@ -245,7 +245,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 
 真实：绑定分类、端口 0、TLS 加载、gzip 协商、静态资源 ETag/304/穿越栅栏、index 注入。
 
-生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。`webserver/authorize` 在非 deny 路由上先派发，第一个监听器的决定生效；`webserver/request` 和 `webserver/upgrade` 也已包在真实 handler 与 mux 之前，监听器可以短路请求。没有监听器时仍走目录准入或旧的开放路径。mux 的连接准入仍在升级处理函数里完成一次，避免同一个 Peer 被认领两次。`deny` 策略仍没有生产路由，`webserver/entry-url` 和 `webserver/index-inject` 未接线。`storage-domain` 和 `typert/loader` 仍只在库内测试中使用。
+生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。`webserver/authorize` 在非 deny 路由上先派发，第一个监听器的决定生效；`webserver/request` 和 `webserver/upgrade` 也已包在真实 handler 与 mux 之前，监听器可以短路请求；`webserver/index-inject` 会在真实 index 渲染前后接入 host 行。没有监听器时仍走目录准入或旧的开放路径。mux 的连接准入仍在升级处理函数里完成一次，避免同一个 Peer 被认领两次。`deny` 策略仍没有生产路由，`webserver/entry-url` 未接线。`storage-domain` 和 `typert/loader` 仍只在库内测试中使用。
 
 ## 未接线的已有代码
 
