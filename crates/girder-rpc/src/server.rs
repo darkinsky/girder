@@ -33,6 +33,9 @@ use girder_core::EventBus;
 use girder_core::api::gateway::{
     Connection, ConnectionOutcome, Credential, EventStreams, Peer, PeerDirectory, Rejection,
 };
+use girder_core::host::webserver::{
+    Responder, RouteKind, WebAuthPolicy, WebAuthRule, WebAuthView, WebRouter,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -445,11 +448,93 @@ impl RpcServer {
         self
     }
 
+    /// The route table that admits production HTTP and upgrade paths.
+    ///
+    /// Axum still owns the handlers. This table owns the policy: `/oauth/callback` is anonymous,
+    /// and every other mounted API path is required. A required route stays open when no peer
+    /// directory is mounted, which is the legacy mode existing clients speak. When a directory is
+    /// mounted, invoke and open-in-app are refused before their handlers read a body. The mux
+    /// upgrade stays required here, and its handler performs the one admission that claims the
+    /// peer. The `/api` prefix stays required too, but its handler still writes the gateway
+    /// envelope after it has parsed the RPC body.
+    fn http_routes(&self) -> WebRouter<&'static str> {
+        let mut routes = WebRouter::new();
+        let required = WebAuthRule::Fixed(WebAuthPolicy::Required);
+        let anonymous = WebAuthRule::Fixed(WebAuthPolicy::Anonymous);
+        routes
+            .register_with_auth(
+                RouteKind::Exact,
+                "/oauth/callback",
+                Responder::Handler,
+                anonymous.clone(),
+            )
+            .expect("oauth callback is registered once");
+        routes
+            .register_with_auth(
+                RouteKind::Exact,
+                REMOTE_STREAM_MUX_PATH,
+                Responder::Handler,
+                required.clone(),
+            )
+            .expect("mux route is registered once");
+        routes
+            .register_upgrade_with_auth(REMOTE_STREAM_MUX_PATH, "mux", required.clone())
+            .expect("mux upgrade is registered once");
+        routes
+            .register_with_auth(
+                RouteKind::Prefix,
+                "/api",
+                Responder::Handler,
+                required.clone(),
+            )
+            .expect("api prefix is registered once");
+        routes
+            .register_with_auth(
+                RouteKind::Prefix,
+                "/open-in-app",
+                Responder::Handler,
+                required.clone(),
+            )
+            .expect("open-in-app prefix is registered once");
+        if self.remote.is_some() {
+            routes
+                .register_with_auth(
+                    RouteKind::Exact,
+                    INVOKE_PATH,
+                    Responder::Handler,
+                    required.clone(),
+                )
+                .expect("invoke route is registered once");
+        }
+        if self.file_uploads.is_some() {
+            routes
+                .register_with_auth(
+                    RouteKind::Exact,
+                    "/api/session/uploadFileBinary",
+                    Responder::Handler,
+                    required.clone(),
+                )
+                .expect("upload route is registered once");
+        }
+        if self.browser_auth.is_some() {
+            routes
+                .register_with_auth(RouteKind::Exact, "/connect", Responder::Handler, required)
+                .expect("connect route is registered once");
+        }
+        if self.static_frontend.is_some() {
+            routes
+                .claim_fallback_with_auth(Responder::Handler, anonymous)
+                .expect("static fallback is claimed once");
+        }
+        routes
+    }
+
     /// Builds the axum router.
     ///
     /// The mux route is upstream's exact path; a second WebSocket path would let a client connect to
     /// something that is not the mux and then fail confusingly. The invoke endpoint is HTTP because
-    /// upstream's unary calls are, and because a method result is not a stream.
+    /// upstream's unary calls are, and because a method result is not a stream. [`Self::http_routes`]
+    /// admits the request before a handler reads it.
     pub fn router(self) -> Router {
         let mut router = Router::new()
             .route(REMOTE_STREAM_MUX_PATH, get(upgrade))
@@ -501,6 +586,10 @@ impl RpcServer {
         if self.static_frontend.is_some() {
             router = router.fallback(static_frontend);
         }
+        router = router.route_layer(axum::middleware::from_fn_with_state(
+            self.clone(),
+            admit_http,
+        ));
         if let Some((level, threshold)) = self.gzip {
             router = router.layer(axum::middleware::from_fn(move |request, next| {
                 gzip_http_response(level, threshold, request, next)
@@ -1684,6 +1773,81 @@ fn rejection_response(status: axum::http::StatusCode, message: String) -> Respon
         }),
     )
         .into_response()
+}
+
+/// Refuses a matched route before its handler reads the body.
+///
+/// Anonymous routes, including `/oauth/callback`, pass through with no peer. A deny policy is `403`
+/// and does not call the handler. Required routes with no peer directory stay on the legacy path.
+/// Invoke and open-in-app already answer admission with an HTTP status, so they are refused here.
+/// The mux handler keeps the single socket admission, and the remaining `/api` handlers keep their
+/// own envelopes.
+async fn admit_http(
+    State(server): State<RpcServer>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let routes = server.http_routes();
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or("").to_owned();
+    let method = request.method().to_string();
+    let authorization = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let view = WebAuthView {
+        method: &method,
+        path: &path,
+        query: &query,
+        authorization: authorization.as_deref(),
+    };
+    let policy = routes.auth_policy(&view);
+    let matched = routes
+        .match_route(&path)
+        .map(|(matched, _, _)| matched.to_owned());
+    if let Some(response) =
+        refusal_before_handler(&server, request.headers(), policy, matched.as_deref())
+    {
+        return response;
+    }
+    next.run(request).await
+}
+
+/// The admission refusal to write before a handler runs, when this route has one.
+fn refusal_before_handler(
+    server: &RpcServer,
+    headers: &HeaderMap,
+    policy: Option<WebAuthPolicy>,
+    matched: Option<&str>,
+) -> Option<Response> {
+    match policy? {
+        WebAuthPolicy::Anonymous => None,
+        WebAuthPolicy::Deny => Some(StatusCode::FORBIDDEN.into_response()),
+        WebAuthPolicy::Required => {
+            if server.directory.is_none() {
+                return None;
+            }
+            match matched? {
+                INVOKE_PATH => {
+                    let directory = server.directory.as_ref()?;
+                    admit(directory, server, headers).err().map(|rejection| {
+                        rejection_response(
+                            status_of(rejection),
+                            format!("the request was not admitted: {rejection:?}"),
+                        )
+                    })
+                }
+                "/open-in-app" => {
+                    let directory = server.directory.as_ref()?;
+                    admit(directory, server, headers).err().map(|rejection| {
+                        (status_of(rejection), format!("{rejection:?}")).into_response()
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Admits one request, or reports that it was refused.

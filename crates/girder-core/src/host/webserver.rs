@@ -1690,6 +1690,15 @@ impl<R> WebRouter<R> {
         Some(settle_admission(policy, decide(policy)))
     }
 
+    /// The authentication policy of the route that would answer `view`, including the fallback seat.
+    ///
+    /// `None` means no named route and no fallback matched, so the caller writes `404` rather than
+    /// inventing a policy.
+    #[must_use]
+    pub fn auth_policy(&self, view: &WebAuthView<'_>) -> Option<WebAuthPolicy> {
+        self.policy_for_matched(view)
+    }
+
     fn policy_for_matched(&self, view: &WebAuthView<'_>) -> Option<WebAuthPolicy> {
         if let Some((path, kind, _)) = self.match_route(view.path) {
             return Some(match self.rules.get(&auth_key(kind, path)) {

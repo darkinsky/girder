@@ -245,8 +245,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 
 真实：绑定分类、端口 0、TLS 加载、gzip 协商、静态资源 ETag/304/穿越栅栏、index 注入。
 
-缺失/未接线：`WebRouter` 路由表（`webserver.rs:1250` 仅定义，生产走固定 axum Router）、
-路由级鉴权策略 `anonymous/required/deny`（`WebAuthPolicy` 0 命中）、`webserver/*` 三个钩子。
+生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。mux 的连接准入仍在升级处理函数里完成一次，避免同一个 Peer 被认领两次。`deny` 策略仍没有生产路由，`webserver/*` 三个钩子未接线。`storage-domain` 和 `typert/loader` 仍只在库内测试中使用。
 
 ## 未接线的已有代码
 

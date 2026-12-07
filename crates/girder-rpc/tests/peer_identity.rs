@@ -134,15 +134,41 @@ impl Response {
     }
 }
 
+/// Posts one raw invoke body with the given extra headers.
+async fn post_raw(server: &Server, headers: &[(&str, &str)], payload: &[u8]) -> Response {
+    request(server, "POST", INVOKE_PATH, headers, payload).await
+}
+
+/// GETs one path and returns the status and body.
+async fn get(server: &Server, path: &str) -> Response {
+    request(server, "GET", path, &[], b"").await
+}
+
 /// Posts one invoke request with the given extra headers. Hand-rolled to keep the test dependency-free.
 async fn post(server: &Server, headers: &[(&str, &str)], body: &serde_json::Value) -> Response {
+    request(
+        server,
+        "POST",
+        INVOKE_PATH,
+        headers,
+        body.to_string().as_bytes(),
+    )
+    .await
+}
+
+async fn request(
+    server: &Server,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &[u8],
+) -> Response {
     let authority = server.address.to_string();
     let mut stream = tokio::net::TcpStream::connect(authority.as_str())
         .await
         .unwrap();
-    let payload = body.to_string();
     let mut request = format!(
-        "POST {INVOKE_PATH} HTTP/1.1\r\nHost: {authority}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
         payload.len()
     );
     for (name, value) in headers {
@@ -152,7 +178,7 @@ async fn post(server: &Server, headers: &[(&str, &str)], body: &serde_json::Valu
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
-    request.push_str(&payload);
+    request.push_str(&String::from_utf8_lossy(payload));
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
@@ -216,6 +242,34 @@ async fn legacy_mode_carries_the_claimed_peer_unverified() {
 }
 
 // ---- strict mode: admission --------------------------------------------------------------------
+
+/// A strict server refuses invoke before the JSON body is parsed.
+///
+/// The route table marks `/api/remote.invoke` required. An unreadable body would be `422` if the
+/// handler's extractor ran first; admission answers `401` instead, and the method never runs.
+#[tokio::test]
+async fn strict_mode_refuses_invoke_before_reading_the_body() {
+    let (directory, _credential) = directory_with_operator();
+    let server = start(|server| server.with_peer_directory(directory)).await;
+
+    let response = post_raw(&server, &[], b"not-json").await;
+    assert_eq!(response.status, 401, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "remote-access/denied");
+    assert_eq!(server.calls(), 0);
+}
+
+/// `/oauth/callback` stays anonymous after a peer directory is mounted.
+///
+/// The callback is a browser redirect and carries no API peer. Missing query parameters are a
+/// `400` from the callback itself, not an admission refusal.
+#[tokio::test]
+async fn oauth_callback_stays_anonymous_when_a_directory_is_mounted() {
+    let (directory, _credential) = directory_with_operator();
+    let server = start(|server| server.with_peer_directory(directory)).await;
+
+    let response = get(&server, "/oauth/callback").await;
+    assert_eq!(response.status, 400, "{}", response.body);
+}
 
 /// A strict server refuses a request carrying no credential at all.
 ///
