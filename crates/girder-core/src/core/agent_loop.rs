@@ -452,6 +452,26 @@ pub struct SubagentLifecycleArgs {
     /// Child session id.
     #[serde(rename = "childSessionId")]
     pub child_session_id: String,
+    /// Parent session that started the child, when this process knows it.
+    #[serde(
+        default,
+        rename = "parentSessionId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_session_id: Option<String>,
+    /// `ok` or `error` when the child has finished. Absent on start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Provider stop reason: `completed`, `aborted`, or `error`. Absent on start.
+    #[serde(
+        default,
+        rename = "stopReason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_reason: Option<String>,
+    /// Provider route that ran the child, when the parent turn named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// Notified when a child enters the running registry.

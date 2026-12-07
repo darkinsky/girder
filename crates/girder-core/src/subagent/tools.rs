@@ -752,10 +752,15 @@ fn tracked_child_tool(
                             .with_depth(context.depth.child()),
                         ))
                     });
+                let parent_id = ctx.execution.agent_id.as_str().to_owned();
                 if let Some(agent) = &agent {
                     registry.attach_agent(&ticket, std::sync::Arc::clone(agent));
                     if let Some(children) = &children {
-                        children.insert(ticket.clone(), std::sync::Arc::clone(agent));
+                        children.insert_for(
+                            &parent_id,
+                            ticket.clone(),
+                            std::sync::Arc::clone(agent),
+                        );
                     }
                 }
                 let prior = if inherit {
@@ -781,7 +786,18 @@ fn tracked_child_tool(
                 watcher.abort();
                 registry.detach_agent(&ticket);
                 if let Some(children) = &children {
-                    children.remove(&ticket);
+                    let (status, stop_reason) = match &outcome {
+                        Ok(_) => ("ok", "completed"),
+                        Err(SubagentError::Cancelled) => ("error", "aborted"),
+                        Err(_) => ("error", "error"),
+                    };
+                    children.finish(
+                        &parent_id,
+                        &ticket,
+                        status,
+                        stop_reason,
+                        context.provider_name.as_deref(),
+                    );
                 }
 
                 match outcome {

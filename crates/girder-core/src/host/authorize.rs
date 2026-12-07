@@ -127,3 +127,87 @@ impl Waterfall for WebserverIndexInject {
     type Args = WebIndexInjectArgs;
     type Out = Vec<IndexInjection>;
 }
+
+/// One application entry contributed for startup printing or browser handoff.
+///
+/// Upstream `WebEntryUrl`. The URL may carry credentials supplied by its provider. `open` says
+/// whether this entry is eligible for an automatic browser handoff.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebEntryUrl {
+    /// Output prefix, such as `girder web`.
+    pub label: String,
+    /// Complete entry URL.
+    pub url: String,
+    /// Whether the application may open this entry in a browser.
+    pub open: bool,
+}
+
+/// The advertised server root passed to `webserver/entry-url` listeners.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WebEntryUrlArgs {
+    /// Advertised server base URL, without provider credentials.
+    pub base_url: String,
+}
+
+/// The `webserver/entry-url` waterfall.
+///
+/// Upstream emits this synchronously and listeners append to a shared list. This waterfall starts
+/// from an empty list. A listener calls `next` and then appends its own entry. No listener means
+/// no entry: the server does not invent one.
+pub struct WebserverEntryUrl;
+
+impl Waterfall for WebserverEntryUrl {
+    const NAME: &'static str = "webserver/entry-url";
+    type Args = WebEntryUrlArgs;
+    type Out = Vec<WebEntryUrl>;
+}
+
+/// Collects entry URLs for an advertised server root.
+///
+/// The terminal list is empty. Only listeners that append an entry contribute a line.
+pub async fn collect_entry_urls(
+    bus: &crate::EventBus,
+    base_url: impl Into<String>,
+) -> Vec<WebEntryUrl> {
+    bus.waterfall::<WebserverEntryUrl, _>(
+        WebEntryUrlArgs {
+            base_url: base_url.into(),
+        },
+        |_| Box::pin(async { Vec::new() }),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod entry_url_tests {
+    use super::{WebEntryUrl, WebserverEntryUrl, collect_entry_urls};
+
+    #[tokio::test]
+    async fn listeners_append_entries_and_an_empty_bus_invents_none() {
+        let bus = crate::EventBus::new();
+        let base = "http://127.0.0.1:9/".to_owned();
+        let empty = collect_entry_urls(&bus, base.clone()).await;
+        assert!(empty.is_empty());
+
+        bus.on_waterfall::<WebserverEntryUrl, _>("test", crate::Order::Append, |args, next| {
+            Box::pin(async move {
+                let mut entries = next().await;
+                entries.push(WebEntryUrl {
+                    label: "girder web".to_owned(),
+                    url: format!("{}?token=launch", args.base_url.trim_end_matches('/')),
+                    open: true,
+                });
+                entries
+            })
+        });
+        let entries = collect_entry_urls(&bus, base).await;
+        assert_eq!(
+            entries,
+            vec![WebEntryUrl {
+                label: "girder web".to_owned(),
+                url: "http://127.0.0.1:9?token=launch".to_owned(),
+                open: true,
+            }]
+        );
+    }
+}

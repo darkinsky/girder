@@ -10,7 +10,13 @@
 //! and writes that preset, sandbox mode, and approval policy into the restored session. When the
 //! stdio transport is attached, completed turn
 //! events are emitted as `session.event` notifications and approval requests use JSON-RPC
-//! `approval/request` with a correlated response.
+//! `approval/request` with a correlated response. `session/query` executes `/goal` against that
+//! session's goal state and reports `/compact` as unconfigured until a compaction policy is
+//! mounted. Any other slash line stays a prompt. An encoded image is written to the attachment
+//! store before it is queued, and the queue keeps only the content-addressed id. A child inserted
+//! with its parent emits `subagent.started`; the same child reports `subagent.finished` only with
+//! the outcome, stop reason, and provider the turn actually observed. A child with no parent emits
+//! neither.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -32,10 +38,12 @@ struct PermissionChoice {
 
 struct Session {
     cwd: PathBuf,
-    queued: Vec<(String, String)>,
+    queued: Vec<(String, Vec<crate::ContentBlock>)>,
     lane: Option<Arc<Lane>>,
     /// Durable log when a catalog is mounted. Absent only for an in-memory runtime.
     log: Option<Arc<dyn crate::Session>>,
+    /// Goal state owned by native `/goal` commands. A later query on this session sees it.
+    goal: Mutex<crate::goal::GoalState>,
 }
 
 struct Runner {
@@ -51,7 +59,7 @@ struct Lane {
 }
 
 struct Gate {
-    queue: VecDeque<String>,
+    queue: VecDeque<Vec<crate::ContentBlock>>,
     phase: Phase,
 }
 
@@ -82,13 +90,24 @@ pub struct Server {
         >,
     >,
     permission_ids: Arc<AtomicU64>,
+    commands: AtomicU64,
+    attachments: Option<Arc<crate::attachment::FileStore>>,
+    /// Provider name from `initialize`. Finished-child notifications use this route and no other.
+    route: Mutex<Option<String>>,
+    bus: Arc<crate::EventBus>,
+    children: Arc<crate::subagent::rpc::RunningChildren>,
+    parents: Arc<crate::LiveParents>,
+    subagents: Arc<crate::SubagentRegistry>,
 }
 
 impl Server {
     /// A runtime that still needs `initialize`.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let bus = Arc::new(crate::EventBus::new());
+        let children = Arc::new(crate::subagent::rpc::RunningChildren::new());
+        children.bind_bus(Arc::clone(&bus));
+        let server = Self {
             initialized: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
             cwd: Mutex::new(PathBuf::new()),
@@ -104,7 +123,26 @@ impl Server {
             notifications: Arc::new(Mutex::new(None)),
             permission_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             permission_ids: Arc::new(AtomicU64::new(1)),
-        }
+            commands: AtomicU64::new(1),
+            attachments: None,
+            route: Mutex::new(None),
+            bus,
+            children,
+            parents: Arc::new(crate::LiveParents::new()),
+            subagents: Arc::new(crate::SubagentRegistry::new()),
+        };
+        server.watch_subagents();
+        server
+    }
+
+    /// Stores encoded SDK images before a prompt is queued.
+    ///
+    /// Without this, an image block is refused. The log receives the content-addressed id, not the
+    /// base64 bytes.
+    #[must_use]
+    pub fn attachments(mut self, store: Arc<crate::attachment::FileStore>) -> Self {
+        self.attachments = Some(store);
+        self
     }
 
     /// Stores prompts in `catalog`, the same session store a later process resumes.
@@ -204,7 +242,7 @@ impl Server {
         }
         let cwd = required_string(params, "cwd")?;
         let cwd = resolve_directory(&cwd)?;
-        let _provider = required_string(params, "provider")?;
+        let provider = required_string(params, "provider")?;
         let _model = required_string(params, "model")?;
         self.approval_requests.store(
             params
@@ -217,8 +255,75 @@ impl Server {
             .cwd
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cwd;
+        *self
+            .route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
         self.initialized.store(true, Ordering::Relaxed);
         Ok(json!({ "serverInfo": { "name": "deepseek-harness-sdk-runtime", "version": "0.0.1" } }))
+    }
+
+    fn watch_subagents(&self) {
+        let sink = Arc::clone(&self.notifications);
+        self.bus.on::<crate::core::agent_loop::SubagentStart, _>(
+            "sdk-subagent",
+            crate::Order::Append,
+            {
+                let sink = Arc::clone(&sink);
+                move |args| {
+                    let Some(parent) = args.parent_session_id else {
+                        return;
+                    };
+                    notify(
+                        &sink,
+                        "subagent.started",
+                        json!({
+                            "parentSessionId": parent,
+                            "childSessionId": args.child_session_id,
+                        }),
+                    );
+                }
+            },
+        );
+        self.bus.on::<crate::core::agent_loop::SubagentEnd, _>(
+            "sdk-subagent",
+            crate::Order::Append,
+            move |args| {
+                let Some(parent) = args.parent_session_id else {
+                    return;
+                };
+                let Some(status) = args.status else {
+                    return;
+                };
+                let Some(stop_reason) = args.stop_reason else {
+                    return;
+                };
+                let Some(provider) = args.provider else {
+                    return;
+                };
+                if status != "ok" && status != "error" {
+                    return;
+                }
+                if !matches!(
+                    stop_reason.as_str(),
+                    "completed" | "aborted" | "error" | "max-tokens" | "refusal"
+                ) {
+                    return;
+                }
+                notify(
+                    &sink,
+                    "subagent.finished",
+                    json!({
+                        "provider": provider,
+                        "agentId": args.child_session_id,
+                        "parentSessionId": parent,
+                        "childSessionId": args.child_session_id,
+                        "status": status,
+                        "stopReason": stop_reason,
+                    }),
+                );
+            },
+        );
     }
 
     pub(crate) fn attach_notification_sink(&self, sink: mpsc::Sender<String>) {
@@ -272,9 +377,9 @@ impl Server {
         }
         admit_time_zone(params.get("timeZone").and_then(Value::as_str))?;
         let session_id = required_string(params, "sessionId")?;
-        let text = prompt_text(params.get("contentBlocks"))?;
+        let blocks = admit_sdk_blocks(params.get("contentBlocks"), self.attachments.as_deref())?;
         let message_id = format!("msg-{}", self.messages.fetch_add(1, Ordering::Relaxed));
-        self.enqueue(&session_id, message_id.clone(), text)?;
+        self.enqueue(&session_id, message_id.clone(), blocks)?;
         Ok(json!({ "messageId": message_id }))
     }
 
@@ -296,25 +401,85 @@ impl Server {
         }
         query_content(params.get("contentBlocks"))?;
         admit_time_zone(params.get("timeZone").and_then(Value::as_str))?;
+        if let Some(command) = native_query(params.get("contentBlocks"))? {
+            return self.run_native(params, command);
+        }
+        let receipt = self.prompt(params)?;
+        Ok(json!({ "kind": "prompt", "messageId": receipt["messageId"] }))
+    }
+
+    fn run_native(
+        &self,
+        params: &Value,
+        command: crate::core::commands::Command,
+    ) -> Result<Value, Fault> {
+        self.ensure_ready()?;
+        let session_id = required_string(params, "sessionId")?;
         let blocks = params
             .get("contentBlocks")
             .and_then(Value::as_array)
             .ok_or_else(|| {
                 Fault::internal("session/query requires a non-empty contentBlocks array")
             })?;
-        if blocks.len() == 1
-            && blocks[0].get("type").and_then(Value::as_str) == Some("text")
-            && blocks[0]
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.trim().starts_with('/'))
+        let command_id = format!("cmd-{}", self.commands.fetch_add(1, Ordering::Relaxed));
+        if blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
         {
-            return Err(Fault::internal(
-                "native commands are not served by this SDK runtime",
-            ));
+            let text = match command {
+                crate::core::commands::Command::Compact(_) => {
+                    "/compact does not accept attachments"
+                }
+                _ => "/goal does not accept attachments",
+            };
+            return Ok(command_receipt(&command_id, "error", text));
         }
-        let receipt = self.prompt(params)?;
-        Ok(json!({ "kind": "prompt", "messageId": receipt["messageId"] }))
+        let (kind, text) = match command {
+            crate::core::commands::Command::Compact(_) => (
+                "error",
+                "Compaction is not configured for this session.".to_owned(),
+            ),
+            crate::core::commands::Command::Goal(line) => {
+                let text = self.with_goal(&session_id, |state| {
+                    crate::core::commands::apply_goal(state, line, crate::now_millis())
+                })?;
+                ("success", text)
+            }
+            _ => {
+                return Err(Fault::internal(
+                    "this native command is not served by this SDK runtime",
+                ));
+            }
+        };
+        Ok(command_receipt(&command_id, kind, &text))
+    }
+
+    fn with_goal<T>(
+        &self,
+        session_id: &str,
+        body: impl FnOnce(&mut crate::goal::GoalState) -> T,
+    ) -> Result<T, Fault> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !sessions.contains_key(session_id) {
+            let cwd = self
+                .cwd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let log = self.durable_log(session_id, &cwd)?;
+            sessions.insert(session_id.to_owned(), blank_session(cwd, None, log));
+        }
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| Fault::internal("protocol"))?;
+        let mut goal = session
+            .goal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(body(&mut goal))
     }
 
     fn resume(&self, params: &Value) -> Result<Value, Fault> {
@@ -528,15 +693,7 @@ impl Server {
                 "SDK session is already open or opening: {session_id}"
             )));
         }
-        sessions.insert(
-            session_id.to_owned(),
-            Session {
-                cwd,
-                queued: Vec::new(),
-                lane,
-                log: Some(log),
-            },
-        );
+        sessions.insert(session_id.to_owned(), blank_session(cwd, lane, Some(log)));
         Ok(json!({}))
     }
 
@@ -603,15 +760,7 @@ impl Server {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            sessions.insert(
-                session_id.clone(),
-                Session {
-                    cwd,
-                    queued: Vec::new(),
-                    lane: None,
-                    log: None,
-                },
-            );
+            sessions.insert(session_id.clone(), blank_session(cwd, None, None));
         }
         let session = sessions
             .get_mut(&session_id)
@@ -637,7 +786,12 @@ impl Server {
         Ok(json!({ "cwd": session.cwd.display().to_string() }))
     }
 
-    fn enqueue(&self, session_id: &str, message_id: String, text: String) -> Result<(), Fault> {
+    fn enqueue(
+        &self,
+        session_id: &str,
+        message_id: String,
+        blocks: Vec<crate::ContentBlock>,
+    ) -> Result<(), Fault> {
         let mut sessions = self
             .sessions
             .lock()
@@ -649,20 +803,12 @@ impl Server {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             let log = self.durable_log(session_id, &cwd)?;
-            sessions.insert(
-                session_id.to_owned(),
-                Session {
-                    cwd,
-                    queued: Vec::new(),
-                    lane: None,
-                    log,
-                },
-            );
+            sessions.insert(session_id.to_owned(), blank_session(cwd, None, log));
         }
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| Fault::internal("protocol"))?;
-        session.queued.push((message_id, text.clone()));
+        session.queued.push((message_id, blocks.clone()));
         let existing = session.lane.clone();
         let log = session.log.clone();
         drop(sessions);
@@ -686,7 +832,7 @@ impl Server {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .queue
-                .push_back(text);
+                .push_back(blocks);
             lane.cv.notify_all();
         }
         Ok(())
@@ -747,6 +893,16 @@ impl Server {
             })
         });
         let notifications = Arc::clone(&self.notifications);
+        let attachments = self.attachments.clone();
+        let bus = Arc::clone(&self.bus);
+        let parents = Arc::clone(&self.parents);
+        let children = Arc::clone(&self.children);
+        let subagents = Arc::clone(&self.subagents);
+        let provider_name = self
+            .route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let worker = std::thread::Builder::new()
             .name(format!("sdk-{owned_session}"))
             .spawn(move || {
@@ -758,6 +914,12 @@ impl Server {
                     stop,
                     approver,
                     notifications,
+                    attachments,
+                    bus,
+                    parents,
+                    children,
+                    subagents,
+                    provider_name,
                 )
             })
             .ok();
@@ -848,6 +1010,12 @@ fn drive_lane(
     stop: Arc<AtomicBool>,
     approver: Option<Arc<SdkApprover>>,
     notifications: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    attachments: Option<Arc<crate::attachment::FileStore>>,
+    bus: Arc<crate::EventBus>,
+    parents: Arc<crate::LiveParents>,
+    children: Arc<crate::subagent::rpc::RunningChildren>,
+    subagents: Arc<crate::SubagentRegistry>,
+    provider_name: Option<String>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -865,7 +1033,7 @@ fn drive_lane(
         }
     };
     loop {
-        let text = {
+        let blocks = {
             let mut gate = lane
                 .gate
                 .lock()
@@ -884,9 +1052,9 @@ fn drive_lane(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     continue;
                 }
-                if let Some(text) = gate.queue.pop_front() {
+                if let Some(blocks) = gate.queue.pop_front() {
                     gate.phase = Phase::Running;
-                    break text;
+                    break blocks;
                 }
                 gate.phase = Phase::Idle;
                 lane.cv.notify_all();
@@ -901,10 +1069,16 @@ fn drive_lane(
             model.clone(),
             session_id.clone(),
             Arc::clone(&lane.log),
-            text,
+            blocks,
             lane.cancel.clone(),
             approver.clone(),
             notifications.clone(),
+            attachments.clone(),
+            Arc::clone(&bus),
+            Arc::clone(&parents),
+            Arc::clone(&children),
+            Arc::clone(&subagents),
+            provider_name.clone(),
         ));
         if lane.cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
             let mut gate = lane
@@ -931,10 +1105,16 @@ async fn run_sdk_prompt(
     model: String,
     session_id: String,
     session: Arc<dyn crate::Session>,
-    text: String,
+    blocks: Vec<crate::ContentBlock>,
     cancel: CancellationToken,
     approver: Option<Arc<SdkApprover>>,
     notifications: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    attachments: Option<Arc<crate::attachment::FileStore>>,
+    bus: Arc<crate::EventBus>,
+    parents: Arc<crate::LiveParents>,
+    children: Arc<crate::subagent::rpc::RunningChildren>,
+    subagents: Arc<crate::SubagentRegistry>,
+    provider_name: Option<String>,
 ) -> Result<(), String> {
     use futures::StreamExt as _;
 
@@ -945,21 +1125,28 @@ async fn run_sdk_prompt(
         .len();
     let agent_id = crate::AgentId::new(session_id.clone())
         .map_err(|_| "turn failed: the session id cannot name an agent".to_owned())?;
-    let tools = Arc::new(crate::ToolRegistry::new());
+    let tools = crate::ToolRegistry::new();
+    crate::register_live_subagent_tools(&tools, subagents, Arc::clone(&parents), children, 2);
+    let tools = Arc::new(tools);
     let mut loop_context = crate::LoopContext::new(
         provider,
         tools,
         Arc::clone(&session) as Arc<dyn crate::Session>,
-        Arc::new(crate::EventBus::new()),
+        bus,
         model.clone(),
-        agent_id,
+        agent_id.clone(),
     );
+    loop_context.provider_name = provider_name;
+    loop_context.live_parents = Some(Arc::clone(&parents));
     if let Some(approver) = approver {
         loop_context = loop_context
             .with_approver(approver)
             .with_approval_rules(crate::interaction::approval_rules::Rules::new());
     }
+    loop_context.accepts_images = attachments.is_some();
+    loop_context.attachments = attachments;
     let context = Arc::new(loop_context);
+    let _parent = parents.publish(agent_id.as_str(), Arc::clone(&context));
     session
         .append(crate::SessionEvent::model_selection(
             crate::core::agent::ModelSelection::new("sdk", model),
@@ -967,7 +1154,11 @@ async fn run_sdk_prompt(
         .await
         .map_err(|error| format!("turn failed: {error}"))?;
     let mut failure = None;
-    let mut stream = std::pin::pin!(crate::core::agent_loop::run(context, text, cancel.clone()));
+    let mut stream = std::pin::pin!(crate::core::agent_loop::run_blocks(
+        context,
+        blocks,
+        cancel.clone()
+    ));
     while let Some(step) = stream.next().await {
         if let Err(error) = step
             && !matches!(
@@ -988,6 +1179,22 @@ async fn run_sdk_prompt(
     }
     emit_new_session_events(&session, &session_id, before, &notifications).await;
     Ok(())
+}
+
+fn notify(sink: &Arc<Mutex<Option<mpsc::Sender<String>>>>, method: &str, params: Value) {
+    let sender = sink
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(sender) = sender else {
+        return;
+    };
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    });
+    let _ = sender.send(format!("{frame}\n"));
 }
 
 async fn emit_new_session_events(
@@ -1222,33 +1429,300 @@ fn query_content(value: Option<&Value>) -> Result<(), Fault> {
     Ok(())
 }
 
-fn prompt_text(blocks: Option<&Value>) -> Result<String, Fault> {
+fn blank_session(
+    cwd: PathBuf,
+    lane: Option<Arc<Lane>>,
+    log: Option<Arc<dyn crate::Session>>,
+) -> Session {
+    Session {
+        cwd,
+        queued: Vec::new(),
+        lane,
+        log,
+        goal: Mutex::new(crate::goal::GoalState::new()),
+    }
+}
+
+fn command_receipt(command_id: &str, kind: &str, text: &str) -> Value {
+    json!({
+        "kind": "command",
+        "execution": {
+            "commandId": command_id,
+            "result": { "kind": kind, "text": text }
+        }
+    })
+}
+
+/// `/compact` with no arguments and `/goal` are the native commands this runtime executes.
+///
+/// Any other slash line stays a prompt. Upstream does the same when the command registry does not
+/// claim the text.
+fn native_query(blocks: Option<&Value>) -> Result<Option<crate::core::commands::Command>, Fault> {
+    let Some(blocks) = blocks.and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(text) = blocks.iter().find_map(|block| {
+        (block.get("type").and_then(Value::as_str) == Some("text"))
+            .then(|| block.get("text").and_then(Value::as_str))
+            .flatten()
+    }) else {
+        return Ok(None);
+    };
+    if !text.trim().starts_with('/') {
+        return Ok(None);
+    }
+    let Some(command) = crate::core::commands::parse(text) else {
+        return Ok(None);
+    };
+    let claimed = match &command {
+        crate::core::commands::Command::Compact(rest) if rest.is_empty() => true,
+        crate::core::commands::Command::Goal(_) => true,
+        _ => false,
+    };
+    if !claimed {
+        return Ok(None);
+    }
+    let text_blocks = blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .count();
+    if text_blocks != 1 {
+        return Err(Fault::internal(
+            "Native SDK commands require one text block and optional encoded image blocks",
+        ));
+    }
+    Ok(Some(command))
+}
+
+fn admit_sdk_blocks(
+    blocks: Option<&Value>,
+    store: Option<&crate::attachment::FileStore>,
+) -> Result<Vec<crate::ContentBlock>, Fault> {
+    use crate::attachment::ImageShelf as _;
+
     let Some(blocks) = blocks.and_then(Value::as_array) else {
         return Err(Fault::internal("contentBlocks must be an array"));
     };
     if blocks.is_empty() {
         return Err(Fault::internal("contentBlocks must not be empty"));
     }
-    let mut text = String::new();
+    let mut admitted = Vec::new();
+    let mut saw_content = false;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
-                text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""));
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if !text.trim().is_empty() {
+                    saw_content = true;
+                }
+                admitted.push(crate::ContentBlock::Text {
+                    text: text.to_owned(),
+                });
             }
             Some("image") => {
-                return Err(Fault::internal(
-                    "SDK image prompt requires an attachment store",
-                ));
+                let Some(store) = store else {
+                    return Err(Fault::internal(
+                        "SDK image prompt requires an attachment store",
+                    ));
+                };
+                let data = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Fault::internal("image data must be canonical base64"))?;
+                let media_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Fault::internal("image mimeType must be a string"))?;
+                let image = crate::attachment::EncodedImage {
+                    data: data.to_owned(),
+                    media_type: media_type.to_owned(),
+                    name: block.get("name").and_then(Value::as_str).map(str::to_owned),
+                };
+                let decoded =
+                    crate::attachment::admit_image(&image, &crate::attachment::Limits::default())
+                        .map_err(|error| Fault::internal(error.to_string()))?;
+                let reference = store.insert("", decoded).map_err(|error| {
+                    Fault::internal(format!("image persistence failed: {error}"))
+                })?;
+                admitted.push(crate::ContentBlock::Image {
+                    attachment: reference.id,
+                });
+                saw_content = true;
             }
             _ => return Err(Fault::internal("unsupported content block")),
         }
     }
-    Ok(text)
+    if !saw_content {
+        return Err(Fault::internal(
+            "session/prompt requires non-blank text or non-text content",
+        ));
+    }
+    Ok(admitted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn walk_contains(root: &std::path::Path, name: &str) -> bool {
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path
+                    .file_name()
+                    .and_then(|file| file.to_str())
+                    .is_some_and(|file| file.contains(name))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn an_image_prompt_is_stored_before_it_is_queued() {
+        let server = Server::new();
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test" }),
+            )
+            .expect("init");
+        let image = json!({
+            "sessionId": "pic",
+            "contentBlocks": [{
+                "type": "image",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                "mimeType": "image/png"
+            }]
+        });
+        let missing = server.handle("session/prompt", &image).expect_err("store");
+        assert!(missing.message.contains("attachment store"));
+
+        let root = std::env::temp_dir().join(format!("girder-sdk-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(crate::attachment::FileStore::open(&root).expect("store"));
+        let server = Server::new().attachments(Arc::clone(&store));
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test" }),
+            )
+            .expect("init");
+        server.handle("session/prompt", &image).expect("image");
+        let blocks = server
+            .sessions
+            .lock()
+            .expect("sessions")
+            .get("pic")
+            .expect("session")
+            .queued
+            .first()
+            .expect("queued")
+            .1
+            .clone();
+        let attachment = match blocks.as_slice() {
+            [crate::ContentBlock::Image { attachment }] => attachment.clone(),
+            other => panic!("expected one image block, got {other:?}"),
+        };
+        assert!(attachment.starts_with("sha256:"));
+        let hex = attachment.trim_start_matches("sha256:");
+        let stored = walk_contains(&root, hex);
+        assert!(stored, "the image bytes must be in the attachment store");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_goal_command_changes_session_state_and_compact_stays_unconfigured() {
+        let server = Server::new();
+        server
+            .handle(
+                "initialize",
+                &json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test" }),
+            )
+            .expect("init");
+        let created = server
+            .handle(
+                "session/query",
+                &json!({
+                    "sessionId": "goal",
+                    "contentBlocks": [{ "type": "text", "text": "/goal Verify the change." }]
+                }),
+            )
+            .expect("create");
+        assert_eq!(created["kind"], "command");
+        assert_eq!(created["execution"]["result"]["kind"], "success");
+        assert!(
+            created["execution"]["result"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Verify the change.")
+        );
+        let shown = server
+            .handle(
+                "session/query",
+                &json!({
+                    "sessionId": "goal",
+                    "contentBlocks": [{ "type": "text", "text": "/goal" }]
+                }),
+            )
+            .expect("show");
+        assert!(
+            shown["execution"]["result"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Verify the change.")
+        );
+        let compact = server
+            .handle(
+                "session/query",
+                &json!({
+                    "sessionId": "goal",
+                    "contentBlocks": [{ "type": "text", "text": "/compact" }]
+                }),
+            )
+            .expect("compact");
+        assert_eq!(compact["kind"], "command");
+        assert_eq!(compact["execution"]["result"]["kind"], "error");
+        assert!(
+            compact["execution"]["result"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not configured")
+        );
+        let attached = server
+            .handle(
+                "session/query",
+                &json!({
+                    "sessionId": "goal",
+                    "contentBlocks": [
+                        { "type": "text", "text": "/compact" },
+                        { "type": "image", "data": "AQ==", "mimeType": "image/png" }
+                    ]
+                }),
+            )
+            .expect("attachment");
+        assert_eq!(
+            attached["execution"]["result"]["text"],
+            "/compact does not accept attachments"
+        );
+        let queued = server
+            .sessions
+            .lock()
+            .expect("sessions")
+            .get("goal")
+            .expect("session")
+            .queued
+            .len();
+        assert_eq!(queued, 0);
+    }
 
     #[test]
     fn initialize_then_prompt_returns_a_receipt_without_an_assistant_message() {
@@ -1288,9 +1762,8 @@ mod tests {
                 "session/query",
                 &json!({ "sessionId": "s1", "contentBlocks": [{ "type": "text", "text": "/help" }] }),
             )
-            .expect_err("command");
-        assert!(query.message.contains("native commands"));
-        assert_eq!(query.code, -32603);
+            .expect("unclaimed slash stays a prompt");
+        assert_eq!(query["kind"], "prompt");
         let zone = server
             .handle(
                 "session/prompt",
@@ -1744,6 +2217,66 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_child_with_a_parent_notifies_start_and_its_real_outcome() {
+        let server = Server::new();
+        let (sender, receiver) = mpsc::channel();
+        server.attach_notification_sink(sender);
+        let child = child_agent("child-1");
+        server
+            .children
+            .insert_for("parent-1", "child-1", Arc::clone(&child));
+        let started: Value = serde_json::from_str(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("started")
+                .trim(),
+        )
+        .expect("started json");
+        assert_eq!(started["method"], "subagent.started");
+        assert_eq!(started["params"]["parentSessionId"], "parent-1");
+        assert_eq!(started["params"]["childSessionId"], "child-1");
+
+        server
+            .children
+            .finish("parent-1", "child-1", "ok", "completed", Some("deepseek"));
+        let finished: Value = serde_json::from_str(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("finished")
+                .trim(),
+        )
+        .expect("finished json");
+        assert_eq!(finished["method"], "subagent.finished");
+        assert_eq!(finished["params"]["status"], "ok");
+        assert_eq!(finished["params"]["stopReason"], "completed");
+        assert_eq!(finished["params"]["provider"], "deepseek");
+        assert_eq!(finished["params"]["parentSessionId"], "parent-1");
+        assert_eq!(finished["params"]["childSessionId"], "child-1");
+
+        server
+            .children
+            .insert("orphan", child_agent("orphan"));
+        assert!(
+            receiver.try_recv().is_err(),
+            "a child with no parent does not emit a start notification"
+        );
+        server
+            .children
+            .finish("parent-1", "orphan", "ok", "completed", None);
+        assert!(
+            receiver.try_recv().is_err(),
+            "a finish without a provider does not invent one"
+        );
+    }
+
+    fn child_agent(id: &str) -> Arc<crate::Agent> {
+        Arc::new(crate::Agent::new(crate::AgentSpec::root(
+            crate::SessionId::new(id).expect("session id"),
+            crate::AgentOptions::new("deepseek", "test"),
+        )))
     }
 
     fn assistant_text(log: &Arc<dyn crate::Session>) -> String {

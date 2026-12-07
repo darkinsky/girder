@@ -80,7 +80,20 @@ impl RunningChildren {
 
     /// Records one running child.
     pub fn insert(&self, session_id: impl Into<String>, agent: Arc<Agent>) {
-        let session_id = session_id.into();
+        self.start(None, session_id.into(), agent);
+    }
+
+    /// Records a child started by `parent_session_id`.
+    pub fn insert_for(
+        &self,
+        parent_session_id: &str,
+        session_id: impl Into<String>,
+        agent: Arc<Agent>,
+    ) {
+        self.start(Some(parent_session_id.to_owned()), session_id.into(), agent);
+    }
+
+    fn start(&self, parent_session_id: Option<String>, session_id: String, agent: Arc<Agent>) {
         if let Ok(mut held) = self.children.lock() {
             held.insert(session_id.clone(), agent);
         }
@@ -91,14 +104,47 @@ impl RunningChildren {
                     &session_id,
                     crate::core::agent_loop::SubagentLifecycleArgs {
                         child_session_id: session_id.clone(),
+                        parent_session_id,
+                        status: None,
+                        stop_reason: None,
+                        provider: None,
                     },
                 );
             }
         }
     }
 
-    /// Forgets one child that has stopped.
+    /// Forgets one child that has stopped, without a known parent or outcome.
     pub fn remove(&self, session_id: &str) {
+        self.end(session_id, None, None, None, None);
+    }
+
+    /// Forgets a child and reports the outcome this process actually observed.
+    pub fn finish(
+        &self,
+        parent_session_id: &str,
+        session_id: &str,
+        status: &str,
+        stop_reason: &str,
+        provider: Option<&str>,
+    ) {
+        self.end(
+            session_id,
+            Some(parent_session_id.to_owned()),
+            Some(status.to_owned()),
+            Some(stop_reason.to_owned()),
+            provider.map(str::to_owned),
+        );
+    }
+
+    fn end(
+        &self,
+        session_id: &str,
+        parent_session_id: Option<String>,
+        status: Option<String>,
+        stop_reason: Option<String>,
+        provider: Option<String>,
+    ) {
         if let Ok(mut held) = self.children.lock() {
             if held.remove(session_id).is_none() {
                 return;
@@ -113,6 +159,10 @@ impl RunningChildren {
                     session_id,
                     crate::core::agent_loop::SubagentLifecycleArgs {
                         child_session_id: session_id.to_owned(),
+                        parent_session_id,
+                        status,
+                        stop_reason,
+                        provider,
                     },
                 );
             }

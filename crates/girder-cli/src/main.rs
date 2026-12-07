@@ -753,10 +753,29 @@ async fn serve(
 
     eprintln!("{}", girder_core::sandbox_host_line());
     print_banner(address, &selected, tls.is_some());
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let base_url = format!("{scheme}://{address}/");
     if let Some(auth) = browser_auth.as_ref() {
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        let url = auth.authenticated_url(&format!("{scheme}://{address}/"))?;
-        println!("girder web url: {url}");
+        let url = auth.authenticated_url(&base_url)?;
+        bus.on_waterfall::<girder_core::host::authorize::WebserverEntryUrl, _>(
+            "girder-web",
+            girder_core::Order::Append,
+            move |_args, next| {
+                let url = url.clone();
+                Box::pin(async move {
+                    let mut entries = next().await;
+                    entries.push(girder_core::host::authorize::WebEntryUrl {
+                        label: "girder web url".to_owned(),
+                        url,
+                        open: true,
+                    });
+                    entries
+                })
+            },
+        );
+    }
+    for entry in girder_core::host::authorize::collect_entry_urls(&bus, base_url).await {
+        println!("{}: {}", entry.label, entry.url);
     }
     let local_credentials = match local_credentials() {
         Ok(creds) => Some(creds),

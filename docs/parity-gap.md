@@ -141,9 +141,8 @@ RPC 默认 watch 与可配置事件表；`llm/retry` 当前是持久化 session 
 workflow 生命周期当前只有状态 registry，没有真实 EventBus 生产者，因此不造空派发。
 
 仍未接线或未完整覆盖的 domain：`agent/*` 其余钩子、`fs/*` intent waterfalls、`llm*` 的远程 EventBus
-面、`workflow/*`(6)、`subagent/*`(4)、`cordis/*`(6)、`plugin-manager/*`(5)、`webserver/entry-url`、
-`slash/*`(4)、
-`system-prompt/*`(2)。
+面、`workflow/*`(6)、`subagent/*`(4)、`plugin-manager/*`(5)、`slash/*`(4)、
+`system-prompt/*`(2)。`cordis/*` 不移植。`webserver/entry-url` 已在服务绑定后收集真实入口。
 
 `EventBus` 机制本身是真的，有五种模式（`core/events.rs:43-118`），比上游多一个 `Bail`。
 
@@ -774,7 +773,7 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 | c | `storage-domain` 层、`typert/loader`、webserver 路由表与路由级鉴权 |
 | d | `acp`、`sdk`、`session-query` 完整包 |
 | e | `connector/*`、`lsp-stdio`、`sandbox-windows-acl`、`host/*` 剩余包 |
-| f | `cordis-host-runner` + `tool-cordis`（~4,650 行手写 + 两张可脚本生成的 catalog） |
+| f | ~~`cordis-host-runner` + `tool-cordis`~~ **不移植**。动态插件运行时和生成 catalog 保持范围外 |
 
 ### P3
 

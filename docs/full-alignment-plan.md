@@ -12,7 +12,7 @@
 2. 模型可见工具与上游稳定区一致，包括 `run_code`。每个工具在没有后端时返回明确拒绝，有后端时走同一条执行路径。
 3. 会话、定时任务和设置可以在进程重启后恢复。SQLite 是上游的持久化后端，目录 JSONL 可以保留为一种后端，但不能是唯一后端。
 4. 沙箱在当前主机上能执行 `workspace-write`。做不到的平台要在启动时说明，而不是在工具结果里临时失败。
-5. 插件、PTC、ACP、SDK、连接器和 Cordis host 都有可运行的后端路径。连接器可以按配置关闭，关闭时方法返回明确的未配置拒绝。
+5. 插件、PTC、ACP、SDK 和连接器都有可运行的后端路径。连接器可以按配置关闭，关闭时方法返回明确的未配置拒绝。Cordis host 不在本项目范围内。
 6. `cargo test -p girder-core -p girder-cli -p girder-rpc` 的失败集合不比当时的基线大。已知 PTY 与并行噪声单独记录。
 
 ## 顺序
@@ -43,15 +43,15 @@
 ### 4. 执行引擎和插件运行时
 
 - [x] PTC：`run_code`、Node worker、沙箱启动、嵌套工具调用和 16 次子调用配额。
-- [ ] Cordis host runner 和 `tool-cordis` 的手写部分。生成 catalog 用上游脚本产物，不手写。
+- [x] Cordis host runner 和 `tool-cordis` 不移植。动态插件 fiber、scope 和 Cordis catalog 保持范围外，不伪造运行时。
 - [x] ACP：session 持久化、model/reasoning 配置、图片/资源 prompt、stdio/HTTP MCP 和 permission response 路由已接入。
-- [ ] SDK server。`session/prompt` 在挂载 provider 后会执行回合，`session/wait` 等到该回合结束；没有 provider 时仍只排队。挂载会话目录后，`session/resume` 会重新打开已保存的会话，并拒绝子代理会话。持久化 SDK 进程挂载内置权限预设目录：可用的 `permissionMode` 会把 `permission/preset`、`sandbox/mode` 和 `approval/policy` 写入该会话；未挂载目录时仍拒绝，未知或未开放的预设在打开会话前拒绝。stdio 已支持 `session.event` 通知和 `approval/request` 往返；真实 subagent 生命周期通知、图片 attachment 和原生 command 仍没有。
+- [ ] SDK server。`session/prompt` 在挂载 provider 后会执行回合，`session/wait` 等到该回合结束；没有 provider 时仍只排队。挂载会话目录后，`session/resume` 会重新打开已保存的会话，并拒绝子代理会话。持久化 SDK 进程挂载内置权限预设目录：可用的 `permissionMode` 会把 `permission/preset`、`sandbox/mode` 和 `approval/policy` 写入该会话；未挂载目录时仍拒绝，未知或未开放的预设在打开会话前拒绝。stdio 已支持 `session.event` 通知和 `approval/request` 往返。`session/query` 会执行 `/goal` 并记住该会话的目标；`/compact` 在没有压缩策略时返回明确的未配置结果，其它斜杠文本仍作为 prompt。真实子代理进入运行表时，SDK 发送 `subagent.started`；结束通知只携带这次运行观察到的 `ok`/`error`、停止原因和 provider。没有父会话、没有停止原因或没有 provider 时不发送结束通知。挂载附件库后，SDK 图片 prompt 会把字节写入内容寻址存储，队列里只保留附件 id；没挂载时仍拒绝。SDK 回合注册了真实的 `subagent` 工具，模型调用后才会产生这些通知。
 
 ### 5. 连接器和其余宿主包
 
 - [ ] 飞书、钉钉、企微、Notion、Linear、腾讯文档、腾讯会议。未配置的连接器返回明确拒绝。
 - [x] `lsp-stdio` 已接入 CLI 的 capability tool；按 PATH 发现语言服务器，缺少后端时返回明确的 `NoProvider` 工具错误。
-- [ ] `storage-domain`、`typert/loader` 仍未进入生产路径。webserver 路由表已接入生产 HTTP：`/oauth/callback` 为 anonymous，其余已挂载 API 为 required；挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前拒绝未授权请求。`webserver/authorize`、`webserver/request`、`webserver/upgrade` 和 `webserver/index-inject` 已接入，监听器可以在 handler 或 mux 接管前拒绝请求，也可以向真实 index 渲染追加 injection row。mux 仍由升级处理函数做唯一一次连接准入。`webserver/entry-url` 仍未接线。
+- [ ] `storage-domain`、`typert/loader` 仍未进入生产路径。webserver 路由表已接入生产 HTTP：`/oauth/callback` 为 anonymous，其余已挂载 API 为 required；挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前拒绝未授权请求。`webserver/authorize`、`webserver/request`、`webserver/upgrade` 和 `webserver/index-inject` 已接入，监听器可以在 handler 或 mux 接管前拒绝请求，也可以向真实 index 渲染追加 injection row。mux 仍由升级处理函数做唯一一次连接准入。`webserver/entry-url` 在服务绑定后收集入口：浏览器登录地址由监听器追加并打印；没有监听器时不生成入口。
 - [ ] `sandbox-windows-acl` 只在 Windows 构建启用。
 
 ### 6. 事件面收尾
@@ -60,4 +60,4 @@
 
 ## 当前
 
-第 1 项的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机没有 bubblewrap，内核也没有 Landlock；`workspace-write` 由用户命名空间挂载后端执行，工作区可写，工作区外的普通文件系统只读，`/tmp` 是命名空间私有的。这个内核不允许用户命名空间把 tracefs 和 debugfs 改成只读，这两类内核接口仍留在命名空间里。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。生产 HTTP 路由按 `WebRouter` 的策略准入：OAuth 回调保持匿名，其余已挂载 API 在挂载 peer directory 后要求身份，invoke 和 open-in-app 在处理函数读请求体之前拒绝。`webserver/authorize`、`webserver/request`、`webserver/upgrade` 和 `webserver/index-inject` 已在生产路径派发，监听器可以拒绝请求或向真实 index 添加行。mux 的连接准入仍在升级处理函数里完成一次。真实 subagent 通知、完整权限预设、Cordis host、连接器真实调用、`storage-domain`、`typert/loader`、`webserver/entry-url` 及部分未派发的宿主事件仍待实现。
+第 1 项的行为已进入生产路径。定时任务支持已有会话、首次新建和每次新建，JSON/SQLite 均保存任务与投递记录；模型请求错误经过 `agent/request-error` 决定重试，并写入重试事件。当前主机没有 bubblewrap，内核也没有 Landlock；`workspace-write` 由用户命名空间挂载后端执行，工作区可写，工作区外的普通文件系统只读，`/tmp` 是命名空间私有的。这个内核不允许用户命名空间把 tracefs 和 debugfs 改成只读，这两类内核接口仍留在命名空间里。SDK 已能在挂载 provider 时执行 prompt 并等待结果，从会话目录恢复已保存的会话，并在 stdio 上派发 session 事件、往返审批请求。生产 HTTP 路由按 `WebRouter` 的策略准入：OAuth 回调保持匿名，其余已挂载 API 在挂载 peer directory 后要求身份，invoke 和 open-in-app 在处理函数读请求体之前拒绝。`webserver/authorize`、`webserver/request`、`webserver/upgrade` 和 `webserver/index-inject` 已在生产路径派发，监听器可以拒绝请求或向真实 index 添加行。mux 的连接准入仍在升级处理函数里完成一次。连接器真实调用、`storage-domain`、`typert/loader` 及部分未派发的宿主事件仍待实现。带父会话的子代理会向 SDK 发送开始通知，并在结束时带上这次运行的真实结局。挂载附件库后，SDK 图片 prompt 会写入内容寻址存储。`/goal` 已在 SDK `session/query` 上执行；`/compact` 在没有压缩策略时明确拒绝。Cordis host 已排除在范围外。
