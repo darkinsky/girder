@@ -1112,6 +1112,14 @@ impl PreparedCall {
 // The runtime
 // =============================================================================================
 
+/// Published after provider adapter routes are committed or disposed.
+pub struct AdaptersUpdated;
+
+impl girder_core::Event for AdaptersUpdated {
+    const NAME: &'static str = "llm/adapters-updated";
+    type Args = ();
+}
+
 /// Provider adapters, the configurable-provider directory, and model discovery.
 ///
 /// One value holding three tables rather than three types, because the three are read together: a
@@ -1225,6 +1233,7 @@ impl Runtime {
         handle.providers.clear();
         handle.disposed = true;
         self.bump();
+        self.notify_adapters_updated();
     }
 
     /// Every registered provider, sorted by id — upstream `listProviders`.
@@ -1712,6 +1721,7 @@ impl Runtime {
             handle.providers.push(provider);
         }
         self.bump();
+        self.notify_adapters_updated();
     }
 
     /// Validates and detaches the entries a directory registration would install.
@@ -1796,6 +1806,12 @@ impl Runtime {
     /// Records a committed change.
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn notify_adapters_updated(&self) {
+        if let Some(bus) = girder_core::session::event_bus() {
+            bus.emit::<AdaptersUpdated>(());
+        }
     }
 }
 

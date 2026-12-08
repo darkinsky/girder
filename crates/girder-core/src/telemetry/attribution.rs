@@ -72,7 +72,8 @@ impl Attribution {
             match &message.source {
                 MessageSource::User { .. }
                 | MessageSource::Retry { .. }
-                | MessageSource::UserQuestionReply { .. } => {
+                | MessageSource::UserQuestionReply { .. }
+                | MessageSource::Goal { .. } => {
                     attribution.user += chars;
                 }
                 MessageSource::Model { .. } => attribution.model += chars,

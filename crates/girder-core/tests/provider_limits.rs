@@ -19,6 +19,7 @@ fn request(model: &str) -> girder_core::LlmRequest {
         system_prompt: None,
         max_tokens: None,
         reasoning_effort: None,
+        purpose: None,
     }
 }
 

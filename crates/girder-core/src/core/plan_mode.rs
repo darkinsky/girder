@@ -30,6 +30,12 @@ Make the plan decision-complete: state the goal and success criteria; group impl
 
 When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask \"should I proceed?\" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.";
 
+/// The wrapper around plan-mode instructions.
+pub const POLICY_PREFIX: &str = "The following instructions apply only while plan mode is active.";
+
+/// The model-visible status while the session is planning.
+pub const STATUS_ACTIVE: &str = "Plan mode is active. Follow the plan-mode instructions.";
+
 /// The model-facing tool.
 pub const EXIT_TOOL: &str = "exit_plan_mode";
 
@@ -86,8 +92,9 @@ pub fn switch_notice(active: bool) -> &'static str {
 
 /// The `plan` projection the composer reads to choose a run mode.
 ///
-/// The published value is `{ active, pending }`. This log has no `command/run`, so a mode change is
-/// already committed when `plan/mode` is written and `pending` stays false.
+/// The published value is `{ active, pending }`. `/plan` writes `plan/mode` before the command
+/// returns, so the mode is already committed and `pending` stays false. `command/run` records that
+/// the command started; it is not an uncommitted mode intent.
 pub struct PlanProjection;
 
 impl Projection for PlanProjection {
@@ -301,8 +308,10 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                     }
                     if let Some(bus) = bus {
                         let call_id = ctx.execution.call_id.to_string();
-                        let receiver =
-                            crate::interaction::questions_rpc::wait_user_question(&call_id);
+                        let (waiter_id, receiver) =
+                            crate::interaction::questions_rpc::wait_user_question_with_unique_key(
+                                &call_id,
+                            );
                         if let Some(queue) = &question_queue {
                             let shape = crate::QuestionShape::Choice {
                                 label: "Approve this plan and leave plan mode?".to_owned(),
@@ -345,7 +354,7 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                             (crate::interaction::questions_rpc::UserQuestionRequestBody {
                                 agent,
                                 questions,
-                                wait: serde_json::json!({ "callId": call_id }),
+                                wait: serde_json::json!({ "callId": waiter_id }),
                             },),
                         );
                         let value = match tokio::time::timeout(

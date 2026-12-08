@@ -472,6 +472,13 @@ pub struct SubagentLifecycleArgs {
     /// Provider route that ran the child, when the parent turn named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The child's final non-empty assistant output, when one was observed.
+    #[serde(
+        default,
+        rename = "lastAssistantMessage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_assistant_message: Option<Vec<crate::ContentBlock>>,
 }
 
 /// Notified when a child enters the running registry.
@@ -875,6 +882,17 @@ pub struct LoopContext {
     /// measured. A request that fills the window leaves nothing to answer with.
     pub max_output_tokens: Option<u32>,
 
+    /// Reasoning effort for the next request when no agent selection overrides it.
+    ///
+    /// `None` leaves the request without an effort. The loop does not pick a default.
+    pub reasoning_effort: Option<String>,
+
+    /// Canonical zone recorded on this prompt's user message. Native commands leave it empty.
+    pub client_time_zone: Option<String>,
+
+    /// Source written for this turn's opening message. Absent means a person prompted it.
+    pub opening_source: Option<crate::session::message::MessageSource>,
+
     /// The route name for `provider` on recorded messages and provider routing.
     pub provider_name: Option<String>,
 
@@ -972,6 +990,9 @@ impl LoopContext {
             compaction: None,
             context_window: None,
             max_output_tokens: None,
+            reasoning_effort: None,
+            client_time_zone: None,
+            opening_source: None,
             provider_name: None,
             attachments: None,
             staged_uploads: None,
@@ -1753,11 +1774,14 @@ async fn admit_opening_prompt(
     let prompt = crate::session::message::Message::new(
         context.next_message_id(),
         crate::session::message::Role::User,
-        crate::session::message::MessageSource::User {
-            form: None,
-            rpc_id: None,
-            client_time_zone: None,
-        },
+        context
+            .opening_source
+            .clone()
+            .unwrap_or(crate::session::message::MessageSource::User {
+                form: None,
+                rpc_id: None,
+                client_time_zone: context.client_time_zone.clone(),
+            }),
         messages
             .last()
             .map(|message| message.content.clone())
@@ -1887,12 +1911,6 @@ fn classify_provider_error(message: &str) -> Option<String> {
         None
     }
 }
-
-/// The plan-mode section's registry name.
-///
-/// A name is the identity a later registration replaces, so it is a constant rather than a literal
-/// at the call site: two spellings would be two sections saying the same thing.
-const PLAN_POLICY_SECTION: &str = "core:plan-policy";
 
 /// The agent-teams section's registry name.
 const TEAM_POLICY_SECTION: &str = "team:policy";
@@ -2344,13 +2362,15 @@ fn active_selection(context: &LoopContext) -> crate::core::agent::ModelSelection
     if let Some(selection) = context.agent.as_ref().and_then(|agent| agent.next_model()) {
         return selection;
     }
-    crate::core::agent::ModelSelection::new(
+    let mut selection = crate::core::agent::ModelSelection::new(
         context
             .provider_name
             .clone()
             .unwrap_or_else(|| context.model.clone()),
         context.model.clone(),
-    )
+    );
+    selection.reasoning_effort = context.reasoning_effort.clone();
+    selection
 }
 
 fn active_limits(
@@ -2637,6 +2657,14 @@ fn turn_stream<'a>(
             let mut prompt = crate::core::system_prompt::Registry::new();
             let mounted_tools: Vec<String> = tool_schemas.iter().map(|schema| schema.name.clone()).collect();
             crate::core::system_prompt::contribute_mounted(&mut prompt, &mounted_tools);
+            prompt.variable("model", Some(selection.model.clone()));
+            prompt.section(
+                crate::core::system_prompt::SectionSpec::new(
+                    "deployment:persona-prefix",
+                    crate::core::system_prompt::section_order::DEPLOYMENT_PERSONA_PREFIX,
+                    "You are a coding agent powered by the {{model}} model.",
+                ),
+            );
             // These facts change with the session and must stay out of the reusable prompt
             // sections. Upstream renders them as a replacing snapshot so a changed directory or
             // policy does not leave the model with two contradictory instructions.
@@ -2708,12 +2736,24 @@ fn turn_stream<'a>(
             if planning {
                 prompt.section(
                     crate::core::system_prompt::SectionSpec::new(
-                        PLAN_POLICY_SECTION,
+                        "plan:policy",
                         crate::core::system_prompt::section_order::PLAN_POLICY,
-                        crate::core::plan_mode::SECTION,
+                        format!(
+                            "{}\n\n{}",
+                            crate::core::plan_mode::POLICY_PREFIX,
+                            crate::core::plan_mode::SECTION
+                        ),
                     )
                     // Static prose this build does not template. Literal rather than interpolated
                     // so a future `{{` in the text is prose, and so rendering has no error path.
+                    .literal(),
+                );
+                prompt.section(
+                    crate::core::system_prompt::SectionSpec::new(
+                        "plan:status",
+                        crate::core::system_prompt::section_order::PLAN_POLICY + 1,
+                        crate::core::plan_mode::STATUS_ACTIVE,
+                    )
                     .literal(),
                 );
             }
@@ -2742,12 +2782,21 @@ fn turn_stream<'a>(
             // what leaves `system_prompt` unset rather than sending a blank system field.
             let guidance = prompt.render().unwrap_or_default();
             let context_snapshot = prompt.context_snapshot().unwrap_or_default();
-            let mut system_prompt = match (guidance.is_empty(), context_snapshot.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(guidance.clone()),
-                (true, false) => Some(context_snapshot),
-                (false, false) => Some(format!("{guidance}\n\n{context_snapshot}")),
-            };
+            if !context_snapshot.is_empty() {
+                let context_message = Message::new(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: context_snapshot,
+                    }],
+                );
+                let insertion = request
+                    .messages
+                    .iter()
+                    .rposition(|message| message.role == Role::User)
+                    .unwrap_or(request.messages.len());
+                request.messages.insert(insertion, context_message);
+            }
+            let mut system_prompt = (!guidance.is_empty()).then_some(guidance.clone());
             if let Some(text) = system_prompt.clone() {
                 let assembled = context
                     .bus

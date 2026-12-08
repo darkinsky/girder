@@ -525,12 +525,14 @@ fn create(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError
         .map_err(|error| goal_error(CREATE_METHOD, &error))?;
     if let Some(session_id) = session_of(args) {
         girder_core::goal::projection::remember(&session_id, goal.clone(), state.activation(), now);
+        notify_activation(args, Some(&goal), state.activation());
         return Ok(view_at(&goal, state.activation(), now));
     }
     store
         .put(goal.clone())
         .map_err(|error| store_failure(&error))?;
     store.set_activation(state.activation());
+    notify_activation(args, Some(&goal), state.activation());
     Ok(view_at(&goal, state.activation(), now))
 }
 
@@ -709,6 +711,7 @@ fn clear(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError>
     })?;
     if let Some(session_id) = session_of(args) {
         girder_core::goal::projection::forget(&session_id);
+        notify_activation(args, None, state.activation());
         return Ok(json!({
             "id": goal.id.as_str(),
             "revision": goal.revision,
@@ -721,6 +724,7 @@ fn clear(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError>
         .remove(goal.id.as_str())
         .map_err(|error| store_failure(&error))?;
     store.set_activation(state.activation());
+    notify_activation(args, None, state.activation());
     Ok(json!({
         "id": goal.id.as_str(),
         "revision": goal.revision,
@@ -791,13 +795,31 @@ fn commit(
     if let Some(session_id) = session_of(args) {
         let now = now_millis();
         girder_core::goal::projection::remember(session_id, goal.clone(), activation, now);
+        notify_activation(args, Some(goal), activation);
         return Ok(view_at(goal, activation, now));
     }
     store
         .put(goal.clone())
         .map_err(|error| store_failure(&error))?;
     store.set_activation(activation);
+    notify_activation(args, Some(goal), activation);
     Ok(view_at(goal, activation, now_millis()))
+}
+
+fn notify_activation(args: &Value, goal: Option<&Goal>, activation: Activation) {
+    let Some(bus) = girder_core::session::event_bus() else {
+        return;
+    };
+    bus.emit::<girder_core::goal::GoalActivationChanged>(
+        girder_core::goal::GoalActivationChangedArgs {
+            session_id: session_of(args).unwrap_or_default().to_owned(),
+            goal: goal.map(|goal| girder_core::goal::GoalActivationInfo {
+                id: goal.id.as_str().to_owned(),
+                revision: goal.revision,
+                activation: activation_name(activation).to_owned(),
+            }),
+        },
+    );
 }
 
 /// The activation that governs `goal`.

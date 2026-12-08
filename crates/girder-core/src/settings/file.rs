@@ -22,10 +22,19 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
 use crate::settings::rpc::SettingsStore;
+
+/// Published after a settings document is committed or an external edit is observed.
+pub struct DocumentUpdated;
+
+impl crate::Event for DocumentUpdated {
+    const NAME: &'static str = "settings/document-updated";
+    type Args = (String, u64);
+}
 
 /// Settings held in one JSON document on disk.
 /// What a reload compares: length plus the modified time at nanosecond resolution.
@@ -44,6 +53,7 @@ pub struct FileSettingsStore {
     /// Held behind a mutex rather than re-read per call because a prompt path reads several settings in a row, and the
     /// document is small enough that the snapshot is cheaper than the IO.
     document: Mutex<BTreeMap<String, Value>>,
+    revision: AtomicU64,
 }
 
 impl FileSettingsStore {
@@ -62,6 +72,7 @@ impl FileSettingsStore {
             path,
             document: Mutex::new(document),
             stamp: Mutex::new(None),
+            revision: AtomicU64::new(0),
         }
     }
 
@@ -137,6 +148,13 @@ impl FileSettingsStore {
         )
         .map_err(|error| format!("cannot write `{}`: {error}", self.path.display()))
     }
+
+    fn notify_updated(&self) {
+        let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<DocumentUpdated>((self.path.display().to_string(), revision));
+        }
+    }
 }
 
 /// Reads the document, or reports why it could not be read.
@@ -159,7 +177,9 @@ impl SettingsStore for FileSettingsStore {
         // edit made by someone else gets noticed. A reload that fails leaves the last good document
         // in place: a half-written file must not read as "every setting is gone", which is what a
         // cleared map would tell every caller at once.
-        let _ = self.reload_if_changed();
+        if self.reload_if_changed().unwrap_or(false) {
+            self.notify_updated();
+        }
         self.document
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -178,6 +198,8 @@ impl SettingsStore for FileSettingsStore {
         next.insert(key.to_owned(), value);
         self.flush(&next)?;
         *document = next;
+        drop(document);
+        self.notify_updated();
         Ok(())
     }
 

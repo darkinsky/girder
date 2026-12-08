@@ -106,7 +106,17 @@ impl TypertArtifact {
         &self,
         registry: &mut TypertRegistry,
     ) -> Result<ContributionId, ArtifactError> {
+        self.validate()?;
         Ok(registry.register(self.contribution())?)
+    }
+
+    fn validate(&self) -> Result<(), ArtifactError> {
+        if self.package.trim().is_empty() {
+            return Err(ArtifactError::Metadata(
+                "typert artifact package must be non-empty".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -122,6 +132,40 @@ pub fn load_into(
     TypertArtifact::read_from(path)?.register_into(registry)
 }
 
+/// Discovers and atomically loads every JSON artifact in a directory.
+///
+/// Files are sorted by path before registration, making startup deterministic. If one artifact
+/// fails validation or conflicts with an earlier artifact, all contributions loaded by this call
+/// are withdrawn again.
+pub fn load_directory(
+    directory: impl AsRef<Path>,
+    registry: &mut TypertRegistry,
+) -> Result<Vec<ContributionId>, ArtifactError> {
+    let mut paths = std::fs::read_dir(directory.as_ref())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"));
+    paths.sort();
+
+    let artifacts = paths
+        .iter()
+        .map(TypertArtifact::read_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut registered = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        match artifact.register_into(registry) {
+            Ok(id) => registered.push(id),
+            Err(error) => {
+                for id in registered {
+                    registry.withdraw(id);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(registered)
+}
+
 /// Errors raised while reading, decoding, or registering an artifact.
 #[derive(Debug, thiserror::Error)]
 pub enum ArtifactError {
@@ -131,6 +175,9 @@ pub enum ArtifactError {
     /// The artifact is not valid JSON for the artifact schema.
     #[error("typert artifact JSON is invalid: {0}")]
     Json(#[from] serde_json::Error),
+    /// The artifact metadata is not usable by a loader.
+    #[error("typert artifact metadata is invalid: {0}")]
+    Metadata(String),
     /// The decoded artifact violates a registry invariant.
     #[error("typert artifact registration failed: {0}")]
     Registry(#[from] TypertError),

@@ -18,6 +18,14 @@ use crate::api::remote::RemoteError;
 
 const DEVICE_KEY: &str = "deepseek-account-device";
 
+/// Published after an explicit account sign-out removes the local grant.
+pub struct SignedOut;
+
+impl crate::Event for SignedOut {
+    const NAME: &'static str = "deepseek-account/signed-out";
+    type Args = ();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Read {
     Profile,
@@ -262,6 +270,9 @@ impl Hub {
         if let Some(raw) = store.reveal(CREDENTIAL_KEY) {
             let token = super::account_platform::grant_token(&raw, &origin).map_err(failed)?;
             store.unset(CREDENTIAL_KEY).map_err(RemoteError::Failed)?;
+            if let Some(bus) = crate::session::event_bus() {
+                bus.emit::<SignedOut>(());
+            }
             let headers = super::account_platform::client_headers(
                 args,
                 "0",

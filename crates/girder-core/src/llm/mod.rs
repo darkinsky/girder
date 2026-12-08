@@ -491,6 +491,8 @@ pub struct LlmRequest {
     pub max_tokens: Option<u32>,
     /// Reasoning effort (`"off"`, `"low"`, `"high"`, `"max"`), when requested.
     pub reasoning_effort: Option<String>,
+    /// Why this call exists. A compaction summary is `"compaction"`; an ordinary turn leaves it empty.
+    pub purpose: Option<String>,
 }
 
 impl LlmRequest {
@@ -504,7 +506,15 @@ impl LlmRequest {
             system_prompt: None,
             max_tokens: None,
             reasoning_effort: None,
+            purpose: None,
         }
+    }
+
+    /// Names why this call exists. An ordinary turn leaves it unset.
+    #[must_use]
+    pub fn with_purpose(mut self, purpose: impl Into<String>) -> Self {
+        self.purpose = Some(purpose.into());
+        self
     }
 
     /// Sets the reasoning effort.

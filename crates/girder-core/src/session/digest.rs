@@ -286,6 +286,7 @@ pub fn digest(events: &[SessionEvent]) -> Digest {
             | SessionEvent::ModelSelection { .. }
             | SessionEvent::PermissionPreset { .. }
             | SessionEvent::PlanMode { .. }
+            | SessionEvent::GoalChange { .. }
             | SessionEvent::WorkspaceRootChange { .. }
             | SessionEvent::SandboxMode { .. }
             | SessionEvent::ApprovalPolicy { .. }
@@ -294,7 +295,8 @@ pub fn digest(events: &[SessionEvent]) -> Digest {
             | SessionEvent::LlmRetry { .. }
             // a digest counts turns and tokens; feedback is neither, so it contributes nothing here.
             | SessionEvent::MessageFeedbackPut { .. }
-            | SessionEvent::MessageFeedbackDelete { .. } | SessionEvent::SessionFeedbackRecord { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::ImageOffload { .. } | SessionEvent::TeamMode { .. } | SessionEvent::TeamTask { .. } | SessionEvent::ActionCardsDecision { .. } | SessionEvent::TodoWrite { .. } => {}
+            | SessionEvent::MessageFeedbackDelete { .. } | SessionEvent::SessionFeedbackRecord { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::ImageOffload { .. } | SessionEvent::TeamMode { .. } | SessionEvent::TeamTask { .. } | SessionEvent::ActionCardsDecision { .. } | SessionEvent::TodoWrite { .. }
+            | SessionEvent::CommandRun { .. } | SessionEvent::CommandDone { .. } => {}
         }
     }
 

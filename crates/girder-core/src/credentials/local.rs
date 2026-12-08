@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use serde_norway::{Mapping, Value};
 
+use crate::credentials::ReferenceUpdated;
 use crate::credentials::account::{
     CredentialInfo, CredentialSource, DEEPSEEK_ACCOUNT_REFERENCE, is_valid_reference,
 };
@@ -211,6 +212,9 @@ impl CredentialSource for LocalCredentialSource {
         drop(guard);
         self.revision.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_waiters();
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<ReferenceUpdated>(reference.to_owned());
+        }
         Ok(())
     }
 
@@ -226,6 +230,12 @@ impl CredentialSource for LocalCredentialSource {
         drop(guard);
         self.revision.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_waiters();
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<ReferenceUpdated>(reference.to_owned());
+            if reference == DEEPSEEK_ACCOUNT_REFERENCE {
+                bus.emit::<super::account::SessionExpired>(());
+            }
+        }
         if reference == DEEPSEEK_ACCOUNT_REFERENCE {
             self.expiry_seq.fetch_add(1, Ordering::Release);
             self.expiry.notify_waiters();

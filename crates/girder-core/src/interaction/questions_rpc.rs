@@ -1034,6 +1034,28 @@ fn user_question_waiters()
     WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Parks a tool call under a process-unique key derived from its tool-call id.
+///
+/// Tool-call ids are normally unique within one model turn, but separate SDK sessions and parallel
+/// tests can legitimately reuse the same id. The key sent in the browser waterfall must therefore
+/// be unique even when the model-facing id is not.
+#[must_use]
+pub fn wait_user_question_with_unique_key(
+    call_id: &str,
+) -> (String, tokio::sync::oneshot::Receiver<Value>) {
+    static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+    let key = format!(
+        "{call_id}::wait-{}",
+        NEXT_KEY.fetch_add(1, Ordering::Relaxed)
+    );
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    user_question_waiters()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.clone(), sender);
+    (key, receiver)
+}
+
 /// Parks the tool call until the browser settles its waterfall.
 #[must_use]
 pub fn wait_user_question(call_id: &str) -> tokio::sync::oneshot::Receiver<Value> {
@@ -1057,6 +1079,7 @@ pub fn complete_user_question(call_id: &str, value: Value) -> bool {
 struct ExternalQuestionGuard {
     questions: Arc<QuestionQueue>,
     id: String,
+    waiter_id: String,
     settled: bool,
 }
 
@@ -1067,7 +1090,7 @@ impl Drop for ExternalQuestionGuard {
             let _ = user_question_waiters()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.id);
+                .remove(&self.waiter_id);
         }
     }
 }
@@ -1222,7 +1245,7 @@ pub fn ask_user_question_tool_with_bus(
                 };
                 if let Some(bus) = bus.clone() {
                     let call_id = context.execution.call_id.to_string();
-                    let receiver = wait_user_question(&call_id);
+                    let (waiter_id, receiver) = wait_user_question_with_unique_key(&call_id);
                     if let Some(first) = items.first() {
                         questions.register_external_open(
                             call_id.clone(),
@@ -1234,6 +1257,7 @@ pub fn ask_user_question_tool_with_bus(
                     let mut guard = ExternalQuestionGuard {
                         questions: Arc::clone(&questions),
                         id: call_id.clone(),
+                        waiter_id: waiter_id.clone(),
                         settled: false,
                     };
                     let presented = items
@@ -1247,29 +1271,48 @@ pub fn ask_user_question_tool_with_bus(
                         (UserQuestionRequestBody {
                             agent,
                             questions: Value::Array(presented),
-                            wait: json!({ "callId": call_id }),
+                            wait: json!({ "callId": waiter_id }),
                         },),
                     );
-                    let value =
-                        tokio::time::timeout(girder_core::DEFAULT_QUESTION_TIMEOUT, receiver)
-                            .await
-                            .map_err(|_| {
-                                guard.settled = true;
-                                let _ = questions.cancel(&call_id, Some("timed out".to_owned()));
-                                girder_core::ToolError::Failed {
-                                    tool: "ask_user_question".to_owned(),
-                                    message: "the question was not answered".to_owned(),
-                                }
-                            })?
-                            .map_err(|_| {
-                                guard.settled = true;
-                                let _ = questions.cancel(&call_id, None);
-                                girder_core::ToolError::Failed {
-                                    tool: "ask_user_question".to_owned(),
-                                    message: "the question waterfall closed".to_owned(),
-                                }
-                            })?;
+                    let timed = tokio::select! {
+                        biased;
+                        () = context.cancel.cancelled() => {
+                            guard.settled = true;
+                            let _ = questions.cancel(&call_id, Some("cancelled".to_owned()));
+                            return Err(girder_core::ToolError::Cancelled {
+                                tool: "ask_user_question".to_owned(),
+                            });
+                        }
+                        value = tokio::time::timeout(
+                            girder_core::DEFAULT_QUESTION_TIMEOUT,
+                            receiver,
+                        ) => value,
+                    };
+                    let value = timed
+                        .map_err(|_| {
+                            guard.settled = true;
+                            let _ = questions.cancel(&call_id, Some("timed out".to_owned()));
+                            girder_core::ToolError::Failed {
+                                tool: "ask_user_question".to_owned(),
+                                message: "the question was not answered".to_owned(),
+                            }
+                        })?
+                        .map_err(|_| {
+                            guard.settled = true;
+                            let _ = questions.cancel(&call_id, None);
+                            girder_core::ToolError::Failed {
+                                tool: "ask_user_question".to_owned(),
+                                message: "the question waterfall closed".to_owned(),
+                            }
+                        })?;
                     guard.settled = true;
+                    if value.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                        let _ = questions.cancel(&call_id, Some("declined".to_owned()));
+                        return Err(girder_core::ToolError::Failed {
+                            tool: "ask_user_question".to_owned(),
+                            message: "the question was declined".to_owned(),
+                        });
+                    }
                     questions.answer_external(&call_id, &value);
                     if value.is_null() {
                         return Err(girder_core::ToolError::Failed {

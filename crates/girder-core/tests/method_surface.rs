@@ -241,6 +241,7 @@ fn register_runtime_surfaces(registry: &mut girder_core::RemoteRegistry) {
     girder_core::subagent::rpc::register_subagent_methods(
         registry,
         &Arc::new(girder_core::subagent::rpc::RunningChildren::new()),
+        None,
     );
     girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(
         registry,

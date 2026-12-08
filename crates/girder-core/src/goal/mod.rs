@@ -57,8 +57,40 @@ impl crate::Event for GoalChanged {
     type Args = GoalChangedArgs;
 }
 
+/// The live activation state forwarded to clients.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoalActivationChangedArgs {
+    /// Session whose goal activation changed.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// The current goal, when one exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalActivationInfo>,
+}
+
+/// The identity and activation of the current goal.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoalActivationInfo {
+    /// Goal identity.
+    pub id: String,
+    /// Goal revision.
+    pub revision: u64,
+    /// Current process-local activation.
+    pub activation: String,
+}
+
+/// Notified when a goal's process-local activation changes.
+pub struct GoalActivationChanged;
+
+impl crate::Event for GoalActivationChanged {
+    const NAME: &'static str = "goal/activation-changed";
+    type Args = GoalActivationChangedArgs;
+}
+
 /// Identifies one goal across its durable revisions.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct GoalId(String);
 
 impl GoalId {
@@ -99,7 +131,8 @@ pub struct GoalRef {
 }
 
 /// Where a goal is in its lifecycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Phase {
     /// Being worked on.
     Active,
@@ -149,7 +182,7 @@ pub enum Activation {
 }
 
 /// Why a goal is blocked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockReason {
     /// A stable classification a policy branches on.
     pub code: String,
@@ -178,7 +211,7 @@ impl BlockReason {
 }
 
 /// A goal's full durable state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Goal {
     /// Its identity.
     pub id: GoalId,

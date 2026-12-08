@@ -2,7 +2,8 @@
 //!
 //! `/compact`, `/goal`, `/feedback`, and `/team` are the base profile's command rows. Each one
 //! answers the person directly. The line stays in the session log and is left out of the next
-//! model request.
+//! model request. `/compact` asks the loop's provider for a `compaction` summary and stores that
+//! text.
 
 use crate::core::agent_loop::LoopContext;
 use crate::goal::{Activation, Goal, GoalId, GoalState, Phase};
@@ -146,13 +147,33 @@ async fn compact(context: &LoopContext, rest: &str) -> String {
         CompactPlan::Refused(reason) => reason,
         CompactPlan::Ready {
             id,
-            text,
+            text: _,
             shadowed,
             count,
         } => {
+            let conversation = crate::session::visible_turns(&events)
+                .into_iter()
+                .filter(|turn| shadowed.iter().any(|id| id == &turn.key))
+                .map(|turn| turn.message)
+                .collect();
+            let summary = match crate::compaction::collect_model_summary(
+                std::sync::Arc::clone(&context.provider),
+                context.model.clone(),
+                conversation,
+                crate::CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(summary) => crate::compaction::checkpoint_text(&summary),
+                Err(error) => return error,
+            };
             if let Err(error) = context
                 .session
-                .append(SessionEvent::CompactionSummary { id, text, shadowed })
+                .append(SessionEvent::CompactionSummary {
+                    id,
+                    text: summary,
+                    shadowed,
+                })
                 .await
             {
                 return format!("Compaction finished, but the session could not be saved: {error}");
@@ -405,6 +426,7 @@ mod tests {
     use super::{Command, GoalLine, TeamLine, apply_goal, parse, plan_compact};
     use crate::compaction::hook::CompactionPolicy;
     use crate::goal::GoalState;
+    use crate::session::Session as _;
     use crate::session::{SessionEvent, model_messages};
 
     #[test]
@@ -494,5 +516,90 @@ mod tests {
             texts.iter().skip(1).all(|text| !text.contains("ask 0")),
             "{texts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn compact_uses_the_loop_provider_summary() {
+        use std::sync::{Arc, Mutex};
+
+        struct Probe {
+            purpose: Arc<Mutex<Option<String>>>,
+            input: Arc<Mutex<String>>,
+        }
+
+        impl crate::LlmProvider for Probe {
+            fn stream(
+                &self,
+                request: crate::LlmRequest,
+                _cancel: crate::CancellationToken,
+            ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
+                *self.purpose.lock().expect("purpose") = request.purpose.clone();
+                let mut input = String::new();
+                for message in &request.messages {
+                    for block in &message.content {
+                        if let crate::ContentBlock::Text { text } = block {
+                            input.push_str(text);
+                            input.push('\n');
+                        }
+                    }
+                }
+                *self.input.lock().expect("input") = input;
+                Box::pin(async {
+                    let chunks = vec![
+                        crate::StreamChunk::TextDelta {
+                            index: 0,
+                            text: "loop checkpoint".to_owned(),
+                        },
+                        crate::StreamChunk::Finish {
+                            reason: crate::FinishReason::Stop,
+                        },
+                    ];
+                    Ok(Box::pin(futures::stream::iter(chunks)) as crate::ChunkStream)
+                })
+            }
+        }
+
+        let session = Arc::new(crate::MemorySession::new());
+        for (id, text) in [("m1", "alpha-request"), ("m2", "beta-request")] {
+            session
+                .append(SessionEvent::user_text(id, text))
+                .await
+                .expect("history");
+        }
+        let purpose = Arc::new(Mutex::new(None));
+        let input = Arc::new(Mutex::new(String::new()));
+        let mut context = crate::LoopContext::new(
+            Arc::new(Probe {
+                purpose: Arc::clone(&purpose),
+                input: Arc::clone(&input),
+            }),
+            Arc::new(crate::ToolRegistry::new()) as Arc<dyn crate::ToolRegistryView>,
+            session.clone(),
+            Arc::new(crate::EventBus::new()),
+            "test-model",
+            crate::AgentId::new("compact-agent").expect("id"),
+        );
+        context.compaction = Some(CompactionPolicy::new(1, 1));
+        let text = super::execute(&context, Command::Compact(String::new())).await;
+        assert!(text.starts_with("Compacted "), "{text}");
+        assert_eq!(
+            purpose.lock().expect("purpose").as_deref(),
+            Some("compaction")
+        );
+        let seen = input.lock().expect("input").clone();
+        assert!(seen.contains("alpha-request"), "{seen}");
+        assert!(seen.contains("compaction engine"), "{seen}");
+        let summary = session
+            .replay()
+            .await
+            .expect("replay")
+            .into_iter()
+            .find_map(|event| match event {
+                SessionEvent::CompactionSummary { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("summary");
+        assert!(summary.contains("loop checkpoint"), "{summary}");
+        assert!(summary.contains("<compacted-summary>"), "{summary}");
     }
 }

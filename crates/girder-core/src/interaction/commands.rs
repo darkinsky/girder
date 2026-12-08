@@ -26,6 +26,14 @@ use std::sync::Arc;
 
 use crate::core::scope::{BoxDisposer, BoxFut};
 
+/// Published when the slash-command registry changes.
+pub struct CommandsChanged;
+
+impl crate::Event for CommandsChanged {
+    const NAME: &'static str = "commands/change";
+    type Args = ();
+}
+
 /// Identifies one command definition.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DefinitionId(String);
@@ -320,16 +328,23 @@ impl Registry {
                 handler,
             },
         );
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<CommandsChanged>(());
+        }
 
         // The disposer holds a weak reference: holding the table strongly would keep it alive for the
         // process's life, which is the opposite of what unlinking a command should do.
         let weak = Arc::downgrade(&self.commands);
         Ok(Box::new(move || {
             if let Some(commands) = weak.upgrade() {
-                commands
+                let removed = commands
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&name);
+                    .remove(&name)
+                    .is_some();
+                if removed && let Some(bus) = crate::session::event_bus() {
+                    bus.emit::<CommandsChanged>(());
+                }
             }
             // The removal is synchronous and its outcome is not a failure: a command already gone is the
             // state the caller asked for.

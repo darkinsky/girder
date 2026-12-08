@@ -79,6 +79,7 @@ impl Fingerprint {
 
         push_field(&mut out, "model", &request.model);
         push_optional(&mut out, "system", request.system_prompt.as_deref());
+        push_optional(&mut out, "purpose", request.purpose.as_deref());
         push_field(
             &mut out,
             "max-tokens",

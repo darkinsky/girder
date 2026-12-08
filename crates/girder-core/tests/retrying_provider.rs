@@ -89,6 +89,7 @@ fn request() -> LlmRequest {
         system_prompt: None,
         max_tokens: None,
         reasoning_effort: None,
+        purpose: None,
     }
 }
 

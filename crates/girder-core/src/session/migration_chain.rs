@@ -2572,6 +2572,19 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         },
+        "goal/change" => SessionEvent::GoalChange {
+            operation: text_field(&row.data, "operation"),
+            goal: row
+                .data
+                .get("goal")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| invalid(format!("goal/change goal is invalid: {error}")))?,
+            rounds_started: count_of(row.data.get("roundsStarted"), "roundsStarted")? as u32,
+            created_at: count_of(row.data.get("createdAt"), "createdAt")? as u64,
+            updated_at: count_of(row.data.get("updatedAt"), "updatedAt")? as u64,
+        },
         "workspace-root/change" | "working-directory/change" => SessionEvent::WorkspaceRootChange {
             cwd: directory_field(&row.data),
         },
@@ -2798,6 +2811,31 @@ fn message_source(
         return Ok(MessageSource::Retry {
             rpc_id,
             client_time_zone,
+        });
+    }
+    if kind == "goal" {
+        let goal_id = source
+            .get("goalId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if goal_id.is_empty() {
+            return Err(invalid("goal message source requires goalId"));
+        }
+        let revision = source
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("goal message source requires a revision"))?;
+        let round = source
+            .get("round")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("goal message source requires a round"))?;
+        let round = u32::try_from(round)
+            .map_err(|_| invalid("goal message source round must fit in 32 bits"))?;
+        return Ok(MessageSource::Goal {
+            goal_id,
+            revision,
+            round,
         });
     }
     if kind == "user-question-reply" {

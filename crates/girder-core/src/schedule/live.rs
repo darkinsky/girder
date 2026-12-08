@@ -21,6 +21,14 @@ use crate::schedule::rpc::{ScheduleStore, ScheduleStoreError};
 use crate::schedule::runner::{Delivery, Pass, wait_for};
 use crate::schedule::{DeliveryRecord, Firing, Instant, Schedule, Scheduler, now_millis};
 
+/// Published after a schedule mutation is durably committed.
+pub struct ScheduleChanged;
+
+impl crate::Event for ScheduleChanged {
+    const NAME: &'static str = "schedule/changed";
+    type Args = ();
+}
+
 /// Delivers one firing and reports whether the prompt was accepted.
 pub type AsyncDeliverer =
     Arc<dyn Fn(Firing) -> Pin<Box<dyn Future<Output = Delivery> + Send>> + Send + Sync>;
@@ -224,14 +232,20 @@ impl LiveScheduleStore {
                 .map(|schedule| (schedule.id.as_str().to_owned(), schedule.active))
                 .collect()
         };
+        let mut changed = false;
         let mut tasks = lock_tasks(&self.tasks);
         for (id, active) in activity {
             if let Some(stored) = tasks.get_mut(&id) {
-                stored.active = active;
+                if stored.active != active {
+                    stored.active = active;
+                    changed = true;
+                }
             }
         }
         drop(tasks);
-        let _ = self.persist();
+        if changed && self.persist().is_ok() {
+            self.notify_changed();
+        }
     }
 
     fn arm(&self, schedule: &Schedule) -> Result<(), ScheduleStoreError> {
@@ -244,6 +258,12 @@ impl LiveScheduleStore {
                 .map_err(|error| ScheduleStoreError::Backend(error.to_string()))?;
         }
         Ok(())
+    }
+
+    fn notify_changed(&self) {
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<ScheduleChanged>(());
+        }
     }
 }
 
@@ -264,6 +284,7 @@ impl ScheduleStore for LiveScheduleStore {
         lock_tasks(&self.tasks).insert(id, schedule);
         self.persist()?;
         self.changed.notify_one();
+        self.notify_changed();
         Ok(())
     }
 
@@ -281,6 +302,7 @@ impl ScheduleStore for LiveScheduleStore {
         if removed {
             self.persist()?;
             self.changed.notify_one();
+            self.notify_changed();
         }
         Ok(removed)
     }
@@ -305,6 +327,7 @@ impl ScheduleStore for LiveScheduleStore {
         schedule.record_delivery(record);
         lock_tasks(&self.tasks).insert(id.to_owned(), schedule.clone());
         self.persist()?;
+        self.notify_changed();
         Ok(Some(schedule))
     }
 }

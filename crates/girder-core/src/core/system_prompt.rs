@@ -255,6 +255,9 @@ pub const PERSONA_PREFIX_SECTION: &str = "deployment:persona-prefix";
 /// The persona suffix section's name, as upstream spells it.
 pub const PERSONA_SUFFIX_SECTION: &str = "deployment:persona-suffix";
 
+/// Guidance for explicit `@` path references selected by the client.
+pub const FILE_REFERENCE_PROMPT: &str = "Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @\"...\" quotes a path containing spaces.";
+
 /// The header the runtime-context snapshot carries, verbatim from upstream `joinContextSections`.
 ///
 /// It is part of the contract rather than decoration: it is what tells the model that this snapshot
@@ -819,6 +822,11 @@ pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
             section_order::TOOL_READ,
             "Use the read tool — not shell commands like cat, sed, head, or tail — to inspect text files. Use offset and limit to read a line range or continue a large file.".to_owned(),
         );
+        mount(
+            "context:file-reference",
+            section_order::FILE_REFERENCE,
+            FILE_REFERENCE_PROMPT.to_owned(),
+        );
     }
     if has("write") {
         let mut text = String::from("Read an existing file before overwriting it with write");
@@ -913,12 +921,10 @@ pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
         );
     }
     if has("subagent") {
-        // Upstream also states `maxActiveSubagents`. This build does not enforce that cap, so the
-        // sentence that would name a number is omitted rather than invented.
         mount(
             "tool:subagent",
             section_order::TOOL_SUBAGENT,
-            "Start independent delegations with `subagent` together in one assistant message and continue useful work while they run. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.".to_owned(),
+            "Start independent delegations with `subagent` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is 8. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.".to_owned(),
         );
     }
     if has("present") {

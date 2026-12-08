@@ -32,6 +32,14 @@ use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry, SessionCatalog
 use crate::session::SessionEvent;
 use crate::session::projection::{Projection, Seq};
 
+/// Published after a session selects an agent preset.
+pub struct PresetSelected;
+
+impl crate::Event for PresetSelected {
+    const NAME: &'static str = "agent-preset/selected";
+    type Args = (String, String);
+}
+
 /// The namespace these methods register under, as upstream spells it.
 pub const NAMESPACE: &str = "agentPresets";
 
@@ -295,6 +303,9 @@ async fn select(
     header.agent_preset = Some(id.to_owned());
     catalog.store_session_header(session_id, &header)?;
     remember(session_id, id);
+    if let Some(bus) = crate::session::event_bus() {
+        bus.emit::<PresetSelected>((session_id.to_owned(), id.to_owned()));
+    }
     Ok(Value::String(id.to_owned()))
 }
 

@@ -32,7 +32,7 @@
 |---|---|---|---|
 | Remote 方法名 | 156 | 189 声明（含 33 项上游没有的） | 100%（仅表面） |
 | 模型可见工具 | 54 | 46（真实缺 19，真实多出 12） | ~65% |
-| 事件总线事件 | 96 / 37 domain | 生产代码 **11** | ~11% |
+| 事件总线事件 | 96 / 37 domain | 核心运行时、文件、LLM、凭证、设置、计划、目标、预设、命令、插件已有真实生产者；workflow 等仍缺生产者 | 核心路径已接线，非完整覆盖 |
 | 后端包 | 250 | 42 个模块，13 类整体缺失 | ~75% 有对应物 |
 | 代码量 | 1,476 文件 / 284,338 行 | 410 文件 / 254,684 行（注释占 30%，实际代码 161,001 行） | ~57% |
 | **综合** | | | **约 40–48%** |
@@ -57,16 +57,16 @@
 | 上游包 | 规模 | 证据 |
 |---|---|---|
 | `acp/acp` | 1,786 | 仅 `boot/app.rs:916` 作 bundle 模板字符串；`girder-cli/src/main.rs:2433` 自述 "this build has no capability for at all" |
-| `connector/*`（飞书/钉钉/企微/Notion/Linear/腾讯文档/腾讯会议/cli-account） | 9 包 5,149 | `feishu`/`dingtalk`/`wecom`/`tencent` 命中 0 |
+| `connector/*`（飞书/钉钉/企微/Notion/Linear/腾讯文档/腾讯会议/cli-account） | 9 包 5,149 | 已有 `connectorAccounts` 目录、配置探测和明确 `not-configured`/`not-authorized` 拒绝；未伪造厂商调用 |
 | `extensions/cordis-host-runner` + `tool-cordis` 非生成部分 | ~3,885 | 61 个文件提到 cordis，全为注释 |
 | `sdk/{client,protocol,server}` | 3,289 | 同在 CLI 自述缺口列表 |
 | `session-query/*`（含 SQLite 引擎） | 6,303 | 仅 `session/query_plan.rs` 的纯查询计划；模块头自述 "`SQLite` engine, schema, cursor codec → **nothing**" |
 | `storage/storage-sqlite`、`session/session-persistence-sqlite` | ~2,000 | 全工作区 `*.toml` 中 `sqlite\|rusqlite\|sqlx\|sled\|redb` **0 命中**；`session/backend.rs:5-11` 自述数据库后端「可能，但不存在」 |
-| `storage/storage-domain` | 910 | 领域表单层整层缺失 |
+| `storage/storage-domain` | 910 | 已有 schema 校验、持久化写入、变更通知和失败隔离；尚未挂入独立 Remote surface |
 | `typert/generator` | 7,598 | 无代码生成器；`typert/registry.rs:30-33` 自述 proc macro 只能看 token |
-| `typert/loader` | 507 | 无 artifact 发现路径 |
+| `typert/loader` | 507 | 已支持 JSON artifact 校验、目录发现、确定性排序和冲突回滚 |
 | `lsp/lsp-stdio` | 1,757 | `lsp_stdio` 命中 0 |
-| `sandbox/sandbox-windows-acl` | 2,194 | 仅注释提及 |
+| `sandbox/sandbox-windows-acl` | 2,194 | 已有 Windows 条件实现；Linux 仅验收 fail-closed 的 127 拒绝路径，未冒充 Windows 实机验收 |
 | `host/{authentication-token,directory-picker-native,frontend-static}` | ~1,900 | `authentication_token`/`frontend_static` 命中 0 |
 | `ptc-runtime/ptc-runtime-node` | 4,129 | 见「PTC」节 |
 
@@ -116,7 +116,7 @@ list_subagent_models  load_workspace_dependencies
 
 `ask_user`、`instructions`、`job_start`、`move_path`、`copy_path`、`delete_path`、`make_dir`。
 
-## 事件层：96 / 37 → 生产代码 15
+## 事件层：96 / 37 → 核心生产者已接线，仍非完整覆盖
 
 上游分层实测：host 侧 96 events / 37 domains；experimental 另加 4/3；client 侧另加 15/7。
 按本文口径基线为 **96 / 37**。
@@ -134,15 +134,17 @@ user-questions/request                                   interaction/questions_r
 ```
 
 `agent/pre-step`、`agent/request` 与 `agent/request-error` 已进入每次模型步骤；生产路径会依据
-`RetryPolicy` 写入 `llm/retry` / `llm/retry-started`。其余尚未有生产者的 `agent/*` 钩子仍未派发。
+`RetryPolicy` 写入 `llm/retry` / `llm/retry-started`。agent、fs、subagent 和 system-prompt 的已有
+生产钩子已接线；没有运行生产循环的 workflow 事件仍不派发。
 
 `session/created`、`session/disposed`、`session/event` 和 `fs/observed` 已有真实生产者，并加入
 RPC 默认 watch 与可配置事件表；`llm/retry` 当前是持久化 session event，不是 EventBus 事件。
 workflow 生命周期当前只有状态 registry，没有真实 EventBus 生产者，因此不造空派发。
 
-仍未接线或未完整覆盖的 domain：`agent/*` 其余钩子、`fs/*` intent waterfalls、`llm*` 的远程 EventBus
-面、`workflow/*`(6)、`subagent/*`(4)、`plugin-manager/*`(5)、`slash/*`(4)、
-`system-prompt/*`(2)。`cordis/*` 不移植。`webserver/entry-url` 已在服务绑定后收集真实入口。
+仍未接线或未完整覆盖的 domain：`workflow/*`(6)、没有真实生产路径的 plugin-manager install-log/update-state、
+slash client-only 输入事件以及 `llm/stream` 等。`cordis/*` 不移植。事件总线的远程 allowlist 已覆盖
+schedule、settings、credentials、goal、preset、commands、llm/adapters 和 plugin-manager/changed；
+事件生产仍以成功写入/注册为准，不为提高数量空发。
 
 `EventBus` 机制本身是真的，有五种模式（`core/events.rs:43-118`），比上游多一个 `Bail`。
 
@@ -160,17 +162,16 @@ girder 原先是**纯串行 `for` 循环**，且 `ToolDefinition` 没有 `is_con
 所需输入都不存在，是数据结构问题而非接线问题。P0-d 已补齐，见下文第 6 节；仅 abort 时为未启动调用
 合成结果一项仍刻意未做（理由见 6.4）。
 
-### System Prompt：3 段 vs 42 段
+### System Prompt：生产段落已接线，正文仍非完整 42 段
 
 上游是带数字序的 section 注册表（`system-prompt/src/index.ts:191-228`）：`SECTION_ORDERS` 35 段
 （`HARNESS_IDENTITY` -1000 … `DEPLOYMENT_PERSONA_SUFFIX` 10200）+ `CONTEXT_ORDERS` 7 段
 （`:233-242`，工作目录/沙箱策略/审批策略/委派/harness 来源/web 面/插件 CLI）+ `complete` 独占段 +
 retirement/replacement 通告 + `{{variable}}` 插值 + `systemUpdates()` 增量写 `system/message`。
 
-girder 实际发给模型的只有 3 段，原先在 `agent_loop.rs:1811-1829` 现场拼字符串：
-`plan_mode::SECTION`、`team::tools::TEAM_POLICY`、时区提示行（上游无此段）。
-`core/system_prompt.rs::assemble`（5 段）是**生产 0 / 测试 0** 的纯死代码；
-`core/prompt_template.rs` 仅 `tests/prompt_template.rs` 引用。
+girder 现在通过 prompt registry 组装身份、已挂载工具指引、plan/goal、插件/Office/Platform
+等生产段落，并把动态工作目录、沙箱、审批和委派上下文放进对应请求；未挂载工具的段落会被裁剪。
+仍未声称完整移植上游所有 35 个 section、7 个 context 和 system/message 增量协议。
 
 这是模型行为相似度的最大单因子：一个没有 `HARNESS_IDENTITY`、没有任何 `TOOL_*` 使用说明、
 没有 `CONTEXT_ORDERS` 整层的 agent，即使工具全有，行为也不可能相似。
@@ -180,8 +181,9 @@ girder 实际发给模型的只有 3 段，原先在 `agent_loop.rs:1811-1829` �
 > 序数表齐了不等于每段的正文齐了，`HARNESS_IDENTITY`、各 `TOOL_*` 使用说明等仍需逐段撰写，
 > 这一条因此仍是最大单因子。
 >
-> **2026-12-07 更新**：身份段、已挂载工具的上游指引和 goal/schedule/PTC/plugin/Office/Platform
-> 段已进入每次模型请求；上下文快照（工作目录 / 沙箱 / 审批）也已接入 `agent_loop` 的请求组装。
+> **2026-12-08 更新**：身份段、已挂载工具的上游指引和 plan/goal/插件/Office/Platform
+> 段已进入每次模型请求；动态上下文只在请求消息中呈现，system prompt 保持稳定，避免缓存指纹
+> 被每次运行时状态改变。
 
 ### PTC：Node worker 已接入，完整隔离仍受主机能力影响
 
@@ -207,8 +209,8 @@ Node 通过统一的 shell launcher 请求 workspace sandbox；没有可用后�
 | 相位状态机 `idle/maintenance/running`、`runMaintenance`、`wakeRequested`、`whenIdle` | 缺失 |
 | `turn/end` 的 `Aborted`/`Blocked`/`Budget` 写入 | **已写入**（2026-12-02）。取消时仍不写 `turn/end` |
 | max-tokens 黏性（`agent.ts:369`） | 缺失 |
-| step 级停止钩子 `agent/pre-step`、`agent/turn-stopping` | 缺失；`run_steps`（`agent_loop.rs:1355-1413`）是无界 `loop`，唯一出口是「这一步没有工具调用」 |
-| `agent/request`、`agent/request-error`(retry)、`agent/status`、`agent/error`、`agent/assistant-stream` | `agent/request-error`、`agent/status`、`agent/error` 已接入；其余未有生产者的事件仍缺失 |
+| step 级停止钩子 `agent/pre-step`、`agent/turn-stopping` | 已接入 `run_steps`；workflow 等没有对应生产循环的事件仍不派发 |
+| `agent/request`、`agent/request-error`(retry)、`agent/status`、`agent/error`、`agent/assistant-stream` | 已接入真实模型步骤和流式运行路径 |
 | 崩溃恢复：为未应答 `tool_use` 合成结果 | **已实现但零调用点**，见 P0-a |
 | `RuntimeContextProjection`（`<system-reminder>` 快照+去重+supersession） | 缺失 |
 | 工具结果 `additionalContexts` 回注 | 数据结构存在；真实 `PostToolDecision` 只有 `Accept/Replace/Block` |
@@ -248,7 +250,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 
 真实：绑定分类、端口 0、TLS 加载、gzip 协商、静态资源 ETag/304/穿越栅栏、index 注入。
 
-生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。`webserver/authorize` 在非 deny 路由上先派发，第一个监听器的决定生效；`webserver/request` 和 `webserver/upgrade` 也已包在真实 handler 与 mux 之前，监听器可以短路请求；`webserver/index-inject` 会在真实 index 渲染前后接入 host 行。没有监听器时仍走目录准入或旧的开放路径。mux 的连接准入仍在升级处理函数里完成一次，避免同一个 Peer 被认领两次。`deny` 策略仍没有生产路由，`webserver/entry-url` 未接线。`storage-domain` 和 `typert/loader` 仍只在库内测试中使用。
+生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。`webserver/authorize` 在非 deny 路由上先派发，第一个监听器的决定生效；`webserver/request` 和 `webserver/upgrade` 也已包在真实 handler 与 mux 之前，监听器可以短路请求；`webserver/index-inject` 会在真实 index 渲染前后接入 host 行。没有监听器时仍走目录准入或旧的开放路径。mux 的连接准入仍在升级处理函数里完成一次，避免同一个 Peer 被认领两次。`deny` 策略仍没有生产路由，`webserver/entry-url` 未接线。`storage-domain` 和 `typert/loader` 已完成库内真实读写/加载验收，但尚未挂入独立 Remote surface。
 
 ## 未接线的已有代码
 

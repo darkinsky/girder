@@ -116,7 +116,7 @@ pub fn bind_event_bus(bus: Arc<crate::core::events::EventBus>) {
 }
 
 /// The bus bound by [`bind_event_bus`], if the process set one.
-pub(crate) fn event_bus() -> Option<&'static Arc<crate::core::events::EventBus>> {
+pub fn event_bus() -> Option<&'static Arc<crate::core::events::EventBus>> {
     SESSION_BUS.get()
 }
 
@@ -429,6 +429,25 @@ pub enum SessionEvent {
         active: bool,
     },
 
+    /// A durable goal mutation.
+    #[serde(rename = "goal/change")]
+    GoalChange {
+        /// The mutation kind (`create`, `edit`, `pause`, `resume`, `complete`, `block`, `round`, or `clear`).
+        operation: String,
+        /// The complete goal after the mutation, or `None` when it was cleared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<crate::goal::Goal>,
+        /// Number of automatic rounds admitted so far.
+        #[serde(rename = "roundsStarted")]
+        rounds_started: u32,
+        /// Goal creation timestamp.
+        #[serde(rename = "createdAt")]
+        created_at: u64,
+        /// Mutation timestamp.
+        #[serde(rename = "updatedAt")]
+        updated_at: u64,
+    },
+
     /// A host move of the session's working directory.
     ///
     /// Upstream's `workspace-root/change`. The header keeps the original project. This event is
@@ -638,6 +657,51 @@ pub enum SessionEvent {
         /// The full replacement todo list in order.
         todos: Vec<crate::todo::tool::Todo>,
     },
+
+    /// A native command started. The model does not see this row.
+    #[serde(rename = "command/run")]
+    CommandRun {
+        /// Correlates with the matching [`Self::CommandDone`].
+        #[serde(rename = "commandId")]
+        command_id: String,
+        /// Registered command name, such as `permission` or `plan`.
+        name: String,
+        /// Text after the command name. Empty when the line had no argument.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        args: String,
+        /// Who asked. A query from the SDK client is `user`.
+        source: CommandSource,
+    },
+
+    /// A native command finished.
+    #[serde(rename = "command/done")]
+    CommandDone {
+        /// The [`Self::CommandRun`] this settles.
+        #[serde(rename = "commandId")]
+        command_id: String,
+        /// `success` or `error`.
+        kind: String,
+        /// The text the person sees. Absent when the command returned none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+/// Who started a native command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSource {
+    /// `user` for a line typed through the SDK query.
+    pub kind: String,
+}
+
+impl CommandSource {
+    /// A command the person submitted.
+    #[must_use]
+    pub fn user() -> Self {
+        Self {
+            kind: "user".to_owned(),
+        }
+    }
 }
 
 impl SessionEvent {
@@ -665,6 +729,7 @@ impl SessionEvent {
             Self::ModelSelection { .. } => "model/selection",
             Self::PermissionPreset { .. } => "permission/preset",
             Self::PlanMode { .. } => "plan/mode",
+            Self::GoalChange { .. } => "goal/change",
             Self::WorkspaceRootChange { .. } => "workspace-root/change",
             Self::SandboxMode { .. } => "sandbox/mode",
             Self::ApprovalPolicy { .. } => "approval/policy",
@@ -681,6 +746,8 @@ impl SessionEvent {
             Self::TeamTask { .. } => "team/task",
             Self::ActionCardsDecision { .. } => "action-cards/decision",
             Self::TodoWrite { .. } => "todo/write",
+            Self::CommandRun { .. } => "command/run",
+            Self::CommandDone { .. } => "command/done",
         }
     }
 
@@ -702,6 +769,7 @@ impl SessionEvent {
             | Self::ModelSelection { .. }
             | Self::PermissionPreset { .. }
             | Self::PlanMode { .. }
+            | Self::GoalChange { .. }
             | Self::WorkspaceRootChange { .. }
             | Self::SandboxMode { .. }
             | Self::ApprovalPolicy { .. }
@@ -720,7 +788,9 @@ impl SessionEvent {
             | Self::TeamMode { .. }
             | Self::TeamTask { .. }
             | Self::ActionCardsDecision { .. }
-            | Self::TodoWrite { .. } => None,
+            | Self::TodoWrite { .. }
+            | Self::CommandRun { .. }
+            | Self::CommandDone { .. } => None,
         }
     }
 }

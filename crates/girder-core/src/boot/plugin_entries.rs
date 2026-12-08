@@ -34,6 +34,22 @@
 
 use std::collections::BTreeMap;
 
+/// Published after plugin inventory or enablement changes.
+pub struct PluginManagerChanged;
+
+impl crate::Event for PluginManagerChanged {
+    const NAME: &'static str = "plugin-manager/changed";
+    type Args = serde_json::Value;
+}
+
+/// Published while a plugin install job advances.
+pub struct PluginInstallState;
+
+impl crate::Event for PluginInstallState {
+    const NAME: &'static str = "plugin-manager/install-state";
+    type Args = serde_json::Value;
+}
+
 /// One row in the profile a plugin entry may be addressed by.
 ///
 /// Upstream's `readProfilePatches` output, reduced to the fields the address check reads. A profile
@@ -320,6 +336,9 @@ impl Registry {
         }
         drop(state);
         let _ = self.persist_profile();
+        if changed {
+            self.notify_changed("enable", id);
+        }
         serde_json::json!({
             "changed": changed,
             "application": "restart-required",
@@ -398,6 +417,7 @@ impl Registry {
             if let Err(error) = store_compatibility(&mut state, &next) {
                 return failed_exemption(package_version, enabled, &error);
             }
+            self.notify_changed("version-exemption", package_version);
         }
         serde_json::json!({
             "changed": changed,
@@ -418,6 +438,15 @@ impl Registry {
             .owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry_id.into());
+    }
+
+    fn notify_changed(&self, reason: &str, target: &str) {
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<PluginManagerChanged>(serde_json::json!({
+                "reason": reason,
+                "target": target,
+            }));
+        }
     }
 
     /// Every entry, in id order so two runs agree.
@@ -588,6 +617,13 @@ impl Registry {
         };
         let outcome = self.perform_install(spec, registry, enabled, &control);
         self.finish_job(&control.id, &outcome);
+        if outcome
+            .get("application")
+            .and_then(serde_json::Value::as_str)
+            != Some("failed")
+        {
+            self.notify_changed("install", spec);
+        }
         outcome
     }
 
@@ -841,7 +877,9 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unmount(name);
         self.sync_tools();
-        installed_change("remove", name, "applied", None)
+        let change = installed_change("remove", name, "applied", None);
+        self.notify_changed("remove", name);
+        change
     }
 
     /// Enables or disables one installed bundle. A name that is not a bundle stays `not-bundle`.
@@ -887,6 +925,9 @@ impl Registry {
             saved["generation"] = serde_json::json!(outcome.generation);
         }
         self.sync_tools();
+        if saved["changed"].as_bool().unwrap_or(false) {
+            self.notify_changed("enable", name);
+        }
         saved
     }
 
@@ -1226,6 +1267,13 @@ impl Registry {
         if let Some(job) = book.jobs.iter_mut().find(|job| job.id == id) {
             job.stage = stage.to_owned();
         }
+        drop(book);
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<PluginInstallState>(serde_json::json!({
+                "requestId": id,
+                "phase": stage,
+            }));
+        }
     }
 
     fn finish_job(&self, id: &str, outcome: &serde_json::Value) {
@@ -1254,6 +1302,13 @@ impl Registry {
             };
             job.stage = "done".to_owned();
             job.result = Some(outcome.clone());
+        }
+        drop(book);
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<PluginInstallState>(serde_json::json!({
+                "requestId": id,
+                "phase": "done",
+            }));
         }
     }
 }

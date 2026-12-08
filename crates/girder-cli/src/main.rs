@@ -243,19 +243,26 @@ async fn main() -> Result<()> {
         Mode::Sdk => {
             let creds = local_credentials().ok();
             let catalog = sdk_session_catalog();
+            let attachments =
+                std::sync::Arc::new(girder_core::AttachmentFileStore::open(attachments_root())?);
             match girder_core::provider_from_environment_lookup(|name| {
                 lookup_credential(creds.as_deref(), name)
             }) {
                 Ok(provider) => {
-                    girder_core::bridge::serve_sdk_stdio_with_provider_persistent(
+                    girder_core::bridge::serve_sdk_stdio_with_provider_persistent_and_attachments(
                         provider,
                         cli.model.clone(),
                         catalog,
+                        attachments,
                     )
                     .context("sdk")?;
                 }
                 Err(_) => {
-                    girder_core::bridge::serve_sdk_stdio_persistent(catalog).context("sdk")?;
+                    girder_core::bridge::serve_sdk_stdio_persistent_with_attachments(
+                        catalog,
+                        attachments,
+                    )
+                    .context("sdk")?;
                 }
             }
             return Ok(());
@@ -1006,6 +1013,7 @@ async fn serve(
         &mcp_servers,
         &mcp_live,
         &children,
+        &attachments,
         &bus,
         local_credentials.clone(),
         Arc::clone(&workflows),
@@ -1549,6 +1557,7 @@ fn register_workspace_file_surface(
     mcp_servers: &Arc<Vec<girder_core::mcp::config::ServerConfig>>,
     mcp_live: &Arc<girder_core::McpRegistry>,
     children: &Arc<girder_core::subagent::rpc::RunningChildren>,
+    attachments: &Arc<girder_core::AttachmentFileStore>,
     bus: &Arc<EventBus>,
     local_credentials: Option<Arc<girder_core::LocalCredentialSource>>,
     workflows: Arc<girder_core::WorkflowRegistry>,
@@ -1583,7 +1592,11 @@ fn register_workspace_file_surface(
     // the two inbox queues the agent loop already reads, so this is not a resident-session
     // subsystem -- it is the way to put a message into a session from outside.
     children.bind_bus(Arc::clone(&bus));
-    girder_core::subagent::rpc::register_subagent_methods(remote, children);
+    girder_core::subagent::rpc::register_subagent_methods(
+        remote,
+        children,
+        Some(Arc::clone(attachments)),
+    );
     // `skills.list`: the ranked catalog over the six roots upstream scans, with the project's own
     // skill shadowing a bundled one of the same name. `skill_catalog` renders a prompt and does not
     // rank; serving a client that will *invoke* a name needs the ranking.

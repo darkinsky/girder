@@ -2,8 +2,8 @@
 //!
 //! Upstream's `compaction` is 2.8k lines across five packages. The part whose correctness can be
 //! reasoned about in isolation is **which span may be cut**, and that is what this module carries.
-//! The summarizer that turns a span into a paragraph needs a model, so it stays with whoever owns
-//! the provider.
+//! [`collect_model_summary`] is the provider call shared by owners of a model. A caller with no
+//! provider keeps the deterministic summary instead of inventing one.
 //!
 //! # The one invariant
 //!
@@ -420,6 +420,54 @@ pub fn summary_request(conversation: Vec<crate::llm::Message>) -> Vec<crate::llm
         }],
     ));
     messages
+}
+
+/// The checkpoint text stored in place of a summarized span.
+#[must_use]
+pub fn checkpoint_text(summary: &str) -> String {
+    format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}")
+}
+
+/// Asks `provider` to summarize `conversation` and returns only its text.
+///
+/// The request purpose is `compaction`. An empty reply or a provider failure is an error; this
+/// function does not substitute a local summary.
+///
+/// # Errors
+///
+/// Returns an error when the provider call fails or the model returns no text.
+pub async fn collect_model_summary(
+    provider: std::sync::Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+    conversation: Vec<crate::llm::Message>,
+    cancel: crate::CancellationToken,
+) -> Result<String, String> {
+    use futures::StreamExt as _;
+
+    let request = crate::LlmRequest::new(model.into(), summary_request(conversation))
+        .with_purpose("compaction");
+    let mut stream = provider
+        .stream(request, cancel)
+        .await
+        .map_err(|error| format!("the summarization request failed: {error}"))?;
+    let mut deltas = String::new();
+    let mut ended = String::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            crate::StreamChunk::TextDelta { text, .. } => deltas.push_str(&text),
+            crate::StreamChunk::BlockEnd {
+                block: crate::ContentBlock::Text { text },
+                ..
+            } => ended = text,
+            _ => {}
+        }
+    }
+    let text = if deltas.is_empty() { ended } else { deltas };
+    if text.trim().is_empty() {
+        Err("the summarization request failed: summarization produced no text".to_owned())
+    } else {
+        Ok(text)
+    }
 }
 
 /// Extracts the summary text from an assistant message, refusing an empty one.

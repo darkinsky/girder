@@ -791,12 +791,20 @@ fn tracked_child_tool(
                         Err(SubagentError::Cancelled) => ("error", "aborted"),
                         Err(_) => ("error", "error"),
                     };
-                    children.finish(
+                    let last_assistant_message = outcome.as_ref().ok().and_then(|result| {
+                        (!result.text.trim().is_empty()).then(|| {
+                            vec![crate::ContentBlock::Text {
+                                text: result.text.clone(),
+                            }]
+                        })
+                    });
+                    children.finish_with_output(
                         &parent_id,
                         &ticket,
                         status,
                         stop_reason,
                         context.provider_name.as_deref(),
+                        last_assistant_message,
                     );
                 }
 

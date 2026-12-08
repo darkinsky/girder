@@ -278,6 +278,7 @@ pub fn outline(events: &[SessionEvent]) -> Vec<Segment> {
             | SessionEvent::ModelSelection { .. }
             | SessionEvent::PermissionPreset { .. }
             | SessionEvent::PlanMode { .. }
+            | SessionEvent::GoalChange { .. }
             | SessionEvent::WorkspaceRootChange { .. }
             | SessionEvent::SandboxMode { .. }
             | SessionEvent::ApprovalPolicy { .. }
@@ -286,7 +287,8 @@ pub fn outline(events: &[SessionEvent]) -> Vec<Segment> {
             | SessionEvent::LlmRetry { .. }
             // a timeline places turns in time; feedback answers about a message, so it contributes nothing here.
             | SessionEvent::MessageFeedbackPut { .. }
-            | SessionEvent::MessageFeedbackDelete { .. } | SessionEvent::SessionFeedbackRecord { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::ImageOffload { .. } | SessionEvent::TeamMode { .. } | SessionEvent::TeamTask { .. } | SessionEvent::ActionCardsDecision { .. } | SessionEvent::TodoWrite { .. } => {}
+            | SessionEvent::MessageFeedbackDelete { .. } | SessionEvent::SessionFeedbackRecord { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::ImageOffload { .. } | SessionEvent::TeamMode { .. } | SessionEvent::TeamTask { .. } | SessionEvent::ActionCardsDecision { .. } | SessionEvent::TodoWrite { .. }
+            | SessionEvent::CommandRun { .. } | SessionEvent::CommandDone { .. } => {}
         }
     }
 

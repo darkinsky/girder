@@ -129,6 +129,14 @@ use serde_json::{Map, Value, json};
 
 use girder_core::{Declaration, RemoteCall, RemoteError, RemoteRegistry};
 
+/// Published when the stored DeepSeek account session expires.
+pub struct SessionExpired;
+
+impl girder_core::Event for SessionExpired {
+    const NAME: &'static str = "deepseek-account/session-expired";
+    type Args = ();
+}
+
 // ---- surface constants ------------------------------------------------------------------------
 
 /// The namespace every method here is served under.

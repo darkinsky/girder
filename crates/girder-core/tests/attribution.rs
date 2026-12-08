@@ -24,6 +24,7 @@ fn message(index: usize, source: MessageSource, text: &str) -> ChatMessage {
         MessageSource::User { .. }
         | MessageSource::Retry { .. }
         | MessageSource::UserQuestionReply { .. }
+        | MessageSource::Goal { .. }
         | MessageSource::Relay { .. } => ChatRole::User,
     };
     let id = MessageId::new(format!("m-{index}")).expect("valid id");

@@ -1,9 +1,7 @@
 //! The `goal` projection the browser dock reads.
 //!
-//! The log has no `goal/change` events yet, so the fold itself stays `null`. A goal created through
-//! `goals.*` is kept per session for this process and overlaid when a session's projections are
-//! served. Restart clears it, matching the domain rule that a fresh process does not continue an
-//! objective on its own.
+//! Durable `goal/change` events provide the goal snapshot. The process-local board still carries
+//! activation, because a restored goal must remain disarmed until the user explicitly resumes it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -73,25 +71,29 @@ pub fn load_with_updated_at(session_id: &str) -> Option<(Goal, Activation, u64)>
 pub fn projection_value(session_id: &str) -> Option<Value> {
     let guard = board_guard();
     let live = guard.get(session_id)?;
-    let mut goal = json!({
-        "id": live.goal.id.as_str(),
-        "revision": live.goal.revision,
-        "objective": live.goal.objective,
-        "phase": live.goal.phase.as_str(),
-        "maxGoalRounds": live.goal.max_rounds,
+    Some(goal_value(&live.goal, live.updated_at))
+}
+
+fn goal_value(goal: &Goal, updated_at: u64) -> Value {
+    let mut goal_value = json!({
+        "id": goal.id.as_str(),
+        "revision": goal.revision,
+        "objective": goal.objective,
+        "phase": goal.phase.as_str(),
+        "maxGoalRounds": goal.max_rounds,
     });
-    if let Some(reason) = &live.goal.blocked_reason {
-        goal["blockedReason"] = json!({
+    if let Some(reason) = &goal.blocked_reason {
+        goal_value["blockedReason"] = json!({
             "code": reason.code,
             "message": reason.message,
         });
     }
-    Some(json!({
-        "goal": goal,
-        "roundsStarted": live.goal.rounds_started,
-        "createdAt": live.goal.created_at,
-        "updatedAt": live.updated_at,
-    }))
+    json!({
+        "goal": goal_value,
+        "roundsStarted": goal.rounds_started,
+        "createdAt": goal.created_at,
+        "updatedAt": updated_at,
+    })
 }
 
 /// Folded goal state. Live goals are overlaid later, because this fold cannot see the session id.
@@ -110,7 +112,63 @@ impl Projection for GoalProjection {
         Value::Null
     }
 
-    fn apply(&self, state: Value, _event: &crate::session::SessionEvent, _seq: Seq) -> Value {
-        state
+    fn apply(&self, state: Value, event: &crate::session::SessionEvent, _seq: Seq) -> Value {
+        match event {
+            crate::session::SessionEvent::GoalChange {
+                goal: Some(goal),
+                updated_at,
+                ..
+            } => goal_value(goal, *updated_at),
+            crate::session::SessionEvent::GoalChange { goal: None, .. } => Value::Null,
+            _ => state,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_goal_changes_fold_into_the_projection() {
+        let goal = {
+            let mut state = crate::goal::GoalState::new();
+            state
+                .create(
+                    crate::goal::GoalId::new("goal-1").expect("id"),
+                    "Persist the objective.",
+                    None,
+                    10,
+                )
+                .expect("goal")
+        };
+        let projection = GoalProjection;
+        let value = projection.apply(
+            Value::Null,
+            &crate::SessionEvent::GoalChange {
+                operation: "create".to_owned(),
+                goal: Some(goal),
+                rounds_started: 0,
+                created_at: 10,
+                updated_at: 11,
+            },
+            1,
+        );
+        assert_eq!(value["goal"]["objective"], "Persist the objective.");
+        assert_eq!(value["roundsStarted"], 0);
+        assert_eq!(value["updatedAt"], 11);
+
+        let cleared = projection.apply(
+            value,
+            &crate::SessionEvent::GoalChange {
+                operation: "clear".to_owned(),
+                goal: None,
+                rounds_started: 0,
+                created_at: 0,
+                updated_at: 12,
+            },
+            2,
+        );
+        assert_eq!(cleared, Value::Null);
     }
 }

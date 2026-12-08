@@ -35,6 +35,22 @@ pub mod permissions;
 
 use std::collections::BTreeMap;
 
+/// Published after a stored credential record changes.
+pub struct RecordUpdated;
+
+impl crate::Event for RecordUpdated {
+    const NAME: &'static str = "credentials/record-updated";
+    type Args = String;
+}
+
+/// Published after a credential reference changes in a source.
+pub struct ReferenceUpdated;
+
+impl crate::Event for ReferenceUpdated {
+    const NAME: &'static str = "credentials/reference-updated";
+    type Args = String;
+}
+
 /// Identifies one credential reference.
 ///
 /// Not the key name: a reference is what a caller holds, and the same logical credential may be
@@ -257,12 +273,19 @@ impl Store {
         }
         self.lock()
             .insert(reference.to_string(), (record, source.into()));
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<RecordUpdated>(reference.to_string());
+        }
         Ok(())
     }
 
     /// Removes a record.
     pub fn unset(&self, reference: &CredentialRef) -> bool {
-        self.lock().remove(reference.as_str()).is_some()
+        let removed = self.lock().remove(reference.as_str()).is_some();
+        if removed && let Some(bus) = crate::session::event_bus() {
+            bus.emit::<RecordUpdated>(reference.to_string());
+        }
+        removed
     }
 
     /// Reads a record.

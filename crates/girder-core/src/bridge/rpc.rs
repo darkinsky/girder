@@ -98,7 +98,7 @@ pub fn serve_acp_stdio_with_provider_persistent(
 ///
 /// Returns the first read or write error.
 pub fn serve_sdk_stdio() -> std::io::Result<()> {
-    serve_concurrent_protocol(Arc::new(SdkServer::new()))
+    serve_concurrent_protocol(Arc::new(sdk_server()))
 }
 
 /// Serves the SDK runtime on stdio and runs admitted prompts on `provider`.
@@ -113,7 +113,7 @@ pub fn serve_sdk_stdio_with_provider(
     provider: Arc<dyn crate::LlmProvider>,
     model: impl Into<String>,
 ) -> std::io::Result<()> {
-    serve_concurrent_protocol(Arc::new(SdkServer::with_provider(provider, model)))
+    serve_concurrent_protocol(Arc::new(sdk_server_with(provider, model)))
 }
 
 /// Serves the SDK runtime on stdio and stores sessions in `catalog`.
@@ -125,10 +125,20 @@ pub fn serve_sdk_stdio_with_provider(
 ///
 /// Returns the first read or write error.
 pub fn serve_sdk_stdio_persistent(catalog: Arc<dyn crate::SessionCatalog>) -> std::io::Result<()> {
+    serve_concurrent_protocol(Arc::new(sdk_server().persist(catalog)))
+}
+
+/// Serves the persistent SDK runtime with a content-addressed image store.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_sdk_stdio_persistent_with_attachments(
+    catalog: Arc<dyn crate::SessionCatalog>,
+    attachments: Arc<crate::attachment::FileStore>,
+) -> std::io::Result<()> {
     serve_concurrent_protocol(Arc::new(
-        SdkServer::new().persist(catalog).with_permission_presets(
-            crate::credentials::permission_presets_rpc::default_catalogue(),
-        ),
+        sdk_server().attachments(attachments).persist(catalog),
     ))
 }
 
@@ -143,13 +153,37 @@ pub fn serve_sdk_stdio_with_provider_persistent(
     model: impl Into<String>,
     catalog: Arc<dyn crate::SessionCatalog>,
 ) -> std::io::Result<()> {
+    serve_concurrent_protocol(Arc::new(sdk_server_with(provider, model).persist(catalog)))
+}
+
+/// Serves the provider-backed persistent SDK runtime with a content-addressed image store.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_sdk_stdio_with_provider_persistent_and_attachments(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+    catalog: Arc<dyn crate::SessionCatalog>,
+    attachments: Arc<crate::attachment::FileStore>,
+) -> std::io::Result<()> {
     serve_concurrent_protocol(Arc::new(
-        SdkServer::with_provider(provider, model)
-            .persist(catalog)
-            .with_permission_presets(
-                crate::credentials::permission_presets_rpc::default_catalogue(),
-            ),
+        sdk_server_with(provider, model)
+            .attachments(attachments)
+            .persist(catalog),
     ))
+}
+
+fn sdk_server() -> SdkServer {
+    SdkServer::new()
+        .compaction(crate::CompactionPolicy::default())
+        .with_permission_presets(crate::credentials::permission_presets_rpc::default_catalogue())
+}
+
+fn sdk_server_with(provider: Arc<dyn crate::LlmProvider>, model: impl Into<String>) -> SdkServer {
+    SdkServer::with_provider(provider, model)
+        .compaction(crate::CompactionPolicy::default())
+        .with_permission_presets(crate::credentials::permission_presets_rpc::default_catalogue())
 }
 
 fn register_table(
@@ -380,6 +414,39 @@ mod tests {
         let response: Value = serde_json::from_str(text.trim()).expect("response");
         assert_eq!(response["id"], 1);
         assert_eq!(response["result"]["stopReason"], "cancelled");
+    }
+
+    #[test]
+    fn sdk_stdio_round_trips_initialize_and_prompt_through_the_real_server() {
+        let server = SdkServer::new();
+        let input = Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"cwd\":\"/tmp\",\"provider\":\"deepseek\",\"model\":\"test\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"stdio\",\"contentBlocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n"
+                .as_slice(),
+        );
+        let mut output = Vec::new();
+        serve_lines(input, &mut output, |method, params| {
+            server.handle(method, params)
+        })
+        .expect("stdio");
+        let responses: Vec<Value> = String::from_utf8(output)
+            .expect("utf8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("response"))
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(
+            responses[0]["result"]["serverInfo"]["name"],
+            "deepseek-harness-sdk-runtime"
+        );
+        assert_eq!(responses[1]["id"], 2);
+        assert!(
+            responses[1]["result"]["messageId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("msg-")),
+            "{responses:?}"
+        );
     }
 
     #[tokio::test]

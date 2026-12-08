@@ -147,6 +147,20 @@ pub enum MessageSource {
         from: crate::util::brand::AgentId,
     },
 
+    /// An automatic continuation of the session's current goal.
+    ///
+    /// The text is the round prompt. The source names the goal revision that admitted the round, so
+    /// a replay can tell it from a person typing the same words.
+    Goal {
+        /// The goal this round continues.
+        #[serde(rename = "goalId")]
+        goal_id: String,
+        /// The goal revision at admission.
+        revision: u64,
+        /// The admitted continuation round, starting at 1.
+        round: u32,
+    },
+
     /// A late answer to a continued `ask_user_question`.
     ///
     /// The browser hides the card while this message sits in the inbox, and shows it again if the
