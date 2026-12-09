@@ -551,7 +551,7 @@ pub fn register_session_state_method_with_attachments(
                     if !open.push(serde_json::json!({
                         "type": "baseline",
                         "value": { "projections": Value::Object(blocks) },
-                    })) {
+                    })).await {
                         return;
                     }
                     opened = true;
@@ -560,10 +560,10 @@ pub fn register_session_state_method_with_attachments(
                 {
                     return;
                 }
-                if !push_live_goal_updates(&open, &listed, &mut sent_goals, &mut goal_seqs) {
+                if !push_live_goal_updates(&open, &listed, &mut sent_goals, &mut goal_seqs).await {
                     return;
                 }
-                if !push_live_preset_updates(&open, &listed, &mut sent_presets, &mut preset_seqs) {
+                if !push_live_preset_updates(&open, &listed, &mut sent_presets, &mut preset_seqs).await {
                     return;
                 }
                 if !push_live_inbox_updates(
@@ -572,7 +572,7 @@ pub fn register_session_state_method_with_attachments(
                     queues.as_ref(),
                     &mut sent_inboxes,
                     &mut inbox_seqs,
-                ) {
+                ).await {
                     return;
                 }
                 tokio::select! {
@@ -633,7 +633,7 @@ async fn push_control_diffs(
                     "sessionId": full.id,
                     "seq": seq,
                     "changes": changes,
-                })) {
+                })).await {
                     return false;
                 }
             }
@@ -652,7 +652,7 @@ async fn observe_event_stream(
     let session_id = match girder_core::api::api_final::session_id_of(&open.call.args, method) {
         Ok(id) => id,
         Err(error) => {
-            let _ = open.fail(error);
+            let _ = open.fail(error).await;
             return;
         }
     };
@@ -662,7 +662,7 @@ async fn observe_event_stream(
         Some(record) => u64::try_from(record.events.len()).unwrap_or(u64::MAX),
         None => 0,
     };
-    if !open.push(serde_json::json!({ "type": "ready" })) {
+    if !open.push(serde_json::json!({ "type": "ready" })).await {
         return;
     }
     let mut uplink_open = true;
@@ -697,7 +697,7 @@ async fn observe_event_stream(
                     continue;
                 };
                 girder_core::api::remote::hydrate_wire_record(&mut frame, attachments.as_deref());
-                if !open.push(frame) {
+                if !open.push(frame).await {
                     return;
                 }
             }
@@ -719,7 +719,7 @@ async fn observe_projections_stream(
     let session_id = match girder_core::api::api_final::session_id_of(&open.call.args, method) {
         Ok(id) => id,
         Err(error) => {
-            let _ = open.fail(error);
+            let _ = open.fail(error).await;
             return;
         }
     };
@@ -729,7 +729,7 @@ async fn observe_projections_stream(
         Some(record) => u64::try_from(record.events.len()).unwrap_or(u64::MAX),
         None => 0,
     };
-    if !open.push(serde_json::json!({ "type": "ready" })) {
+    if !open.push(serde_json::json!({ "type": "ready" })).await {
         return;
     }
     let mut uplink_open = true;
@@ -781,7 +781,7 @@ async fn observe_projections_stream(
                     "type": "projection",
                     "seq": seq,
                     "changes": changes,
-                })) {
+                })).await {
                     return;
                 }
             }
@@ -799,7 +799,7 @@ async fn observe_projections_stream(
 /// The sequence is one past the last sequence this stream used for that session, and only the
 /// `goal` key moves. Raising every key together would make the browser drop a later log fold whose
 /// sequence is still behind the goal update.
-fn push_live_goal_updates(
+async fn push_live_goal_updates(
     open: &girder_core::StreamOpen,
     listed: &[girder_core::SessionRecord],
     sent: &mut BTreeMap<String, Value>,
@@ -818,7 +818,7 @@ fn push_live_goal_updates(
             "sessionId": record.id,
             "seq": seq,
             "changes": [{ "key": "goal", "val": next }],
-        })) {
+        })).await {
             return false;
         }
         sent.insert(record.id.clone(), next);
@@ -831,7 +831,7 @@ fn push_live_goal_updates(
 ///
 /// The sequence is one past the last sequence this stream used for that session, and only the
 /// `agentPreset` key moves.
-fn push_live_preset_updates(
+async fn push_live_preset_updates(
     open: &girder_core::StreamOpen,
     listed: &[girder_core::SessionRecord],
     sent: &mut BTreeMap<String, Value>,
@@ -852,7 +852,7 @@ fn push_live_preset_updates(
             "sessionId": record.id,
             "seq": seq,
             "changes": [{ "key": "agentPreset", "val": next_value }],
-        })) {
+        })).await {
             return false;
         }
         sent.insert(record.id.clone(), next_value);
@@ -866,7 +866,7 @@ fn push_live_preset_updates(
 /// Only the `inbox` key moves, at a sequence past the last one this stream used for that session.
 /// The browser drops a same-key update at an equal or lower sequence, so a log fold must keep its
 /// own sequence and this key must not borrow it.
-fn push_live_inbox_updates(
+async fn push_live_inbox_updates(
     open: &girder_core::StreamOpen,
     listed: &[girder_core::SessionRecord],
     queues: &dyn girder_core::QueueAgentSource,
@@ -888,7 +888,7 @@ fn push_live_inbox_updates(
             "sessionId": record.id,
             "seq": seq,
             "changes": [{ "key": "inbox", "val": next }],
-        })) {
+        })).await {
             return false;
         }
         sent.insert(record.id.clone(), next.clone());
@@ -941,7 +941,7 @@ async fn observe_state_stream(
     let session_id = match girder_core::api::api_final::session_id_of(&open.call.args, method) {
         Ok(id) => id,
         Err(error) => {
-            let _ = open.fail(error);
+            let _ = open.fail(error).await;
             return;
         }
     };
@@ -957,11 +957,11 @@ async fn observe_state_stream(
     {
         Ok(value) => value,
         Err(error) => {
-            let _ = open.fail(error);
+            let _ = open.fail(error).await;
             return;
         }
     };
-    if !open.push(last.clone()) {
+    if !open.push(last.clone()).await {
         return;
     }
     let mut uplink_open = true;
@@ -1004,7 +1004,7 @@ async fn observe_state_stream(
         };
         if current != last {
             last = current.clone();
-            if !open.push(current) {
+            if !open.push(current).await {
                 return;
             }
         }

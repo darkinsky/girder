@@ -699,7 +699,7 @@ async fn follow_changes(
     ) {
         Ok(root) => root,
         Err(error) => {
-            let _ = open.fail(error);
+            let _ = open.fail(error).await;
             return;
         }
     };
@@ -709,11 +709,11 @@ async fn follow_changes(
         match girder_core::workspace::watch::plan_watch(Some(&root), requested, initial.as_ref()) {
             Ok(plan) => plan,
             Err(error) => {
-                let _ = open.fail(failed(format!("{}: {error}", error.code())));
+                let _ = open.fail(failed(format!("{}: {error}", error.code()))).await;
                 return;
             }
         };
-    if !open.push(json!({ "kind": "ready" })) {
+    if !open.push(json!({ "kind": "ready" })).await {
         return;
     }
     let mut previous = fingerprint(&plan.process_path);
@@ -799,7 +799,7 @@ async fn follow_changes(
                 }
             }),
         };
-        if !open.push(frame) {
+        if !open.push(frame).await {
             return;
         }
     }

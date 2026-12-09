@@ -146,7 +146,7 @@ pub fn register_connector_account_methods_with(
     registry.register_stream(NAMESPACE, "watch", move |open| {
         let config = watched.clone();
         Box::pin(async move {
-            if open.push(view(&config)) {
+            if open.push(view(&config)).await {
                 open.cancel.cancelled().await;
             }
         })

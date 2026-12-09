@@ -138,7 +138,7 @@ async fn opened(
     args: serde_json::Value,
 ) -> (
     tokio_util::sync::CancellationToken,
-    tokio::sync::mpsc::UnboundedReceiver<Result<serde_json::Value, girder_core::RemoteError>>,
+    tokio::sync::mpsc::Receiver<Result<serde_json::Value, girder_core::RemoteError>>,
     tokio::task::JoinHandle<()>,
 ) {
     let call = call(args);
@@ -161,7 +161,7 @@ async fn opened(
 }
 
 async fn next_frame(
-    frames: &mut tokio::sync::mpsc::UnboundedReceiver<
+    frames: &mut tokio::sync::mpsc::Receiver<
         Result<serde_json::Value, girder_core::RemoteError>,
     >,
 ) -> serde_json::Value {

@@ -469,6 +469,13 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema for the arguments.
     pub parameters: serde_json::Value,
+    /// Optional JSON Schema for the structured result (`output.schema` upstream).
+    ///
+    /// Validated at registration. Invalid schemas refuse the registration so a bad tool cannot
+    /// advertise a result shape nothing can check.
+    pub output_schema: Option<serde_json::Value>,
+    /// Optional call-card category from [`crate::core::presentation::CallKind`].
+    pub call_kind: Option<crate::core::presentation::CallKind>,
     /// The implementation.
     pub execute: ToolBody,
     /// Whether a call may join a parallel group, decided per call.
@@ -510,9 +517,25 @@ impl ToolDefinition {
             name: name.into(),
             description: description.into(),
             parameters,
+            output_schema: None,
+            call_kind: None,
             execute,
             is_concurrency_safe: None,
         }
+    }
+
+    /// Attaches an `output.schema` gate checked at registration.
+    #[must_use]
+    pub fn with_output_schema(mut self, schema: serde_json::Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
+    /// Declares the call-card category a UI should use for this tool.
+    #[must_use]
+    pub fn with_call_kind(mut self, kind: crate::core::presentation::CallKind) -> Self {
+        self.call_kind = Some(kind);
+        self
     }
 
     /// Declares that every call of this tool may overlap with its siblings.
@@ -615,7 +638,20 @@ impl ToolRegistry {
     /// Takes `&self` rather than `&mut self` because a tool may need a reference to the loop that
     /// owns the registry — the subagent tool holds the context it delegates from. Interior
     /// mutability breaks that cycle, at the cost of a lock per registration (not per lookup).
+    ///
+    /// When [`ToolDefinition::output_schema`] is set, it must be a supported object JSON Schema
+    /// (upstream `assertObjectJsonSchema`); a rejected schema leaves the previous registration
+    /// untouched and logs the refusal.
     pub fn register(&self, tool: ToolDefinition) {
+        if let Some(schema) = &tool.output_schema {
+            if let Err(error) = crate::core::surface_tail::assert_object_schema(schema) {
+                eprintln!(
+                    "tool `{}` refused: output.schema gate failed: {error}",
+                    tool.name
+                );
+                return;
+            }
+        }
         self.lock().insert(tool.name.clone(), Arc::new(tool));
     }
 

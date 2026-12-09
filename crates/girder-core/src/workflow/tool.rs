@@ -133,10 +133,26 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
     let key = id.to_string();
 
     if run_in_background {
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<crate::workflow::WorkflowRunStart>(json!({
+                "runId": key,
+                "name": name,
+            }));
+        }
         let reg = Arc::clone(registry);
         let bg_id = id.clone();
+        let bg_key = key.clone();
         tokio::spawn(async move {
-            let _ = reg.start(bg_id, request, now_millis()).await;
+            let stop = match reg.start(bg_id, request, now_millis()).await {
+                Ok(_) => "completed",
+                Err(_) => "failed",
+            };
+            if let Some(bus) = crate::session::event_bus() {
+                bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
+                    "runId": bg_key,
+                    "stopReason": stop,
+                }));
+            }
         });
         let value = json!({
             "kind": "background",
@@ -149,11 +165,23 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
         );
     }
 
+    if let Some(bus) = crate::session::event_bus() {
+        bus.emit::<crate::workflow::WorkflowRunStart>(json!({
+            "runId": key,
+            "name": name,
+        }));
+    }
     let started = registry.start(id, request, now_millis());
     tokio::pin!(started);
     tokio::select! {
         outcome = &mut started => match outcome {
             Ok(record) => {
+                if let Some(bus) = crate::session::event_bus() {
+                    bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
+                        "runId": record.id.to_string(),
+                        "stopReason": "completed",
+                    }));
+                }
                 let text = render(&record);
                 let value = json!({
                     "kind": "foreground",
@@ -164,12 +192,28 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
                 });
                 ToolResult::with_value(text, value)
             }
-            Err(error) => match registry.get(&key) {
-                Some(record) => ToolResult::error(format!("{error}\n{}", render(&record))),
-                None => ToolResult::error(error.to_string()),
-            },
+            Err(error) => {
+                if let Some(bus) = crate::session::event_bus() {
+                    bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
+                        "runId": key,
+                        "stopReason": "failed",
+                    }));
+                }
+                match registry.get(&key) {
+                    Some(record) => ToolResult::error(format!("{error}\n{}", render(&record))),
+                    None => ToolResult::error(error.to_string()),
+                }
+            }
         },
-        () = ctx.cancel.cancelled() => record_cancellation(registry, &key),
+        () = ctx.cancel.cancelled() => {
+            if let Some(bus) = crate::session::event_bus() {
+                bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
+                    "runId": key,
+                    "stopReason": "cancelled",
+                }));
+            }
+            record_cancellation(registry, &key)
+        },
     }
 }
 

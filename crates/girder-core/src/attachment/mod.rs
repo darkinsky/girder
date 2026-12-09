@@ -26,11 +26,18 @@
 //! stored so a refused batch leaves nothing behind.
 
 pub mod file;
+pub mod normalize;
 pub mod rpc;
 
 pub use file::{
     FileStore, PromptReceiptGuard, StagedAttachment, StagedUploadRegistry, StoredFileRef,
     StoredImageMeta, image_dimensions,
+};
+pub use normalize::{
+    DEFAULT_NORMALIZED_MAX_BYTES, DEFAULT_NORMALIZED_MAX_DIMENSION, DEFAULT_NORMALIZED_MAX_PIXELS,
+    DEFAULT_REQUEST_LONG_EDGE, NormalizeError, NormalizationPolicy, NormalizedImage,
+    initial_dimensions, long_edge_dimensions, normalize_image, normalize_image_dimensions,
+    request_image_dimensions,
 };
 
 use std::collections::BTreeSet;

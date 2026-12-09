@@ -72,7 +72,7 @@ async fn follow_stream(open: StreamOpen, hub: Arc<PluginEventsHub>) {
         "type": "baseline",
         "graph": hub.current_graph(),
     });
-    if !open.push(baseline) {
+    if !open.push(baseline).await {
         return;
     }
     loop {
@@ -81,7 +81,7 @@ async fn follow_stream(open: StreamOpen, hub: Arc<PluginEventsHub>) {
             frame = rx.recv() => {
                 match frame {
                     Ok(frame) => {
-                        if !open.push(frame) {
+                        if !open.push(frame).await {
                             break;
                         }
                     }
@@ -90,7 +90,7 @@ async fn follow_stream(open: StreamOpen, hub: Arc<PluginEventsHub>) {
                             "type": "graph",
                             "graph": hub.current_graph(),
                         });
-                        if !open.push(refresh) {
+                        if !open.push(refresh).await {
                             break;
                         }
                     }

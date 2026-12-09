@@ -663,6 +663,16 @@ impl UplinkInbox {
         self.lock().bytes
     }
 
+    /// Bytes still available before the inbox would overflow.
+    ///
+    /// Upstream restores send credit by draining the inbox on the host; there is no separate
+    /// downlink "window replenish" frame. Host methods that want to advertise remaining capacity
+    /// (for diagnostics or a future credit signal) read it here after each `recv`/`poll`.
+    #[must_use]
+    pub fn remaining_bytes(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.buffered_bytes())
+    }
+
     /// Number of buffered items.
     #[must_use]
     pub fn len(&self) -> usize {

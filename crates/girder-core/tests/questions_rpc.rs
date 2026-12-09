@@ -681,7 +681,7 @@ async fn answering_wakes_attach_wait_without_a_poll() {
 }
 
 struct OpenedWait {
-    frames: tokio::sync::mpsc::UnboundedReceiver<Result<Value, RemoteError>>,
+    frames: tokio::sync::mpsc::Receiver<Result<Value, RemoteError>>,
     running: tokio::task::JoinHandle<()>,
 }
 

@@ -129,7 +129,7 @@ fn parse_event(args: &Value) -> Result<ProductEvent, RemoteError> {
 async fn watch_policy_stream(open: StreamOpen, service: Arc<ProductAnalyticsService>) {
     let mut rx = service.policy_updates.subscribe();
     let mut last = service.enabled();
-    if !open.push(Value::Bool(last)) {
+    if !open.push(Value::Bool(last)).await {
         return;
     }
     loop {
@@ -140,7 +140,7 @@ async fn watch_policy_stream(open: StreamOpen, service: Arc<ProductAnalyticsServ
                     Ok(next) => {
                         if next != last {
                             last = next;
-                            if !open.push(Value::Bool(next)) {
+                            if !open.push(Value::Bool(next)).await {
                                 break;
                             }
                         }
@@ -149,7 +149,7 @@ async fn watch_policy_stream(open: StreamOpen, service: Arc<ProductAnalyticsServ
                         let next = service.enabled();
                         if next != last {
                             last = next;
-                            if !open.push(Value::Bool(next)) {
+                            if !open.push(Value::Bool(next)).await {
                                 break;
                             }
                         }

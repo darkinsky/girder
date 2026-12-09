@@ -838,6 +838,9 @@ pub struct LoopContext {
     /// A later step with the same sections does not insert another reminder. The state is per
     /// context: a new turn restores it from messages already in the transcript.
     runtime_context: std::sync::Mutex<crate::core::runtime_context::RuntimeContextProjection>,
+
+    /// Last system-prompt sections admitted into this session log, for `system_updates` diffing.
+    committed_sections: std::sync::Mutex<crate::core::system_prompt::CommittedSections>,
 }
 
 impl LoopContext {
@@ -921,6 +924,9 @@ impl LoopContext {
             route_providers: std::collections::BTreeMap::new(),
             runtime_context: std::sync::Mutex::new(
                 crate::core::runtime_context::RuntimeContextProjection::new(),
+            ),
+            committed_sections: std::sync::Mutex::new(
+                crate::core::system_prompt::CommittedSections::default(),
             ),
         }
     }
@@ -1687,25 +1693,16 @@ async fn settle_step_error(context: &LoopContext, turn: u64, error: &LoopError) 
     false
 }
 
-/// Writes `turn/end` for a turn that failed, and publishes `agent/error`.
+/// Writes `turn/end` for a turn that failed or was cancelled, and publishes `agent/error` on failure.
 ///
-/// A cancellation writes nothing: `turn/start` with no `turn/end` is the interrupted-turn marker.
+/// Upstream's agent loop always appends `turn/end` in `finally`, including
+/// `{ kind: 'aborted', reason }` when the loop-owned signal was cancelled. Crash recovery still
+/// treats a `turn/start` with no closer as interrupted; intentional cancel is a closed Aborted turn.
 async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError) {
-    if matches!(error, LoopError::Cancelled) {
-        // A cancelled turn deliberately writes no closer: the `turn/start` with no `turn/end` is the
-        // marker `open_turn`, `digest_session` and `session.state.interrupted` read as "stopped
-        // inside a turn", and `tests/cancel_e2e.rs` pins it. The repair happens when the session is
-        // next prompted, where `run_blocks` closes the open turn before building its transcript.
-        return;
-    }
-
-    // A failed step owes its log the results of the calls it never answered, and the `step/end` that
-    // `run_steps` skipped when `?` carried the error out. Written before the `turn/end` below, for
-    // two reasons: order, because a result that followed its turn's closer would fold into the wrong
-    // turn; and reachability, because the `turn/end` this function is about to write closes the turn,
-    // and after it lands the resume-time repair in `run_blocks` sees no open turn and would never
-    // touch these calls again. Upstream splits the same work the same way -- pending results in the
-    // step's `catch`, `step/end` in its `finally`, the turn's reason decided by the turn.
+    // A failed or cancelled step owes its log the results of the calls it never answered, and the
+    // `step/end` that `run_steps` skipped when `?` carried the error out. Written before the
+    // `turn/end` below: a result after the closer would fold into the wrong turn, and after the
+    // closer lands resume-time repair sees no open turn.
     if let Ok(events) = context.session.replay().await {
         for closer in crate::core::surface::open_step_closers(
             &events,
@@ -1713,6 +1710,19 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
         ) {
             let _ = context.session.append(closer).await;
         }
+    }
+
+    if matches!(error, LoopError::Cancelled) {
+        let _ = context
+            .session
+            .append(SessionEvent::TurnEnd {
+                turn,
+                reason: crate::session::TurnEndReason::Aborted {
+                    cause: "user".to_owned(),
+                },
+            })
+            .await;
+        return;
     }
 
     let code = match error {
@@ -1962,7 +1972,8 @@ async fn record_request_metadata(
     context_window: Option<u64>,
     max_output: Option<u32>,
     tool_schemas: &[crate::llm::ToolSchema],
-    guidance: &str,
+    prompt: &crate::core::system_prompt::Registry,
+    admitted_reminder: Option<&str>,
     turn: u64,
     step: u64,
 ) {
@@ -2021,24 +2032,42 @@ async fn record_request_metadata(
         }
     }
 
-    if !guidance.is_empty() {
-        let latest_system = session_events.iter().rev().find_map(|event| match event {
-            SessionEvent::SystemMessage { message, .. } => Some(message.text()),
-            _ => None,
-        });
-        if latest_system.as_deref() != Some(guidance) {
-            let _ = context
-                .session
-                .append(SessionEvent::SystemMessage {
-                    turn,
-                    step,
-                    message: crate::session::message::Message::system(
-                        context.next_message_id(),
-                        guidance,
-                    ),
-                })
-                .await;
+    let system_updates = {
+        let mut committed = context
+            .committed_sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if committed.last_rendered.is_none() {
+            committed.last_rendered = session_events.iter().rev().find_map(|event| match event {
+                SessionEvent::SystemMessage { message, .. } => Some(message.text()),
+                _ => None,
+            });
         }
+        prompt
+            .system_updates(turn, step, &mut committed)
+            .unwrap_or_default()
+    };
+    for event in system_updates {
+        let _ = context.session.append(event).await;
+    }
+
+    if let Some(text) = admitted_reminder {
+        let message = crate::session::message::Message::new(
+            context.next_message_id(),
+            crate::session::message::Role::User,
+            crate::session::message::MessageSource::User {
+                form: Some(crate::session::message::ContextForm::Snapshot),
+                rpc_id: None,
+                client_time_zone: None,
+            },
+            vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+        );
+        let _ = context
+            .session
+            .append(SessionEvent::UserMessage { message })
+            .await;
     }
 }
 
@@ -2323,7 +2352,7 @@ fn turn_stream<'a>(
         let mut offload_attempted = false;
         let mut request_failures = 0u32;
         let mut retry_draws = 0u64;
-        let (stream, request_guidance, request_events) = loop {
+        let (stream, request_prompt, request_events, admitted_reminder) = loop {
             let recorded = match context.session.replay().await {
                 Ok(events) => recorded_offloads(&events),
                 Err(_) => std::collections::HashSet::new(),
@@ -2509,7 +2538,7 @@ fn turn_stream<'a>(
                 projection.restore(messages);
                 projection.project(&sections)
             };
-            if let Some(text) = reminder {
+            if let Some(text) = reminder.clone() {
                 crate::core::runtime_context::admit(messages, &mut request.messages, text);
             }
             let mut system_prompt = (!guidance.is_empty()).then_some(guidance.clone());
@@ -2585,7 +2614,7 @@ fn turn_stream<'a>(
                         yield Err(LoopError::Cancelled);
                         return;
                     }
-                    break (stream, guidance, session_events);
+                    break (stream, prompt, session_events, reminder);
                 }
                 Err(crate::llm::LlmError::Cancelled) => {
                     yield Err(LoopError::Cancelled);
@@ -2698,7 +2727,8 @@ fn turn_stream<'a>(
             active_window,
             active_max_output,
             &tool_schemas,
-            &request_guidance,
+            &request_prompt,
+            admitted_reminder.as_deref(),
             turn,
             step_index,
         )

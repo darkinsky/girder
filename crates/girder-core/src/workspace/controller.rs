@@ -835,7 +835,7 @@ pub fn register_workspace_follow(
                 feed.refresh(workspaces.as_ref(), preferences.as_ref());
                 let page = feed.page(cursor, usize::MAX, access.as_ref());
                 for frame in page.frames {
-                    if !open.push(frame) {
+                    if !open.push(frame).await {
                         return;
                     }
                 }
@@ -935,7 +935,7 @@ pub fn register_workspace_follow_with_peers(
                 feed.refresh(workspaces.as_ref(), preferences.as_ref());
                 let page = feed.page(cursor, usize::MAX, access.as_ref());
                 for frame in page.frames {
-                    if !open.push(frame) {
+                    if !open.push(frame).await {
                         return;
                     }
                 }

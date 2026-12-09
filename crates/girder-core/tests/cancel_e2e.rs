@@ -11,15 +11,13 @@
 //! per-test directory — and asserts on the *contents* of the log and of `session.state`, not on
 //! "nothing panicked".
 //!
-//! # The marker this file treats as "interrupted"
+//! # The marker this file treats as "cancelled"
 //!
-//! This build writes no synthetic event on cancellation. The loop yields
-//! [`LoopError::Cancelled`](girder_core::LoopError::Cancelled) and returns, so the last records are
-//! a `turn/start` (and the `step/start` it had begun) with no closer. That shape is exactly what
-//! [`girder_core::open_turn`], [`girder_core::digest_session`] and the `interrupted` field of
-//! `session.state` read as "the process stopped inside a turn". So the assertions below are written
-//! against it: one `turn/start`, no `turn/end`, `open_turn == Some(1)`, `digest.finished == false`.
-//! A silent stop and a cancelled stop are then distinguishable, which is the point.
+//! Upstream always appends `turn/end` with `{ kind: 'aborted' }` when the loop-owned signal is
+//! cancelled. This build matches that: [`LoopError::Cancelled`](girder_core::LoopError::Cancelled)
+//! still reaches the client, and the log gains a `turn/end` Aborted closer (after any open-step
+//! tool-result repair). A crash mid-turn with no closer remains the separate interrupted-recovery
+//! marker used by [`girder_core::open_turn`] / `session.state.interrupted`.
 //!
 //! # What this file found
 //!
@@ -31,8 +29,8 @@
 //! real failures; the assertions here pin that split.
 //!
 //! Also confirmed here: cancelling the token an endless stream is running under stops the loop
-//! between chunks, not at the end — `a_cancelled_endless_stream_stops_between_chunks_and_leaves_one_open_turn`
-//! drives a stream that never finishes on its own and asserts the interruption reaches the log.
+//! between chunks, not at the end — `a_cancelled_endless_stream_stops_between_chunks_and_closes_with_aborted`
+//! drives a stream that never finishes on its own and asserts the Aborted closer reaches the log.
 
 #![allow(
     clippy::unwrap_used,
@@ -447,19 +445,15 @@ async fn next_turn_idle(observed: &mut tokio::sync::mpsc::Receiver<ObservedEvent
 // ---- 1. the log records the interruption -------------------------------------------------------
 
 #[tokio::test]
-async fn a_cancelled_turn_leaves_one_open_turn_in_the_log() {
-    // The property: a stop is a *recorded* event, not the absence of one. Cancelling mid-answer must
-    // leave the turn opened and unclosed -- the prompt/title records followed by the open turn
-    // shape a replay reads as "stopped inside turn 1" -- and the client must be told the turn ended.
-    // A cancel that wrote nothing at all would leave a reader unable to tell it from a crash before
-    // the prompt.
+async fn a_cancelled_turn_writes_aborted_turn_end() {
+    // The property: a stop is a *recorded* Aborted closer, matching upstream's finally turn/end.
+    // Cancelling mid-answer must close the turn with TurnEndReason::Aborted { cause: user } after
+    // repairing any open step, and the client must still be told the turn ended.
     let harness = Harness::new("marker");
     harness.create("s").await;
     let mut observed = harness.observe();
 
     harness.prompt("s", "slow: talk forever").await;
-    // Wait for the step, not for a wall-clock delay: the marker asserted below is exactly this
-    // record, so waiting for it is what makes the test about cancellation rather than about timing.
     harness.wait_for_event("s", "step/start").await;
     assert!(
         harness.runtime.is_running("s"),
@@ -473,28 +467,35 @@ async fn a_cancelled_turn_leaves_one_open_turn_in_the_log() {
     assert!(harness.cancel("s").await);
     harness.idle("s").await;
 
-    // -- the log the cancellation left ---------------------------------------------------------
     let events = harness.events("s");
-    assert_eq!(
-        harness.types("s"),
-        vec!["user/message", "session/title", "turn/start", "step/start"],
-        "a cancelled turn stops between records: the turn and its step are opened and never closed, \
-         and no assistant message is invented from a partial answer"
+    let types = harness.types("s");
+    assert!(
+        types.len() >= 4
+            && types[0] == "user/message"
+            && types[1] == "session/title"
+            && types[2] == "turn/start"
+            && types[3] == "step/start",
+        "cancelled log must open the turn/step before closing: {types:?}"
+    );
+    assert!(
+        types.iter().any(|t| *t == "turn/end"),
+        "intentional cancel must write turn/end: {types:?}"
     );
     assert_eq!(
         turn_boundaries(&events),
-        (1, 0),
-        "exactly one turn opened and none closed is the interruption marker this build writes"
+        (1, 1),
+        "exactly one turn opened and closed with Aborted"
     );
-    assert_eq!(
-        open_turn(&events),
-        Some(1),
-        "the turn still open is turn 1, which is what `session.state.openTurn` reports"
-    );
+    assert_eq!(open_turn(&events), None, "Aborted turn/end clears openTurn");
     assert!(
-        !is_finished(&events),
-        "the session must read as unfinished: a cancelled turn that looked finished would let a \
-         resume skip the work the user was in the middle of"
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::TurnEnd {
+                turn: 1,
+                reason: girder_core::TurnEndReason::Aborted { cause },
+            } if cause == "user"
+        )),
+        "turn/end must be Aborted{{user}}, got {events:?}"
     );
     assert_eq!(
         user_requests(&events),
@@ -502,7 +503,6 @@ async fn a_cancelled_turn_leaves_one_open_turn_in_the_log() {
         "the prompt itself survives the cancellation, because it was written before the loop started"
     );
 
-    // -- and the client is told -----------------------------------------------------------------
     next_turn_idle(&mut observed).await;
 }
 
@@ -541,8 +541,8 @@ async fn cancelling_twice_writes_one_marker_and_changes_nothing_else() {
     );
     assert_eq!(
         turn_boundaries(&after_second),
-        (1, 0),
-        "the log still holds a single open turn, not two"
+        (1, 1),
+        "the log still holds a single Aborted turn, not two"
     );
     assert_eq!(
         harness
@@ -603,9 +603,15 @@ async fn a_cancelled_session_reads_back_with_every_event_it_wrote() {
         "the open turn is recorded with its number, so a reader can say which turn stopped"
     );
     assert!(
-        matches!(read.last(), Some(SessionEvent::StepStart { .. })),
-        "the last record is a complete `step/start`, not a torn tail: the cancel landed between \
-         records rather than inside one"
+        matches!(
+            read.last(),
+            Some(SessionEvent::TurnEnd {
+                reason: girder_core::TurnEndReason::Aborted { .. },
+                ..
+            })
+        ),
+        "the last record is a complete Aborted `turn/end`, not a torn tail: the cancel closed the \
+         turn between appends rather than mid-record"
     );
     assert!(
         read.len() >= 3,
@@ -665,14 +671,14 @@ async fn cancelling_one_session_does_not_stop_a_concurrent_sibling() {
     harness.idle("doomed").await;
     harness.idle("survivor").await;
 
-    // The cancelled one: opened and never closed.
+    // The cancelled one: closed with Aborted, not left open.
     let doomed = harness.events("doomed");
     assert_eq!(
         turn_boundaries(&doomed),
-        (1, 0),
-        "the cancelled session's turn is still open"
+        (1, 1),
+        "the cancelled session's turn closes with Aborted"
     );
-    assert_eq!(open_turn(&doomed), Some(1));
+    assert_eq!(open_turn(&doomed), None);
 
     // The survivor: a complete turn, with the model's answer intact.
     let survivor = harness.events("survivor");
@@ -705,13 +711,13 @@ async fn cancelling_one_session_does_not_stop_a_concurrent_sibling() {
 // ---- 5. an endless stream stops between chunks, and the log says so ----------------------------
 
 #[tokio::test]
-async fn a_cancelled_endless_stream_stops_between_chunks_and_leaves_one_open_turn() {
+async fn a_cancelled_endless_stream_stops_between_chunks_and_closes_with_aborted() {
     // A provider that ignores the token can keep a turn alive for as long as it likes, so the loop
     // checks cancellation itself between chunks. This drives that check with a stream that never
     // ends on its own: the token is cancelled from outside once the provider reports it is streaming,
     // and the loop must return `Cancelled` promptly rather than wait for a `Finish` the stream will
-    // never send. What the log ends up saying is the second half of the claim — one `turn/start`, no
-    // `turn/end` — which is how every reader in this crate recognises an interrupted turn.
+    // never send. Upstream always appends `turn/end` with `{ kind: 'aborted' }` for an intentional
+    // cancel; a `turn/start` with no closer remains the crash-recovery interrupted marker.
     let dir = Scratch(scratch("endless"));
     let path = dir.0.join("endless.jsonl.zst");
     let store = SessionStore::new(&path);
@@ -765,20 +771,24 @@ async fn a_cancelled_endless_stream_stops_between_chunks_and_leaves_one_open_tur
     let events = store.read_all().expect("the log is readable");
     assert_eq!(
         open_turn(&events),
-        Some(1),
-        "the interrupted turn must stay open rather than be closed by the cancellation"
+        None,
+        "an intentional cancel closes the turn with turn/end Aborted"
     );
-    let turn_ends = events
-        .iter()
-        .filter(|event| matches!(event, SessionEvent::TurnEnd { .. }))
-        .count();
+    let aborted = events.iter().find_map(|event| match event {
+        SessionEvent::TurnEnd {
+            turn: 1,
+            reason: girder_core::TurnEndReason::Aborted { cause },
+        } => Some(cause.as_str()),
+        _ => None,
+    });
     assert_eq!(
-        turn_ends, 0,
-        "a cancelled turn writes no `turn/end`; a closer here would hide the interruption"
+        aborted,
+        Some("user"),
+        "cancelled turn/end must record Aborted{{cause:user}}, got {events:?}"
     );
     assert!(
-        !is_finished(&events),
-        "the session must not claim a finished conversation"
+        is_finished(&events),
+        "a cancelled turn that wrote turn/end is a finished conversation accounting-wise"
     );
 }
 

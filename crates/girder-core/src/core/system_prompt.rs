@@ -1111,6 +1111,122 @@ pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
             "Prefer showing the primary results within your final response alongside a brief explanation. Use ![Description](</absolute/path/to/image.png>) when an image supports an explanation or comparison. Use [Description](</absolute/path/to/image.png>) when referring to an image or listing files. Enclose Markdown file destinations in angle brackets, especially paths containing spaces. Do not call present just to list edited source files, or run commands to check whether a diff view will appear. Use present to publish complete deliverables, including images, Office documents, spreadsheets, and slide decks, when separate access helps the user. Hosts that support file cards can show the presented file with preview and open actions. Avoid repeating results already shown inline unless the separate card adds useful access. Outside commands, configuration expressions, and code blocks, link every mention of an existing file, including repeats and tables, to its absolute path; append #L24 or #L24-L30 to the target for known lines. Use the filename or a clear alias as the label, adding only enough parent directories to distinguish files; keep full paths out of labels. Default to the name alone; when precise locations matter, append :24 or :24–30, with no # or L in the line suffix.".to_owned(),
         );
     }
+    if has("run_code") {
+        mount(
+            "tool:run_code",
+            section_order::TOOLS_SDK,
+            "Use run_code for short, self-contained programs that need the nested tool SDK. Prefer ordinary tools for one-shot file or shell work; nest tool calls inside run_code only when the program must branch on intermediate results.".to_owned(),
+        );
+        mount(
+            "policy:ptc-only",
+            section_order::PTC_ONLY,
+            "When a turn is run-code-only, do not call other tools directly; express the work inside run_code.".to_owned(),
+        );
+    }
+    if has("office_render") || has("office_convert") || has("office_recalculate") {
+        mount(
+            "tool:office",
+            section_order::TOOL_REPORT,
+            "Office tools convert and render through the configured Office Kit. When the kit is missing they return code=no_renderer — do not invent a substitute converter.".to_owned(),
+        );
+    }
+    if has("cordis_inspect") {
+        mount(
+            "tool:cordis_inspect",
+            section_order::TOOL_COMPUTER_USE + 50,
+            "cordis_inspect queries Cordis host/client providers. This build has no Cordis host and returns code=no_cordis_host.".to_owned(),
+        );
+    }
+    if has("plugin_manager") || has("plugin_market") {
+        mount(
+            "tool:plugin-manager",
+            section_order::MCP_SERVERS,
+            "Use plugin_manager and plugin_market only when the user asks to manage plugins. Install and enablement changes are profile writes, not speculative probes.".to_owned(),
+        );
+    }
+    if has("todo_write") || has("todo") {
+        mount(
+            "tool:todo",
+            section_order::TOOL_GOAL - 50,
+            "Use the todo tool to track implementation work after a plan is approved. Do not use it as a substitute for exit_plan_mode while planning.".to_owned(),
+        );
+    }
+}
+
+/// Registers optional deployment framing sections when the host supplies persona text.
+pub fn contribute_persona(
+    registry: &mut Registry,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+) {
+    if let Some(text) = prefix.filter(|t| !t.trim().is_empty()) {
+        registry.section(
+            SectionSpec::new(
+                "deployment:persona-prefix",
+                section_order::DEPLOYMENT_PERSONA_PREFIX,
+                text.to_owned(),
+            )
+            .literal(),
+        );
+    }
+    if let Some(text) = suffix.filter(|t| !t.trim().is_empty()) {
+        registry.section(
+            SectionSpec::new(
+                "deployment:persona-suffix",
+                section_order::DEPLOYMENT_PERSONA_SUFFIX,
+                text.to_owned(),
+            )
+            .literal(),
+        );
+    }
+}
+
+/// Registers harness-source / web-surface guidance when those runtime facts are known.
+pub fn contribute_dev_context(
+    registry: &mut Registry,
+    harness_checkout: Option<&str>,
+    web_url: Option<&str>,
+) {
+    if let Some(path) = harness_checkout.filter(|t| !t.trim().is_empty()) {
+        registry.section(
+            SectionSpec::new(
+                "harness:source",
+                section_order::HARNESS_SOURCE,
+                format!(
+                    "The runtime context names the DeepSeek Harness implementation checkout at `{path}`. The checkout location and current working directory are separate values and may differ; never infer the working directory from the checkout path. Use pwd to determine the current working directory. Use this checkout only to inspect or extend DSH itself."
+                ),
+            )
+            .literal(),
+        );
+        let _ = registry.context(
+            crate::core::system_prompt::ContextSpec::new(
+                "harness:source",
+                context_order::HARNESS_SOURCE,
+                format!("Harness checkout: {path}"),
+            )
+            .literal(),
+        );
+    }
+    if let Some(url) = web_url.filter(|t| !t.trim().is_empty()) {
+        registry.section(
+            SectionSpec::new(
+                "app:web-surface",
+                section_order::WEB_SURFACE,
+                format!(
+                    "When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI at {url}. The browser provides no implicit DOM, route, or screenshot context."
+                ),
+            )
+            .literal(),
+        );
+        let _ = registry.context(
+            crate::core::system_prompt::ContextSpec::new(
+                "app:web-surface",
+                context_order::WEB_SURFACE,
+                format!("Web GUI: {url}"),
+            )
+            .literal(),
+        );
+    }
 }
 
 // ============================================================================================

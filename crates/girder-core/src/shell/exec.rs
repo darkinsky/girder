@@ -983,16 +983,37 @@ pub fn bash_tool_with_jobs(
     policy: PathPolicy,
     default_jobs: Option<std::sync::Arc<crate::jobs::JobRegistry>>,
 ) -> crate::core::tools::ToolDefinition {
+    bash_tool_with_persistent_shell(policy, default_jobs, None)
+}
+
+/// Builds the `bash` tool with optional background job registry and optional [`crate::shell::persistent_shell::PersistentShell`].
+///
+/// When `persistent` is supplied and the call runs in foreground without workspace confinement,
+/// commands execute inside the persistent shell so environment and working directory state carry
+/// across calls. Confined or background calls continue to use isolated execution.
+pub fn bash_tool_with_persistent_shell(
+    policy: PathPolicy,
+    default_jobs: Option<std::sync::Arc<crate::jobs::JobRegistry>>,
+    persistent: Option<
+        std::sync::Arc<tokio::sync::Mutex<crate::shell::persistent_shell::PersistentShell>>,
+    >,
+) -> crate::core::tools::ToolDefinition {
     use std::sync::Arc;
 
+    let description = if persistent.is_some() {
+        "Run commands in a persistent bash shell. State, including the current directory and exported environment variables, persists across calls for this agent."
+    } else {
+        "Runs a shell command in a fresh bash process and returns its stdout and stderr"
+    };
     crate::core::tools::ToolDefinition::new(
         "bash",
-        "Runs a shell command in a fresh bash process and returns its stdout and stderr",
+        description,
         shell_tool_parameters(),
         Arc::new(
             move |args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {
                 let policy = policy.clone();
                 let default_jobs = default_jobs.clone();
+                let persistent = persistent.clone();
                 Box::pin(async move {
                     let description = args
                         .get("description")
@@ -1037,6 +1058,38 @@ pub fn bash_tool_with_jobs(
                             return Ok(crate::core::tools::ToolResult::error(message));
                         }
                     };
+                    if !run_in_background
+                        && matches!(escalated, None | Some(crate::shell::SandboxMode::Full))
+                        && let Some(shell) = persistent.as_ref()
+                    {
+                        let mut guard = shell.lock().await;
+                        match guard.run(&command).await {
+                            Ok(output) => {
+                                let mut combined = output.stdout().to_owned();
+                                if !output.stderr().is_empty() {
+                                    if !combined.is_empty() && !combined.ends_with('\n') {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(output.stderr());
+                                }
+                                let text = if combined.is_empty() {
+                                    format!("exit {}", output.code())
+                                } else {
+                                    combined
+                                };
+                                return Ok(if output.code() == 0 {
+                                    crate::core::tools::ToolResult::text(text)
+                                } else {
+                                    crate::core::tools::ToolResult::error(text)
+                                });
+                            }
+                            Err(error) => {
+                                return Ok(crate::core::tools::ToolResult::error(
+                                    error.to_string(),
+                                ));
+                            }
+                        }
+                    }
 
                     if escalated.is_none()
                         && let Some(permissions) = &ctx.permissions
@@ -1168,6 +1221,7 @@ pub fn bash_tool_with_jobs(
             },
         ),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Execute)
 }
 
 /// Reads a file, refusing paths outside the readable scope.

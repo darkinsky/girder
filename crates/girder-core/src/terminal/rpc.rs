@@ -235,7 +235,7 @@ pub fn register_terminal_methods_with_sessions(
         let terminals = Arc::clone(&watched);
         Box::pin(async move {
             let Some(session_id) = session_owner(&open.call.args).map(str::to_owned) else {
-                let _ = open.fail(invalid("watch", "`sessionId` is required"));
+                let _ = open.fail(invalid("watch", "`sessionId` is required")).await;
                 return;
             };
             // The registry is process-wide, while each terminal records its owning Session. The
@@ -245,7 +245,7 @@ pub fn register_terminal_methods_with_sessions(
             loop {
                 let snapshot = watch_snapshot(&terminals, &session_id);
                 if snapshot != last {
-                    if !open.push(snapshot.clone()) {
+                    if !open.push(snapshot.clone()).await {
                         return;
                     }
                     last = snapshot;
@@ -293,13 +293,13 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
             namespace: NAMESPACE.to_owned(),
             method: METHOD_ATTACH.to_owned(),
             message: "`id` is required".to_owned(),
-        });
+        }).await;
         return;
     };
     let Some(session) = terminals.get(terminal_id) else {
         let _ = open.fail(RemoteError::Failed(format!(
             "terminal/unavailable: no terminal `{terminal_id}` is known to this deployment"
-        )));
+        ))).await;
         return;
     };
     if let Some(owner) = session_owner(&open.call.args)
@@ -307,7 +307,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
     {
         let _ = open.fail(RemoteError::Failed(format!(
             "terminal/unavailable: terminal `{terminal_id}` is not owned by session `{owner}`"
-        )));
+        ))).await;
         return;
     }
 
@@ -322,7 +322,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
             "maxBytes": crate::terminal::rpc_extra::MAX_INPUT_BYTES,
             "frameOverheadBytes": 42,
         },
-    })) {
+    })).await {
         return;
     }
 
@@ -361,7 +361,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 namespace: NAMESPACE.to_owned(),
                                 method: METHOD_ATTACH.to_owned(),
                                 message: "`write.data` is required".to_owned(),
-                            });
+                            }).await;
                             return;
                         };
                         if data.len() > crate::terminal::rpc_extra::MAX_INPUT_BYTES {
@@ -369,7 +369,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 namespace: NAMESPACE.to_owned(),
                                 method: METHOD_ATTACH.to_owned(),
                                 message: "Terminal input exceeds the configured limit".to_owned(),
-                            });
+                            }).await;
                             return;
                         }
                         if value.get("typed").and_then(Value::as_bool) == Some(true)
@@ -381,7 +381,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 "type": "state",
                                 "info": info(&session),
                                 "writable": session.status().is_running(),
-                            })) {
+                            })).await {
                                 return;
                             }
                             terminals.poke();
@@ -397,7 +397,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 "type": "ack",
                                 "sequence": command_seq,
                             }),
-                        }) {
+                        }).await {
                             return;
                         }
                     }
@@ -409,7 +409,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 namespace: NAMESPACE.to_owned(),
                                 method: METHOD_ATTACH.to_owned(),
                                 message: "terminal dimensions exceed the configured limits".to_owned(),
-                            });
+                            }).await;
                             return;
                         };
                         if session.resize(size).await.is_err() {
@@ -417,7 +417,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 "type": "ack",
                                 "sequence": command_seq,
                                 "refusal": "not-running",
-                            })) {
+                            })).await {
                                 return;
                             }
                         } else {
@@ -426,10 +426,10 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                                 "type": "state",
                                 "info": info(&session),
                                 "writable": session.status().is_running(),
-                            })) || !open.push(json!({
+                            })).await || !open.push(json!({
                                 "type": "ack",
                                 "sequence": command_seq,
-                            })) {
+                            })).await {
                                 return;
                             }
                         }
@@ -439,7 +439,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                             namespace: NAMESPACE.to_owned(),
                             method: METHOD_ATTACH.to_owned(),
                             message: "input must be a write or resize command with a sequence".to_owned(),
-                        });
+                        }).await;
                         return;
                     }
                 }
@@ -460,7 +460,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                             "type": "output",
                             "sequence": sequence,
                             "data": data,
-                        })) {
+                        })).await {
                             return;
                         }
                     }
@@ -471,7 +471,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                             "type": "state",
                             "info": info(&session),
                             "writable": false,
-                        })) {
+                        })).await {
                             return;
                         }
                     }
@@ -490,7 +490,7 @@ async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalReg
                             "type": "state",
                             "info": info(&session),
                             "writable": false,
-                        })) {
+                        })).await {
                             return;
                         }
                     }
@@ -929,13 +929,13 @@ async fn retain_stream(
             namespace: NAMESPACE.to_owned(),
             method: "retain".to_owned(),
             message: "`id` is required".to_owned(),
-        });
+        }).await;
         return;
     };
     let Some(session) = terminals.get(&id) else {
         let _ = open.fail(RemoteError::Failed(format!(
             "terminal/unavailable: no terminal `{id}` is known to this deployment"
-        )));
+        ))).await;
         return;
     };
     if let Some(owner) = session_owner(&open.call.args)
@@ -943,10 +943,10 @@ async fn retain_stream(
     {
         let _ = open.fail(RemoteError::Failed(format!(
             "terminal/unavailable: terminal `{id}` is not owned by session `{owner}`"
-        )));
+        ))).await;
         return;
     }
-    if !open.push(serde_json::json!({ "type": "retained" })) {
+    if !open.push(serde_json::json!({ "type": "retained" })).await {
         return;
     }
     let mut uplink_open = true;

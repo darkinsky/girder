@@ -41,7 +41,7 @@ pub fn register_remote_access_follow_with(
             let peer = open.call.peer.clone();
             let initial = snapshot(&peer);
             if initial.owner {
-                if !open.push(serde_json::json!({ "type": "baseline", "owner": true })) {
+                if !open.push(serde_json::json!({ "type": "baseline", "owner": true })).await {
                     return;
                 }
             } else {
@@ -50,7 +50,7 @@ pub fn register_remote_access_follow_with(
                     "type": "baseline",
                     "owner": false,
                     "grants": previous.clone(),
-                })) {
+                })).await {
                     return;
                 }
                 let mut uplink_open = true;
@@ -81,7 +81,7 @@ pub fn register_remote_access_follow_with(
                                 if prior != Some(grant) && !open.push(serde_json::json!({
                                     "type": "upsert",
                                     "grant": grant,
-                                })) {
+                                })).await {
                                     return;
                                 }
                             }
@@ -94,7 +94,7 @@ pub fn register_remote_access_follow_with(
                                 }) && !open.push(serde_json::json!({
                                     "type": "remove",
                                     "resource": resource,
-                                })) {
+                                })).await {
                                     return;
                                 }
                             }

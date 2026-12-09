@@ -95,12 +95,19 @@ async fn read_image(
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
-    let data_len = data.len();
+    let policy = crate::NormalizationPolicy::default();
+    let normalized = match crate::normalize_image(&data, media_type, width, height, &policy) {
+        Ok(normalized) => normalized,
+        Err(error) => return Ok(ToolResult::error(format!("cannot normalize image: {error}"))),
+    };
+    let data_len = normalized.data.len();
+    let width = normalized.width;
+    let height = normalized.height;
     let reference = match images.insert(
         "read-image",
         DecodedImage {
-            data,
-            media_type: media_type.to_owned(),
+            data: normalized.data,
+            media_type: normalized.media_type,
             name: name.clone(),
         },
     ) {

@@ -707,6 +707,9 @@ async fn serve(
         Arc::clone(&live_schedules) as _;
     let tools = girder_core::ToolRegistry::new();
     girder_core::register_list_session_tool(&tools, Arc::clone(&catalog));
+    // Background jobs, with the registry the server keeps for this process. Created before tool
+    // registration so `bash` shares one JobRegistry and one PersistentShell with later RPC mounts.
+    let jobs = Arc::new(girder_core::JobRegistry::new(256 * 1024));
     // The same file, search, todo, and web tools a one-shot prompt registers. The server used to
     // stop at `list` and `bash`, so a client turn could not read or edit a file.
     let (directory, plans, teams) = register_tools_with_bus(
@@ -715,6 +718,7 @@ async fn serve(
         &cli.sandbox,
         Some(Arc::clone(&bus)),
         Arc::clone(&schedules),
+        Some(Arc::clone(&jobs)),
     )?;
     // One registry for the process. `drive` publishes the turn that is calling, and the RPC methods
     // below share `children` so a prompt can reach a child that has not finished.
@@ -845,16 +849,13 @@ async fn serve(
     let projections = girder_core::session::projection_setup::assemble()
         .map_err(|error| anyhow::anyhow!("projection registry: {error}"))?;
 
-    // Background jobs, with the registry the server keeps for this process.
-    let jobs = Arc::new(girder_core::JobRegistry::new(256 * 1024));
-
     register_runtime_surfaces(&mut remote, &projections, &jobs);
 
     // Terminals are listed and driven over RPC. The launcher is the same one the tools get, so a terminal a client
     // opens is one a model can see: two launchers would produce two sets of terminals.
-    // The real launcher: a local shell over pipes. Not a pty, so an interactive program will not work, but a script
-    // and a non-interactive command will -- and a terminal that can run those is better than one that refuses every
-    // launch, which is what this deployment had until now.
+    // Local process launcher: Unix PTY, non-Unix pipes (ConPTY intentionally out of tree; see
+    // `terminal/local.rs` and docs/parity-gap.md platform/media). Scripts and non-interactive
+    // commands work on every host; interactive TTY programs need Unix.
     register_terminal_surface(&mut remote, Arc::clone(&catalog), workspace.clone());
 
     // The job tools share the server's registry, so a job a model started is the same job a client sees. Registering
@@ -863,10 +864,6 @@ async fn serve(
     girder_core::register_job_follow(&mut remote, &jobs);
 
     girder_core::register_job_tools(&tools, Arc::clone(&jobs));
-    tools.register(girder_core::bash_tool_with_jobs(
-        path_policy(&cli.sandbox, &workspace)?,
-        Some(Arc::clone(&jobs)),
-    ));
     // The capability tools, including `goal`, register against the state defined above: a second `GoalState` here
     // would be the exact defect being fixed, because the model would edit a copy the loop never reads.
     // The workflow registry is the same one `workflow.*` uses, so a run a model starts is the run a client polls.
@@ -1203,6 +1200,7 @@ fn register_tools(
         sandbox,
         None,
         Arc::new(girder_core::MemoryScheduleStore::new()),
+        None,
     )
 }
 
@@ -1212,12 +1210,30 @@ fn register_tools_with_bus(
     sandbox: &str,
     bus: Option<Arc<girder_core::EventBus>>,
     schedules: Arc<dyn girder_core::schedule::rpc::ScheduleStore>,
+    jobs: Option<Arc<girder_core::JobRegistry>>,
 ) -> Result<(
     Option<Arc<tokio::sync::Mutex<girder_core::shell::working_dir::WorkingDirectory>>>,
     Arc<girder_core::core::plan_mode::PlanSessions>,
     Arc<girder_core::team::tools::TeamSessions>,
 )> {
-    tools.register(girder_core::bash_tool(path_policy(sandbox, workspace)?));
+    // Persistent bash carries cwd/env across foreground, unconfined calls — matching DSH
+    // `tool-bash-persistent`. Start failure falls back to one-shot bash rather than refusing boot.
+    let persistent_bash = match girder_core::PersistentShell::start(
+        girder_core::PersistentShellConfig::new(workspace),
+    ) {
+        Ok(shell) => Some(Arc::new(tokio::sync::Mutex::new(shell))),
+        Err(error) => {
+            eprintln!("warning: persistent bash unavailable ({error}); using one-shot bash");
+            None
+        }
+    };
+    tools.register(girder_core::bash_tool_with_persistent_shell(
+        path_policy(sandbox, workspace)?,
+        jobs,
+        persistent_bash,
+    ));
+    // Fail-closed Cordis probe on every tool table (serve also mounts the full plugin surface).
+    girder_core::boot::stable_tools::register_cordis_inspect_tool(tools);
     tools.register(girder_core::read_tool(workspace.to_path_buf()));
     tools.register(girder_core::write_tool(workspace.to_path_buf()));
     tools.register(girder_core::edit_tool(workspace.to_path_buf()));

@@ -69,7 +69,12 @@ pub async fn upload_file_binary(
     }))
 }
 
+pub use girder_core::attachment::normalize::normalize_image_dimensions;
+
 /// Validates and stores an uploaded image stream body and stages a receipt under `session_id`.
+///
+/// Admitted bytes are normalized under the DSH storage policy before they are written, so the
+/// durable reference is the resized / re-encoded form rather than the raw upload.
 ///
 /// # Errors
 ///
@@ -104,7 +109,7 @@ pub async fn upload_image_binary(
     let encoded = EncodedImage {
         data: girder_core::encode_base64(bytes),
         media_type: media_type.to_owned(),
-        name: clean_name,
+        name: clean_name.clone(),
     };
     let decoded = admit_image(&encoded, &limits)
         .map_err(|error| RemoteError::Failed(format!("session/attachment-invalid: {error}")))?;
@@ -124,15 +129,29 @@ pub async fn upload_image_binary(
             "session/attachment-invalid: Image dimensions exceed the configured limit.".to_owned(),
         ));
     }
+    let policy = girder_core::NormalizationPolicy::default();
+    let normalized = girder_core::normalize_image(
+        &decoded.data,
+        &decoded.media_type,
+        width,
+        height,
+        &policy,
+    )
+    .map_err(|error| RemoteError::Failed(format!("session/attachment-invalid: {error}")))?;
+    let stored = girder_core::DecodedImage {
+        data: normalized.data.clone(),
+        media_type: normalized.media_type.clone(),
+        name: clean_name.or(decoded.name),
+    };
     let reference = store
-        .insert("", decoded)
+        .insert("", stored)
         .map_err(|error| RemoteError::Failed(format!("gateway/internal: {error}")))?;
     let meta = girder_core::StoredImageMeta {
         id: reference.id.clone(),
         media_type: reference.media_type.clone(),
         bytes: reference.bytes,
-        width: Some(width),
-        height: Some(height),
+        width: Some(normalized.width),
+        height: Some(normalized.height),
         name: reference.name.clone(),
     };
     let encoded_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -141,8 +160,17 @@ pub async fn upload_image_binary(
     image_obj.insert("attachmentId".to_owned(), json!(reference.id));
     image_obj.insert("mediaType".to_owned(), json!(reference.media_type));
     image_obj.insert("bytes".to_owned(), json!(reference.bytes));
-    image_obj.insert("width".to_owned(), json!(width));
-    image_obj.insert("height".to_owned(), json!(height));
+    let (proj_w, proj_h) = normalize_image_dimensions(
+        normalized.width,
+        normalized.height,
+        girder_core::DEFAULT_REQUEST_LONG_EDGE,
+    );
+    image_obj.insert("width".to_owned(), json!(normalized.width));
+    image_obj.insert("height".to_owned(), json!(normalized.height));
+    image_obj.insert(
+        "normalizedDimensions".to_owned(),
+        json!({ "width": proj_w, "height": proj_h }),
+    );
     if let Some(name) = reference.name {
         image_obj.insert("name".to_owned(), json!(name));
     }

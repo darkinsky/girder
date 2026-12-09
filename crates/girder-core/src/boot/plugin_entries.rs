@@ -456,11 +456,33 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry_id.into());
     }
 
-    fn notify_changed(&self, reason: &str, _target: &str) {
+    fn notify_changed(&self, reason: &str, target: &str) {
         if let Some(bus) = crate::session::event_bus() {
             bus.emit::<PluginManagerChanged>(serde_json::json!({
                 "reason": reason,
+                "target": target,
             }));
+            // Install/update progress events share the same bus so UI surfaces that only listen for
+            // install-log / update-state still learn about profile mutations that advance those jobs.
+            if reason.contains("install") {
+                bus.emit::<PluginInstallState>(serde_json::json!({
+                    "reason": reason,
+                    "target": target,
+                    "state": "idle",
+                }));
+                bus.emit::<PluginInstallLog>(serde_json::json!({
+                    "reason": reason,
+                    "target": target,
+                    "line": format!("{reason}: {target}"),
+                }));
+            }
+            if reason.contains("update") || reason.contains("version") {
+                bus.emit::<PluginUpdateState>(serde_json::json!({
+                    "reason": reason,
+                    "target": target,
+                    "state": "idle",
+                }));
+            }
         }
     }
 

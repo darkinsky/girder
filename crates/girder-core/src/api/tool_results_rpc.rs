@@ -212,13 +212,13 @@ async fn watch_stream(open: StreamOpen, store: Arc<ToolResultsStore>) {
     let (session_id, seq) = match parse_watch_request(&open.call.args) {
         Ok(parsed) => parsed,
         Err(error) => {
-            open.fail(error);
+            open.fail(error).await;
             return;
         }
     };
     let mut rx = store.updates.subscribe();
     let mut last_frame = frame_for(store.get(&session_id, seq));
-    if !open.push(last_frame.clone()) {
+    if !open.push(last_frame.clone()).await {
         return;
     }
     loop {
@@ -236,7 +236,7 @@ async fn watch_stream(open: StreamOpen, store: Arc<ToolResultsStore>) {
                         let next_frame = frame_for(store.get(&session_id, seq));
                         if next_frame != last_frame {
                             last_frame = next_frame.clone();
-                            if !open.push(next_frame) {
+                            if !open.push(next_frame).await {
                                 break;
                             }
                         }
@@ -245,7 +245,7 @@ async fn watch_stream(open: StreamOpen, store: Arc<ToolResultsStore>) {
                         let next_frame = frame_for(store.get(&session_id, seq));
                         if next_frame != last_frame {
                             last_frame = next_frame.clone();
-                            if !open.push(next_frame) {
+                            if !open.push(next_frame).await {
                                 break;
                             }
                         }

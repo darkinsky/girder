@@ -736,7 +736,7 @@ async fn a_custom_access_seam_filters_the_registered_stream() {
 }
 
 struct Follow {
-    frames: tokio::sync::mpsc::UnboundedReceiver<Result<Value, RemoteError>>,
+    frames: tokio::sync::mpsc::Receiver<Result<Value, RemoteError>>,
     cancel: tokio_util::sync::CancellationToken,
 }
 

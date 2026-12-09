@@ -248,7 +248,7 @@ pub fn register_account_methods_with(
             let hub = Arc::clone(&hub);
             Box::pin(async move {
                 let state = hub.state(store.as_ref());
-                if !open.push(json!({ "type": "snapshot", "state": state })) {
+                if !open.push(json!({ "type": "snapshot", "state": state })).await {
                     return;
                 }
                 let mut revision = store.revision();
@@ -296,7 +296,7 @@ pub fn register_account_methods_with(
                             if !open.push(json!({
                                 "type": "snapshot",
                                 "state": hub.state(store.as_ref()),
-                            })) {
+                            })).await {
                                 return;
                             }
                         }
@@ -336,7 +336,7 @@ async fn watch_expiry(open: crate::api::remote::StreamOpen, store: Arc<dyn Crede
             let current = store.expiry_seq();
             while seen < current {
                 seen = seen.saturating_add(1);
-                if !open.push(Value::String("session-expired".to_owned())) {
+                if !open.push(Value::String("session-expired".to_owned())).await {
                     return;
                 }
             }

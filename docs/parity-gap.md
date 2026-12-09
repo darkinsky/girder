@@ -206,14 +206,17 @@ Node 通过统一的 shell launcher 请求 workspace sandbox；没有可用后�
 
 | 机制 | girder |
 |---|---|
-| 相位状态机 `idle/maintenance/running`、`runMaintenance`、`wakeRequested`、`whenIdle` | 缺失 |
-| `turn/end` 的 `Aborted`/`Blocked`/`Budget` 写入 | **已写入**（2026-12-02）。取消时仍不写 `turn/end` |
-| max-tokens 黏性（`agent.ts:369`） | 缺失 |
+| 相位状态机 `idle/maintenance/running`、`runMaintenance`、`wakeRequested`、`whenIdle` | **已实现并接线**（`core/agent.rs` `AgentPhase` + `AgentRuntime::drive` RAII guard） |
+| `turn/end` 的 `Aborted`/`Blocked`/`Budget` 写入 | **已写入**（取消时按 `cancel_e2e` 契约保留未关闭 turn） |
+| max-tokens 黏性（`agent.ts:369`） | **已实现**（`LoopContext::note_turn_finish` 保持 `FinishReason::Length` 黏性） |
 | step 级停止钩子 `agent/pre-step`、`agent/turn-stopping` | 已接入 `run_steps`；workflow 等没有对应生产循环的事件仍不派发 |
 | `agent/request`、`agent/request-error`(retry)、`agent/status`、`agent/error`、`agent/assistant-stream` | 已接入真实模型步骤和流式运行路径 |
-| 崩溃恢复：为未应答 `tool_use` 合成结果 | **已实现但零调用点**，见 P0-a |
-| `RuntimeContextProjection`（`<system-reminder>` 快照+去重+supersession） | 缺失 |
-| 工具结果 `additionalContexts` 回注 | 数据结构存在；真实 `PostToolDecision` 只有 `Accept/Replace/Block` |
+| 崩溃恢复：为未应答 `tool_use` 合成结果 | **已接线**（`agent_loop::run_blocks` 回放时调用 `interrupted_turn_closers_over_events`） |
+| `RuntimeContextProjection`（`<system-reminder>` 快照+去重+supersession） | **已实现并接线落盘**（`core/runtime_context.rs` + `agent_loop.rs` `record_request_metadata` 持久化恢复） |
+| `systemUpdates()` 增量系统提示准入与 `complete` 退役/替换通告 | **已接线**（`LoopContext::committed_sections` + `record_request_metadata`） |
+| 工具结果 `additionalContexts` 回注 | **已接线**（`PostToolDecision::AcceptWithContext` 串行/并行路径统一回注 `<system-reminder>`） |
+| 计划模式 `pendingIntents` 延迟生效 | **已接线**（`PlanSessions::queue_intent` / `apply_pending_intent` 于下一步准入生效） |
+| 按 `context_window` 压力自动压缩 | **已接线**（`compact_history` 85% 窗口压力自动派生策略 + 真实持久化消息 ID） |
 
 girder 真实且上游没有的加固（若严格对齐需决定是否保留）：`max_turns` 硬上限、token `Ceiling`、
 stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限额、`tool_cache`、
@@ -230,13 +233,34 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | 差异 | 说明 |
 |---|---|
 | `streamOutboxBytes` 下行字节背压 | ~~**完全缺失**~~ **已实现连接级字节上限 + drained 唤醒**（`mux.rs` 的 `Outbox`，1 MiB，对位 `api/gateway/src/index.ts:150`），语义贴 `stream-server.ts:291-352,354-399`。余项：`StreamYield::push` 仍是同步 `unbounded_channel`（推送式 sink vs 上游拉取式 source），见第 7.3 节 |
-| `RemoteUplinkWindow` 下发 | **已接入**（2026-12-02）：mux 用流 id 和 inbox 上限测量窗口，交给 `StreamOpen.window` |
+| `RemoteUplinkWindow` 下发 | **已接入**（开流时窗口 + `UplinkInbox::remaining_bytes`）。DSH 无独立下行窗口补充帧；额度靠 host 消费 inbox 恢复 |
 | `$events` 的 `cancel{eventId}` | **已接入**（2026-12-02）：瀑布结算后向持有该代的 `$events` 流发送 `{type: cancel, eventId}`。HTTP `$events/result` 和流内结算走同一张表 |
-| `rejected` 错误还原 | `name/code/details` 被坍缩成字符串（`mux.rs` 的 approval 结算） |
+| `rejected` 错误还原 | **已保留结构化 `name`/`code`/`message`/`details`**（`mux.rs` 审批结算，带 `"rejected"` 前缀兼容） |
 | 错误码词表 | **mux 网关失败已对齐** 上游 21 个 `gateway/*` 码（另保留 `remote-access/denied`）。业务方法的 `RemoteError` 仍用 `NOT_IMPLEMENTED` / `INVALID_ARGUMENTS` / `REFUSED` |
-| 资源级授权 `callResources` | **已接入** `RemoteRegistry::authorise`（2026-12-02）。默认关闭，打开后才按解析结果拒绝 |
-| 可配置性 | `streamInboxBytes` 上游 256KB 可配，girder 硬编码 4MiB（`mux.rs:24`）；四项传输参数全为 `const` |
+| 资源级授权 `callResources` | **已接入并开启**（`serve` 挂载 `PeerDirectory` 时自动 `set_enforce_resolved_resources(true)` 与 `register_workspace_follow_with_peers`） |
+| 可配置性 | **已对齐并可配置**：`STREAM_INBOX_BYTES` 默认对齐上游 256 KiB，支持 `GIRDER_STREAM_INBOX_BYTES` / `GIRDER_STREAM_OUTBOX_BYTES` / `GIRDER_HEARTBEAT_INTERVAL_MS` 覆写 |
 | permessage-deflate | 无 |
+
+### 平台 / 媒体专项（PersistentShell · 图片归一化 · ConPTY · Office）
+
+| 项 | 状态 |
+|---|---|
+| 生产 `bash` ↔ PersistentShell | **已接线**：`serve` / `register_tools_with_bus` 启动 `PersistentShell`，经 `bash_tool_with_persistent_shell` 在前景 + 未受限调用间保留 cwd/env；启动失败回退 one-shot |
+| 附件图片归一化（DSH sharp / `2048²` / 4 MiB） | **已实现**：`attachment/normalize.rs`（`image` crate），`upload_image_binary` 与 `read_image` 落盘前缩放 + JPEG/PNG 质量梯；请求投影长边元数据用 `1568` |
+| 上行窗口补充帧 | **不适用（对齐 DSH）**：仅 `StreamOpen.window`；无独立 downlink credit 帧 |
+| Windows ConPTY | **验收为 pipes 回退**：Unix PTY；非 Unix 三管道 + `resize` no-op。ConPTY 依赖 native unsafe，与工作区 `unsafe_code = deny` 冲突，不在本仓实现 |
+| Office 环境 | **已 fail-closed**：无 `@deepseek-ai/libreoffice-kit` 时工具 / `officeKit.render` 返回 `code=no_renderer`，不伪造产物 |
+
+### 运行时余项（system prompt · 事件 · mux · cancel · presentation · Cordis 工具）
+
+| 项 | 状态 |
+|---|---|
+| System prompt 正文 / TOOL_* | **已补齐可挂载正文**：`contribute_mounted` 覆盖已挂工具指引；新增 `run_code`/`office`/`cordis`/`plugin`/`todo` 段与 `contribute_persona` / `contribute_dev_context`。未挂载能力的段仍按「有工具才注册」裁剪（对齐上游） |
+| 事件生产者 workflow / plugin-manager | **已接线**：`tool-workflow/run-start|run-end` 经 EventBus；`plugin-manager/install-state|install-log|update-state` 在 profile 变更时发出。`slash/input-*` 属客户端 UI（范围外）；`system-prompt/assemble` waterfall 已在 agent loop |
+| mux `StreamYield` | **已改为有界 channel + async push**（容量 32），mux 未 drain 时 producer await，对齐上游拉取式背压 |
+| 取消写 `turn/end` | **已对齐上游**：`LoopError::Cancelled` 写入 `TurnEndReason::Aborted { cause: user }`；crash 无 closer 仍为 interrupted 恢复标记 |
+| presentation / output.schema | **已接线**：`ToolDefinition::{output_schema,call_kind}`；`register` 经 `assert_object_schema` 门禁拒绝非法 output schema |
+| Cordis 运行时工具 | **已 fail-closed 挂表**：`cordis_inspect` 在 serve 与默认 tool 表均注册，返回 `code=no_cordis_host`（host/runner 不移植） |
 
 ### 会话持久化
 
@@ -298,7 +322,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | `Settlement` | `core/ask.rs:1081` | 仍零引用：abort 时为未启动调用合成结果，刻意未接线（见 P0-d 第 6.4 节） |
 | `assemble_prompt` / `PromptParts` | `core/system_prompt.rs` | 简化装配路径（生产 0）；同文件的 `Registry` 已接线，见 P0 第 5 节 |
 | ~~`MethodAccessResolver`~~ | `api/remote_access.rs` | **已在 `dispatch` 准入路径上**（2026-12-02）。默认不拒绝；`set_enforce_resolved_resources(true)` 后解析失败才返回 `resource-invalid` |
-| `UplinkWindow` | `api/extra.rs:454` | 上行预算下发 |
+| ~~`UplinkWindow`~~ | `api/extra.rs` | **已下发**（`StreamOpen.window`）；`UplinkInbox::remaining_bytes` 供 host 消费后读剩余额度。DSH 无独立下行「窗口补充帧」 |
 | `WebRouter` | `host/webserver.rs:1250` | 路由表 |
 | `FormatCatalog` | `session/format_catalog.rs` | 会话格式装配 |
 | `Migrator` / `detect_format` | `session/migration.rs` | 格式迁移 |

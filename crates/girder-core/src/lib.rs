@@ -170,10 +170,13 @@ pub use attachment::rpc::register_file_uploads_method;
 pub use attachment::{
     ACCEPTED_IMAGE_TYPES, AttachmentError, AttachmentStore,
     DEFAULT_CAPACITY as ATTACHMENT_CAPACITY, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_PIXELS,
-    DecodedImage, EncodedImage, FileStore as AttachmentFileStore, ImageRef, ImageShelf,
-    Limits as AttachmentLimits, MemoryStore, PromptReceiptGuard, StagedAttachment,
-    StagedUploadRegistry, StoredFileRef, StoredImageMeta, admit_batch, admit_image,
-    decode_base64_canonical, detect_media_type, encode_base64, image_dimensions,
+    DEFAULT_NORMALIZED_MAX_BYTES, DEFAULT_NORMALIZED_MAX_DIMENSION, DEFAULT_NORMALIZED_MAX_PIXELS,
+    DEFAULT_REQUEST_LONG_EDGE, DecodedImage, EncodedImage, FileStore as AttachmentFileStore,
+    ImageRef, ImageShelf, Limits as AttachmentLimits, MemoryStore, NormalizationPolicy,
+    NormalizeError, NormalizedImage, PromptReceiptGuard, StagedAttachment, StagedUploadRegistry,
+    StoredFileRef, StoredImageMeta, admit_batch, admit_image, decode_base64_canonical,
+    detect_media_type, encode_base64, image_dimensions, initial_dimensions, long_edge_dimensions,
+    normalize_image, normalize_image_dimensions, request_image_dimensions,
     storage_key as attachment_storage_key, store_batch,
 };
 pub use boot::{
@@ -263,9 +266,11 @@ pub use core::system_prompt::{
     ContextSnapshotSection as PromptContextSnapshotSection, ContextSpec as PromptContextSpec,
     Parts as PromptParts, PromptError, Registry as PromptRegistry,
     ScopedRegistry as ScopedPromptRegistry, SectionSpec as PromptSectionSpec,
-    assemble as assemble_prompt, context_order as prompt_context_order, join_context_sections,
+    assemble as assemble_prompt, context_order as prompt_context_order,
+    contribute_dev_context, contribute_mounted, contribute_persona, join_context_sections,
     section_order as prompt_section_order,
 };
+pub use core::presentation::{CallKind, CallView, ResultView};
 pub use core::tool_result_pruning::{
     Presentation, apply as apply_pruning, decide as decide_pruning,
 };
@@ -560,8 +565,8 @@ pub use settings::rpc::{
 };
 pub use shell::exec::{
     AdvisorySandbox, Enforcement, ExecError, ExecOptions, ExecOutput, PathPolicy, Sandbox,
-    bash_tool, bash_tool_with_jobs, bwrap_usable, has_program, landlock_abi, read_file,
-    register_pwsh_tool, run_bash, run_shell, sandbox_host_line,
+    bash_tool, bash_tool_with_jobs, bash_tool_with_persistent_shell, bwrap_usable, has_program,
+    landlock_abi, read_file, register_pwsh_tool, run_bash, run_shell, sandbox_host_line,
 };
 pub use shell::process_group::{GroupError, GroupGuard, run_isolated};
 pub use shell::render::{

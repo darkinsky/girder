@@ -48,7 +48,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
             namespace: NAMESPACE.to_owned(),
             method: METHOD.to_owned(),
             message: "`jobId` is required".to_owned(),
-        });
+        }).await;
         return;
     };
     let session_id = open
@@ -65,7 +65,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
                 namespace: NAMESPACE.to_owned(),
                 method: METHOD.to_owned(),
                 message: format!("no job `{job_id}`"),
-            });
+            }).await;
             return;
         }
         Err(error) => {
@@ -73,7 +73,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
                 namespace: NAMESPACE.to_owned(),
                 method: METHOD.to_owned(),
                 message: error.to_string(),
-            });
+            }).await;
             return;
         }
     };
@@ -88,7 +88,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
         "job": job_view(&job),
         "from": cursor,
     });
-    if !open.push(opened) {
+    if !open.push(opened).await {
         return;
     }
     let mut uplink_open = true;
@@ -115,7 +115,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
                 "lossy": lost.then_some(true),
             });
             cursor = next;
-            if !open.push(frame) {
+            if !open.push(frame).await {
                 return;
             }
             continue;
@@ -124,7 +124,7 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
             if open.push(serde_json::json!({
                 "type": "status",
                 "job": job_view(&job),
-            })) {
+            })).await {
                 return;
             }
             return;

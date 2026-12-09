@@ -4,12 +4,17 @@
 //! [`crate::terminal`] module owns session bookkeeping and [`crate::terminal::tool`] owns the tool
 //! surface, but neither owns a process. This module is that missing layer, and nothing else.
 //!
-//! # Unix runs a pty
+//! # Unix runs a pty; Windows uses pipes
 //!
 //! On Unix the child is given a pseudo-terminal: stdin, stdout, and stderr are the slave, the
 //! parent reads and writes the master, and [`Shell::resize`] updates the kernel window size and
-//! sends `SIGWINCH`. Programs that call `isatty` see a terminal. A host that is not Unix still gets
-//! three pipes, with the limits that implies: no window size, no echo, and no job control.
+//! sends `SIGWINCH`. Programs that call `isatty` see a terminal.
+//!
+//! Upstream's Windows path uses ConPTY via `node-pty` native addons. This crate's workspace
+//! `unsafe_code = deny` policy keeps ConPTY out of tree: a non-Unix host still gets three pipes
+//! (no window size, no echo, no job control). [`Shell::resize`] is a no-op there so clients can
+//! still call it without an error, matching a deployment that advertises a terminal but cannot
+//! honour geometry.
 //!
 //! # Why `sh` without `-i`
 //!

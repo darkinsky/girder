@@ -186,7 +186,7 @@ pub fn register_mcp_manager_methods(
             loop {
                 let snapshot = server_views(live.as_deref());
                 if snapshot != last {
-                    if !open.push(snapshot.clone()) {
+                    if !open.push(snapshot.clone()).await {
                         return;
                     }
                     last = snapshot;

@@ -339,23 +339,30 @@ pub type BinaryRemoteMethod =
 pub type OptionalRemoteMethod =
     Arc<dyn Fn(RemoteCall) -> BoxFut<Result<Option<Value>, RemoteError>> + Send + Sync>;
 
+/// How many downlink items a host method may queue before awaiting the mux drain.
+///
+/// Upstream's stream server pulls from an `AsyncIterable` source; a bounded channel is the Rust
+/// equivalent — the producer awaits when the mux has not yet drained, instead of growing forever.
+const STREAM_YIELD_CAPACITY: usize = 32;
+
 /// The sink a streaming Remote method pushes values through.
 ///
 /// Dropping it ends the stream. A push that returns `false` means the mux stopped reading, which
-/// is the host method's signal to return.
+/// is the host method's signal to return. A full buffer awaits until the mux drains (pull-source
+/// backpressure), matching upstream rather than an unbounded push queue.
 pub struct StreamYield {
-    tx: tokio::sync::mpsc::UnboundedSender<Result<Value, RemoteError>>,
+    tx: tokio::sync::mpsc::Sender<Result<Value, RemoteError>>,
 }
 
 impl StreamYield {
-    /// Pushes one value. `false` means the reader is gone.
-    pub fn push(&self, value: Value) -> bool {
-        self.tx.send(Ok(value)).is_ok()
+    /// Pushes one value, waiting when the mux has not drained yet. `false` means the reader is gone.
+    pub async fn push(&self, value: Value) -> bool {
+        self.tx.send(Ok(value)).await.is_ok()
     }
 
     /// Ends the stream with a Remote error instead of a normal end.
-    pub fn fail(&self, error: RemoteError) -> bool {
-        self.tx.send(Err(error)).is_ok()
+    pub async fn fail(&self, error: RemoteError) -> bool {
+        self.tx.send(Err(error)).await.is_ok()
     }
 }
 
@@ -385,7 +392,7 @@ impl StreamOpen {
         cancel: tokio_util::sync::CancellationToken,
     ) -> (
         Self,
-        tokio::sync::mpsc::UnboundedReceiver<Result<Value, RemoteError>>,
+        tokio::sync::mpsc::Receiver<Result<Value, RemoteError>>,
     ) {
         let window =
             crate::api::extra::UplinkWindow::for_stream(uplink.endpoint(), uplink.max_bytes());
@@ -401,9 +408,9 @@ impl StreamOpen {
         window: crate::api::extra::UplinkWindow,
     ) -> (
         Self,
-        tokio::sync::mpsc::UnboundedReceiver<Result<Value, RemoteError>>,
+        tokio::sync::mpsc::Receiver<Result<Value, RemoteError>>,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_YIELD_CAPACITY);
         (
             Self {
                 call,
@@ -416,14 +423,14 @@ impl StreamOpen {
         )
     }
 
-    /// Pushes one item toward the client.
-    pub fn push(&self, value: Value) -> bool {
-        self.yield_to.push(value)
+    /// Pushes one item toward the client, awaiting mux drain when the yield buffer is full.
+    pub async fn push(&self, value: Value) -> bool {
+        self.yield_to.push(value).await
     }
 
     /// Ends the stream with a Remote error.
-    pub fn fail(&self, error: RemoteError) -> bool {
-        self.yield_to.fail(error)
+    pub async fn fail(&self, error: RemoteError) -> bool {
+        self.yield_to.fail(error).await
     }
 }
 
@@ -2449,7 +2456,7 @@ fn register_follow_with_attachments(
                     namespace: "session".to_owned(),
                     method: "follow".to_owned(),
                     message: "`address.sessionId` is required".to_owned(),
-                });
+                }).await;
                 return;
             };
             let history_request: SessionPageRequest = match serde_json::from_value(args.clone()) {
@@ -2459,12 +2466,12 @@ fn register_follow_with_attachments(
                         namespace: "session".to_owned(),
                         method: "follow".to_owned(),
                         message: error.to_string(),
-                    });
+                    }).await;
                     return;
                 }
             };
             if let Err(error) = validate_history_window(&history_request) {
-                let _ = open.fail(history_remote_error(error));
+                let _ = open.fail(history_remote_error(error)).await;
                 return;
             }
             let assistant = if args.get("assistantStream") == Some(&Value::Bool(true)) {
@@ -2498,7 +2505,7 @@ fn register_follow_with_attachments(
                         let page = match history_slice(&record.events, &history_request) {
                             Ok(page) => page,
                             Err(error) => {
-                                let _ = open.fail(history_remote_error(error));
+                                let _ = open.fail(history_remote_error(error)).await;
                                 return;
                             }
                         };
@@ -2607,7 +2614,7 @@ fn register_follow_with_attachments(
                             assistant.as_ref(),
                             &session_id,
                         );
-                        if !open.push(snapshot) {
+                        if !open.push(snapshot).await {
                             return;
                         }
                         opened = true;
@@ -2621,7 +2628,7 @@ fn register_follow_with_attachments(
                             &times,
                             &mut cursor,
                             attachments.as_deref(),
-                        ) {
+                        ).await {
                             return;
                         }
                     }
@@ -2646,7 +2653,7 @@ fn register_follow_with_attachments(
                         assistant.as_ref(),
                         &session_id,
                     );
-                    if !open.push(snapshot) {
+                    if !open.push(snapshot).await {
                         return;
                     }
                     opened = true;
@@ -2659,7 +2666,7 @@ fn register_follow_with_attachments(
                     &[],
                     &mut cursor,
                     attachments.as_deref(),
-                ) {
+                ).await {
                     return;
                 }
                 tokio::select! {
@@ -2722,7 +2729,7 @@ fn attach_assistant_baseline(
 /// A committed end carries the durable sequence that must be visible before it. Processing one
 /// end at a time also keeps an older end ahead of a later attempt's start when a tool turn
 /// produces several model attempts before the follower wakes up.
-fn forward_follow_progress(
+async fn forward_follow_progress(
     open: &StreamOpen,
     assistant: Option<&std::sync::Arc<crate::core::assistant_live::AssistantHub>>,
     session_id: &str,
@@ -2733,7 +2740,7 @@ fn forward_follow_progress(
     attachments: Option<&crate::attachment::FileStore>,
 ) -> bool {
     let Some(hub) = assistant else {
-        return push_follow_events(open, durable, times, cursor, None, attachments);
+        return push_follow_events(open, durable, times, cursor, None, attachments).await;
     };
 
     let frames = hub.frames_after(session_id, *sent);
@@ -2748,13 +2755,13 @@ fn forward_follow_progress(
             if kind == Some("end") {
                 break;
             }
-            if !push_assistant_frame(open, frame, sent) {
+            if !push_assistant_frame(open, frame, sent).await {
                 return false;
             }
             index += 1;
         }
         if index == frames.len() {
-            return push_follow_events(open, durable, times, cursor, None, attachments);
+            return push_follow_events(open, durable, times, cursor, None, attachments).await;
         }
 
         let end = &frames[index];
@@ -2764,20 +2771,20 @@ fn forward_follow_progress(
             .and_then(|frame| frame.get("outcome"))
             .filter(|outcome| outcome.get("kind").and_then(Value::as_str) == Some("committed"))
             .and_then(|outcome| outcome.get("seq").and_then(Value::as_u64));
-        if !push_follow_events(open, durable, times, cursor, until, attachments) {
+        if !push_follow_events(open, durable, times, cursor, until, attachments).await {
             return false;
         }
         if !ready {
             return true;
         }
-        if !push_assistant_frame(open, end, sent) {
+        if !push_assistant_frame(open, end, sent).await {
             return false;
         }
         index += 1;
     }
 }
 
-fn push_follow_events(
+async fn push_follow_events(
     open: &StreamOpen,
     events: &[SessionEvent],
     times: &[Option<u64>],
@@ -2796,7 +2803,7 @@ fn push_follow_events(
             continue;
         };
         hydrate_wire_record(&mut frame, attachments);
-        if !open.push(frame) {
+        if !open.push(frame).await {
             return false;
         }
     }
@@ -2804,7 +2811,7 @@ fn push_follow_events(
     true
 }
 
-fn push_assistant_frame(open: &StreamOpen, frame: &Value, sent: &mut u64) -> bool {
+async fn push_assistant_frame(open: &StreamOpen, frame: &Value, sent: &mut u64) -> bool {
     if let Some(revision) = frame
         .get("frame")
         .and_then(|frame| frame.get("revision"))
@@ -2812,7 +2819,7 @@ fn push_assistant_frame(open: &StreamOpen, frame: &Value, sent: &mut u64) -> boo
     {
         *sent = (*sent).max(revision);
     }
-    open.push(frame.clone())
+    open.push(frame.clone()).await
 }
 
 fn assistant_end_is_durable(frame: &Value, durable: &[SessionEvent]) -> bool {
@@ -4394,7 +4401,7 @@ pub fn register_job_methods(
                     if !open.push(serde_json::json!({
                         "type": "rows",
                         "jobs": rows["jobs"],
-                    })) {
+                    })).await {
                         return;
                     }
                     previous = rows;

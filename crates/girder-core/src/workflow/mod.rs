@@ -24,7 +24,41 @@ pub mod tool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use crate::core::scope::BoxFut;
+
+/// Emitted when a workflow run begins (`tool-workflow/run-start`).
+pub struct WorkflowRunStart;
+
+impl crate::Event for WorkflowRunStart {
+    const NAME: &'static str = "tool-workflow/run-start";
+    type Args = Value;
+}
+
+/// Emitted when a workflow run settles (`tool-workflow/run-end`).
+pub struct WorkflowRunEnd;
+
+impl crate::Event for WorkflowRunEnd {
+    const NAME: &'static str = "tool-workflow/run-end";
+    type Args = Value;
+}
+
+/// Emitted when a workflow-spawned agent begins (`tool-workflow/agent-start`).
+pub struct WorkflowAgentStart;
+
+impl crate::Event for WorkflowAgentStart {
+    const NAME: &'static str = "tool-workflow/agent-start";
+    type Args = Value;
+}
+
+/// Emitted when a workflow-spawned agent settles (`tool-workflow/agent-end`).
+pub struct WorkflowAgentEnd;
+
+impl crate::Event for WorkflowAgentEnd {
+    const NAME: &'static str = "tool-workflow/agent-end";
+    type Args = Value;
+}
 
 /// Identifies one run.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -119,7 +119,7 @@ async fn a_streaming_remote_yields_each_uplink_item() {
     let mut registry = RemoteRegistry::new();
     registry.register_stream("probe", "follow", |open| {
         Box::pin(async move {
-            if !open.push(serde_json::json!("ready")) {
+            if !open.push(serde_json::json!("ready")).await {
                 return;
             }
             loop {
@@ -128,13 +128,13 @@ async fn a_streaming_remote_yields_each_uplink_item() {
                     item = open.uplink.recv() => {
                         match item {
                             Ok(Some(value)) => {
-                                if !open.push(value) {
+                                if !open.push(value).await {
                                     return;
                                 }
                             }
                             Ok(None) => return,
                             Err(error) => {
-                                let _ = open.fail(RemoteError::Failed(error.to_string()));
+                                let _ = open.fail(RemoteError::Failed(error.to_string())).await;
                                 return;
                             }
                         }

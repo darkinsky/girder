@@ -95,7 +95,7 @@ pub fn register_session_status_methods(
                 .values()
                 .cloned()
                 .collect::<Vec<_>>();
-            if !open.push(json!({ "type": "baseline", "items": baseline })) {
+            if !open.push(json!({ "type": "baseline", "items": baseline })).await {
                 return;
             }
             let mut uplink_open = true;
@@ -122,7 +122,7 @@ pub fn register_session_status_methods(
                     }
                 } else {
                     for state in batch {
-                        if !open.push(json!({ "type": "changed", "state": state })) {
+                        if !open.push(json!({ "type": "changed", "state": state })).await {
                             return;
                         }
                     }

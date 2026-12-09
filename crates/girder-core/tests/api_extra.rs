@@ -383,10 +383,13 @@ fn items_drain_in_push_order_and_release_their_bytes() {
     inbox.push(json!(2), 20).unwrap();
     assert_eq!(inbox.len(), 2);
     assert_eq!(inbox.buffered_bytes(), 30);
+    assert_eq!(inbox.remaining_bytes(), 1024 - 30);
     assert_eq!(inbox.poll().unwrap(), UplinkPoll::Item(json!(1)));
     assert_eq!(inbox.buffered_bytes(), 20);
+    assert_eq!(inbox.remaining_bytes(), 1024 - 20);
     assert_eq!(inbox.poll().unwrap(), UplinkPoll::Item(json!(2)));
     assert_eq!(inbox.buffered_bytes(), 0);
+    assert_eq!(inbox.remaining_bytes(), 1024);
     assert_eq!(inbox.poll().unwrap(), UplinkPoll::Pending);
 }
 

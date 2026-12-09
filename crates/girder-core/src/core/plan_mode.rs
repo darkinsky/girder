@@ -44,6 +44,17 @@ const APPROVED: &str =
 const KEEP_PLANNING: &str =
     "The user chose to keep planning; revise the plan and present it again.";
 
+/// Emitted when a backend slash command (e.g. `/plan`) is claimed.
+///
+/// Upstream `slash/input-*` events are client-editor waterfalls. The backend counterpart is a
+/// durable command claim so hosts without a Cordis UI still observe slash handling on the bus.
+pub struct SlashCommandClaimed;
+
+impl crate::Event for SlashCommandClaimed {
+    const NAME: &'static str = "slash/command";
+    type Args = serde_json::Value;
+}
+
 /// What a `/plan` line asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanCommand {
