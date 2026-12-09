@@ -338,6 +338,18 @@ impl AgentSpec {
 
 /// The agent handle: identity and mutable state behind one lock.
 ///
+/// Lifecycle phase of an [`Agent`] (aligns with upstream `idle | maintenance | running`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentPhase {
+    /// No turn or maintenance task is active.
+    #[default]
+    Idle,
+    /// Exclusive background maintenance (such as compaction or repair) is running.
+    Maintenance,
+    /// A conversation turn is actively driving the loop.
+    Running,
+}
+
 /// A `Mutex` rather than `&mut self` because the loop, a UI, and a model selector all need to read
 /// and write the selection, and they are not one task.
 pub struct Agent {
@@ -345,6 +357,9 @@ pub struct Agent {
     selection: std::sync::Mutex<ModelSelectionState>,
     inbox: std::sync::Mutex<crate::api::inbox::Inbox>,
     cancel: tokio_util::sync::CancellationToken,
+    phase: std::sync::Mutex<AgentPhase>,
+    wake_requested: std::sync::atomic::AtomicBool,
+    phase_notify: std::sync::Arc<tokio::sync::Notify>,
     /// Wakes passive session observers after the inbox changes.
     activity: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// Receives inbox notices. Absent until the runtime binds the bus.
@@ -385,9 +400,93 @@ impl Agent {
             selection: std::sync::Mutex::new(selection),
             inbox: std::sync::Mutex::new(crate::api::inbox::Inbox::new()),
             cancel: tokio_util::sync::CancellationToken::new(),
+            phase: std::sync::Mutex::new(AgentPhase::Idle),
+            wake_requested: std::sync::atomic::AtomicBool::new(false),
+            phase_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             activity: std::sync::Mutex::new(None),
             bus: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Current lifecycle phase.
+    #[must_use]
+    pub fn phase(&self) -> AgentPhase {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks the agent as actively running a turn.
+    pub fn begin_running(&self) {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AgentPhase::Running;
+        self.wake_requested
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Marks the agent idle and wakes any [`Self::when_idle`] waiters.
+    pub fn finish_running(&self) {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AgentPhase::Idle;
+        self.phase_notify.notify_waiters();
+    }
+
+    /// Records that a caller wants this agent woken once its current phase settles.
+    pub fn request_wake(&self) {
+        self.wake_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Consumes and returns any pending wake request.
+    #[must_use]
+    pub fn take_wake_requested(&self) -> bool {
+        self.wake_requested
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Waits until the agent enters [`AgentPhase::Idle`].
+    pub async fn when_idle(&self) {
+        loop {
+            let notified = self.phase_notify.notified();
+            if self.phase() == AgentPhase::Idle {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs an exclusive maintenance task while the agent is idle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the current non-idle [`AgentPhase`] if a turn or another maintenance task is active.
+    pub async fn run_maintenance<F, Fut, T>(&self, task: F) -> Result<T, AgentPhase>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        {
+            let mut phase = self
+                .phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *phase != AgentPhase::Idle {
+                return Err(*phase);
+            }
+            *phase = AgentPhase::Maintenance;
+        }
+        let outcome = task().await;
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AgentPhase::Idle;
+        self.phase_notify.notify_waiters();
+        Ok(outcome)
     }
 
     /// Publishes inbox changes on `bus`, scoped to this agent.

@@ -239,6 +239,7 @@ pub struct MemoryGoalStore {
     goals: Mutex<BTreeMap<String, Goal>>,
     activation: Mutex<Activation>,
     bus: Mutex<Option<Arc<girder_core::core::events::EventBus>>>,
+    live_state: Mutex<Option<Arc<Mutex<GoalState>>>>,
 }
 
 impl MemoryGoalStore {
@@ -251,6 +252,58 @@ impl MemoryGoalStore {
     /// Publishes goal mutations on the supplied event bus.
     pub fn bind_bus(&self, bus: Arc<girder_core::core::events::EventBus>) {
         *self.bus.lock().unwrap_or_else(PoisonError::into_inner) = Some(bus);
+    }
+
+    /// Mirrors mutations into the live `GoalState` shared with `AgentRuntime` and goal tools,
+    /// and reads back any goal created by tools so both surfaces stay in sync.
+    pub fn bind_live_state(&self, state: Arc<Mutex<GoalState>>) {
+        *self.live_state.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+    }
+
+    fn sync_from_live(&self) {
+        let Some(live) = self
+            .live_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let current = live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current()
+            .cloned();
+        if let Some(goal) = current {
+            let mut map = self.goals();
+            let id = goal.id.as_str().to_owned();
+            let should_update = map
+                .get(&id)
+                .is_none_or(|existing| goal.revision >= existing.revision);
+            if should_update {
+                map.insert(id, goal);
+            }
+        }
+    }
+
+    fn mirror_to_live(&self, goal: Option<Goal>) {
+        let Some(live) = self
+            .live_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let mut guard = live.lock().unwrap_or_else(PoisonError::into_inner);
+        match goal {
+            Some(goal) => {
+                guard.restore(goal);
+            }
+            None => {
+                guard.clear();
+            }
+        }
     }
 
     fn changed(&self, goal_id: &str, revision: u64, phase: Option<Phase>) {
@@ -303,22 +356,27 @@ impl GoalStore for MemoryGoalStore {
         let id = goal.id.as_str().to_owned();
         let revision = goal.revision;
         let phase = goal.phase;
-        self.goals().insert(id.clone(), goal);
+        self.goals().insert(id.clone(), goal.clone());
+        self.mirror_to_live(Some(goal));
         self.changed(&id, revision, Some(phase));
         Ok(())
     }
 
     fn list(&self) -> Vec<Goal> {
+        self.sync_from_live();
         self.goals().values().cloned().collect()
     }
 
     fn get(&self, id: &str) -> Option<Goal> {
+        self.sync_from_live();
         self.goals().get(id).cloned()
     }
 
     fn remove(&self, id: &str) -> Result<bool, GoalStoreError> {
+        self.sync_from_live();
         let removed = self.goals().remove(id);
         if let Some(goal) = &removed {
+            self.mirror_to_live(None);
             self.changed(id, goal.revision, None);
         }
         Ok(removed.is_some())

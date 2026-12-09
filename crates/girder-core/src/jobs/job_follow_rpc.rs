@@ -51,9 +51,23 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
         });
         return;
     };
+    let session_id = open
+        .call
+        .args
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     let job_id = job_id.to_owned();
     let job = match jobs.get(&job_id) {
-        Ok(job) => job,
+        Ok(job) if job.visible_to(session_id) => job,
+        Ok(_) => {
+            let _ = open.fail(RemoteError::InvalidArguments {
+                namespace: NAMESPACE.to_owned(),
+                method: METHOD.to_owned(),
+                message: format!("no job `{job_id}`"),
+            });
+            return;
+        }
         Err(error) => {
             let _ = open.fail(RemoteError::InvalidArguments {
                 namespace: NAMESPACE.to_owned(),
@@ -164,6 +178,10 @@ fn follow(args: &Value, jobs: &JobRegistry) -> Result<Value, RemoteError> {
     // Absent means "from the beginning", which is what a client that just learned the id wants. Zero and absent agree.
     let from = args.get("from").and_then(Value::as_u64).unwrap_or(0);
 
+    let session_id = args
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     let job = jobs
         .get(job_id)
         .map_err(|error| RemoteError::InvalidArguments {
@@ -171,6 +189,13 @@ fn follow(args: &Value, jobs: &JobRegistry) -> Result<Value, RemoteError> {
             method: METHOD.to_owned(),
             message: error.to_string(),
         })?;
+    if !job.visible_to(session_id) {
+        return Err(RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: METHOD.to_owned(),
+            message: format!("no job `{job_id}`"),
+        });
+    }
 
     let (chunks, lost) = job.output.read_from(from);
     let frames: Vec<Value> = chunks

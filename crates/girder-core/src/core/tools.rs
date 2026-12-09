@@ -421,6 +421,11 @@ pub enum PreToolDecision {
 pub enum PostToolDecision {
     /// Keep the result.
     Accept,
+    /// Keep the result and inject additional context reminders into the next model step.
+    AcceptWithContext {
+        /// Additional model-facing context snippets to inject after the tool result.
+        additional_contexts: Vec<String>,
+    },
     /// Replace the result's content.
     Replace {
         /// The replacement content.

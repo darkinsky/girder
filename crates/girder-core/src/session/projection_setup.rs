@@ -478,7 +478,13 @@ fn apply_surface_event(
             }));
             Some(tokens)
         }
-        SessionEvent::CompactionSummary { id, text, shadowed } => {
+        SessionEvent::CompactionSummary { id, text, shadowed }
+        | SessionEvent::CompactionCheckpoint {
+            id,
+            summary: text,
+            shadowed,
+            ..
+        } => {
             let summary_block = [ContentBlock::Text { text: text.clone() }];
             let tokens = estimate_blocks(&summary_block).saturating_add(ROLE_OVERHEAD);
             let mut insert_at = None;

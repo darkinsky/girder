@@ -402,6 +402,16 @@ impl SettingsStore for UnavailableSettingsStore {
 /// store is cloned into each closure so the host keeps ownership of it and the registry stays the
 /// only thing this function mutates.
 pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn SettingsStore>) {
+    register_settings_methods_with_bus(registry, store, None);
+}
+
+/// Registers the `settings.*` RPC surface and emits `settings/document-updated` on `bus`
+/// after every persisted write.
+pub fn register_settings_methods_with_bus(
+    registry: &mut RemoteRegistry,
+    store: &Arc<dyn SettingsStore>,
+    bus: Option<Arc<girder_core::EventBus>>,
+) {
     registry.declare(NAMESPACE, UPDATE_METHOD, Declaration::write(RESOURCE_KIND));
     registry.declare(NAMESPACE, REPLACE_METHOD, Declaration::write(RESOURCE_KIND));
     registry.declare(NAMESPACE, MUTATE_METHOD, Declaration::write(RESOURCE_KIND));
@@ -478,26 +488,32 @@ pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn 
 
     let update_store = Arc::clone(store);
     let update_revisions = Arc::clone(&revisions);
+    let update_bus = bus.clone();
     registry.register(NAMESPACE, UPDATE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&update_store);
         let revisions = Arc::clone(&update_revisions);
-        Box::pin(async move { update(&call.args, &store, &revisions) })
+        let bus = update_bus.clone();
+        Box::pin(async move { update(&call.args, &store, &revisions, bus.as_ref()) })
     });
 
     let replace_store = Arc::clone(store);
     let replace_revisions = Arc::clone(&revisions);
+    let replace_bus = bus.clone();
     registry.register(NAMESPACE, REPLACE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&replace_store);
         let revisions = Arc::clone(&replace_revisions);
-        Box::pin(async move { replace(&call.args, &store, &revisions) })
+        let bus = replace_bus.clone();
+        Box::pin(async move { replace(&call.args, &store, &revisions, bus.as_ref()) })
     });
 
     let mutate_store = Arc::clone(store);
     let mutate_revisions = Arc::clone(&revisions);
+    let mutate_bus = bus;
     registry.register(NAMESPACE, MUTATE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&mutate_store);
         let revisions = Arc::clone(&mutate_revisions);
-        Box::pin(async move { mutate(&call.args, &store, &revisions) })
+        let bus = mutate_bus.clone();
+        Box::pin(async move { mutate(&call.args, &store, &revisions, bus.as_ref()) })
     });
 }
 
@@ -552,6 +568,7 @@ fn update(
     args: &Value,
     store: &Arc<dyn SettingsStore>,
     revisions: &Revisions,
+    bus: Option<&Arc<girder_core::EventBus>>,
 ) -> Result<Value, RemoteError> {
     let request: WriteRequest = parse_request(args, UPDATE_METHOD)?;
     let ns = require_namespace(request.ns.as_deref(), UPDATE_METHOD)?;
@@ -574,6 +591,7 @@ fn update(
     store_section(
         store,
         revisions,
+        bus,
         UPDATE_METHOD,
         &ns,
         &Value::Object(current),
@@ -585,6 +603,7 @@ fn replace(
     args: &Value,
     store: &Arc<dyn SettingsStore>,
     revisions: &Revisions,
+    bus: Option<&Arc<girder_core::EventBus>>,
 ) -> Result<Value, RemoteError> {
     let request: WriteRequest = parse_request(args, REPLACE_METHOD)?;
     let ns = require_namespace(request.ns.as_deref(), REPLACE_METHOD)?;
@@ -595,6 +614,7 @@ fn replace(
     store_section(
         store,
         revisions,
+        bus,
         REPLACE_METHOD,
         &ns,
         &Value::Object(section),
@@ -606,6 +626,7 @@ fn mutate(
     args: &Value,
     store: &Arc<dyn SettingsStore>,
     revisions: &Revisions,
+    bus: Option<&Arc<girder_core::EventBus>>,
 ) -> Result<Value, RemoteError> {
     let request: WriteRequest = parse_request(args, MUTATE_METHOD)?;
     let ns = require_namespace(request.ns.as_deref(), MUTATE_METHOD)?;
@@ -630,7 +651,7 @@ fn mutate(
         apply_op(&mut section, &op)
             .map_err(|message| invalid(MUTATE_METHOD, format!("`ops[{index}]`: {message}")))?;
     }
-    store_section(store, revisions, MUTATE_METHOD, &ns, &section)
+    store_section(store, revisions, bus, MUTATE_METHOD, &ns, &section)
 }
 
 // ---- path edits -------------------------------------------------------------------------------
@@ -1212,18 +1233,78 @@ fn effective_namespace_value(base: &Value, user: &Value) -> Value {
     Value::Object(merged)
 }
 
+fn is_secret_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "apikey"
+            | "api_key"
+            | "token"
+            | "secret"
+            | "password"
+            | "accesstoken"
+            | "access_token"
+            | "refreshtoken"
+            | "refresh_token"
+            | "clientsecret"
+            | "client_secret"
+    )
+}
+
+fn redact_secret_values(
+    schema: Option<&Value>,
+    value: &mut Value,
+    prefix: &mut Vec<String>,
+    secrets: &mut std::collections::BTreeSet<String>,
+) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    let props = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object);
+    for (key, entry) in map.iter_mut() {
+        let field_schema = props.and_then(|p| p.get(key));
+        let marked_secret = field_schema
+            .and_then(|s| s.get("secret"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || is_secret_field_name(key);
+        prefix.push(key.clone());
+        if marked_secret {
+            if let Value::String(text) = entry
+                && !text.is_empty()
+            {
+                secrets.insert(prefix.join("."));
+                *entry = Value::String("********".to_owned());
+            }
+        } else if entry.is_object() {
+            redact_secret_values(field_schema, entry, prefix, secrets);
+        }
+        prefix.pop();
+    }
+}
+
 fn namespace_view(ns: &str, user_value: &Value, revision: u64) -> Value {
+    let schema = schema_for_namespace(ns);
     let base = base_for_namespace(ns);
-    let value = effective_namespace_value(&base, user_value);
+    let mut value = effective_namespace_value(&base, user_value);
+    let mut redacted_user = user_value.clone();
+    let mut secrets = std::collections::BTreeSet::new();
+    let mut prefix = Vec::new();
+    redact_secret_values(Some(&schema), &mut value, &mut prefix, &mut secrets);
+    prefix.clear();
+    redact_secret_values(Some(&schema), &mut redacted_user, &mut prefix, &mut secrets);
+    let secret_paths: Vec<Value> = secrets.into_iter().map(Value::String).collect();
     json!({
         "autoGenerate": false,
         "ns": ns,
-        "schema": schema_for_namespace(ns),
+        "schema": schema,
         "value": value,
         "base": base,
-        "user": user_value,
+        "user": redacted_user,
         "applies": "live",
-        "secrets": [],
+        "secrets": secret_paths,
         "revision": revision,
     })
 }
@@ -1253,6 +1334,7 @@ fn check_revision(
 fn store_section(
     store: &Arc<dyn SettingsStore>,
     revisions: &Revisions,
+    bus: Option<&Arc<girder_core::EventBus>>,
     method: &str,
     ns: &str,
     value: &Value,
@@ -1265,6 +1347,9 @@ fn store_section(
         .set(ns, value.clone())
         .map_err(|error| store_failure(method, ns, &error))?;
     let revision = revisions.bump(ns);
+    if let Some(bus) = bus {
+        bus.emit::<girder_core::DocumentUpdated>((ns.to_owned(), revision));
+    }
     let mut view = namespace_view(ns, value, revision);
     // `ns` stays beside the browser view so existing callers that read the short answer still can.
     if let Some(object) = view.as_object_mut() {

@@ -283,6 +283,12 @@ impl Transport for Http {
         })
     }
 
+    fn request(&self, method: &str, params: Value) -> BoxFut<Result<Value, McpError>> {
+        let transport = self_clone(self);
+        let method = method.to_owned();
+        Box::pin(async move { transport.rpc(&method, params).await })
+    }
+
     fn stop(&self) -> BoxFut<Result<(), McpError>> {
         let client = self.client.clone();
         let url = self.url.clone();

@@ -31,6 +31,7 @@ pub mod server;
 mod tls;
 
 pub use browser_auth::{BrowserAuth, ConnectAuth, IndexAuth};
+pub use client_boot::{ClientBoot, discover_from_dist};
 pub use routes::{
     DEFAULT_MAX_FILE_BYTES, McpOAuthCallbackOutcome, McpOAuthCallbacks, PluginDetailFilesStore,
     StoredChangesSummary, WorkspaceChangesStore,

@@ -777,6 +777,38 @@ async fn receive(
                                     return;
                                 }
                                 () = &mut producer => {
+                                    // Drain any items queued right before the producer returned so
+                                    // short streams (e.g. baseline-only or immediate status frames)
+                                    // never lose their final frames to select! scheduling.
+                                    while let Ok(item) = items.try_recv() {
+                                        match item {
+                                            Ok(value) => {
+                                                if out_tx
+                                                    .send(Outbound::Frame(ServerMessage::Item {
+                                                        stream_id: stream_id_for_task.clone(),
+                                                        value: Some(value),
+                                                    }))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    let _ = done_tx.send(Done::Stream(stream_id_for_task));
+                                                    return;
+                                                }
+                                            }
+                                            Err(error) => {
+                                                send_remote_error(
+                                                    &out_tx,
+                                                    &stream_id_for_task,
+                                                    error,
+                                                    &namespace,
+                                                    &method,
+                                                )
+                                                .await;
+                                                let _ = done_tx.send(Done::Stream(stream_id_for_task));
+                                                return;
+                                            }
+                                        }
+                                    }
                                     let _ = out_tx
                                         .send(Outbound::Frame(ServerMessage::End {
                                             stream_id: stream_id_for_task.clone(),

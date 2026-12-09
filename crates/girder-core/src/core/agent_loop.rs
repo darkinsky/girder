@@ -832,6 +832,12 @@ pub struct LoopContext {
 
     /// Per-route `LlmProvider` instances for routing mid-session switches across mounted providers.
     pub route_providers: std::collections::BTreeMap<String, Arc<dyn LlmProvider>>,
+
+    /// Last runtime-context snapshot admitted into this agent's transcript.
+    ///
+    /// A later step with the same sections does not insert another reminder. The state is per
+    /// context: a new turn restores it from messages already in the transcript.
+    runtime_context: std::sync::Mutex<crate::core::runtime_context::RuntimeContextProjection>,
 }
 
 impl LoopContext {
@@ -913,6 +919,9 @@ impl LoopContext {
             staged_uploads: None,
             routes: None,
             route_providers: std::collections::BTreeMap::new(),
+            runtime_context: std::sync::Mutex::new(
+                crate::core::runtime_context::RuntimeContextProjection::new(),
+            ),
         }
     }
 
@@ -1067,12 +1076,35 @@ async fn compact_history(
     let Some(policy) = &context.compaction else {
         return;
     };
+    // Collect durable message IDs from the session log so `CompactionCheckpoint.shadowed`
+    // references the actual persisted IDs instead of synthetic `m0`, `m1` placeholders.
+    let durable_ids: Vec<String> = context
+        .session
+        .replay()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::UserMessage { message }
+            | SessionEvent::AssistantMessage { message }
+            | SessionEvent::SystemMessage { message, .. } => Some(message.id.as_str().to_owned()),
+            SessionEvent::ToolResult { id, .. } => Some(id.as_str().to_owned()),
+            SessionEvent::CompactionSummary { id, .. }
+            | SessionEvent::CompactionCheckpoint { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let offset = durable_ids.len().saturating_sub(messages.len());
     let recorded: Vec<crate::session::message::Message> = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
+            let raw_id = durable_ids
+                .get(offset + index)
+                .cloned()
+                .unwrap_or_else(|| format!("m{index}"));
             crate::session::message::Message::new(
-                crate::util::brand::MessageId::new(format!("m{index}")).unwrap_or_else(|_| {
+                crate::util::brand::MessageId::new(raw_id).unwrap_or_else(|_| {
                     crate::util::brand::MessageId::new("m0").expect("a literal id is valid")
                 }),
                 recorded_role(message.role),
@@ -2451,20 +2483,17 @@ fn turn_stream<'a>(
             // only thing `render` refuses for — cannot run. An empty prompt stays empty, which is
             // what leaves `system_prompt` unset rather than sending a blank system field.
             let guidance = prompt.render().unwrap_or_default();
-            let context_snapshot = prompt.context_snapshot().unwrap_or_default();
-            if !context_snapshot.is_empty() {
-                let context_message = Message::new(
-                    Role::User,
-                    vec![ContentBlock::Text {
-                        text: context_snapshot,
-                    }],
-                );
-                let insertion = request
-                    .messages
-                    .iter()
-                    .rposition(|message| message.role == Role::User)
-                    .unwrap_or(request.messages.len());
-                request.messages.insert(insertion, context_message);
+            let sections = prompt.context_sections().unwrap_or_default();
+            let reminder = {
+                let mut projection = context
+                    .runtime_context
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                projection.restore(messages);
+                projection.project(&sections)
+            };
+            if let Some(text) = reminder {
+                crate::core::runtime_context::admit(messages, &mut request.messages, text);
             }
             let mut system_prompt = (!guidance.is_empty()).then_some(guidance.clone());
             if let Some(text) = system_prompt.clone() {
@@ -2734,6 +2763,8 @@ struct SettledCall {
     shown: Vec<ContentBlock>,
     /// The tool's own verdict.
     is_error: bool,
+    /// Additional context reminders contributed by post-execute hooks.
+    additional_contexts: Vec<String>,
 }
 
 /// Runs one call's body and applies every transformation that happens between the tool and the log.
@@ -2754,7 +2785,8 @@ async fn settle_one(
         arguments: arguments.to_owned(),
         agent_id: context.agent_id.clone(),
     };
-    let result = dispatch(context, execution, cancel.clone()).await?;
+    let (result, additional_contexts) =
+        dispatch_with_contexts(context, execution, cancel.clone()).await?;
     let is_error = result.is_error;
 
     // An oversized result is saved and replaced by a locator. The decision is made here rather than inside
@@ -2778,6 +2810,7 @@ async fn settle_one(
         blocks,
         shown,
         is_error,
+        additional_contexts,
     })
 }
 
@@ -2909,6 +2942,11 @@ fn tool_calls<'a>(
                 // emit a `tool_result` block, and the API rejects the following request: every
                 // `tool_use` must be answered by the very next message.
                 messages.push(Message::tool_result(id.clone(), settled.shown));
+                for extra in settled.additional_contexts {
+                    if !extra.trim().is_empty() {
+                        reminders.push(format!("<system-reminder>\n{extra}\n</system-reminder>"));
+                    }
+                }
                 if let Some(reminder) = note_repeat(context, name, arguments) {
                     reminders.push(reminder);
                 }
@@ -3029,6 +3067,12 @@ fn tool_calls<'a>(
                         content: call.blocks,
                     });
                     messages.push(Message::tool_result(id.clone(), call.shown));
+                    for extra in call.additional_contexts {
+                        if !extra.trim().is_empty() {
+                            reminders
+                                .push(format!("<system-reminder>\n{extra}\n</system-reminder>"));
+                        }
+                    }
                     if let Some(reminder) = note_repeat(context, name, arguments) {
                         reminders.push(reminder);
                     }
@@ -3084,6 +3128,12 @@ fn tool_calls<'a>(
                         content: call.blocks,
                     });
                     messages.push(Message::tool_result(id.clone(), call.shown));
+                    for extra in call.additional_contexts {
+                        if !extra.trim().is_empty() {
+                            reminders
+                                .push(format!("<system-reminder>\n{extra}\n</system-reminder>"));
+                        }
+                    }
                     if let Some(reminder) = note_repeat(context, name, arguments) {
                         reminders.push(reminder);
                     }
@@ -3354,11 +3404,21 @@ pub async fn dispatch(
     execution: ToolExecution,
     cancel: CancellationToken,
 ) -> Result<ToolResult, LoopError> {
+    dispatch_with_contexts(context, execution, cancel)
+        .await
+        .map(|(result, _)| result)
+}
+
+async fn dispatch_with_contexts(
+    context: &LoopContext,
+    execution: ToolExecution,
+    cancel: CancellationToken,
+) -> Result<(ToolResult, Vec<String>), LoopError> {
     let Some(tool) = context.tools.get(&execution.name) else {
-        return Ok(ToolResult::error(format!(
-            "no tool named `{}`",
-            execution.name
-        )));
+        return Ok((
+            ToolResult::error(format!("no tool named `{}`", execution.name)),
+            Vec::new(),
+        ));
     };
 
     // The rules are the terminal, not a hook, because the terminal is what runs when no plugin has an opinion.
@@ -3409,10 +3469,10 @@ pub async fn dispatch(
             .as_ref()
             .is_some_and(|state| state.knobs().sandbox == crate::shell::SandboxMode::Full),
         PreToolDecision::Deny { reason } => {
-            return Ok(ToolResult::error(format!(
-                "tool `{}` denied: {reason}",
-                execution.name
-            )));
+            return Ok((
+                ToolResult::error(format!("tool `{}` denied: {reason}", execution.name)),
+                Vec::new(),
+            ));
         }
         PreToolDecision::Cancel => {
             return Err(LoopError::Cancelled);
@@ -3426,7 +3486,7 @@ pub async fn dispatch(
             )
             .await
             {
-                return Ok(refusal);
+                return Ok((refusal, Vec::new()));
             }
             true
         }
@@ -3438,8 +3498,9 @@ pub async fn dispatch(
     }
     notify_session_flush(context).await;
     if cancel.is_cancelled() {
-        return Ok(ToolResult::error(
-            "Error: tool call aborted before dispatch",
+        return Ok((
+            ToolResult::error("Error: tool call aborted before dispatch"),
+            Vec::new(),
         ));
     }
     let result = run_with_deadline(
@@ -3465,13 +3526,19 @@ pub async fn dispatch(
         .await;
 
     Ok(match decision {
-        PostToolDecision::Accept => result,
-        PostToolDecision::Replace { content } => ToolResult { content, ..result },
-        PostToolDecision::Block { feedback } => ToolResult {
-            content: feedback,
-            value: None,
-            is_error: true,
-        },
+        PostToolDecision::Accept => (result, Vec::new()),
+        PostToolDecision::AcceptWithContext {
+            additional_contexts,
+        } => (result, additional_contexts),
+        PostToolDecision::Replace { content } => (ToolResult { content, ..result }, Vec::new()),
+        PostToolDecision::Block { feedback } => (
+            ToolResult {
+                content: feedback,
+                value: None,
+                is_error: true,
+            },
+            Vec::new(),
+        ),
     })
 }
 

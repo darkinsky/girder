@@ -217,6 +217,8 @@ pub struct AgentRuntime {
     live_parents: Option<Arc<crate::core::agent_loop::LiveParents>>,
     /// How many nested delegations a turn started here may make.
     max_depth: u32,
+    /// Allowed `(provider, model)` routes subagent tools may select.
+    subagent_models: Vec<crate::subagent::subagent_final::AllowedModelRoute>,
     /// The goal the loop advances, when one is set.
     ///
     /// Shared with the `goal` tool rather than owned: a tool that kept its own copy would let the model complete a
@@ -332,6 +334,7 @@ impl AgentRuntime {
             team_sessions: None,
             live_parents: None,
             max_depth: 2,
+            subagent_models: Vec::new(),
             // Unset until a deployment states them: the runtime does not know which model it is talking to beyond the
             // name, and a guessed window would make the budget check refuse requests the model would accept.
             context_window: None,
@@ -518,6 +521,16 @@ impl AgentRuntime {
     pub fn set_max_depth(this: &mut Arc<Self>, depth: u32) {
         if let Some(inner) = Arc::get_mut(this) {
             inner.max_depth = depth;
+        }
+    }
+
+    /// Sets the allowed subagent routes forwarded into every turn's `LoopContext`.
+    pub fn set_subagent_models(
+        this: &mut Arc<Self>,
+        routes: Vec<crate::subagent::subagent_final::AllowedModelRoute>,
+    ) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.subagent_models = routes;
         }
     }
 
@@ -834,6 +847,15 @@ impl AgentRuntime {
         first_turn: u64,
         agent: std::sync::Arc<Agent>,
     ) {
+        struct PhaseGuard(std::sync::Arc<Agent>);
+        impl Drop for PhaseGuard {
+            fn drop(&mut self) {
+                self.0.finish_running();
+            }
+        }
+        agent.begin_running();
+        let _phase_guard = PhaseGuard(std::sync::Arc::clone(&agent));
+
         let events = session.replay().await.unwrap_or_default();
         let default_directory = self
             .working_directory
@@ -917,6 +939,7 @@ impl AgentRuntime {
         context.team_sessions = self.team_sessions.clone();
         context.live_parents = self.live_parents.clone();
         context.max_depth = self.max_depth;
+        context.subagent_models = self.subagent_models.clone();
         // The model's limits, when the catalogue states them. Without this the loop sends whatever the conversation has
         // accumulated and learns the answer from the provider's error -- which names a limit without saying how far past
         // it the request was.
@@ -1040,20 +1063,22 @@ impl AgentRuntime {
                 // receives text deltas, tool transitions, and the turn boundary.
                 Ok(_) => {}
                 Err(error) => {
-                    let reason = if matches!(error, crate::core::agent_loop::LoopError::Cancelled) {
-                        FinishReason::Aborted
-                    } else {
-                        FinishReason::Error {
-                            message: error.to_string(),
-                        }
-                    };
+                    let turn = assistant_turn.max(first_turn);
+                    let reason =
+                        if matches!(error, crate::core::agent_loop::LoopError::Cancelled) {
+                            FinishReason::Aborted
+                        } else {
+                            FinishReason::Error {
+                                message: error.to_string(),
+                            }
+                        };
                     if assistant_open {
                         self.assistant.abandon(session_id);
                     }
                     if let FinishReason::Error { message } = &reason {
                         self.publish_error(session_id, message);
                     }
-                    self.publish_turn_stopping(session_id, first_turn).await;
+                    self.publish_turn_stopping(session_id, turn).await;
                     return;
                 }
             }

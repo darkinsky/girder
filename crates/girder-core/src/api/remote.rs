@@ -4430,9 +4430,7 @@ pub fn register_job_methods(
                     })?
                     .to_owned();
 
-                // An unknown job is an invalid argument rather than a distinct variant: the client
-                // sent an id this registry does not hold, which is the same class of mistake as a
-                // missing field.
+                let caller_session = session_of(&call.args);
                 let job = jobs
                     .get(&job_id)
                     .map_err(|_| RemoteError::InvalidArguments {
@@ -4440,6 +4438,13 @@ pub fn register_job_methods(
                         method: "kill".to_owned(),
                         message: format!("no job `{job_id}`"),
                     })?;
+                if !job.visible_to(caller_session) {
+                    return Err(RemoteError::InvalidArguments {
+                        namespace: "job".to_owned(),
+                        method: "kill".to_owned(),
+                        message: format!("no job `{job_id}`"),
+                    });
+                }
                 let outcome = crate::api::job::kill_outcome(job.status);
                 if job.status.is_live() {
                     let _ = jobs.request_stop(&job_id);

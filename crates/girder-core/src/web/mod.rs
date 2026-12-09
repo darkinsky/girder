@@ -531,11 +531,189 @@ pub fn build_web_from_env() -> Web {
     let (fetch, search) = rpc::configured_endpoints_from_env();
     if let Some(provider) = fetch {
         let _ = web.register_fetch(Arc::new(provider) as Arc<dyn FetchProvider>);
+    } else {
+        let _ = web.register_fetch(Arc::new(HttpFetchProvider::default()) as Arc<dyn FetchProvider>);
     }
     if let Some(provider) = search {
         let _ = web.register_search(Arc::new(provider));
     }
     web
+}
+
+/// Built-in HTTP fetch provider matching upstream's default direct fetch behaviour.
+#[derive(Clone, Debug)]
+pub struct HttpFetchProvider {
+    /// Maximum response bytes read before truncating.
+    pub max_bytes: usize,
+    /// Per-request timeout.
+    pub timeout: std::time::Duration,
+}
+
+impl Default for HttpFetchProvider {
+    fn default() -> Self {
+        Self {
+            max_bytes: 2 * 1024 * 1024,
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+impl FetchProvider for HttpFetchProvider {
+    fn name(&self) -> &str {
+        "http"
+    }
+
+    fn fetch(
+        &self,
+        request: FetchRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> crate::core::scope::BoxFut<Result<FetchResult, WebError>> {
+        let max_bytes = self.max_bytes;
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let trimmed = request.url.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                return Err(WebError::Provider {
+                    provider: "http".to_owned(),
+                    reason: format!("unsupported URL scheme: {trimmed}"),
+                });
+            }
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .user_agent("girder/0.1")
+                .build()
+                .map_err(|error| WebError::Provider {
+                    provider: "http".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            let response = tokio::select! {
+                () = cancel.cancelled() => {
+                    return Err(WebError::Provider {
+                        provider: "http".to_owned(),
+                        reason: "cancelled".to_owned(),
+                    });
+                }
+                res = client.get(trimmed).send() => res.map_err(|error| WebError::Provider {
+                    provider: "http".to_owned(),
+                    reason: error.to_string(),
+                })?,
+            };
+            let final_url = response.url().to_string();
+            let status_code = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .split(';')
+                .next()
+                .unwrap_or("application/octet-stream")
+                .trim()
+                .to_ascii_lowercase();
+            let bytes = tokio::select! {
+                () = cancel.cancelled() => {
+                    return Err(WebError::Provider {
+                        provider: "http".to_owned(),
+                        reason: "cancelled".to_owned(),
+                    });
+                }
+                res = response.bytes() => res.map_err(|error| WebError::Provider {
+                    provider: "http".to_owned(),
+                    reason: error.to_string(),
+                })?,
+            };
+            let total_len = bytes.len();
+            let truncated = total_len > max_bytes;
+            let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
+            let body = if content_type == "application/json" || content_type.ends_with("+json") {
+                match serde_json::from_slice::<serde_json::Value>(slice) {
+                    Ok(value) => FetchBody::Json { value },
+                    Err(_) => FetchBody::Text {
+                        text: String::from_utf8_lossy(slice).into_owned(),
+                    },
+                }
+            } else if content_type.starts_with("text/")
+                || content_type == "application/xml"
+                || content_type == "application/xhtml+xml"
+                || content_type == "application/javascript"
+            {
+                let raw = String::from_utf8_lossy(slice);
+                let text = if content_type == "text/html" || content_type == "application/xhtml+xml" {
+                    strip_html_to_text(&raw)
+                } else {
+                    raw.into_owned()
+                };
+                FetchBody::Text { text }
+            } else {
+                FetchBody::Binary {
+                    media_type: content_type,
+                    bytes: u64::try_from(total_len).unwrap_or(u64::MAX),
+                }
+            };
+            Ok(FetchResult {
+                url: final_url,
+                status_code,
+                body,
+                truncated,
+            })
+        })
+    }
+}
+
+/// Reduces an HTML document to readable plain text by dropping `<script>`/`<style>` blocks and
+/// stripping markup tags.
+fn strip_html_to_text(html: &str) -> String {
+    let mut cleaned = String::with_capacity(html.len() / 2);
+    let mut in_tag = false;
+    let mut skip_until: Option<&'static str> = None;
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end_tag) = skip_until {
+            if lower[i..].starts_with(end_tag) {
+                i += end_tag.len();
+                skip_until = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_tag && bytes[i] == b'<' {
+            if lower[i..].starts_with("<script") {
+                skip_until = Some("</script>");
+                i += 7;
+                continue;
+            }
+            if lower[i..].starts_with("<style") {
+                skip_until = Some("</style>");
+                i += 6;
+                continue;
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+                if !cleaned.ends_with('\n') && !cleaned.ends_with(' ') {
+                    cleaned.push(' ');
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+    cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A provider that talks to one HTTP endpoint.

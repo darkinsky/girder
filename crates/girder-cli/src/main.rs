@@ -814,6 +814,10 @@ async fn serve(
     girder_core::AgentRuntime::set_team_sessions(&mut runtime, teams);
     girder_core::AgentRuntime::set_live_parents(&mut runtime, parents);
     girder_core::AgentRuntime::set_max_depth(&mut runtime, cli.max_depth);
+    girder_core::AgentRuntime::set_subagent_models(
+        &mut runtime,
+        validate_subagent_models(&cli.subagent_models)?,
+    );
     let session_factory_catalog = Arc::clone(&catalog);
     girder_core::register_session_send_message_tool(
         &tools,
@@ -872,7 +876,7 @@ async fn serve(
     register_capability_tools_with(&tools, &workspace, &goals, Arc::clone(&workflows));
     // The servers in settings, started once and held so a later restart stops the child that is
     // actually answering. An empty list is a deployment with no MCP, not a failure.
-    let (mcp_servers, mcp_live) = mount_mcp(Arc::clone(&tools)).await;
+    let (mcp_servers, mcp_live) = mount_mcp(Arc::clone(&tools), settings_store.as_ref()).await;
 
     // Workspace registrations: the directories a session may run in, persisted beside sessions.
     let workspaces = Arc::new(girder_core::api::config::WorkspaceRegistry::open(
@@ -911,6 +915,8 @@ async fn serve(
         &bus,
         local_credentials.clone(),
         &tools,
+        &settings_store,
+        &goals,
     );
     tools.register(girder_core::ask_user_question_tool_with_bus(
         Arc::clone(&questions),
@@ -1002,6 +1008,7 @@ async fn serve(
         remote.set_policy(Arc::new(girder_core::DirectoryPolicy::new(
             directory.as_ref().clone(),
         )));
+        remote.set_enforce_resolved_resources(true);
     }
 
     let remote_connection = Arc::new(girder_core::RemoteConnectionService::default());
@@ -1042,6 +1049,9 @@ async fn serve(
         girder_core::host::webserver::DEFAULT_COMPRESSION_LEVEL,
         girder_core::host::webserver::DEFAULT_COMPRESSION_THRESHOLD_BYTES,
     ));
+    let workspace_changes = Arc::new(girder_rpc::routes::WorkspaceChangesStore::default());
+    let plugin_detail_files = Arc::new(girder_rpc::routes::PluginDetailFilesStore::default());
+    let mcp_oauth_callbacks = Arc::new(girder_rpc::routes::McpOAuthCallbacks::default());
     let mut rpc_server = girder_rpc::RpcServer::new(Arc::clone(&bus))
         .watching(selected)
         .with_remote(Arc::clone(&remote))
@@ -1051,12 +1061,18 @@ async fn serve(
             Arc::clone(&attachments),
             Arc::clone(&staged_uploads),
         )
+        .with_workspace_changes(workspace_changes)
+        .with_plugin_detail_files(plugin_detail_files)
+        .with_mcp_oauth_callbacks(mcp_oauth_callbacks)
         .with_remote_connection(Arc::clone(&remote_connection))
         .with_shutdown(cancel.clone());
     if let Some(directory) = directory {
         rpc_server = rpc_server.with_peer_directory(directory);
     }
     if let Some(static_frontend) = static_frontend {
+        if let Some(boot) = girder_rpc::discover_from_dist(&static_frontend.dist_index) {
+            rpc_server = rpc_server.with_client_boot(Arc::new(boot));
+        }
         rpc_server = rpc_server.with_static_frontend(static_frontend);
     }
     if let Some(browser_auth) = browser_auth {
@@ -1440,11 +1456,13 @@ fn register_workspace_file_surface(
     bus: &Arc<EventBus>,
     local_credentials: Option<Arc<girder_core::LocalCredentialSource>>,
     tools: &Arc<girder_core::ToolRegistry>,
+    settings: &Arc<dyn girder_core::SettingsStore>,
+    live_goals: &Arc<std::sync::Mutex<girder_core::GoalState>>,
 ) -> Arc<girder_core::QuestionQueue> {
     // Settings share this function rather than `serve` because they are the other half of what a client configures --
     // and because `serve` has been at the length limit three times now, which is the lint saying the same thing.
-    register_settings_surface(remote);
-    register_goal_surface(remote, bus);
+    register_settings_surface(remote, settings, bus);
+    register_goal_surface(remote, bus, live_goals);
     let questions = register_question_surface(remote);
     // The rest of the `workspace` surface -- renaming, ordering, pinning, archiving. The module has
     // held all seven of upstream's mutations since it was written and nothing called it, so
@@ -1618,15 +1636,10 @@ fn register_workspace_file_surface(
         &tools,
         Arc::clone(&plugin_entries),
     );
-    girder_core::boot::plugin_manager_rpc::register_plugin_inventory_methods(remote, &{
-        let mut entries = girder_core::boot::plugin_entries::Registry::new();
-        entries.insert(girder_core::boot::plugin_entries::Entry {
-            entry_id: "cli".to_owned(),
-            module_name: "@deepseek-ai/dsh".to_owned(),
-            options_id: "@deepseek-ai/dsh".to_owned(),
-        });
-        Arc::new(entries)
-    });
+    girder_core::boot::plugin_manager_rpc::register_plugin_inventory_methods(
+        remote,
+        &plugin_entries,
+    );
     // `officeKit.*`: the rendering generation is answered; `render` refuses with `no_renderer`
     // because converting a document needs an engine this build does not embed.
     girder_core::document::office_kit::register_office_kit_methods(remote);
@@ -1820,10 +1833,9 @@ fn apply_model_limits(
 }
 
 /// The MCP servers written under `mcp.servers`. A missing or unreadable list is no servers.
-fn configured_mcp_servers() -> Vec<girder_core::mcp::config::ServerConfig> {
-    let settings: Arc<dyn girder_core::SettingsStore> = Arc::new(
-        girder_core::FileSettingsStore::open(sessions_root().join("settings.json")),
-    );
+fn configured_mcp_servers(
+    settings: &dyn girder_core::SettingsStore,
+) -> Vec<girder_core::mcp::config::ServerConfig> {
     match settings.get("mcp.servers") {
         Some(value) => girder_core::parse_mcp_config(&value).unwrap_or_else(|error| {
             eprintln!("[mcp] `mcp.servers` was not used: {error}");
@@ -1836,11 +1848,12 @@ fn configured_mcp_servers() -> Vec<girder_core::mcp::config::ServerConfig> {
 /// Starts each enabled server and registers its tools on the same registry the model calls.
 async fn mount_mcp(
     tools: Arc<girder_core::ToolRegistry>,
+    settings: &dyn girder_core::SettingsStore,
 ) -> (
     Arc<Vec<girder_core::mcp::config::ServerConfig>>,
     Arc<girder_core::McpRegistry>,
 ) {
-    let configs = configured_mcp_servers();
+    let configs = configured_mcp_servers(settings);
     let registry = Arc::new(girder_core::McpRegistry::new());
     for server in configs.iter().filter(|server| server.enabled) {
         let transport = Arc::new(girder_core::McpSubprocess::new(
@@ -1938,7 +1951,10 @@ fn build_provider_with_lookup(
         });
     };
     eprintln!("[provider] live: {}", cli.model);
-    provider
+    Arc::new(girder_core::RetryingProvider::new(
+        provider,
+        call_retry_policy(&cli.model),
+    ))
 }
 
 fn call_retry_policy(model: &str) -> girder_core::RetryPolicy {
@@ -2156,9 +2172,14 @@ fn boot_env_report(layers: &EnvLayers) -> Option<String> {
 /// A goal decides whether a turn ends the session or continues it, and 575 lines of state machine were reachable only from
 /// inside this build. The store is in-memory on purpose: `goal.rs` treats a restart as disarming a goal, so persisting one
 /// across a restart would contradict the rule the state machine is built on.
-fn register_goal_surface(remote: &mut girder_core::RemoteRegistry, bus: &Arc<EventBus>) {
+fn register_goal_surface(
+    remote: &mut girder_core::RemoteRegistry,
+    bus: &Arc<EventBus>,
+    live_goals: &Arc<std::sync::Mutex<girder_core::GoalState>>,
+) {
     let goals = Arc::new(girder_core::MemoryGoalStore::new());
     goals.bind_bus(Arc::clone(bus));
+    goals.bind_live_state(Arc::clone(live_goals));
     let goals: Arc<dyn girder_core::GoalStore> = goals;
     girder_core::register_goal_methods(remote, &goals);
 }
@@ -2181,12 +2202,12 @@ fn register_question_surface(
     questions
 }
 
-fn register_settings_surface(remote: &mut girder_core::RemoteRegistry) {
-    // A file, not the in-memory store, so a restart preserves the values the browser configured.
-    let path = sessions_root().join("settings.json");
-    let settings: Arc<dyn girder_core::SettingsStore> =
-        Arc::new(girder_core::FileSettingsStore::open(path));
-    girder_core::register_settings_methods(remote, &settings);
+fn register_settings_surface(
+    remote: &mut girder_core::RemoteRegistry,
+    settings: &Arc<dyn girder_core::SettingsStore>,
+    bus: &Arc<EventBus>,
+) {
+    girder_core::register_settings_methods_with_bus(remote, settings, Some(Arc::clone(bus)));
 }
 
 fn register_host_surface(remote: &mut girder_core::RemoteRegistry, workspace: &std::path::Path) {
@@ -2451,7 +2472,9 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     // The capability tools need a goal state; a prompt run gets its own, which is the same lifetime as the run.
     let goals = Arc::new(std::sync::Mutex::new(girder_core::GoalState::new()));
     register_capability_tools(&tools, &workspace, &goals);
-    let _mcp = mount_mcp(Arc::clone(&tools)).await;
+    let prompt_settings =
+        girder_core::FileSettingsStore::open(sessions_root().join("settings.json"));
+    let _mcp = mount_mcp(Arc::clone(&tools), &prompt_settings).await;
 
     let local_creds = local_credentials().ok();
     let refresh_creds = local_creds.clone();

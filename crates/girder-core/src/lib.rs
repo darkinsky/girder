@@ -210,7 +210,7 @@ pub use context::instructions::{
     discover as discover_instructions, load as load_instructions, render as render_instructions,
 };
 pub use core::agent::{
-    Agent, AgentHandle, AgentOptions, AgentSpec, ModelSelection, ModelSelectionState,
+    Agent, AgentHandle, AgentOptions, AgentPhase, AgentSpec, ModelSelection, ModelSelectionState,
     ModelSelectionView, SelectionError, SelectionSource, inbox_changes,
     validate as validate_model_selection,
 };
@@ -556,6 +556,7 @@ pub use settings::config::{
 pub use settings::file::FileSettingsStore;
 pub use settings::rpc::{
     MemorySettingsStore, SettingsStore, UnavailableSettingsStore, register_settings_methods,
+    register_settings_methods_with_bus,
 };
 pub use shell::exec::{
     AdvisorySandbox, Enforcement, ExecError, ExecOptions, ExecOutput, PathPolicy, Sandbox,
@@ -708,8 +709,8 @@ pub use util::time::{
 };
 pub use web::tools::{DEFAULT_SOURCES as WEB_DEFAULT_SOURCES, fetch_tool, search_tool};
 pub use web::{
-    EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult, SearchProvider,
-    SearchRequest, SearchResult, SearchSource, Web, WebError, WebProvidersChanged,
+    EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult, HttpFetchProvider,
+    SearchProvider, SearchRequest, SearchResult, SearchSource, Web, WebError, WebProvidersChanged,
     build_web_from_env,
 };
 pub use boot::plugin_entries::{PluginInstallLog, PluginInstallState, PluginManagerChanged, PluginUpdateState};

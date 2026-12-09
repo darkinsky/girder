@@ -469,10 +469,13 @@ impl Fiber {
             dispose().await;
         }
 
-        // Dropping the senders ends every observer's `recv` loop.
+        // Deliver the terminal `Disposed` state before dropping the senders so every observer's
+        // `recv` loop observes the transition and then terminates cleanly.
+        for sender in &subscribers {
+            let _ = sender.send(FiberState::Disposed);
+        }
         drop(subscribers);
         self.signal.notify_waiters();
-        self.notify(FiberState::Disposed);
     }
 
     /// Records that `dependent` now holds this fiber's services.

@@ -107,6 +107,16 @@ pub fn register_agent_team_methods(
             let Some(record) = catalog.read(&session_id).await else {
                 return Ok(json!({ "ok": false, "code": "session_not_found", "sessionId": session_id }));
             };
+            // Derive root ownership from the session header when the caller omitted `rootSessionId`
+            // so a child session cannot bypass the lead-only gate by omitting the parameter.
+            if root.is_none()
+                && catalog
+                    .session_header(&session_id)
+                    .and_then(|header| header.parent_session)
+                    .is_some()
+            {
+                return Ok(lead_required());
+            }
             let current = is_enabled(&record.events);
             if current == enabled {
                 // Only when it differs: a client calls this on every toggle, and an unconditional

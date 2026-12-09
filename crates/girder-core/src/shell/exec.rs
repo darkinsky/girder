@@ -527,6 +527,7 @@ pub(crate) fn launch_argv(
             }
             crate::sandbox::policy::Runner::Landlock => crate::sandbox::landlock::probe(),
             crate::sandbox::policy::Runner::Seatbelt
+            | crate::sandbox::policy::Runner::WindowsAcl
                 if runner.program().is_some_and(has_program) =>
             {
                 Some(crate::sandbox::policy::static_enforcement(runner))

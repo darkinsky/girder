@@ -297,15 +297,6 @@ impl<L: ?Sized> Slots<L> {
         }
     }
 
-    /// Snapshots the listeners so dispatch never holds the bus lock across a callback: a listener
-    /// that registers another listener would otherwise deadlock on the same mutex.
-    fn snapshot(&self) -> Vec<Arc<L>> {
-        self.entries
-            .iter()
-            .map(|entry| Arc::clone(&entry.listener))
-            .collect()
-    }
-
     /// Listeners paired with their scope, for a scoped dispatch.
     fn snapshot_scoped(&self) -> Vec<(ListenerScope, Arc<L>)> {
         self.entries
@@ -759,12 +750,14 @@ impl EventBus {
         let listeners = slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .snapshot();
-        let futures = listeners.into_iter().map(|listener| {
-            let args = args.clone();
-            async move {
-                listener(args).await;
-            }
+            .snapshot_scoped();
+        let futures = listeners.into_iter().filter_map(|(scope, listener)| {
+            (scope == ListenerScope::Global).then(|| {
+                let args = args.clone();
+                async move {
+                    listener(args).await;
+                }
+            })
         });
         // `join_all` awaits every future; a listener that panics still unwinds the caller, which is
         // what upstream's `Promise.allSettled` + `AggregateError` could not do either.
@@ -821,9 +814,12 @@ impl EventBus {
         let listeners = slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .snapshot();
+            .snapshot_scoped();
         let mut verdict = None;
-        for listener in listeners {
+        for (scope, listener) in listeners {
+            if scope != ListenerScope::Global {
+                continue;
+            }
             if let Some(found) = listener(args.clone()).await {
                 verdict = Some(found);
                 break;
@@ -847,9 +843,12 @@ impl EventBus {
         let listeners = slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .snapshot();
+            .snapshot_scoped();
         let mut verdict = None;
-        for listener in listeners {
+        for (scope, listener) in listeners {
+            if scope != ListenerScope::Global {
+                continue;
+            }
             if let Some(found) = listener(args.clone()) {
                 verdict = Some(found);
                 break;
@@ -872,7 +871,10 @@ impl EventBus {
         let layers: Vec<Layer<W::Out, W::Args>> = slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .snapshot();
+            .snapshot_scoped()
+            .into_iter()
+            .filter_map(|(scope, layer)| (scope == ListenerScope::Global).then_some(layer))
+            .collect();
         self.announce(W::NAME, &args);
         Chain::new(layers.into(), Arc::new(terminal)).run(args)
     }
