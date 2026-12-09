@@ -1,0 +1,17 @@
+---
+description: 本仓库直接在 master 提交并推送，禁止 leflow 和功能分支
+alwaysApply: true
+---
+
+# Git 工作流
+
+这个仓库永远不使用 leflow，也不要运行 `git leflow`。
+
+提交和推送直接在 `master` 上完成：
+
+- 在 `master` 上 `git add` 与 `git commit`
+- 用 `git push origin master` 推送
+- 不要为了提交而新建功能分支
+- 不要发起 leflow 合并请求
+
+用户要求提交并 push 时，目标就是 `master`。
