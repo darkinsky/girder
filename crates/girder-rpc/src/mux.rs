@@ -21,7 +21,8 @@ use tokio::sync::mpsc;
 
 use girder_core::api::gateway::Connection;
 
-const STREAM_INBOX_BYTES: u64 = 4 * 1024 * 1024;
+/// Upstream's `streamInboxBytes` default (256 KiB), overridable via `GIRDER_STREAM_INBOX_BYTES`.
+const STREAM_INBOX_BYTES: u64 = 256 * 1024;
 /// Encoded downlink bytes one connection may have queued and unwritten before every logical stream
 /// on it pauses reading its source.
 ///
@@ -35,6 +36,31 @@ const STREAM_OUTBOX_BYTES: u64 = 1024 * 1024;
 /// `Heartbeat` performs the two missed-ping ticks and a verification tick, so a silent peer is
 /// closed after roughly three intervals while ordinary Pong/frame activity resets the counter.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+fn configured_stream_inbox_bytes() -> u64 {
+    std::env::var("GIRDER_STREAM_INBOX_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(STREAM_INBOX_BYTES)
+}
+
+fn configured_stream_outbox_bytes() -> u64 {
+    std::env::var("GIRDER_STREAM_OUTBOX_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(STREAM_OUTBOX_BYTES)
+}
+
+fn configured_heartbeat_interval() -> Duration {
+    std::env::var("GIRDER_HEARTBEAT_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(HEARTBEAT_INTERVAL)
+}
 
 enum Outbound {
     Frame(ServerMessage),
@@ -249,7 +275,7 @@ pub async fn serve(
         .map(|connection| connection.peer().clone());
     let directory = connection.as_ref().map(Connection::directory);
     let (mut sink, mut stream) = socket.split();
-    let (out_tx, mut out_rx) = Outbox::new(STREAM_OUTBOX_BYTES, 256);
+    let (out_tx, mut out_rx) = Outbox::new(configured_stream_outbox_bytes(), 256);
     let writer_queued = Arc::clone(&out_tx.queued);
     let writer_drained = Arc::clone(&out_tx.drained);
     let mut writer = tokio::spawn(async move {
@@ -285,7 +311,7 @@ pub async fn serve(
     });
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
-    let mut table = StreamTable::new(STREAM_INBOX_BYTES);
+    let mut table = StreamTable::new(configured_stream_inbox_bytes());
     let mut tasks: BTreeMap<String, Running> = BTreeMap::new();
     let mut heartbeat = Heartbeat::new();
     let peer_disposed = async {
@@ -295,7 +321,7 @@ pub async fn serve(
         }
     };
     tokio::pin!(peer_disposed);
-    let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut ticker = tokio::time::interval(configured_heartbeat_interval());
     ticker.tick().await;
 
     'connection: loop {

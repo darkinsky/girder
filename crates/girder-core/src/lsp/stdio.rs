@@ -84,12 +84,21 @@ pub fn commands_present(mut present: impl FnMut(&str) -> bool) -> Vec<&'static s
         .collect()
 }
 
+struct PooledClient {
+    workspace: PathBuf,
+    _child: Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    next_id: u64,
+}
+
 struct StdioServer {
     command: String,
     args: Vec<String>,
     extensions: Vec<String>,
     languages: Vec<(String, String)>,
     workspace: PathBuf,
+    pool: Arc<tokio::sync::Mutex<Option<PooledClient>>>,
 }
 
 impl StdioServer {
@@ -108,6 +117,7 @@ impl StdioServer {
                 .map(|(extension, language)| ((*extension).to_owned(), (*language).to_owned()))
                 .collect(),
             workspace: workspace.to_path_buf(),
+            pool: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -141,29 +151,24 @@ impl Provider for StdioServer {
         } else {
             request.workspace_root.clone()
         };
-        Box::pin(async move { query_stdio(&command, &args, &workspace, &language, &request).await })
+        let pool = Arc::clone(&self.pool);
+        Box::pin(async move {
+            query_stdio_pooled(&pool, &command, &args, &workspace, &language, &request).await
+        })
     }
 }
 
-async fn query_stdio(
+async fn spawn_initialized_client(
     command: &str,
     args: &[String],
     workspace: &Path,
-    language: &str,
-    request: &Request,
-) -> Result<Answer, LspError> {
-    let name = command.to_owned();
+) -> Result<PooledClient, String> {
     let mut options = crate::shell::exec::ExecOptions::default();
     options.cwd = Some(workspace.to_path_buf());
     options.workspace = Some(workspace.to_path_buf());
     options.confine = Some(crate::shell::SandboxMode::WorkspaceWrite);
     let (program, launch_args) =
-        crate::shell::exec::launch_argv(command, args, &options).map_err(|error| {
-            LspError::Protocol {
-                name: name.clone(),
-                reason: error.to_string(),
-            }
-        })?;
+        crate::shell::exec::launch_argv(command, args, &options).map_err(|e| e.to_string())?;
     let mut child = Command::new(program)
         .args(launch_args)
         .current_dir(workspace)
@@ -172,31 +177,7 @@ async fn query_stdio(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| LspError::Protocol {
-            name: name.clone(),
-            reason: error.to_string(),
-        })?;
-    let result = tokio::time::timeout(
-        Duration::from_secs(20),
-        exchange(&mut child, workspace, language, request),
-    )
-    .await;
-    let _ = child.kill().await;
-    match result {
-        Ok(answer) => answer.map_err(|reason| LspError::Protocol { name, reason }),
-        Err(_) => Err(LspError::Protocol {
-            name,
-            reason: "the language server did not answer within 20s".to_owned(),
-        }),
-    }
-}
-
-async fn exchange(
-    child: &mut Child,
-    workspace: &Path,
-    language: &str,
-    request: &Request,
-) -> Result<Answer, String> {
+        .map_err(|e| e.to_string())?;
     let mut stdin = child
         .stdin
         .take()
@@ -206,8 +187,6 @@ async fn exchange(
         .take()
         .ok_or_else(|| "the language server has no stdout".to_owned())?;
     let root = file_uri(workspace);
-    let path_uri = file_uri(&request.path);
-    let text = std::fs::read_to_string(&request.path).unwrap_or_default();
     write_message(
         &mut stdin,
         &json!({
@@ -229,8 +208,26 @@ async fn exchange(
         &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
     )
     .await?;
+    Ok(PooledClient {
+        workspace: workspace.to_path_buf(),
+        _child: child,
+        stdin,
+        stdout,
+        next_id: 2,
+    })
+}
+
+async fn exchange_pooled(
+    client: &mut PooledClient,
+    language: &str,
+    request: &Request,
+) -> Result<Answer, String> {
+    let path_uri = file_uri(&request.path);
+    let text = std::fs::read_to_string(&request.path).unwrap_or_default();
+    let req_id = client.next_id;
+    client.next_id += 1;
     write_message(
-        &mut stdin,
+        &mut client.stdin,
         &json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
@@ -238,7 +235,7 @@ async fn exchange(
                 "textDocument": {
                     "uri": path_uri,
                     "languageId": language,
-                    "version": 1,
+                    "version": req_id,
                     "text": text
                 }
             }
@@ -246,10 +243,10 @@ async fn exchange(
     )
     .await?;
     write_message(
-        &mut stdin,
+        &mut client.stdin,
         &json!({
             "jsonrpc": "2.0",
-            "id": 2,
+            "id": req_id,
             "method": request.operation.method(),
             "params": {
                 "textDocument": {"uri": path_uri},
@@ -259,8 +256,75 @@ async fn exchange(
         }),
     )
     .await?;
-    let response = read_response(&mut stdin, &mut stdout, 2).await?;
+    let response = read_response(&mut client.stdin, &mut client.stdout, req_id).await?;
+    let _ = write_message(
+        &mut client.stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": {
+                "textDocument": {"uri": path_uri}
+            }
+        }),
+    )
+    .await;
     Ok(decode_answer(request.operation, &response))
+}
+
+async fn query_stdio_pooled(
+    pool: &tokio::sync::Mutex<Option<PooledClient>>,
+    command: &str,
+    args: &[String],
+    workspace: &Path,
+    language: &str,
+    request: &Request,
+) -> Result<Answer, LspError> {
+    let name = command.to_owned();
+    let mut guard = pool.lock().await;
+    let needs_spawn = match guard.as_mut() {
+        Some(client) if client.workspace == workspace => {
+            client._child.try_wait().ok().flatten().is_some()
+        }
+        _ => true,
+    };
+    if needs_spawn {
+        *guard = None;
+        let client = tokio::time::timeout(
+            Duration::from_secs(20),
+            spawn_initialized_client(command, args, workspace),
+        )
+        .await
+        .map_err(|_| LspError::Protocol {
+            name: name.clone(),
+            reason: "the language server did not initialize within 20s".to_owned(),
+        })?
+        .map_err(|reason| LspError::Protocol {
+            name: name.clone(),
+            reason,
+        })?;
+        *guard = Some(client);
+    }
+    let client = guard.as_mut().expect("client just initialized");
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        exchange_pooled(client, language, request),
+    )
+    .await;
+    match result {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(reason)) => {
+            // Drop broken connection so the next query spawns a fresh server.
+            *guard = None;
+            Err(LspError::Protocol { name, reason })
+        }
+        Err(_) => {
+            *guard = None;
+            Err(LspError::Protocol {
+                name,
+                reason: "the language server did not answer within 20s".to_owned(),
+            })
+        }
+    }
 }
 
 async fn write_message(
