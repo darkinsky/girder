@@ -709,9 +709,9 @@ pub use util::time::{
 };
 pub use web::tools::{DEFAULT_SOURCES as WEB_DEFAULT_SOURCES, fetch_tool, search_tool};
 pub use web::{
-    EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult, HttpFetchProvider,
-    SearchProvider, SearchRequest, SearchResult, SearchSource, Web, WebError, WebProvidersChanged,
-    build_web_from_env,
+    DeepSeekSearchProvider, EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult,
+    HttpFetchProvider, SearchProvider, SearchRequest, SearchResult, SearchSource, Web, WebError,
+    WebProvidersChanged, build_web_from_env,
 };
 pub use boot::plugin_entries::{PluginInstallLog, PluginInstallState, PluginManagerChanged, PluginUpdateState};
 pub use boot::plugin_market_rpc::PluginMarketChanged;
@@ -737,7 +737,8 @@ pub use workspace::controller::{
     MAX_DIRECTORY_ENTRIES, MutableAccess, PickerCapability, PickerError, SystemDocuments,
     WorkspaceFeed, default_workspace_path, is_default_workspace_title, register_directory_picker,
     register_initialize_default, register_initialize_default_with_sessions,
-    register_workspace_follow, register_workspace_follow_allow_all, validate_directory_name,
+    register_workspace_follow, register_workspace_follow_allow_all,
+    register_workspace_follow_with_peers, validate_directory_name,
     validate_documents_directory, validate_documents_directory_for, workspace_display_title,
     workspace_id_for_path,
 };

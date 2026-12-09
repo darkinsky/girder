@@ -1107,11 +1107,45 @@ pub(crate) fn settle_result(
                     .get("outcome")
                     .and_then(|outcome| outcome.get("value"))
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("rejected"),
-                "next" => "next",
-                _ => "rejected",
+                    .unwrap_or("rejected")
+                    .to_owned(),
+                "next" => "next".to_owned(),
+                "rejected" => {
+                    if let Some(error) = args.get("outcome").and_then(|o| o.get("error")) {
+                        let name = error
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Error");
+                        let code = error
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let message = error
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let details = error.get("details");
+                        let mut summary = format!("rejected:{name}");
+                        if !code.is_empty() {
+                            summary.push(':');
+                            summary.push_str(code);
+                        }
+                        if !message.is_empty() {
+                            summary.push_str(": ");
+                            summary.push_str(message);
+                        }
+                        if let Some(details) = details {
+                            summary.push_str(" | details=");
+                            summary.push_str(&details.to_string());
+                        }
+                        summary
+                    } else {
+                        "rejected".to_owned()
+                    }
+                }
+                _ => "rejected".to_owned(),
             };
-            let _ = girder_core::complete_approval(call_id, outcome);
+            let _ = girder_core::complete_approval(call_id, &outcome);
         }
     }
     Ok(Some((client_id.to_owned(), event_id.to_owned())))

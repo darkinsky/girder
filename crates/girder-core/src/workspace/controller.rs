@@ -868,6 +868,95 @@ pub fn register_workspace_follow_allow_all(
     register_workspace_follow(registry, workspaces, preferences, feed, Arc::new(AllowAll));
 }
 
+/// Per-peer access adapter backed by [`girder_core::api::gateway::PeerDirectory`].
+struct PeerFollowAccess {
+    directory: Arc<girder_core::api::gateway::PeerDirectory>,
+    peer: girder_core::api::gateway::Peer,
+}
+
+impl FollowAccess for PeerFollowAccess {
+    fn allows_workspace(&self, workspace_id: &str) -> bool {
+        self.directory.allows_resources(
+            &self.peer,
+            "workspace.follow",
+            &[girder_core::api::remotes::Resource::new(
+                "workspace",
+                workspace_id,
+            )],
+        )
+    }
+
+    fn allows_session(&self, session_id: &str) -> bool {
+        self.directory.allows_resources(
+            &self.peer,
+            "workspace.follow",
+            &[girder_core::api::remotes::Resource::new(
+                "session",
+                session_id,
+            )],
+        )
+    }
+}
+
+/// Registers `workspace.follow` filtering workspaces and sessions per calling peer via `directory`.
+pub fn register_workspace_follow_with_peers(
+    registry: &mut RemoteRegistry,
+    workspaces: &Arc<WorkspaceRegistry>,
+    preferences: &Arc<dyn WorkspacePreferences>,
+    feed: &Arc<WorkspaceFeed>,
+    directory: Arc<girder_core::api::gateway::PeerDirectory>,
+) {
+    let workspaces = Arc::clone(workspaces);
+    let preferences = Arc::clone(preferences);
+    let feed = Arc::clone(feed);
+    registry.declare(NAMESPACE, FOLLOW_METHOD, Declaration::read(NAMESPACE));
+    registry.register_stream(NAMESPACE, FOLLOW_METHOD, move |open| {
+        let workspaces = Arc::clone(&workspaces);
+        let preferences = Arc::clone(&preferences);
+        let feed = Arc::clone(&feed);
+        let directory = Arc::clone(&directory);
+        Box::pin(async move {
+            let peer_id = girder_core::api::gateway::PeerId::new(&open.call.peer);
+            let access: Arc<dyn FollowAccess> = if let Some(peer) = directory.peer(&peer_id) {
+                Arc::new(PeerFollowAccess { directory, peer })
+            } else {
+                Arc::new(AllowAll)
+            };
+            let mut cursor = open
+                .call
+                .args
+                .get("afterSeq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut uplink_open = true;
+            loop {
+                let notified = workspaces.notified();
+                tokio::pin!(notified);
+                feed.refresh(workspaces.as_ref(), preferences.as_ref());
+                let page = feed.page(cursor, usize::MAX, access.as_ref());
+                for frame in page.frames {
+                    if !open.push(frame) {
+                        return;
+                    }
+                }
+                cursor = page.next_seq;
+                tokio::select! {
+                    () = open.cancel.cancelled() => return,
+                    incoming = open.uplink.recv(), if uplink_open => {
+                        match incoming {
+                            Ok(Some(_)) => {}
+                            Ok(None) => uplink_open = false,
+                            Err(_) => return,
+                        }
+                    }
+                    () = &mut notified => {}
+                    () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                }
+            }
+        })
+    });
+}
+
 // ---- first-use directory policy ---------------------------------------------------------------
 
 /// Where the first-use Documents directory comes from.

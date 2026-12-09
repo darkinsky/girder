@@ -536,8 +536,143 @@ pub fn build_web_from_env() -> Web {
     }
     if let Some(provider) = search {
         let _ = web.register_search(Arc::new(provider));
+    } else if let Some(provider) = DeepSeekSearchProvider::from_env() {
+        let _ = web.register_search(Arc::new(provider));
     }
     web
+}
+
+/// DeepSeek Web Search provider configured via `DEEPSEEK_SEARCH_ENDPOINT` and
+/// `DEEPSEEK_SEARCH_API_KEY` (falling back to `DEEPSEEK_API_KEY`).
+#[derive(Clone, Debug)]
+pub struct DeepSeekSearchProvider {
+    /// Search API endpoint URL.
+    pub endpoint: String,
+    /// Bearer token for authenticating against the search API.
+    pub api_key: String,
+    /// Per-request timeout.
+    pub timeout: std::time::Duration,
+}
+
+impl DeepSeekSearchProvider {
+    /// Constructs a provider when both endpoint and API key are present in the environment.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let endpoint = std::env::var("DEEPSEEK_SEARCH_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())?;
+        let api_key = std::env::var("DEEPSEEK_SEARCH_API_KEY")
+            .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())?;
+        Some(Self {
+            endpoint,
+            api_key,
+            timeout: std::time::Duration::from_secs(30),
+        })
+    }
+}
+
+impl SearchProvider for DeepSeekSearchProvider {
+    fn name(&self) -> &str {
+        "deepseek"
+    }
+
+    fn search(
+        &self,
+        request: SearchRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> crate::core::scope::BoxFut<Result<SearchResult, WebError>> {
+        let endpoint = self.endpoint.clone();
+        let api_key = self.api_key.clone();
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|error| WebError::Provider {
+                    provider: "deepseek".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            let payload = serde_json::json!({
+                "query": request.query,
+                "max_results": request.max_results,
+            });
+            let response = tokio::select! {
+                () = cancel.cancelled() => {
+                    return Err(WebError::Provider {
+                        provider: "deepseek".to_owned(),
+                        reason: "cancelled".to_owned(),
+                    });
+                }
+                res = client
+                    .post(&endpoint)
+                    .bearer_auth(&api_key)
+                    .json(&payload)
+                    .send() => res.map_err(|error| WebError::Provider {
+                        provider: "deepseek".to_owned(),
+                        reason: error.to_string(),
+                    })?,
+            };
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                let body = response.text().await.unwrap_or_default();
+                return Err(WebError::Provider {
+                    provider: "deepseek".to_owned(),
+                    reason: format!("HTTP {status}: {body}"),
+                });
+            }
+            let value: serde_json::Value =
+                response.json().await.map_err(|error| WebError::Provider {
+                    provider: "deepseek".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            let content = value
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let sources = value
+                .get("results")
+                .or_else(|| value.get("sources"))
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let url = item.get("url")?.as_str()?.to_owned();
+                            Some(SearchSource {
+                                url,
+                                title: item
+                                    .get("title")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                                snippet: item
+                                    .get("snippet")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                                summary: item
+                                    .get("summary")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                                published_at: item
+                                    .get("publishedAt")
+                                    .or_else(|| item.get("published_at"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(SearchResult {
+                content,
+                sources,
+                truncated: false,
+            })
+        })
+    }
 }
 
 /// Built-in HTTP fetch provider matching upstream's default direct fetch behaviour.

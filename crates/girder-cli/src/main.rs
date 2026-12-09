@@ -1009,6 +1009,17 @@ async fn serve(
             directory.as_ref().clone(),
         )));
         remote.set_enforce_resolved_resources(true);
+        let peer_feed = Arc::new(girder_core::WorkspaceFeed::new(
+            workspaces.as_ref(),
+            preferences.as_ref(),
+        ));
+        girder_core::register_workspace_follow_with_peers(
+            &mut remote,
+            &workspaces,
+            &preferences,
+            &peer_feed,
+            Arc::clone(directory),
+        );
     }
 
     let remote_connection = Arc::new(girder_core::RemoteConnectionService::default());
