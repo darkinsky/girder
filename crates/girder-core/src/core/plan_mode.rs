@@ -334,7 +334,7 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                             settled: false,
                         };
                         let questions = serde_json::json!([{
-                            "id": "review",
+                            "id": "plan-review",
                             "header": "Plan review",
                             "question": "Approve this plan and leave plan mode?",
                             "detail": plan,
@@ -381,8 +381,9 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                             }
                         };
                         if value.is_null() {
-                            return Ok(crate::core::tools::ToolResult::text(
+                            return Ok(crate::core::tools::ToolResult::with_value(
                                 "The user dismissed the plan review to reply in their own words; plan mode remains active.",
+                                serde_json::json!({ "approved": false }),
                             ));
                         }
                         let review_item =
@@ -391,7 +392,10 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                                 .and_then(Value::as_array)
                                 .and_then(|answers| {
                                     answers.iter().find(|entry| {
-                                        entry.get("id").and_then(Value::as_str) == Some("review")
+                                        matches!(
+                                            entry.get("id").and_then(Value::as_str),
+                                            Some("plan-review") | Some("review")
+                                        )
                                     })
                                 });
                         let approved = review_item.is_some_and(|item| {
@@ -399,9 +403,8 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                             let is_approve = selected.is_some_and(|vals| {
                                 vals.len() == 1 && vals[0].as_str() == Some("Approve")
                             });
-                            let no_custom = item
-                                .get("custom")
-                                .is_none_or(|c| c.is_null() || c.as_str() == Some(""));
+                            // Upstream: any defined `custom` field (even empty string) is treated as feedback, not clean approval.
+                            let no_custom = item.get("custom").is_none_or(Value::is_null);
                             is_approve && no_custom
                         });
                         if !approved {
@@ -427,7 +430,10 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
                                 "the plan was approved but the session could not record it: {error}"
                             )));
                         }
-                        return Ok(crate::core::tools::ToolResult::text(APPROVED));
+                        return Ok(crate::core::tools::ToolResult::with_value(
+                            APPROVED,
+                            serde_json::json!({ "approved": true }),
+                        ));
                     }
                     let Some(mut request) =
                         Request::new(EXIT_TOOL, "Approve this plan and leave plan mode?")

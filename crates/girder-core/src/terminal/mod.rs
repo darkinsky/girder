@@ -23,20 +23,14 @@
 //! bound is the caller's.
 
 pub mod attach;
-pub mod attach_rpc;
 pub mod buffer;
 pub mod controller;
 pub mod env;
 pub mod local;
-pub mod meta;
-pub mod persist;
 #[cfg(unix)]
 mod pty_io;
-pub mod retain;
-pub mod retain_rpc;
 pub mod rpc;
 pub mod rpc_extra;
-pub mod screen_rpc;
 pub mod tool;
 
 use std::collections::VecDeque;

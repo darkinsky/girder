@@ -30,10 +30,9 @@ fn read_image_tool(workspace: PathBuf, images: Arc<FileStore>) -> ToolDefinition
     });
     ToolDefinition::new(
         "read_image",
-        "Read a PNG, JPEG, WebP, or GIF file and return the image itself. Large images are refused rather than silently changed.",
+        "Read a PNG, JPEG, WebP, or GIF file and return the image itself.",
         json!({
             "type": "object",
-            "additionalProperties": false,
             "required": ["file_path"],
             "properties": {
                 "file_path": {"type": "string", "description": "Path to the image file, absolute or relative to the workspace."}
@@ -59,7 +58,7 @@ async fn read_image(
             "`file_path` is required and must not be empty",
         ));
     };
-    let path_args = json!({"path": file_path});
+    let path_args = json!({"file_path": file_path});
     let root = context.workspace_root(workspace);
     let path = match crate::fs::file_tools::resolve(
         &path_args,
@@ -92,39 +91,59 @@ async fn read_image(
             path.display()
         )));
     };
-    let dimensions = image_dimensions(media_type, &data);
+    let (width, height) = image_dimensions(media_type, &data).unwrap_or((0, 0));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let data_len = data.len();
     let reference = match images.insert(
         "read-image",
         DecodedImage {
             data,
             media_type: media_type.to_owned(),
-            name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned()),
+            name: name.clone(),
         },
     ) {
         Ok(reference) => reference,
         Err(error) => return Ok(ToolResult::error(format!("cannot store image: {error}"))),
     };
-    let mut value = json!({
-        "path": path.display().to_string(),
-        "image": {
-            "attachmentId": reference.id,
-            "mediaType": reference.media_type,
-            "bytes": reference.bytes
-        }
+    context.observe(
+        &path,
+        crate::core::observation::Observation::Present(
+            crate::core::observation::version_of(&format!("{data_len}:{width}x{height}")),
+        ),
+    );
+    let display_path = path.display().to_string();
+    let mut image_obj = json!({
+        "attachmentId": reference.id,
+        "mediaType": reference.media_type,
+        "bytes": reference.bytes,
+        "width": width,
+        "height": height,
     });
-    if let Some((width, height)) = dimensions {
-        value["image"]["width"] = json!(width);
-        value["image"]["height"] = json!(height);
+    if let Some(name) = name {
+        image_obj["name"] = json!(name);
     }
+    let value = json!({
+        "path": display_path,
+        "image": image_obj,
+    });
+    let text_envelope = format!(
+        "<path>{display_path}</path>\n<type>image</type>\n<content>\n{} image, {width}x{height} px, {} bytes\n</content>",
+        reference.media_type, reference.bytes
+    );
     Ok(ToolResult {
-        content: vec![crate::llm::ContentBlock::Image {
-            attachment: value["image"]["attachmentId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        }],
+        content: vec![
+            crate::llm::ContentBlock::Text {
+                text: text_envelope,
+            },
+            crate::llm::ContentBlock::Image {
+                attachment: value["image"]["attachmentId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
+        ],
         value: Some(crate::core::tools::ToolValue::Json(value)),
         is_error: false,
     })
@@ -165,8 +184,10 @@ async fn str_replace_editor(
     let Some(command) = command else {
         return Ok(ToolResult::error("`command` is required"));
     };
+    let raw_path = args.get("path").and_then(Value::as_str).unwrap_or_default();
+    let path_args = json!({"file_path": raw_path});
     let path = match crate::fs::file_tools::resolve(
-        args,
+        &path_args,
         context.workspace_root(workspace),
         context.path_base(context.workspace_root(workspace)),
         context.allows_outside_workspace(),

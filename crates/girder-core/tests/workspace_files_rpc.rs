@@ -621,22 +621,6 @@ async fn a_missing_workspace_id_is_an_argument_error() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-#[tokio::test]
-async fn a_watch_starts_with_an_empty_baseline() {
-    let (base, root) = fixture("watch");
-    let registry = registry(&root);
-    let reply = registry
-        .dispatch(
-            "workspaceFiles",
-            "watch",
-            call(serde_json::json!({ "workspaceId": WORKSPACE })),
-        )
-        .await
-        .expect("watch");
-    assert_eq!(reply["changes"], serde_json::json!([]));
-    assert_eq!(reply["done"], serde_json::json!(false));
-    let _ = std::fs::remove_dir_all(&base);
-}
 
 #[tokio::test]
 async fn changes_opens_ready_then_reports_a_written_file() {

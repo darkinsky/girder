@@ -526,7 +526,6 @@ pub(crate) fn launch_argv(
                 Some(crate::sandbox::policy::static_enforcement(runner))
             }
             crate::sandbox::policy::Runner::Landlock => crate::sandbox::landlock::probe(),
-            crate::sandbox::policy::Runner::Userns => crate::sandbox::userns::probe(),
             crate::sandbox::policy::Runner::Seatbelt
                 if runner.program().is_some_and(has_program) =>
             {
@@ -642,6 +641,87 @@ pub fn bwrap_usable() -> bool {
             .is_ok_and(|status| status.success())
 }
 
+fn shell_tool_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "description": { "type": "string", "description": "Short human-readable description of what the command does" },
+            "command": { "type": "string", "description": "The command to run" },
+            "timeoutMs": { "type": "number", "description": "Maximum execution time in milliseconds" },
+            "workdir": { "type": "string", "description": "Working directory for this command" },
+            "run_in_background": { "type": "boolean", "description": "Run the command in the background as a job and return its jobId immediately" },
+            "sandbox_permissions": {
+                "type": "string",
+                "enum": ["workspace-write", "danger-full-access"],
+                "description": "A strictly wider sandbox mode to ask for. Requires justification."
+            },
+            "justification": {
+                "type": "string",
+                "description": "Why the wider mode is needed. Required together with sandbox_permissions."
+            }
+        },
+        "required": ["description", "command"]
+    })
+}
+
+fn parse_shell_timeout_ms(args: &serde_json::Value) -> Result<Option<u64>, String> {
+    let Some(raw) = args.get("timeoutMs") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let ms = if let Some(n) = raw.as_u64() {
+        n
+    } else if let Some(f) = raw.as_f64() {
+        if !f.is_finite() || f <= 0.0 {
+            return Err("`timeoutMs` must be a finite positive number".to_owned());
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            f.round() as u64
+        }
+    } else {
+        return Err("`timeoutMs` must be a finite positive number".to_owned());
+    };
+    if ms == 0 {
+        return Err("`timeoutMs` must be a finite positive number".to_owned());
+    }
+    Ok(Some(ms))
+}
+
+fn foreground_value(
+    cwd: &Path,
+    output: &ExecOutput,
+    timeout_ms: u64,
+    sandbox_mode: Option<crate::shell::SandboxMode>,
+) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "kind": "foreground",
+        "cwd": cwd.display().to_string(),
+        "exitCode": output.code,
+        "signal": serde_json::Value::Null,
+        "timedOut": false,
+        "aborted": false,
+        "timeoutMs": timeout_ms,
+        "stdout": {
+            "text": output.stdout,
+            "truncated": false
+        },
+        "stderr": {
+            "text": output.stderr,
+            "truncated": false
+        }
+    });
+    if let Some(mode) = sandbox_mode {
+        obj["sandbox"] = serde_json::json!({
+            "mode": mode.as_str(),
+            "denied": false
+        });
+    }
+    obj
+}
+
 /// Registers `pwsh` on the same confinement path as `bash`.
 ///
 /// A host without `pwsh` gets `code=no_pwsh`. A host that has it still refuses when the sandbox
@@ -662,7 +742,7 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     .and_then(serde_json::Value::as_str)
                     .filter(|command| !command.trim().is_empty())
                 else {
-                    return Ok(crate::core::tools::ToolResult::error("command is required"));
+                    return Ok(crate::core::tools::ToolResult::error("`command` is required"));
                 };
                 if args
                     .get("description")
@@ -670,9 +750,22 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     .is_none_or(|description| description.trim().is_empty())
                 {
                     return Ok(crate::core::tools::ToolResult::error(
-                        "description is required",
+                        "`description` is required",
                     ));
                 }
+                let timeout_override = match parse_shell_timeout_ms(&args) {
+                    Ok(ms) => ms,
+                    Err(message) => return Ok(crate::core::tools::ToolResult::error(message)),
+                };
+                let run_in_background = match args.get("run_in_background") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(v)) => *v,
+                    Some(_) => {
+                        return Ok(crate::core::tools::ToolResult::error(
+                            "`run_in_background` must be a boolean",
+                        ));
+                    }
+                };
                 let workspace = ctx
                     .workspace
                     .clone()
@@ -683,25 +776,99 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                         "pwsh requires a workspace",
                     ));
                 };
-                let mode = ctx
+                let effective = ctx
                     .session_sandbox
+                    .or(Some(crate::shell::SandboxMode::WorkspaceWrite));
+                let escalated = match escalate_bash(&args, effective, &ctx).await {
+                    Ok(mode) => mode,
+                    Err(message) => return Ok(crate::core::tools::ToolResult::error(message)),
+                };
+                if escalated.is_none()
+                    && let Some(permissions) = &ctx.permissions
+                    && permissions.knobs().sandbox == crate::shell::SandboxMode::ReadOnly
+                {
+                    return Ok(crate::core::tools::ToolResult::error(
+                        "this session is read-only, so a shell command may not run",
+                    ));
+                }
+                let mode = escalated
+                    .or(effective)
                     .unwrap_or(crate::shell::SandboxMode::WorkspaceWrite);
+                let base_dir = ctx.cwd.clone().or_else(|| Some(workspace.clone()));
+                let effective_cwd = args
+                    .get("workdir")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|workdir| {
+                        crate::workspace::path::normalize(&crate::workspace::path::resolve(
+                            base_dir.as_deref(),
+                            workdir,
+                        ))
+                    })
+                    .or(base_dir)
+                    .unwrap_or_else(|| workspace.clone());
+
+                if run_in_background {
+                    let Some(jobs) = ctx.jobs.as_ref() else {
+                        return Ok(crate::core::tools::ToolResult::error(
+                            "background jobs are not configured for this session",
+                        ));
+                    };
+                    let label = args
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(command);
+                    match crate::jobs::job_tools::spawn_background_shell_job(
+                        jobs,
+                        "pwsh",
+                        vec![
+                            "-NoLogo".to_owned(),
+                            "-NonInteractive".to_owned(),
+                            "-Command".to_owned(),
+                            command.to_owned(),
+                        ],
+                        label,
+                        Some(&effective_cwd),
+                        Some(ctx.execution.agent_id.as_str()),
+                    ) {
+                        Ok(job_id) => {
+                            let id = job_id.as_str().to_owned();
+                            return Ok(crate::core::tools::ToolResult::with_value(
+                                format!("started background job {id}"),
+                                serde_json::json!({
+                                    "kind": "background",
+                                    "jobId": id,
+                                    "cwd": effective_cwd.display().to_string(),
+                                }),
+                            ));
+                        }
+                        Err(error) => return Ok(crate::core::tools::ToolResult::error(error)),
+                    }
+                }
+
                 let script = format!(
                     "pwsh -NoLogo -NonInteractive -Command {}",
                     shell_quote(command)
                 );
                 let mut options = ExecOptions::default().with_baseline_environment();
-                options.cwd = ctx.cwd.clone().or_else(|| Some(workspace.clone()));
+                if let Some(ms) = timeout_override {
+                    options.timeout = Duration::from_millis(ms);
+                }
+                let timeout_ms = u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX);
+                options.cwd = Some(effective_cwd.clone());
                 options.workspace = Some(workspace.clone());
                 options.policy = Some(PathPolicy::new(&workspace).confined(mode));
                 options.confine = Some(mode);
                 match run_bash(&script, &options, &ctx.cancel).await {
-                    Ok(output) => Ok(crate::core::tools::ToolResult::json(serde_json::json!({
-                        "exitCode": output.code,
-                        "stdout": output.stdout,
-                        "stderr": output.stderr,
-                        "ok": output.success(),
-                    }))),
+                    Ok(output) => {
+                        let _ = ctx.forget_all();
+                        let value = foreground_value(&effective_cwd, &output, timeout_ms, Some(mode));
+                        Ok(crate::core::tools::ToolResult::with_value(
+                            output.to_model_text(),
+                            value,
+                        ))
+                    }
                     Err(error) => Ok(crate::core::tools::ToolResult::error(error.to_string())),
                 }
             })
@@ -710,17 +877,7 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
     tools.register(crate::core::tools::ToolDefinition::new(
         "pwsh",
         "Run a PowerShell command under the session sandbox. Refuses when pwsh or the sandbox runner is unavailable.",
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["command", "description"],
-            "properties": {
-                "command": { "type": "string" },
-                "description": { "type": "string" },
-                "timeoutMs": { "type": "integer" },
-                "workdir": { "type": "string" }
-            }
-        }),
+        shell_tool_parameters(),
         execute,
     ));
 }
@@ -742,30 +899,21 @@ pub fn sandbox_host_line() -> String {
         Some(crate::shell::render::SandboxEnforcement::Partial) => {
             "sandbox: workspace-write is enforced with landlock (older ABI, partial)".to_owned()
         }
-        None => match crate::sandbox::userns::probe() {
-            Some(crate::shell::render::SandboxEnforcement::Full) => {
-                "sandbox: workspace-write is enforced with a user mount namespace".to_owned()
-            }
-            Some(crate::shell::render::SandboxEnforcement::Partial) => {
-                "sandbox: workspace-write is enforced with a user mount namespace (partial)"
-                    .to_owned()
-            }
-            None => {
-                let bwrap = if has_program("bwrap") {
-                    "bubblewrap is installed but its confinement probe failed"
-                } else {
-                    "bubblewrap is not installed"
-                };
-                let landlock = if landlock_abi().is_some() {
-                    "Landlock is present but the launcher probe failed"
-                } else {
-                    "this kernel has no Landlock"
-                };
-                format!(
-                    "sandbox: workspace-write is unavailable ({bwrap}; {landlock}; user namespace confinement is not available); confined commands will be refused"
-                )
-            }
-        },
+        None => {
+            let bwrap = if has_program("bwrap") {
+                "bubblewrap is installed but its confinement probe failed"
+            } else {
+                "bubblewrap is not installed"
+            };
+            let landlock = if landlock_abi().is_some() {
+                "Landlock is present but the launcher probe failed"
+            } else {
+                "this kernel has no Landlock"
+            };
+            format!(
+                "sandbox: workspace-write is unavailable ({bwrap}; {landlock}); confined commands will be refused"
+            )
+        }
     }
 }
 
@@ -824,45 +972,63 @@ async fn escalate_bash(
 
 /// A `bash` tool: runs a script and returns its output.
 ///
-/// The tool is a thin wrapper; everything interesting is in [`run_bash`]. It takes the policy from
-/// the context rather than from the arguments, so a model cannot widen its own scope by asking.
+/// Aligned field-for-field with upstream `deepseek-harness/packages/shell/tool-bash/src/index.ts`.
 pub fn bash_tool(policy: PathPolicy) -> crate::core::tools::ToolDefinition {
+    bash_tool_with_jobs(policy, None)
+}
+
+/// Builds the `bash` tool bound to an optional shared [`crate::jobs::JobRegistry`] for `run_in_background`.
+pub fn bash_tool_with_jobs(
+    policy: PathPolicy,
+    default_jobs: Option<std::sync::Arc<crate::jobs::JobRegistry>>,
+) -> crate::core::tools::ToolDefinition {
     use std::sync::Arc;
 
     crate::core::tools::ToolDefinition::new(
         "bash",
-        "Runs a shell command and returns its stdout and stderr",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "command": { "type": "string", "description": "The command to run" },
-                "workdir": { "type": "string", "description": "Working directory for this command" },
-                "sandbox_permissions": {
-                    "type": "string",
-                    "description": "A strictly wider sandbox mode to ask for. Requires justification."
-                },
-                "justification": {
-                    "type": "string",
-                    "description": "Why the wider mode is needed. Required together with sandbox_permissions."
-                }
-            },
-            "required": ["command"]
-        }),
+        "Runs a shell command in a fresh bash process and returns its stdout and stderr",
+        shell_tool_parameters(),
         Arc::new(
             move |args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {
                 let policy = policy.clone();
+                let default_jobs = default_jobs.clone();
                 Box::pin(async move {
+                    let description = args
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if description.trim().is_empty() {
+                        return Ok(crate::core::tools::ToolResult::error(
+                            "`description` is required",
+                        ));
+                    }
                     let command = args
                         .get("command")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
                     if command.trim().is_empty() {
-                        return Ok(crate::core::tools::ToolResult::error("no command given"));
+                        return Ok(crate::core::tools::ToolResult::error(
+                            "`command` is required",
+                        ));
                     }
+                    let timeout_override = match parse_shell_timeout_ms(&args) {
+                        Ok(ms) => ms,
+                        Err(message) => {
+                            return Ok(crate::core::tools::ToolResult::error(message));
+                        }
+                    };
+                    let run_in_background = match args.get("run_in_background") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(serde_json::Value::Bool(v)) => *v,
+                        Some(_) => {
+                            return Ok(crate::core::tools::ToolResult::error(
+                                "`run_in_background` must be a boolean",
+                            ));
+                        }
+                    };
 
-                    // A mode the session log recorded outranks the mode this tool was built with.
-                    // The deployment default remains in force for a session that never switched.
                     let effective = ctx.session_sandbox.or(policy.confine);
                     let escalated = match escalate_bash(&args, effective, &ctx).await {
                         Ok(mode) => mode,
@@ -871,19 +1037,13 @@ pub fn bash_tool(policy: PathPolicy) -> crate::core::tools::ToolDefinition {
                         }
                     };
 
-                    // The permission layer decides whether a shell command may run at all. A session in read-only
-                    // mode must not run one, because a shell command can write whatever it likes and no amount of
-                    // path checking inside the harness would catch it. An approved widening is the exception:
-                    // the person just allowed this one command to leave read-only.
-                    if escalated.is_none() {
-                        if let Some(permissions) = &ctx.permissions {
-                            let knobs = permissions.knobs();
-                            if knobs.sandbox == crate::shell::SandboxMode::ReadOnly {
-                                return Ok(crate::core::tools::ToolResult::error(
-                                    "this session is read-only, so a shell command may not run",
-                                ));
-                            }
-                        }
+                    if escalated.is_none()
+                        && let Some(permissions) = &ctx.permissions
+                        && permissions.knobs().sandbox == crate::shell::SandboxMode::ReadOnly
+                    {
+                        return Ok(crate::core::tools::ToolResult::error(
+                            "this session is read-only, so a shell command may not run",
+                        ));
                     }
 
                     let effective_policy = match ctx.workspace.as_deref() {
@@ -897,166 +1057,116 @@ pub fn bash_tool(policy: PathPolicy) -> crate::core::tools::ToolDefinition {
 
                     let mut options = ExecOptions::default()
                         .with_policy(effective_policy)
-                        // A command a model asked to run must not inherit the harness's own credentials, but it does
-                        // need the baseline that lets any command run at all.
                         .with_baseline_environment();
-                    if let Some(mode) = escalated.or(effective) {
+                    if let Some(ms) = timeout_override {
+                        options = options.with_timeout(Duration::from_millis(ms));
+                    }
+                    let effective_mode = escalated.or(effective);
+                    if let Some(mode) = effective_mode {
                         options = options.with_confine(mode);
                     }
                     if let Some(workspace) = ctx.workspace.clone() {
                         options = options.with_workspace(workspace);
                     }
-                    // The command runs in the session's workspace, which is what "this project" means to a model. A
-                    // tool that inherited the process's directory instead ran in whatever the harness was started
-                    // from -- for a test binary, the repository root, where a command writing `a.txt` overwrote a
-                    // tracked file.
-                    let base_dir = ctx.cwd.clone().or_else(|| ctx.workspace.clone());
+                    let base_dir = ctx
+                        .cwd
+                        .clone()
+                        .or_else(|| ctx.workspace.clone())
+                        .or_else(|| policy.writable.iter().next().cloned())
+                        .or_else(|| policy.readable.iter().next().cloned());
                     let requested_workdir = args
                         .get("workdir")
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)
                         .filter(|value| !value.is_empty());
-                    if let Some(workdir) = requested_workdir {
-                        let resolved = crate::workspace::path::normalize(
-                            &crate::workspace::path::resolve(base_dir.as_deref(), workdir),
-                        );
-                        options = options.with_cwd(resolved);
+                    let effective_cwd = if let Some(workdir) = requested_workdir {
+                        crate::workspace::path::normalize(&crate::workspace::path::resolve(
+                            base_dir.as_deref(),
+                            workdir,
+                        ))
                     } else if let Some(cwd) = base_dir {
-                        options = options.with_cwd(cwd);
-                    }
-                    let outcome = if ctx.session.is_some() {
-                        let mode = options
-                            .confine
-                            .unwrap_or(crate::shell::SandboxMode::WorkspaceWrite);
-                        let workspace = options
-                            .workspace
-                            .clone()
-                            .or_else(|| options.cwd.clone())
-                            .unwrap_or_else(|| PathBuf::from("."));
-                        let key = format!(
-                            "{}|{}|{}",
-                            ctx.execution.agent_id.as_str(),
-                            mode.as_str(),
-                            workspace.display()
-                        );
-                        let mut config = crate::shell::persistent_shell::Config::new(&workspace)
-                            .with_shell(if has_program("bash") { "bash" } else { "sh" })
-                            .with_timeout(options.timeout);
-                        if mode != crate::shell::SandboxMode::Full {
-                            config = config.confined(mode, workspace);
-                        }
-                        crate::shell::persistent_shell::run_keyed(&key, config, &command)
-                            .await
-                            .map(|output| ExecOutput {
-                                stdout: output.stdout().to_owned(),
-                                stderr: output.stderr().to_owned(),
-                                code: Some(output.code()),
-                            })
-                            .map_err(|error| match error {
-                                crate::shell::persistent_shell::ShellError::Sandbox(message) => {
-                                    ExecError::SandboxUnavailable { message }
-                                }
-                                crate::shell::persistent_shell::ShellError::Timeout { seconds } => {
-                                    ExecError::Timeout { seconds }
-                                }
-                                other => ExecError::Io(std::io::Error::other(other.to_string())),
-                            })
+                        cwd
                     } else {
-                        run_bash(&command, &options, &ctx.cancel).await
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                     };
-                    match outcome {
-                        Ok(output) => Ok(with_invalidation_notice(
-                            crate::core::tools::ToolResult {
-                                content: vec![crate::llm::ContentBlock::Text {
-                                    // Through `shell_gap`, which owns upstream's output contract: the
-                                    // `[stderr]` header, `(no output)` for an empty result, and the
-                                    // exit marker `parse_exit_status` reads back.
-                                    text: output.to_model_text(),
-                                }],
-                                value: None,
-                                is_error: !output.success(),
-                            },
-                            // A command that ran at all may have written: a nonzero exit does not mean it touched
-                            // nothing on the way, and a caller that kept its old expectations would then check a
-                            // later write against a version this command invalidated.
-                            ctx.forget_all(),
-                        )),
-                        Err(ExecError::Timeout { seconds }) => Ok(with_invalidation_notice(
-                            // A timed-out command was killed midway, which is the case most likely to have left a
-                            // file half-written.
-                            crate::core::tools::ToolResult::error(format!(
+                    options = options.with_cwd(effective_cwd.clone());
+
+                    if run_in_background {
+                        let Some(jobs) = ctx.jobs.as_ref().or(default_jobs.as_ref()) else {
+                            return Ok(crate::core::tools::ToolResult::error(
+                                "background jobs are not configured for this session",
+                            ));
+                        };
+                        let shell = if has_program("bash") { "bash" } else { "sh" };
+                        match crate::jobs::job_tools::spawn_background_shell_job(
+                            jobs,
+                            shell,
+                            vec!["-c".to_owned(), command.clone()],
+                            &description,
+                            Some(&effective_cwd),
+                            Some(ctx.execution.agent_id.as_str()),
+                        ) {
+                            Ok(job_id) => {
+                                let id = job_id.as_str().to_owned();
+                                return Ok(crate::core::tools::ToolResult::with_value(
+                                    format!("started background job {id}"),
+                                    serde_json::json!({
+                                        "kind": "background",
+                                        "jobId": id,
+                                        "cwd": effective_cwd.display().to_string(),
+                                    }),
+                                ));
+                            }
+                            Err(error) => return Ok(crate::core::tools::ToolResult::error(error)),
+                        }
+                    }
+
+                    let timeout_ms = u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX);
+                    match run_bash(&command, &options, &ctx.cancel).await {
+                        Ok(output) => {
+                            let _ = ctx.forget_all();
+                            // Upstream: non-zero exit codes are NOT tool errors; they are conveyed via `[exit code: N]` and `value.exitCode`.
+                            let value = foreground_value(
+                                &effective_cwd,
+                                &output,
+                                timeout_ms,
+                                effective_mode,
+                            );
+                            Ok(crate::core::tools::ToolResult::with_value(
+                                output.to_model_text(),
+                                value,
+                            ))
+                        }
+                        Err(ExecError::Timeout { seconds }) => {
+                            let _ = ctx.forget_all();
+                            Ok(crate::core::tools::ToolResult::error(format!(
                                 "command timed out after {seconds}s"
-                            )),
-                            ctx.forget_all(),
-                        )),
+                            )))
+                        }
                         Err(ExecError::SandboxUnavailable { message }) => {
                             Ok(crate::core::tools::ToolResult::error(message))
                         }
                         Err(ExecError::OutOfScope { path }) => {
-                            // Nothing was spawned, so nothing was written and the observations still hold.
                             Ok(crate::core::tools::ToolResult::error(format!(
                                 "denied: `{}` is outside the writable scope",
                                 path.display()
                             )))
                         }
                         Err(ExecError::Cancelled) => {
-                            // The command may have run and been killed partway, so its effect is unknown.
-                            Ok(with_invalidation_notice(
-                                crate::core::tools::ToolResult::error("cancelled"),
-                                ctx.forget_all(),
-                            ))
+                            let _ = ctx.forget_all();
+                            Ok(crate::core::tools::ToolResult::error("cancelled"))
                         }
                         Err(error) => {
-                            // A spawn failure means no child existed; an output-read failure means one did.
-                            if matches!(error, ExecError::Spawn { .. }) {
-                                Ok(crate::core::tools::ToolResult::error(error.to_string()))
-                            } else {
-                                Ok(with_invalidation_notice(
-                                    crate::core::tools::ToolResult::error(error.to_string()),
-                                    ctx.forget_all(),
-                                ))
+                            if !matches!(error, ExecError::Spawn { .. }) {
+                                let _ = ctx.forget_all();
                             }
+                            Ok(crate::core::tools::ToolResult::error(error.to_string()))
                         }
                     }
                 })
             },
         ),
     )
-}
-
-/// Appends the observation-invalidation notice to a `bash` result.
-///
-/// The tool cannot know what a shell command wrote: the path can be built at run time, a called binary can write,
-/// and a redirect looks like any other token. So every successful or attempted command drops this session's file
-/// observations, and the model is told so in the result it reads — otherwise its next `write` would silently be
-/// checked against a version the command had already invalidated.
-///
-/// A command that dropped nothing gets no notice: telling the model that "reads were invalidated" when it had read
-/// no files is noise, and noise in a tool result is what teaches a model to skip the notice that matters.
-fn with_invalidation_notice(
-    mut result: crate::core::tools::ToolResult,
-    dropped: usize,
-) -> crate::core::tools::ToolResult {
-    if dropped == 0 {
-        return result;
-    }
-    let notice = format!(
-        "\n\n[observation] this command may have modified files, so the {dropped} file read(s) observed earlier \
-         in this session are no longer considered current. Re-read a file before editing it if its contents \
-         matter."
-    );
-    for block in &mut result.content {
-        if let crate::llm::ContentBlock::Text { text } = block {
-            text.push_str(&notice);
-            return result;
-        }
-    }
-    // No text block to extend means the tool produced no readable output, which a `bash` result never does; the
-    // notice stands on its own rather than being dropped.
-    result
-        .content
-        .push(crate::llm::ContentBlock::Text { text: notice });
-    result
 }
 
 /// Reads a file, refusing paths outside the readable scope.

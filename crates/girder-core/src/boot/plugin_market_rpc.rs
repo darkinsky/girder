@@ -43,6 +43,14 @@ use crate::boot::plugin_market::{
 };
 use crate::core::scope::BoxFut;
 
+/// Published when the configured plugin market index list or cached catalog changes.
+pub struct PluginMarketChanged;
+
+impl crate::Event for PluginMarketChanged {
+    const NAME: &'static str = "plugin-market/changed";
+    type Args = ();
+}
+
 /// The namespace these methods register under, as upstream spells it.
 pub const NAMESPACE: &str = "pluginMarket";
 
@@ -283,6 +291,9 @@ pub fn register_market_methods(
                 parsed.push((url.to_owned(), document));
             }
             catalog.set_indices(&parsed);
+            if let Some(bus) = crate::session::event_bus() {
+                bus.emit::<PluginMarketChanged>(());
+            }
             Ok(json!({ "indexes": parsed.len() }))
         }) as BoxFut<_>
     });

@@ -129,7 +129,7 @@ fn text_of(result: &ToolResult) -> String {
 
 /// A `write` call targeting `path` with fixed content.
 fn write_arguments(path: &Path, content: &str) -> String {
-    serde_json::json!({ "path": path.display().to_string(), "content": content }).to_string()
+    serde_json::json!({ "file_path": path.display().to_string(), "content": content }).to_string()
 }
 
 /// An approver that records every request it is asked and answers with a fixed decision.
@@ -619,7 +619,7 @@ async fn a_deny_rule_for_write_does_not_block_read() {
     });
     let context = context(&tools).with_approval_rules(rules);
 
-    let read_arguments = serde_json::json!({ "path": seed.display().to_string() }).to_string();
+    let read_arguments = serde_json::json!({ "file_path": seed.display().to_string() }).to_string();
     let result = dispatch_call(&context, "read", &read_arguments).await;
 
     assert!(

@@ -50,8 +50,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 use girder_core::{
-    ApprovalAction, ApprovalRule, ApprovalRules, Contention, FileLocks, SessionEvent, SessionStore,
-    SubagentPool, ToolCache, ToolCacheEntry, ToolCacheKey, read_session_file,
+    ApprovalAction, ApprovalRule, ApprovalRules, SessionEvent, SessionStore, SubagentPool,
+    ToolCache, ToolCacheEntry, ToolCacheKey, read_session_file,
 };
 
 /// An isolated scratch directory: `temp_dir()` plus pid plus a per-process counter.
@@ -264,99 +264,6 @@ fn assert_exactly_the_expected_events(events: Vec<SessionEvent>, count: usize) {
         "{} event(s) were lost by concurrent appends",
         expected.len()
     );
-}
-
-// ---- 2. file lock contention --------------------------------------------------------------------
-
-/// What one contender observed when it tried to take the lock.
-#[derive(Debug)]
-enum Contender {
-    Won { owner: String },
-    Lost { holder: String, since_ms: u64 },
-    Duplicate,
-}
-
-#[test]
-fn exactly_one_contender_wins_the_file_lock_and_the_rest_name_it() {
-    // The invariant: `FileLocks` answers a per-path question with a single owner. The property that
-    // matters is not "acquisition usually succeeds" but that the *set* of winners has size one — a
-    // second `Ok` means two writers believe they may write the same file and the observation layer
-    // in `Session::check_write` can no longer catch a lost update. The losers must also be told who
-    // beat them, because a bare "busy" is a refusal a model cannot act on.
-    for round in 0..ROUNDS {
-        let locks = Arc::new(Mutex::new(FileLocks::new()));
-        let barrier = Arc::new(Barrier::new(CONTENDERS));
-        let mut handles = Vec::with_capacity(CONTENDERS);
-
-        for index in 0..CONTENDERS {
-            let locks = Arc::clone(&locks);
-            let barrier = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                let owner = format!("agent-{index}");
-                // The outer mutex is the caller's lock, not the module's: `Locks` takes `&mut self`
-                // and has no interior mutability, so one table shared by many threads must be
-                // serialised by its owner. That is the real sharing shape and it still lets all
-                // sixteen threads contend for the table itself.
-                let mut table = locks.lock().expect("lock table is not poisoned");
-                match table.acquire("/workspace/src/shared.rs", &owner, 1_000) {
-                    Ok(()) => Contender::Won { owner },
-                    Err(Contention::HeldBy { owner, since_ms }) => Contender::Lost {
-                        holder: owner,
-                        since_ms,
-                    },
-                    Err(Contention::AlreadyYours) => Contender::Duplicate,
-                }
-            }));
-        }
-
-        let mut winners = Vec::new();
-        let mut losers = Vec::new();
-        for handle in handles {
-            match handle.join().expect("a contender must not panic") {
-                Contender::Won { owner } => winners.push(owner),
-                Contender::Lost { holder, since_ms } => losers.push((holder, since_ms)),
-                Contender::Duplicate => {
-                    panic!("round {round}: distinct owners cannot be AlreadyYours")
-                }
-            }
-        }
-
-        assert_eq!(
-            winners.len(),
-            1,
-            "round {round}: exactly one contender may hold the lock, got {winners:?}"
-        );
-        assert_eq!(
-            losers.len(),
-            CONTENDERS - 1,
-            "round {round}: every other contender must be refused"
-        );
-        let winner = &winners[0];
-        for (holder, since_ms) in &losers {
-            assert_eq!(
-                holder, winner,
-                "round {round}: a refusal must name the thread that actually won"
-            );
-            assert_eq!(
-                *since_ms, 1_000,
-                "round {round}: the refusal must report the winner's acquisition time"
-            );
-        }
-
-        let table = locks.lock().expect("lock table is not poisoned");
-        assert_eq!(
-            table.len(),
-            1,
-            "round {round}: only the winner's lock may be recorded"
-        );
-        assert_eq!(
-            table
-                .holder("/workspace/src/shared.rs")
-                .map(|f| f.owner.as_str()),
-            Some(winner.as_str()),
-        );
-    }
 }
 
 // ---- 3. cache under concurrent access -----------------------------------------------------------

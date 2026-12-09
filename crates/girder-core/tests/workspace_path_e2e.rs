@@ -166,7 +166,7 @@ async fn read_of_a_parent_relative_path_is_refused_and_names_the_boundary() {
 
     let result = run(
         &tool,
-        serde_json::json!({"path": "../outside/passwd"}),
+        serde_json::json!({"file_path": "../outside/passwd"}),
         fixture.context(),
     )
     .await;
@@ -188,7 +188,7 @@ async fn write_to_an_absolute_path_outside_the_workspace_is_refused() {
     let result = run(
         &tool,
         serde_json::json!({
-            "path": target.display().to_string(),
+            "file_path": target.display().to_string(),
             "content": "this must never reach the disk outside the workspace",
         }),
         fixture.context(),
@@ -222,7 +222,7 @@ async fn read_through_a_symlink_that_leaves_the_workspace_is_refused() {
     let tool = read_tool(fixture.workspace.clone());
     let result = run(
         &tool,
-        serde_json::json!({"path": "escape/secret.txt"}),
+        serde_json::json!({"file_path": "escape/secret.txt"}),
         fixture.context(),
     )
     .await;
@@ -234,7 +234,7 @@ async fn read_through_a_symlink_that_leaves_the_workspace_is_refused() {
     let absolute = link.join("secret.txt");
     let result = run(
         &tool,
-        serde_json::json!({"path": absolute.display().to_string()}),
+        serde_json::json!({"file_path": absolute.display().to_string()}),
         fixture.context(),
     )
     .await;
@@ -251,7 +251,7 @@ async fn read_through_a_symlink_that_leaves_the_workspace_is_refused() {
         .expect("created a file symlink out of the workspace");
     let result = run(
         &tool,
-        serde_json::json!({"path": "secret-link.txt"}),
+        serde_json::json!({"file_path": "secret-link.txt"}),
         fixture.context(),
     )
     .await;
@@ -375,7 +375,7 @@ async fn read_inside_the_workspace_succeeds() {
 
     let result = run(
         &tool,
-        serde_json::json!({"path": "a.txt"}),
+        serde_json::json!({"file_path": "a.txt"}),
         fixture.context(),
     )
     .await;
@@ -399,7 +399,7 @@ async fn write_inside_the_workspace_succeeds() {
 
     let result = run(
         &tool,
-        serde_json::json!({"path": "made.txt", "content": "inside\n"}),
+        serde_json::json!({"file_path": "made.txt", "content": "inside\n"}),
         fixture.context(),
     )
     .await;
@@ -425,10 +425,10 @@ async fn dot_slash_and_dotdot_segments_reach_the_same_file() {
     std::fs::write(fixture.workspace.join("b"), "the same file\n").expect("written");
     let tool = read_tool(fixture.workspace.clone());
 
-    let plain = run(&tool, serde_json::json!({"path": "b"}), fixture.context()).await;
+    let plain = run(&tool, serde_json::json!({"file_path": "b"}), fixture.context()).await;
     let winding = run(
         &tool,
-        serde_json::json!({"path": "./a/../b"}),
+        serde_json::json!({"file_path": "./a/../b"}),
         fixture.context(),
     )
     .await;
@@ -458,7 +458,7 @@ async fn dot_slash_and_dotdot_segments_reach_the_same_file() {
     // the boundary case a check that counts segments instead of resolving them gets wrong.
     let at_root = run(
         &tool,
-        serde_json::json!({"path": "a/../b"}),
+        serde_json::json!({"file_path": "a/../b"}),
         fixture.context(),
     )
     .await;
@@ -485,7 +485,7 @@ async fn a_parent_relative_path_that_climbs_above_the_workspace_is_refused() {
     ] {
         let result = run(
             &tool,
-            serde_json::json!({ "path": path }),
+            serde_json::json!({ "file_path": path }),
             fixture.context(),
         )
         .await;

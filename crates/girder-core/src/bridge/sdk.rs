@@ -2123,16 +2123,11 @@ async fn run_sdk_prompt(
         .map_err(|_| "turn failed: the session id cannot name an agent".to_owned())?;
     let tools = crate::ToolRegistry::new();
     crate::register_live_subagent_tools(&tools, subagents, Arc::clone(&parents), children, 2);
-    crate::register_fs_tools(&tools, workspace.clone());
     tools.register(crate::read_tool(workspace.clone()));
     tools.register(crate::write_tool(workspace.clone()));
     tools.register(crate::edit_tool(workspace.clone()));
     tools.register(crate::patch_tool(workspace.clone()));
-    tools.register(durable_goal_tool(
-        Arc::clone(&goal),
-        Arc::clone(&session),
-        goal_round,
-    ));
+    register_durable_goal_tools(&tools, Arc::clone(&goal), Arc::clone(&session), goal_round);
     if let Some(store) = attachments.clone() {
         crate::fs::model_tools::register_model_tools(&tools, workspace, store);
     }
@@ -2843,12 +2838,36 @@ fn goal_operation(line: &crate::core::commands::GoalLine) -> Option<&'static str
     }
 }
 
-fn durable_goal_tool(
+fn register_durable_goal_tools(
+    tools: &crate::ToolRegistry,
     state: Arc<Mutex<crate::goal::GoalState>>,
     log: Arc<dyn crate::Session>,
     goal_round: bool,
+) {
+    tools.register(crate::get_goal_tool(Arc::clone(&state)));
+    tools.register(wrap_durable_goal_tool(
+        crate::create_goal_tool(Arc::clone(&state)),
+        Arc::clone(&state),
+        Arc::clone(&log),
+        goal_round,
+        false,
+    ));
+    tools.register(wrap_durable_goal_tool(
+        crate::update_goal_tool(Arc::clone(&state)),
+        state,
+        log,
+        goal_round,
+        true,
+    ));
+}
+
+fn wrap_durable_goal_tool(
+    inner: crate::ToolDefinition,
+    state: Arc<Mutex<crate::goal::GoalState>>,
+    log: Arc<dyn crate::Session>,
+    goal_round: bool,
+    is_update: bool,
 ) -> crate::ToolDefinition {
-    let inner = crate::goal_tool(Arc::clone(&state));
     let execute = Arc::clone(&inner.execute);
     crate::ToolDefinition::new(
         inner.name,
@@ -2863,9 +2882,8 @@ fn durable_goal_tool(
                     .get("action")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if !matches!(action, "status" | "complete" | "block")
-                    || (!goal_round && matches!(action, "complete" | "block"))
-                {
+                let allowed = is_update && goal_round && matches!(action, "complete" | "blocked");
+                if !allowed {
                     return Ok(crate::core::tools::ToolResult::error(
                         "goal creation, editing, pausing, and resuming require a direct user command; completion or blocking is only available during an automatic goal round",
                     ));
@@ -4874,7 +4892,7 @@ mod tests {
         ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
             let first = !self.emitted.swap(true, Ordering::SeqCst);
             Box::pin(async move {
-                let arguments = r#"{"path":"secret.txt","content":"nope"}"#;
+                let arguments = r#"{"file_path":"secret.txt","content":"nope"}"#;
                 let mut chunks = vec![crate::StreamChunk::BlockStart {
                     index: 0,
                     block_type: if first {
@@ -4985,7 +5003,7 @@ mod tests {
         assert_eq!(asked["params"]["questions"][0]["detail"], PLAN);
         server.resolve_response(
             &asked["id"],
-            Some(&json!({ "answers": [{ "id": "review", "selected": ["Approve"] }] })),
+            Some(&json!({ "answers": [{ "id": "plan-review", "selected": ["Approve"] }] })),
             None,
         );
         server
@@ -6344,7 +6362,7 @@ mod tests {
         server
             .handle("session/wait", &json!({ "sessionId": "goal" }))
             .expect("goal wait");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         let events = replay_log(&session_log(&server, "goal")).expect("events");
         assert_eq!(
             events
@@ -6443,18 +6461,18 @@ mod tests {
                     },
                 }];
                 if call == 0 {
-                    let arguments = r#"{"action":"create","objective":"not user authorized"}"#;
+                    let arguments = r#"{"objective":"not user authorized"}"#;
                     chunks.push(crate::StreamChunk::ToolCallDelta {
                         index: 0,
                         id: crate::ToolCallId::new("call-goal-create").expect("id"),
-                        name: Some("goal".to_owned()),
+                        name: Some("create_goal".to_owned()),
                         arguments_delta: arguments.to_owned(),
                     });
                     chunks.push(crate::StreamChunk::BlockEnd {
                         index: 0,
                         block: crate::ContentBlock::ToolCall {
                             id: crate::ToolCallId::new("call-goal-create").expect("id"),
-                            name: "goal".to_owned(),
+                            name: "create_goal".to_owned(),
                             arguments: arguments.to_owned(),
                         },
                     });
@@ -6489,33 +6507,67 @@ mod tests {
     impl crate::LlmProvider for CompletesGoal {
         fn stream(
             &self,
-            _request: crate::LlmRequest,
+            request: crate::LlmRequest,
             _cancel: CancellationToken,
         ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let extracted_goal = request.messages.iter().rev().find_map(|msg| {
+                msg.content.iter().find_map(|block| match block {
+                    crate::ContentBlock::Text { text } => {
+                        serde_json::from_str::<Value>(text).ok().and_then(|v| {
+                            let id = v.get("goal")?.get("id")?.as_str()?.to_owned();
+                            let rev = v.get("goal")?.get("revision")?.as_u64()?;
+                            Some((id, rev))
+                        })
+                    }
+                    _ => None,
+                })
+            });
             Box::pin(async move {
-                let arguments = r#"{"action":"complete"}"#;
                 let mut chunks = vec![crate::StreamChunk::BlockStart {
                     index: 0,
-                    block_type: if call == 0 {
+                    block_type: if call < 2 {
                         "tool-call".to_owned()
                     } else {
                         "text".to_owned()
                     },
                 }];
                 if call == 0 {
+                    let arguments = "{}";
                     chunks.push(crate::StreamChunk::ToolCallDelta {
                         index: 0,
-                        id: crate::ToolCallId::new("call-goal").expect("id"),
-                        name: Some("goal".to_owned()),
+                        id: crate::ToolCallId::new("call-get-goal").expect("id"),
+                        name: Some("get_goal".to_owned()),
                         arguments_delta: arguments.to_owned(),
                     });
                     chunks.push(crate::StreamChunk::BlockEnd {
                         index: 0,
                         block: crate::ContentBlock::ToolCall {
-                            id: crate::ToolCallId::new("call-goal").expect("id"),
-                            name: "goal".to_owned(),
+                            id: crate::ToolCallId::new("call-get-goal").expect("id"),
+                            name: "get_goal".to_owned(),
                             arguments: arguments.to_owned(),
+                        },
+                    });
+                } else if call == 1 {
+                    let (id, rev) = extracted_goal.unwrap_or_else(|| ("missing".to_owned(), 1));
+                    let arguments = serde_json::json!({
+                        "goal_id": id,
+                        "revision": rev,
+                        "action": "complete"
+                    })
+                    .to_string();
+                    chunks.push(crate::StreamChunk::ToolCallDelta {
+                        index: 0,
+                        id: crate::ToolCallId::new("call-goal").expect("id"),
+                        name: Some("update_goal".to_owned()),
+                        arguments_delta: arguments.clone(),
+                    });
+                    chunks.push(crate::StreamChunk::BlockEnd {
+                        index: 0,
+                        block: crate::ContentBlock::ToolCall {
+                            id: crate::ToolCallId::new("call-goal").expect("id"),
+                            name: "update_goal".to_owned(),
+                            arguments,
                         },
                     });
                 } else {
@@ -6531,7 +6583,7 @@ mod tests {
                     });
                 }
                 chunks.push(crate::StreamChunk::Finish {
-                    reason: if call == 0 {
+                    reason: if call < 2 {
                         crate::FinishReason::ToolCalls
                     } else {
                         crate::FinishReason::Stop

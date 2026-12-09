@@ -625,6 +625,92 @@ impl Registry {
         Ok(join_context_sections(&self.context_sections()?))
     }
 
+    /// Computes incremental `system/message` admission events against previously committed sections.
+    ///
+    /// Aligns with upstream `SystemPrompt.systemUpdates`:
+    /// - Emits a `system/message` whenever the effective rendered prompt changes from `committed`.
+    /// - When a `complete` section enters and specifies `replacement`, prepends its supersession notice.
+    /// - When a previously active `complete` section leaves and had `retirement`, prepends its retirement notice.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`PromptError`] raised while resolving sections.
+    pub fn system_updates(
+        &self,
+        turn: u64,
+        step: u64,
+        committed: &mut CommittedSections,
+    ) -> Result<Vec<crate::session::SessionEvent>, PromptError> {
+        let active_complete = self
+            .sections
+            .values()
+            .find(|s| s.complete && !s.text.trim().is_empty())
+            .cloned();
+        let rendered = self.render()?;
+        let mut events = Vec::new();
+        let mut notices = Vec::new();
+
+        match (&committed.active_complete, &active_complete) {
+            (Some(prev), None) => {
+                if let Some(retirement) = &prev.retirement
+                    && !retirement.trim().is_empty()
+                {
+                    notices.push(retirement.clone());
+                }
+            }
+            (prev, Some(next)) if prev.as_ref().map(|p| p.name.as_str()) != Some(next.name.as_str()) => {
+                if let Some(prev) = prev
+                    && let Some(retirement) = &prev.retirement
+                    && !retirement.trim().is_empty()
+                {
+                    notices.push(retirement.clone());
+                }
+                if let Some(replacement) = &next.replacement
+                    && !replacement.trim().is_empty()
+                {
+                    notices.push(replacement.clone());
+                }
+            }
+            _ => {}
+        }
+
+        if committed.last_rendered.as_deref() != Some(rendered.as_str()) || !notices.is_empty() {
+            let mut combined = String::new();
+            for notice in notices {
+                if !combined.is_empty() {
+                    combined.push_str(BLOCK_SEPARATOR);
+                }
+                combined.push_str(notice.trim());
+            }
+            if !rendered.is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str(BLOCK_SEPARATOR);
+                }
+                combined.push_str(&rendered);
+            }
+            if !combined.is_empty() {
+                let id = crate::util::brand::MessageId::new(format!("sys-t{turn}-s{step}"))
+                    .unwrap_or_else(|_| {
+                        crate::util::brand::MessageId::new("sys-0").expect("constant is valid")
+                    });
+                let message = crate::session::message::Message::new(
+                    id,
+                    crate::session::message::Role::System,
+                    crate::session::message::MessageSource::SystemPrompt,
+                    vec![crate::llm::ContentBlock::Text { text: combined }],
+                );
+                events.push(crate::session::SessionEvent::SystemMessage {
+                    turn,
+                    step,
+                    message,
+                });
+            }
+            committed.last_rendered = Some(rendered);
+            committed.active_complete = active_complete;
+        }
+        Ok(events)
+    }
+
     /// Interpolates one contribution, or returns it as written when it is literal.
     fn resolve(
         &self,
@@ -638,6 +724,97 @@ impl Registry {
         } else {
             Ok(text.to_owned())
         }
+    }
+}
+
+/// Tracks sections already admitted into a session log so [`Registry::system_updates`] emits only
+/// incremental changes and `complete`-section supersession notices.
+#[derive(Clone, Debug, Default)]
+pub struct CommittedSections {
+    /// Last rendered prompt body committed into the session.
+    pub last_rendered: Option<String>,
+    /// Active `complete` section at the last admission, if any.
+    pub active_complete: Option<SectionSpec>,
+}
+
+/// Nested scope chain of system-prompt registries (aligns with upstream Cordis scope resolution).
+///
+/// A child scope inherits all sections, contexts, and variables from its parent while letting
+/// per-agent or per-plugin registrations override same-named sections in the nearest scope.
+#[derive(Clone, Debug, Default)]
+pub struct ScopedRegistry {
+    parent: Option<std::sync::Arc<ScopedRegistry>>,
+    local: Registry,
+}
+
+impl ScopedRegistry {
+    /// Creates a root scoped registry.
+    #[must_use]
+    pub fn root(registry: Registry) -> Self {
+        Self {
+            parent: None,
+            local: registry,
+        }
+    }
+
+    /// Creates a child scope inheriting from `parent`.
+    #[must_use]
+    pub fn child(parent: std::sync::Arc<ScopedRegistry>) -> Self {
+        Self {
+            parent: Some(parent),
+            local: Registry::new(),
+        }
+    }
+
+    /// Mutable access to this scope's local registrations.
+    pub fn local_mut(&mut self) -> &mut Registry {
+        &mut self.local
+    }
+
+    /// Materializes the flattened effective [`Registry`] where nearest-scope sections win.
+    #[must_use]
+    pub fn resolve_effective(&self) -> Registry {
+        let mut merged = match &self.parent {
+            Some(parent) => parent.resolve_effective(),
+            None => Registry::new(),
+        };
+        for section in self.local.sections.values() {
+            merged.section(section.clone());
+        }
+        for context in self.local.contexts.values() {
+            merged.contexts.insert(context.name.clone(), context.clone());
+        }
+        for (name, val) in &self.local.variables {
+            merged.variables.insert(name.clone(), val.clone());
+        }
+        if self.local.suppress_optional_context {
+            merged.suppress_optional_context = true;
+        }
+        merged
+    }
+
+    /// Renders the resolved scope chain.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`PromptError`] from the merged registry.
+    pub fn render(&self) -> Result<String, PromptError> {
+        self.resolve_effective().render()
+    }
+
+    /// Computes incremental `system/message` admission events against `committed`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`PromptError`] from the merged registry.
+    pub fn system_updates(
+        &self,
+        turn: u64,
+        step: u64,
+        committed: &mut CommittedSections,
+    ) -> Result<Vec<crate::session::SessionEvent>, PromptError> {
+        self.resolve_effective()
+            .system_updates(turn, step, committed)
     }
 }
 

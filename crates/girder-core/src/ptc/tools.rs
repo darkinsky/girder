@@ -1,33 +1,42 @@
-//! The model-facing `run_code` tool.
-//!
-//! The body asks the policy whether the program may run, then hands it to the Node worker. Nested
-//! `tools.name(args)` calls come back through the same registry, under a fixed quota.
+//! The model-facing `run_code` tool aligned with upstream `deepseek-harness/packages/ptc/tool-ptc`.
 
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolResult};
 use crate::ptc::policy::ExecRequest;
 
 /// Registers the Node-backed `run_code` tool.
-///
-/// `tools` is shared with the worker so a program can call tools that are already registered. The
-/// worker refuses to call `run_code` itself.
 pub fn register_run_code_tool(tools: &Arc<ToolRegistry>) {
     let registry = Arc::clone(tools);
-    let execute: ToolBody = Arc::new(move |args: serde_json::Value, ctx| {
+    let execute: ToolBody = Arc::new(move |args: Value, ctx| {
         let registry = Arc::clone(&registry);
         Box::pin(async move {
-            let language = args
-                .get("language")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("javascript");
-            let Some(code) = args.get("code").and_then(serde_json::Value::as_str) else {
-                return Ok(ToolResult::error("code is required"));
+            let Some(description) = args
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(ToolResult::error("`description` is required"));
+            };
+            let _ = description;
+            let Some(code) = args.get("code").and_then(Value::as_str) else {
+                return Ok(ToolResult::error("`code` is required"));
             };
             if code.trim().is_empty() {
-                return Ok(ToolResult::error("code is required"));
+                return Ok(ToolResult::error("`code` is required"));
+            }
+            let sandbox_permissions = args.get("sandbox_permissions").and_then(Value::as_str);
+            let justification = args.get("justification").and_then(Value::as_str);
+            if sandbox_permissions.is_some() || justification.is_some() {
+                if let Err(error) = crate::sandbox::policy::validate_escalation_args(
+                    sandbox_permissions,
+                    justification,
+                ) {
+                    return Ok(ToolResult::error(error.to_string()));
+                }
             }
             let workspace = ctx.workspace.clone().or_else(|| ctx.cwd.clone());
             if workspace
@@ -38,16 +47,17 @@ pub fn register_run_code_tool(tools: &Arc<ToolRegistry>) {
             }
             let timeout_secs = args
                 .get("timeoutMs")
-                .and_then(serde_json::Value::as_u64)
-                .map(|millis| millis.div_ceil(1000).clamp(1, 120));
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|millis| ((millis.ceil() as u64).div_ceil(1000)).clamp(1, 120));
             let request = ExecRequest {
                 code: code.to_owned(),
-                language: language.to_owned(),
+                language: "javascript".to_owned(),
                 memory_mb: None,
                 timeout_secs,
             };
             match crate::ptc::worker::run(&registry, &ctx, &request).await {
-                Ok(value) => Ok(ToolResult::json(value)),
+                Ok(value) => Ok(ToolResult::with_value(value.to_string(), value)),
                 Err(error) => Ok(ToolResult::error(error.to_string())),
             }
         })
@@ -59,11 +69,29 @@ pub fn register_run_code_tool(tools: &Arc<ToolRegistry>) {
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["code"],
+            "required": ["description", "code"],
             "properties": {
-                "code": { "type": "string" },
-                "language": { "type": "string", "enum": ["javascript", "js", "node"] },
-                "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120_000 }
+                "description": {
+                    "type": "string",
+                    "description": "Short human-readable summary of what this script does."
+                },
+                "code": {
+                    "type": "string",
+                    "description": "JavaScript code to execute."
+                },
+                "timeoutMs": {
+                    "type": "number",
+                    "description": "Execution timeout in milliseconds."
+                },
+                "sandbox_permissions": {
+                    "type": "string",
+                    "enum": ["workspace-write", "danger-full-access"],
+                    "description": "Optional escalated sandbox mode."
+                },
+                "justification": {
+                    "type": "string",
+                    "description": "One-sentence reason required when requesting escalated sandbox_permissions."
+                }
             }
         }),
         execute,

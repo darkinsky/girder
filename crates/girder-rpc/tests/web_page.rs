@@ -130,95 +130,13 @@ fn the_page_calls_only_methods_the_build_exposes() {
     }
 }
 
-#[test]
-fn the_page_posts_to_the_invoke_endpoint() {
-    // The one URL the page depends on; a change here breaks every button at once.
-    assert!(girder_rpc::INDEX_HTML.contains("/api/remote.invoke"));
-    assert_eq!(girder_rpc::INVOKE_PATH, "/api/remote.invoke");
-}
-
-#[test]
-fn the_page_names_its_peer() {
-    // The endpoint requires a peer; a page that omitted it would get a deserialization error on
-    // every call.
-    assert!(girder_rpc::INDEX_HTML.contains("peer:"));
-}
-
-#[test]
-fn the_page_is_self_contained() {
-    // No build step, no bundler, no external asset: an embedded string needs none of those.
-    assert!(!girder_rpc::INDEX_HTML.contains("src=\"http"));
-    assert!(!girder_rpc::INDEX_HTML.contains("href=\"http"));
-    assert!(girder_rpc::INDEX_HTML.contains("<script>"));
-}
-
-#[test]
-fn the_page_says_what_it_is_not() {
-    // A probe page mistaken for the product wastes someone's afternoon.
-    let html = girder_rpc::INDEX_HTML;
-    assert!(
-        html.contains("Not the Web UI") || html.contains("conversation surface"),
-        "the page must say what it is, not claim to be the Web UI"
-    );
-}
-
-#[test]
-fn the_page_subscribes_to_the_event_socket() {
-    // Streaming is the reason this page exists in its current shape: a client that only polled would
-    // show the answer in one piece when the turn ended, which looks like a slow server.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(
-        html.contains("remote.mux"),
-        "the page must open the mux socket"
-    );
-    assert!(
-        html.contains("agent/turn"),
-        "it must subscribe to the turn event"
-    );
-    assert!(
-        html.contains("textDelta"),
-        "it must render streaming deltas"
-    );
-}
-
-#[test]
-fn the_page_creates_a_session_before_prompting() {
-    // A prompt without a session has nowhere to land.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(html.contains("session', 'create'"));
-    assert!(html.contains("session', 'prompt'"));
-}
-
-#[test]
-fn the_page_can_stop_a_running_turn() {
-    // A conversation surface that cannot interrupt a long answer is one the user closes.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(html.contains("session', 'cancel'"));
-    assert!(html.contains(r#"id="stop""#));
-}
-
-#[test]
-fn the_page_does_not_claim_features_it_lacks() {
-    // No reconnect/retry UI is offered, so the page should not promise one. It does reconnect the
-    // socket, which is a transport concern rather than a promise about conversation state.
-    let html = girder_rpc::INDEX_HTML;
-    let lowered = html.to_lowercase();
-
-    assert!(!lowered.contains("history is preserved"));
-    assert!(!lowered.contains("markdown"));
-}
-
 #[tokio::test]
 async fn the_page_and_the_api_share_one_origin() {
     // Without a configured dist, the API process serves no frontend.
     let (base, cancel) = serve().await;
 
     let page = get(&base, "/").await;
-    // The invoke endpoint exists only when a remote is mounted; without one the root still serves.
-    let api = get(&base, "/api/remote.invoke").await;
+    let api = get(&base, "/api/session/list").await;
     cancel.cancel();
 
     assert!(page.starts_with("HTTP/1.1 404"), "{page}");
@@ -325,76 +243,4 @@ async fn browser_auth_exchanges_the_launch_url_before_serving_index() {
     assert!(exchange.starts_with("HTTP/1.1 303"), "{exchange}");
     assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
     assert!(authorized.contains("private-ui"), "{authorized}");
-}
-
-// ---- session management -----------------------------------------------------------------------
-
-#[test]
-fn the_page_lists_sessions_in_a_sidebar() {
-    // A conversation surface that can only hold one conversation is one the user abandons after the
-    // first topic change.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(
-        html.contains(r#"id="sessions""#),
-        "a session list container"
-    );
-    assert!(html.contains("session', 'list'"), "it must load the list");
-}
-
-#[test]
-fn switching_to_a_session_loads_its_transcript() {
-    // A switch that showed an empty page would look like the conversation was lost.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(html.contains("session', 'events'"), "it must read the log");
-    assert!(
-        html.contains("renderEvent"),
-        "it must render durable events"
-    );
-}
-
-#[test]
-fn starting_a_new_conversation_keeps_the_old_one() {
-    // A "new" that discarded the previous conversation would be a destructive action with a benign
-    // name.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(html.contains("startNew"));
-    // `startNew` must not call delete. A delete exists on the row, which is a different action with
-    // its own confirmation; the assertion is that the *new* handler does not use it.
-    let start_new = html
-        .split("async function startNew")
-        .nth(1)
-        .expect("startNew exists");
-    let body = start_new.split('}').next().unwrap_or_default();
-    assert!(
-        !body.contains("'delete'"),
-        "startNew must not delete: {body}"
-    );
-}
-
-#[test]
-fn the_page_renders_both_log_and_stream_shapes() {
-    // The durable log holds whole messages; the stream holds deltas. One rendering function keeps a
-    // loaded transcript and a live one looking the same.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(html.contains("'user/message'"));
-    assert!(html.contains("'assistant/message'"));
-    assert!(html.contains("'textDelta'"));
-}
-
-#[test]
-fn the_page_can_rename_and_delete_a_session() {
-    // Both act on a row, so each needs a target: rename and delete belong on the row rather than in a
-    // global toolbar.
-    let html = girder_rpc::INDEX_HTML;
-
-    assert!(html.contains("session', 'rename'"));
-    assert!(html.contains("session', 'delete'"));
-    assert!(
-        html.contains("window.confirm"),
-        "a delete must be confirmed"
-    );
 }

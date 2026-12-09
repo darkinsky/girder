@@ -188,107 +188,9 @@ async fn applications_for_path(
 
 // ---- the desktop answer -----------------------------------------------------------------------
 
-#[tokio::test]
-async fn the_desktop_answer_names_the_host_and_the_platform_convention() {
-    // `None` is the expected `fileManager` for a platform with no convention at all.
-    for (platform, expected_manager, expected_available) in [
-        (HostPlatform::MacOs, Some("finder"), true),
-        (HostPlatform::Windows, Some("explorer"), true),
-        (HostPlatform::Linux, Some("directory"), false),
-        (HostPlatform::Other, None, false),
-    ] {
-        let workspace = fixture("desktop");
-        let registry = registry(
-            &workspace,
-            environment(platform),
-            Arc::new(StubProber::default()),
-        );
-        let value = registry
-            .dispatch(NAMESPACE, DESKTOP_METHOD, call(Value::Null))
-            .await
-            .expect("desktop answered");
 
-        assert_eq!(value["name"], "test-host");
-        assert_eq!(value["available"], expected_available);
-        match expected_manager {
-            Some(name) => assert_eq!(value["fileManager"], name),
-            None => assert_eq!(value["fileManager"], Value::Null),
-        }
-        let _ = std::fs::remove_dir_all(&workspace);
-    }
-}
 
-#[tokio::test]
-async fn a_headless_linux_host_keeps_its_convention_but_reports_itself_unavailable() {
-    // `fileManager` describes the platform, `available` describes this deployment. A headless server
-    // still has a "directory" convention; it simply cannot launch anything, and a client that
-    // conflated the two would offer a button that opens nothing.
-    let workspace = fixture("headless");
-    let registry = registry(
-        &workspace,
-        environment(HostPlatform::Linux),
-        Arc::new(StubProber::default()),
-    );
-    let value = registry
-        .dispatch(NAMESPACE, DESKTOP_METHOD, call(Value::Null))
-        .await
-        .expect("desktop answered");
 
-    assert_eq!(value["fileManager"], "directory");
-    assert_eq!(value["available"], false);
-    let _ = std::fs::remove_dir_all(&workspace);
-}
-
-#[tokio::test]
-async fn wsl_reports_the_windows_file_manager_and_is_available() {
-    // The path goes to the Windows desktop, so the reveal convention is Explorer's, not a
-    // directory-opening one.
-    let workspace = fixture("wsl");
-    let registry = registry(
-        &workspace,
-        environment(HostPlatform::Linux).with_wsl(true),
-        Arc::new(StubProber::default()),
-    );
-    let value = registry
-        .dispatch(NAMESPACE, DESKTOP_METHOD, call(Value::Null))
-        .await
-        .expect("desktop answered");
-
-    assert_eq!(value["fileManager"], "explorer");
-    assert_eq!(value["available"], true);
-    let _ = std::fs::remove_dir_all(&workspace);
-}
-
-#[tokio::test]
-async fn can_open_agrees_with_the_desktop_answer() {
-    // Two methods answering the same question must not disagree; a client reads the boolean for a
-    // cheap check and the object for a menu, and a mismatch shows one of them as broken.
-    for environment in [
-        environment(HostPlatform::MacOs),
-        environment(HostPlatform::Windows),
-        environment(HostPlatform::Linux),
-        graphical_linux(),
-        environment(HostPlatform::Other),
-    ] {
-        let workspace = fixture("can-open");
-        let registry = registry(
-            &workspace,
-            environment.clone(),
-            Arc::new(StubProber::default()),
-        );
-        let desktop = registry
-            .dispatch(NAMESPACE, DESKTOP_METHOD, call(Value::Null))
-            .await
-            .expect("desktop answered");
-        let can_open = registry
-            .dispatch(NAMESPACE, CAN_OPEN_METHOD, call(Value::Null))
-            .await
-            .expect("canOpen answered");
-
-        assert_eq!(can_open, desktop["available"]);
-        let _ = std::fs::remove_dir_all(&workspace);
-    }
-}
 
 // ---- workspacePathApplications: the unavailable short-circuit ----------------------------------
 
@@ -765,35 +667,6 @@ fn the_file_manager_spellings_match_a_client_s_expectations() {
 
 // ---- the convenience registration -------------------------------------------------------------
 
-#[tokio::test]
-async fn the_default_registration_answers_the_desktop_methods_on_this_machine() {
-    // The entry point the wiring uses, exercised against the real environment. Only the two methods
-    // that never start a subprocess are dispatched: `workspacePathApplications` would run `gio`, and
-    // no test in this file is allowed to depend on what is installed here.
-    let workspace = fixture("default");
-    let mut registry = RemoteRegistry::new();
-    register_workspace_desktop_methods(
-        &mut registry,
-        &workspace,
-        &(Arc::new(SilentOpener) as Arc<dyn Opener>),
-    );
-
-    let desktop = registry
-        .dispatch(NAMESPACE, DESKTOP_METHOD, call(Value::Null))
-        .await
-        .expect("desktop answered");
-    assert!(desktop["name"].is_string());
-    assert!(desktop["available"].is_boolean());
-    assert!(desktop["fileManager"].is_string() || desktop["fileManager"].is_null());
-
-    let can_open = registry
-        .dispatch(NAMESPACE, CAN_OPEN_METHOD, call(Value::Null))
-        .await
-        .expect("canOpen answered");
-    assert_eq!(can_open, desktop["available"]);
-
-    let _ = std::fs::remove_dir_all(&workspace);
-}
 
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.

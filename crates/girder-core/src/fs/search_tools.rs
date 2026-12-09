@@ -1,64 +1,75 @@
 //! The discovery tools: `glob` and `grep`.
 //!
-//! A coding agent spends much of its time looking for things: which file has this name, where is this symbol used.
-//! These two tools answer those questions, and both have a property that matters more than speed — a result that says
-//! it is complete must be complete.
-//!
-//! # Why a missing match list is different from a truncated one
-//!
-//! "No file matches" and "I stopped looking" are different facts. A model told the first stops; a model told the
-//! second asks a narrower question. Both tools therefore bound their output and say so, rather than silently capping.
-//!
-//! # Why `grep` walks the tree itself
-//!
-//! Ripgrep is fast, but its line-oriented output is not the contract this tool exposes: the result must
-//! be grouped by file, capped globally, and report the complete match count. Keeping one in-process
-//! path makes those facts identical on hosts with and without the optional binary, while the walk
-//! still honours the workspace boundary and the ignored-directory policy below.
-//!
-//! # Why patterns are matched case-insensitively by default
-//!
-//! A person searching for `SessionStore` usually means the concept, not the exact spelling. Both tools take a flag to
-//! make it exact, so the default serves the common case and the flag serves the careful one.
+//! Aligned field-for-field with upstream `deepseek-harness/packages/fs/tool-fs-search/src/{glob,grep}.ts`.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::core::tools::{ToolDefinition, ToolResult, ToolRunContext};
 
-/// How many results one call returns before it stops and says so.
-///
-/// 200: enough to see a pattern across a project and far below the point where a model can read the list.
-pub const DEFAULT_LIMIT: usize = 200;
+/// Default maximum files returned by `glob` (upstream `globMaxResults = 100`).
+pub const GLOB_MAX_RESULTS: usize = 100;
 
-/// How much of one matched line a model is shown.
-///
-/// A single minified line can be hundreds of kilobytes; a preview keeps the match identifiable
-/// without spending the whole budget on one hit.
-pub const GREP_PREVIEW_BYTES: usize = 400;
+/// Default maximum matches returned by `grep` (upstream `grepMaxResults = 250`).
+pub const GREP_MAX_RESULTS: usize = 250;
 
-/// How deep a walk descends before it gives up.
-///
-/// A guard against a symlink loop, which would otherwise run until the limit happened to stop it.
+/// Compatibility alias for legacy callers referencing `DEFAULT_LIMIT`.
+pub const DEFAULT_LIMIT: usize = GLOB_MAX_RESULTS;
+
+/// Maximum bytes of one matched line preview (upstream `2000` bytes).
+pub const GREP_PREVIEW_BYTES: usize = 2000;
+
 const MAX_DEPTH: usize = 32;
 
-/// Whether a directory should not be walked.
-///
-/// The set every project has and no one wants searched. Ripgrep applies the same exclusions through `.gitignore`,
-/// and the fallback needs them spelled out.
-fn is_ignored(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | ".venv"
-            | "__pycache__"
-            | ".mypy_cache"
-    )
+const VCS_DIRS: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
+
+fn is_vcs_dir(name: &str) -> bool {
+    VCS_DIRS.contains(&name)
+}
+
+fn has_rg() -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("rg").is_file()))
+}
+
+fn resolve_search_root(
+    args: &Value,
+    base: &Path,
+    workspace: &Path,
+    allow_outside: bool,
+) -> Result<PathBuf, String> {
+    match args.get("path") {
+        None | Some(Value::Null) => {
+            if crate::workspace::path::contains(workspace, base) {
+                Ok(base.to_path_buf())
+            } else {
+                Ok(workspace.to_path_buf())
+            }
+        }
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                return Err("`path` must not be empty".to_owned());
+            }
+            let lexical =
+                crate::workspace::path::normalize(&crate::workspace::path::resolve(Some(base), raw));
+            if !allow_outside && !crate::workspace::path::contains(workspace, &lexical) {
+                return Err(format!("`path` = `{raw}` is outside the workspace"));
+            }
+            if !allow_outside
+                && let (Ok(root), Ok(real)) =
+                    (std::fs::canonicalize(workspace), std::fs::canonicalize(&lexical))
+                && !crate::workspace::path::contains(&root, &real)
+            {
+                return Err(format!("`path` = `{raw}` is outside the workspace"));
+            }
+            Ok(lexical)
+        }
+        Some(_) => Err("`path` must be a string".to_owned()),
+    }
 }
 
 /// Builds the `glob` tool.
@@ -66,183 +77,228 @@ fn is_ignored(name: &str) -> bool {
 pub fn glob_tool(workspace: PathBuf) -> ToolDefinition {
     ToolDefinition::new(
         "glob",
-        "Finds files whose path matches a glob pattern",
+        "Finds files whose path matches a glob pattern, sorted by modification time",
         json!({
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Glob pattern, such as `**/*.rs` or `src/**/*.ts`"
+                    "description": "Glob pattern, such as `**/*.rs` or `src/**/*.{ts,tsx}`"
                 },
-                "limit": { "type": "number", "description": "Maximum files to return" }
+                "path": {
+                    "type": "string",
+                    "description": "Directory to search in; defaults to the session workspace"
+                }
             },
             "required": ["pattern"]
         }),
-        std::sync::Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
+        std::sync::Arc::new(move |args: Value, ctx: ToolRunContext| {
             let workspace = ctx.workspace_root(&workspace).to_path_buf();
-            let start = ctx.path_base(&workspace).to_path_buf();
-            Box::pin(async move { Ok(glob(&args, &start, &workspace)) })
+            let base = ctx.path_base(&workspace).to_path_buf();
+            let allow_outside = ctx.allows_outside_workspace();
+            Box::pin(async move { Ok(glob(&args, &base, &workspace, allow_outside)) })
         }),
     )
-    // Upstream `fs/tool-fs-search/src/glob.ts:338`.
     .concurrency_safe()
 }
 
-fn glob(args: &serde_json::Value, start: &Path, workspace: &Path) -> ToolResult {
+fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
     let pattern = args
         .get("pattern")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .unwrap_or_default();
     if pattern.trim().is_empty() {
         return ToolResult::error("`pattern` is required");
     }
-    let limit = usize::try_from(
-        args.get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(DEFAULT_LIMIT as u64),
-    )
-    .unwrap_or(DEFAULT_LIMIT)
-    .max(1);
+    let root = match resolve_search_root(args, base, workspace, allow_outside) {
+        Ok(root) => root,
+        Err(error) => return ToolResult::error(error),
+    };
+    let root_str = root.display().to_string();
 
-    // The suffix after the last `/` is what each name is matched against, and the prefix is where to start walking:
-    // a pattern that began with a literal directory would otherwise be matched against every path in the tree.
-    let (start, matcher) = split_pattern(start, pattern);
-
-    let mut found = Vec::new();
-    let mut truncated = false;
-    let boundary = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    walk_within(&start, &matcher, 0, Some(&boundary), &mut |path| {
-        if found.len() >= limit {
-            truncated = true;
-            return;
-        }
-        found.push(path.to_path_buf());
-    });
-
-    if found.is_empty() {
-        return ToolResult::text(format!("no files match `{pattern}`"));
+    if !root.exists() {
+        return ToolResult::error(format!("search path `{root_str}` does not exist"));
     }
 
-    let mut out = String::new();
-    for path in &found {
-        let shown = crate::workspace::path::display(Some(workspace), path);
-        out.push_str(&shown);
-        out.push('\n');
-    }
-    if truncated {
-        // Said explicitly: a model that believed this was the whole list would draw a conclusion it has not earned.
-        use std::fmt::Write as _;
-        let _ = write!(
-            out,
-            "\n(stopped after {limit} files; narrow the pattern to see the rest)\n"
+    let boundary = if allow_outside {
+        None
+    } else {
+        Some(std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()))
+    };
+
+    let mut matched = run_rg_glob(&root, pattern, boundary.as_deref())
+        .unwrap_or_else(|| fallback_glob(&root, pattern, boundary.as_deref()));
+
+    // Sort newest modified first (when rg wasn't used or to guarantee deterministic tie-breaking).
+    matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let total = matched.len();
+    if total == 0 {
+        return ToolResult::with_value(
+            "No files found",
+            json!({ "root": root_str, "paths": [] }),
         );
     }
-    ToolResult::text(out)
+
+    let shown: Vec<String> = matched
+        .into_iter()
+        .take(GLOB_MAX_RESULTS)
+        .map(|(p, _)| crate::workspace::path::display(Some(&root), &p))
+        .collect();
+
+    let mut out = shown.join("\n");
+    if total > GLOB_MAX_RESULTS {
+        let _ = write!(
+            out,
+            "\n\n(Showing {} of {total} paths; narrow the pattern or path to see the rest.)",
+            shown.len()
+        );
+    }
+
+    ToolResult::with_value(out, json!({ "root": root_str, "paths": shown }))
 }
 
-/// Splits a glob into a starting directory and a matcher for the final path component.
-fn split_pattern(workspace: &Path, pattern: &str) -> (PathBuf, GlobMatcher) {
-    let normalized = pattern.replace('\\', "/");
-    let (directory, name) = match normalized.rsplit_once('/') {
-        // A pattern like `**/*.rs` starts at the workspace: the `**` means "any depth" and a literal join would ask
-        // for a directory named `**`.
-        Some((prefix, name)) if !prefix.is_empty() && prefix != "**" => {
-            let prefix = prefix.trim_end_matches("/**").trim_end_matches("**");
-            let prefix = prefix.trim_end_matches('/');
-            if prefix.is_empty() {
-                (workspace.to_path_buf(), name)
-            } else {
-                // The prefix comes from the pattern, so it can climb: `../outside/*.rs` named a sibling directory and the
-                // walk listed it. A pattern is model input like any other path and gets the same boundary.
-                let joined = crate::workspace::path::normalize(&workspace.join(prefix));
-                if crate::workspace::path::contains(workspace, &joined) {
-                    (joined, name)
-                } else {
-                    // A start that leaves the workspace matches nothing rather than being silently rewritten to the
-                    // root: the caller asked for something outside, and an empty answer is the honest one.
-                    (workspace.join("\u{0}no-such-start"), name)
-                }
+fn run_rg_glob(root: &Path, pattern: &str, boundary: Option<&Path>) -> Option<Vec<(PathBuf, u128)>> {
+    if !has_rg() {
+        return None;
+    }
+    let mut cmd = Command::new("rg");
+    cmd.current_dir(root);
+    cmd.args(["--files", "--sort=modified", "--no-ignore", "--hidden"]);
+    for vcs in VCS_DIRS {
+        cmd.arg("--glob").arg(format!("!{vcs}"));
+        cmd.arg("--glob").arg(format!("!{vcs}/**"));
+    }
+    cmd.arg("--glob").arg(pattern);
+    cmd.arg(".");
+    let output = cmd.output().ok()?;
+    // rg exits 0 (found) or 1 (no matches); exit 2 is an error (e.g. bad glob).
+    if output.status.code() == Some(2) {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        let path = root.join(rel);
+        if let Some(bound) = boundary {
+            let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !crate::workspace::path::contains(bound, &real) {
+                continue;
             }
         }
-        // A bare pattern has no directory, so the walk covers the workspace and the whole name is the matcher.
-        _ => (workspace.to_path_buf(), normalized.as_str()),
+        let mtime = file_mtime_nanos(&path);
+        results.push((path, mtime));
+    }
+    Some(results)
+}
+
+fn fallback_glob(root: &Path, pattern: &str, boundary: Option<&Path>) -> Vec<(PathBuf, u128)> {
+    let patterns = expand_braces(&pattern.replace('\\', "/"));
+    let mut found = Vec::new();
+    walk_files(root, 0, boundary, &mut |path| {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if patterns.iter().any(|pat| {
+            if pat.contains('/') {
+                glob_match_path(pat, &rel)
+            } else {
+                glob_match_segment(pat, &name)
+            }
+        }) {
+            found.push((path.to_path_buf(), file_mtime_nanos(path)));
+        }
+    });
+    found
+}
+
+fn file_mtime_nanos(path: &Path) -> u128 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_owned()];
     };
-    (directory, GlobMatcher::new(name))
+    let Some(close_rel) = pattern[open + 1..].find('}') else {
+        return vec![pattern.to_owned()];
+    };
+    let close = open + 1 + close_rel;
+    let prefix = &pattern[..open];
+    let inner = &pattern[open + 1..close];
+    let suffix = &pattern[close + 1..];
+    let mut out = Vec::new();
+    for alt in inner.split(',') {
+        let combined = format!("{prefix}{alt}{suffix}");
+        out.extend(expand_braces(&combined));
+    }
+    out
 }
 
-/// A glob matcher for one path component.
-#[derive(Debug)]
-struct GlobMatcher {
-    pattern: String,
+fn glob_match_path(pattern: &str, path: &str) -> bool {
+    let pat_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match_segments(&pat_parts, &path_parts)
 }
 
-impl GlobMatcher {
-    fn new(pattern: &str) -> Self {
-        Self {
-            pattern: pattern.to_lowercase(),
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        return match_segments(&pat[1..], path)
+            || (!path.is_empty() && match_segments(pat, &path[1..]));
+    }
+    if path.is_empty() {
+        return false;
+    }
+    glob_match_segment(pat[0], path[0]) && match_segments(&pat[1..], &path[1..])
+}
+
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
         }
     }
-
-    /// Whether a name matches.
-    ///
-    /// Supports `*`, `?`, and a literal prefix or suffix, which is what a file search actually uses. A full glob
-    /// grammar with character classes would be more correct and is not worth the parser for the patterns people
-    /// write.
-    fn matches(&self, name: &str) -> bool {
-        if self.pattern == "*" || self.pattern.is_empty() {
-            return true;
-        }
-        let name = name.to_lowercase();
-        if let Some(suffix) = self.pattern.strip_prefix('*') {
-            return if suffix.contains('*') {
-                // A middle wildcard falls back to a substring test rather than a wrong answer.
-                let parts: Vec<&str> = suffix.split('*').filter(|p| !p.is_empty()).collect();
-                parts.iter().all(|part| name.contains(part))
-            } else {
-                name.ends_with(suffix)
-            };
-        }
-        if let Some(prefix) = self.pattern.strip_suffix('*') {
-            return name.starts_with(prefix);
-        }
-        if self.pattern.contains('*') {
-            let parts: Vec<&str> = self.pattern.split('*').collect();
-            let mut rest = name.as_str();
-            for (index, part) in parts.iter().enumerate() {
-                if part.is_empty() {
-                    continue;
-                }
-                match rest.find(part) {
-                    Some(at) => {
-                        if index == 0 && at != 0 {
-                            return false;
-                        }
-                        rest = &rest[at + part.len()..];
-                    }
-                    None => return false,
-                }
-            }
-            return parts
-                .last()
-                .is_none_or(|last| last.is_empty() || rest.is_empty() || name.ends_with(last));
-        }
-        self.pattern == name
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
+    pi == p.len()
 }
 
-/// Walks a directory, calling `visit` for each matching file.
-fn walk(directory: &Path, matcher: &GlobMatcher, depth: usize, visit: &mut dyn FnMut(&Path)) {
-    walk_within(directory, matcher, depth, None, visit);
-}
-
-/// Walks `directory`, never following a link that leaves `boundary`.
-///
-/// A symlink inside the workspace that points outside it is a real escape: `read_dir` follows it, so a directory listing
-/// would report files the tool was never given access to. The boundary is checked with the same lexical rule the rest of
-/// the crate uses, and only when walking -- a link whose target is inside the workspace is followed normally.
-fn walk_within(
+fn walk_files(
     directory: &Path,
-    matcher: &GlobMatcher,
     depth: usize,
     boundary: Option<&Path>,
     visit: &mut dyn FnMut(&Path),
@@ -256,23 +312,45 @@ fn walk_within(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored(&name) {
+        if is_vcs_dir(&name) {
             continue;
         }
-        // Where the entry really points, when it is a link: a lexical check on the link's own name says "inside" while the
-        // kernel would read somewhere else.
         let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let outside =
-            boundary.is_some_and(|boundary| !crate::workspace::path::contains(boundary, &real));
-        if outside {
+        if let Some(bound) = boundary
+            && !crate::workspace::path::contains(bound, &real)
+        {
             continue;
         }
         if path.is_dir() {
-            walk_within(&path, matcher, depth + 1, boundary, visit);
-        } else if matcher.matches(&name) {
+            walk_files(&path, depth + 1, boundary, visit);
+        } else if path.is_file() {
             visit(&path);
         }
     }
+}
+
+fn validate_include_glob(raw: &str) -> Result<Option<&str>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.starts_with('!') {
+        return Err("`include` must be a single positive glob (negation `!` is not allowed)".to_owned());
+    }
+    let mut brace_depth: i32 = 0;
+    for ch in raw.chars() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = (brace_depth - 1).max(0),
+            ',' if brace_depth == 0 => {
+                return Err(
+                    "`include` must be a single glob; use brace syntax like `*.{ts,tsx}` instead of comma lists"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(raw))
 }
 
 /// Builds the `grep` tool.
@@ -280,154 +358,252 @@ fn walk_within(
 pub fn grep_tool(workspace: PathBuf) -> ToolDefinition {
     ToolDefinition::new(
         "grep",
-        "Searches file contents for a pattern",
+        "Searches file contents using a regular expression pattern (case-sensitive by default)",
         json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Text to search for" },
-                "path": { "type": "string", "description": "File or directory to search; defaults to the workspace" },
-                "case_sensitive": { "type": "boolean", "description": "Match exactly; off by default" },
-                "limit": { "type": "number", "description": "Maximum matching lines to return" }
+                "pattern": { "type": "string", "description": "Regular expression pattern to search for" },
+                "path": { "type": "string", "description": "File or directory to search; defaults to the session workspace" },
+                "include": { "type": "string", "description": "Optional single file glob filter, e.g. `*.{ts,tsx}`" }
             },
             "required": ["pattern"]
         }),
-        std::sync::Arc::new(move |args: serde_json::Value, ctx: ToolRunContext| {
+        std::sync::Arc::new(move |args: Value, ctx: ToolRunContext| {
             let workspace = ctx.workspace_root(&workspace).to_path_buf();
             let base = ctx.path_base(&workspace).to_path_buf();
-            Box::pin(async move { Ok(grep(&args, &base, &workspace)) })
+            let allow_outside = ctx.allows_outside_workspace();
+            Box::pin(async move { Ok(grep(&args, &base, &workspace, allow_outside)) })
         }),
     )
-    // Upstream `fs/tool-fs-search/src/grep.ts:298`.
     .concurrency_safe()
 }
 
-fn grep(args: &serde_json::Value, base: &Path, workspace: &Path) -> ToolResult {
-    let pattern = args
-        .get("pattern")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if pattern.trim().is_empty() {
-        return ToolResult::error("`pattern` is required");
-    }
-    let case_sensitive = args
-        .get("case_sensitive")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let limit = usize::try_from(
-        args.get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(DEFAULT_LIMIT as u64),
-    )
-    .unwrap_or(DEFAULT_LIMIT)
-    .max(1);
-    // Confined like every other path a model supplies. A search root outside the workspace reads files the tool was
-    // never given access to, and it did: `../outside` was answered with the contents of a sibling directory.
-    let root = match args.get("path").and_then(serde_json::Value::as_str) {
-        Some(path) => {
-            let lexical = crate::workspace::path::normalize(&crate::workspace::path::resolve(
-                Some(base),
-                path,
-            ));
-            if !crate::workspace::path::contains(workspace, &lexical) {
-                return ToolResult::error(format!("`path` = `{path}` is outside the workspace"));
-            }
-            lexical
-        }
-        None => {
-            if crate::workspace::path::contains(workspace, base) {
-                base.to_path_buf()
-            } else {
-                workspace.to_path_buf()
-            }
-        }
-    };
-
-    // Keep one presentation path on every host. A raw ripgrep result cannot preserve the grouped,
-    // globally-capped contract without reimplementing its parser here, and `--max-count` is per file
-    // rather than global.
-    grep_in_process(&root, workspace, pattern, case_sensitive, limit)
+struct GrepMatch {
+    path: String,
+    line_number: usize,
+    line: String,
 }
 
-/// Searches by walking while preserving the tool's complete-result accounting.
-fn grep_in_process(
+fn grep(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
+    // Upstream only rejects length 0; whitespace-only regex patterns are allowed.
+    let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+        return ToolResult::error("`pattern` is required");
+    };
+    if pattern.is_empty() {
+        return ToolResult::error("`pattern` is required");
+    }
+
+    let include = match args.get("include") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match validate_include_glob(s) {
+            Ok(inc) => inc,
+            Err(error) => return ToolResult::error(error),
+        },
+        Some(_) => return ToolResult::error("`include` must be a string"),
+    };
+
+    let root = match resolve_search_root(args, base, workspace, allow_outside) {
+        Ok(root) => root,
+        Err(error) => return ToolResult::error(error),
+    };
+    if !root.exists() {
+        return ToolResult::error(format!("search path `{}` does not exist", root.display()));
+    }
+
+    let boundary = if allow_outside {
+        None
+    } else {
+        Some(std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()))
+    };
+
+    let (matches, truncated) = match run_rg_grep(&root, pattern, include, boundary.as_deref()) {
+        Ok(Some(res)) => res,
+        Ok(None) => fallback_grep(&root, workspace, pattern, include, boundary.as_deref()),
+        Err(error) => return ToolResult::error(error),
+    };
+
+    if matches.is_empty() {
+        return ToolResult::with_value("No matches found", json!({ "matches": [] }));
+    }
+
+    let mut out = String::new();
+    let mut json_matches = Vec::with_capacity(matches.len());
+    for m in &matches {
+        let _ = writeln!(out, "{}:{}: {}", m.path, m.line_number, m.line);
+        json_matches.push(json!({
+            "path": m.path,
+            "lineNumber": m.line_number,
+            "line": m.line,
+        }));
+    }
+    if truncated {
+        let _ = write!(
+            out,
+            "\n(Showing first {} matches; narrow the pattern, path, or include glob to see more.)\n",
+            matches.len()
+        );
+    }
+
+    ToolResult::with_value(out, json!({ "matches": json_matches }))
+}
+
+fn truncate_preview(line: &str) -> String {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.len() <= GREP_PREVIEW_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = GREP_PREVIEW_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+fn run_rg_grep(
+    root: &Path,
+    pattern: &str,
+    include: Option<&str>,
+    boundary: Option<&Path>,
+) -> Result<Option<(Vec<GrepMatch>, bool)>, String> {
+    if !has_rg() {
+        return Ok(None);
+    }
+    let mut cmd = Command::new("rg");
+    cmd.args(["--json", "--no-ignore", "--hidden"]);
+    for vcs in VCS_DIRS {
+        cmd.arg("--glob").arg(format!("!{vcs}"));
+        cmd.arg("--glob").arg(format!("!{vcs}/**"));
+    }
+    if let Some(inc) = include {
+        cmd.arg("--glob").arg(inc);
+    }
+    cmd.arg("--regexp").arg(pattern);
+    cmd.arg(root);
+
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(_) => return Ok(None),
+    };
+    if output.status.code() == Some(2) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "invalid regex pattern".to_owned()
+        } else {
+            stderr
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for raw in stdout.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) != Some("match") {
+            continue;
+        }
+        let Some(data) = event.get("data") else {
+            continue;
+        };
+        let Some(file_str) = data
+            .get("path")
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let file_path = PathBuf::from(file_str);
+        if let Some(bound) = boundary {
+            let real = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            if !crate::workspace::path::contains(bound, &real) {
+                continue;
+            }
+        }
+        let line_number = usize::try_from(
+            data.get("line_number")
+                .and_then(Value::as_u64)
+                .unwrap_or(1),
+        )
+        .unwrap_or(1);
+        let line_text = data
+            .get("lines")
+            .and_then(|l| l.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        if matches.len() >= GREP_MAX_RESULTS {
+            truncated = true;
+            break;
+        }
+        matches.push(GrepMatch {
+            path: crate::workspace::path::display(Some(root), &file_path),
+            line_number,
+            line: truncate_preview(line_text),
+        });
+    }
+
+    Ok(Some((matches, truncated)))
+}
+
+fn fallback_grep(
     root: &Path,
     workspace: &Path,
     pattern: &str,
-    case_sensitive: bool,
-    limit: usize,
-) -> ToolResult {
-    let needle = if case_sensitive {
-        pattern.to_owned()
-    } else {
-        pattern.to_lowercase()
-    };
-
-    // Matches are collected as records rather than pre-formatted lines, because the presentation
-    // half (`fs_gap`) needs the path, the line number and the text separately: it truncates the
-    // text per line, groups by file, and reports `Found K of N` from the counts it is given.
-    let mut matches: Vec<crate::fs::search_view::GrepMatch> = Vec::new();
-    let mut seen: usize = 0;
+    include: Option<&str>,
+    boundary: Option<&Path>,
+) -> (Vec<GrepMatch>, bool) {
+    let include_pats = include.map(|s| expand_braces(&s.replace('\\', "/")));
+    let mut matches = Vec::new();
     let mut truncated = false;
 
-    let mut files = Vec::new();
-    if root.is_file() {
-        files.push(root.to_path_buf());
-    } else {
-        walk(root, &GlobMatcher::new("*"), 0, &mut |path| {
-            files.push(path.to_path_buf());
-        });
-    }
-    // `read_dir` order is filesystem-dependent, but the first retained page is part of the
-    // model-facing result. Match the stable path order a project searcher expects.
-    files.sort();
-
-    for file in files {
-        // No early exit on the cap: `seen` has to count every hit in the tree, not the hits before
-        // the first file that filled the page. Stopping here is what made `Found 12 of 100` claim
-        // the tree held 100 when it held 300.
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            // A binary or unreadable file is skipped rather than reported: the caller asked where a pattern appears,
-            // not which files could not be decoded.
-            continue;
-        };
-        for (index, line) in text.lines().enumerate() {
-            let haystack = if case_sensitive {
-                line.to_owned()
-            } else {
-                line.to_lowercase()
-            };
-            if !haystack.contains(&needle) {
-                continue;
-            }
-            // Counted before the cap is applied, so `seen` stays a fact about the tree while `kept`
-            // is a fact about the answer. Collapsing them is what makes a model believe a partial
-            // result is complete.
-            seen += 1;
-            if matches.len() >= limit {
-                truncated = true;
-                continue;
-            }
-            matches.push(crate::fs::search_view::GrepMatch {
-                path: crate::workspace::path::display(Some(workspace), &file),
-                line_number: index as u64 + 1,
-                line: line.to_owned(),
-            });
+    let mut search_file = |path: &Path| {
+        if truncated {
+            return;
         }
+        if let Some(pats) = &include_pats {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !pats.iter().any(|p| {
+                if p.contains('/') {
+                    glob_match_path(p, &rel)
+                } else {
+                    glob_match_segment(p, &name)
+                }
+            }) {
+                return;
+            }
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                if matches.len() >= GREP_MAX_RESULTS {
+                    truncated = true;
+                    return;
+                }
+                matches.push(GrepMatch {
+                    path: crate::workspace::path::display(Some(workspace), path),
+                    line_number: idx + 1,
+                    line: truncate_preview(line),
+                });
+            }
+        }
+    };
+
+    if root.is_file() {
+        search_file(root);
+    } else {
+        walk_files(root, 0, boundary, &mut search_file);
     }
 
-    // Through `fs_gap` rather than a local join: that module owns the bounded presentation — the
-    // per-line preview, the file grouping, the `Found K of N` header, and the zero-result wording.
-    // A second join here is what made a truncated search read as a complete one.
-    let mut retained =
-        crate::fs::search_view::retain_grep_matches(matches, limit, GREP_PREVIEW_BYTES);
-    // The retainer only sees what was collected, so its `seen` counts the matches it was handed.
-    // The walk above saw more: it counted every hit before the cap bit. The larger number is the
-    // fact about the tree, and the header has to report that one.
-    retained.seen = retained.seen.max(seen as u64);
-    retained.truncated |= truncated;
-    // `format_retained_grep` rather than `format_grep_output`: the former names a zero-result
-    // search as an answer ("No matches found") instead of a count that reads like a failure.
-    ToolResult::text(crate::fs::search_view::format_retained_grep(
-        &retained, None,
-    ))
+    (matches, truncated)
 }

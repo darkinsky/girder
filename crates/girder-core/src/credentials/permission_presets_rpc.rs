@@ -32,6 +32,14 @@ use serde_json::{Value, json};
 use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
 use crate::credentials::permissions::Catalogue;
 
+/// Published when the permission-presets catalog changes.
+pub struct PermissionPresetsCatalogChanged;
+
+impl crate::Event for PermissionPresetsCatalogChanged {
+    const NAME: &'static str = "permission-presets/catalog-changed";
+    type Args = ();
+}
+
 /// The namespace this method registers under, as upstream spells it.
 pub const NAMESPACE: &str = "permissionPresets";
 
@@ -113,6 +121,8 @@ async fn set_preset(
 ) -> Result<Value, RemoteError> {
     let session_id = args
         .get("sessionId")
+        .or_else(|| args.get("agent"))
+        .or_else(|| args.get("agentId"))
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| preset_invalid("`sessionId` is required".to_owned()))?;

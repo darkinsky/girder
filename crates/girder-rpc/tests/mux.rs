@@ -355,7 +355,7 @@ async fn the_events_stream_starts_with_ready_and_forwards_allowlisted_events() {
             value: Some(serde_json::json!({
                 "type": "emit",
                 "event": "commands/change",
-                "args": [serde_json::Value::Null],
+                "args": [],
             })),
         }
     );

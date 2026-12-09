@@ -273,6 +273,11 @@ pub trait SettingsStore: Send + Sync {
             "this store keeps no per-key removal, so `{key}` cannot be deleted"
         ))
     }
+
+    /// Backing on-disk settings document path, when this store persists to a file.
+    fn document_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// A store that keeps values in this process's memory.
@@ -397,20 +402,9 @@ impl SettingsStore for UnavailableSettingsStore {
 /// store is cloned into each closure so the host keeps ownership of it and the registry stays the
 /// only thing this function mutates.
 pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn SettingsStore>) {
-    registry.declare(NAMESPACE, GET_METHOD, Declaration::read(RESOURCE_KIND));
-    registry.declare(NAMESPACE, LIST_METHOD, Declaration::read(RESOURCE_KIND));
-    registry.declare(NAMESPACE, SET_METHOD, Declaration::write(RESOURCE_KIND));
     registry.declare(NAMESPACE, UPDATE_METHOD, Declaration::write(RESOURCE_KIND));
     registry.declare(NAMESPACE, REPLACE_METHOD, Declaration::write(RESOURCE_KIND));
     registry.declare(NAMESPACE, MUTATE_METHOD, Declaration::write(RESOURCE_KIND));
-    // A deleted value is gone; the store keeps no tombstone, so the only way back is for the caller
-    // to write it again from what it remembers. That is `destructive` by the definition in
-    // `crate::guard::access`.
-    registry.declare(
-        NAMESPACE,
-        DELETE_METHOD,
-        Declaration::destructive(RESOURCE_KIND),
-    );
 
     registry.declare_unimplemented(NAMESPACE, UNIMPLEMENTED);
 
@@ -432,72 +426,54 @@ pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn 
         let revisions = Arc::clone(&describe_revisions);
         Box::pin(async move {
             Ok(serde_json::json!({
-                // A `FileSettingsStore` accepts writes; a read-only deployment would answer false.
-                // Stated here rather than probed, because probing would mean writing.
                 "writable": true,
-                "hasDocument": true,
+                "hasDocument": store.document_path().is_some(),
                 "namespaces": describe_namespaces(&store, &revisions),
             }))
         })
     });
 
-    // `settings.openSettingsDocument`: hands the settings file to the desktop's text editor.
-    //
-    // Upstream's `prepareDocument` creates the file first so the opener has something to open. That
-    // is the same rule `write_tool` follows: an editor that received a path to nothing would fail
-    // with a message about the path rather than a chance to write it.
     registry.declare(
         NAMESPACE,
         OPEN_DOCUMENT_METHOD,
         Declaration::read(RESOURCE_KIND),
     );
+    let open_store = Arc::clone(store);
     registry.register(NAMESPACE, OPEN_DOCUMENT_METHOD, move |call: RemoteCall| {
+        let store = Arc::clone(&open_store);
         Box::pin(async move {
-            let Some(path) = call
+            let doc_path = call
                 .args
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-            else {
-                // The document's own path is the deployment's, not the caller's: a client asks to
-                // open *the* settings document, and the server says where it is.
-                return Ok(serde_json::json!({
-                    "opened": false,
-                    "code": "no_document",
-                    "message": "this deployment has no settings document path to open",
-                }));
+                .filter(|p| !p.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| store.document_path());
+            let Some(path) = doc_path else {
+                return Err(RemoteError::Failed(
+                    "settings/no-document: this deployment has no settings document path to open"
+                        .to_owned(),
+                ));
             };
-            Ok(
-                serde_json::json!({ "opened": false, "code": "no_opener", "path": path,
-                "message": "opening a document needs a desktop host; this deployment has none" }),
-            )
+            if !path.exists() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, "{}\n");
+            }
+            match girder_core::SystemOpener::detect() {
+                Ok(opener) => {
+                    girder_core::Opener::open(&opener, &path).map_err(RemoteError::Failed)?;
+                    Ok(serde_json::json!({
+                        "opened": true,
+                        "path": path.display().to_string(),
+                    }))
+                }
+                Err(reason) => Err(RemoteError::Failed(format!(
+                    "settings/no-opener: {reason}"
+                ))),
+            }
         })
-    });
-
-    let get_store = Arc::clone(store);
-    registry.register(NAMESPACE, GET_METHOD, move |call: RemoteCall| {
-        let store = Arc::clone(&get_store);
-        Box::pin(async move { get(&call.args, &store) })
-    });
-
-    let set_store = Arc::clone(store);
-    registry.register(NAMESPACE, SET_METHOD, move |call: RemoteCall| {
-        let store = Arc::clone(&set_store);
-        Box::pin(async move { set(&call.args, &store) })
-    });
-
-    let list_store = Arc::clone(store);
-    // The argument is ignored rather than parsed: `list` takes none, and accepting an extra key in
-    // the body would let a client believe it had filtered the result.
-    registry.register(NAMESPACE, LIST_METHOD, move |_call: RemoteCall| {
-        let store = Arc::clone(&list_store);
-        Box::pin(async move { Ok::<_, RemoteError>(list(&store)) })
-    });
-
-    let delete_store = Arc::clone(store);
-    registry.register(NAMESPACE, DELETE_METHOD, move |call: RemoteCall| {
-        let store = Arc::clone(&delete_store);
-        Box::pin(async move { delete(&call.args, &store) })
     });
 
     let update_store = Arc::clone(store);
@@ -526,27 +502,6 @@ pub fn register_settings_methods(registry: &mut RemoteRegistry, store: &Arc<dyn 
 }
 
 // ---- requests ---------------------------------------------------------------------------------
-
-/// A body carrying only a key.
-#[derive(Debug, Deserialize)]
-struct KeyRequest {
-    /// The key.
-    #[serde(default)]
-    key: Option<String>,
-}
-
-/// The body of `settings.set`.
-///
-/// `value` is not an `Option`: an absent one is a parse error naming the field, which is what the
-/// caller needs, while an explicit `null` is a value a setting may legitimately hold.
-#[derive(Debug, Deserialize)]
-struct SetRequest {
-    /// The key.
-    #[serde(default)]
-    key: Option<String>,
-    /// The value.
-    value: Value,
-}
 
 /// The body of `settings.update`, `settings.replace`, and `settings.mutate`.
 ///
@@ -591,78 +546,6 @@ enum PathOp {
 }
 
 // ---- handlers ---------------------------------------------------------------------------------
-//
-// The handlers below are plain functions, not `async fn`s: every store call is synchronous, so there
-// is nothing to await, and clippy's `unused_async` is right that the keyword would be noise. The
-// futures lie one layer up, in the registration closures, which is the only place the
-// `RemoteMethod` type requires one.
-
-/// Runs one `settings.get`.
-fn get(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
-    let request: KeyRequest = parse_request(args, GET_METHOD)?;
-    let key = require_key(&request, GET_METHOD)?;
-    let Some(value) = store.get(&key) else {
-        return Err(missing(GET_METHOD, &key));
-    };
-    Ok(json!({"key": key, "value": value}))
-}
-
-/// Runs one `settings.set`.
-fn set(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
-    let request: SetRequest = parse_request(args, SET_METHOD)?;
-    let key = require_key_from(request.key.as_deref(), SET_METHOD)?;
-    // A key and a namespace share one keyspace in this store, so `set` can reach a namespace the
-    // schema describes. Validating only here would leave `update`/`replace`/`mutate` open and
-    // validating only there would leave this one open; both call the same gate.
-    check_against_schema(SET_METHOD, &key, &request.value)?;
-    store
-        .set(&key, request.value.clone())
-        .map_err(|error| store_failure(SET_METHOD, &key, &error))?;
-    Ok(json!({"key": key, "value": request.value}))
-}
-
-/// Runs one `settings.list`.
-///
-/// Nothing is paged: a settings surface is expected to be small, and a page a client forgot to follow
-/// would hide a key it then reports as unset. If a deployment ever holds more than a form's worth,
-/// the bound belongs to the store that knows its own size.
-///
-/// A `Value` rather than a `Result`: the read has no failure path of its own — a store that cannot
-/// list reports that by listing nothing — and a `Result` here would be an error branch no caller
-/// could ever reach.
-fn list(store: &Arc<dyn SettingsStore>) -> Value {
-    // Sorted here rather than by the store: the trait promises no order, and a listing that
-    // reordered between two calls would move rows under a reader.
-    let mut entries = store.list();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let items: Vec<Value> = entries
-        .into_iter()
-        .map(|(key, value)| json!({"key": key, "value": value}))
-        .collect();
-    json!({"items": items, "total": items.len()})
-}
-
-/// Runs one `settings.delete`.
-fn delete(args: &Value, store: &Arc<dyn SettingsStore>) -> Result<Value, RemoteError> {
-    let request: KeyRequest = parse_request(args, DELETE_METHOD)?;
-    let key = require_key(&request, DELETE_METHOD)?;
-
-    // Existence is checked before the removal so a delete of a key nobody holds is refused. A store
-    // that reports `false` here and one that reports `true` for a key that never existed are
-    // indistinguishable from the response, so the check is the only place that can be honest.
-    if store.get(&key).is_none() {
-        return Err(missing(DELETE_METHOD, &key));
-    }
-    let removed = store
-        .remove(&key)
-        .map_err(|error| store_failure(DELETE_METHOD, &key, &error))?;
-    if !removed {
-        // The key was read a moment ago and is gone now: another caller deleted it first. Reported
-        // rather than swallowed, because the two requests meant different things.
-        return Err(missing(DELETE_METHOD, &key));
-    }
-    Ok(json!({"key": key, "deleted": true}))
-}
 
 /// Runs one `settings.update`.
 fn update(
@@ -860,24 +743,6 @@ where
         method: method.to_owned(),
         message: error.to_string(),
     })
-}
-
-/// Extracts `key`, refusing a missing, blank, or unusable one.
-fn require_key(request: &KeyRequest, method: &str) -> Result<String, RemoteError> {
-    require_key_from(request.key.as_deref(), method)
-}
-
-/// Validates a raw key, reporting which rule it broke.
-///
-/// A blank key is reported as missing rather than as invalid: an empty string is a client bug, and
-/// telling it "no such setting" would send the caller looking for a value instead of a field.
-fn require_key_from(raw: Option<&str>, method: &str) -> Result<String, RemoteError> {
-    match raw {
-        Some(key) if !key.trim().is_empty() => validate_key(key)
-            .map(str::to_owned)
-            .map_err(|message| invalid(method, message)),
-        _ => Err(invalid(method, "`key` is required")),
-    }
 }
 
 /// Validates a namespace, which is a key in this store.
@@ -1430,11 +1295,6 @@ fn type_name(value: &Value) -> &'static str {
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     }
-}
-
-/// The error a read or delete of an unknown key reports.
-fn missing(method: &str, key: &str) -> RemoteError {
-    invalid(method, format!("no setting `{key}`"))
 }
 
 /// An invalid-argument error for `method`.

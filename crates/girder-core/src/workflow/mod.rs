@@ -19,7 +19,6 @@
 //! declared. A run that recorded only output would need the script to re-parse prose to find what it wanted.
 
 pub mod node;
-pub mod rpc;
 pub mod tool;
 
 use std::collections::BTreeMap;

@@ -353,22 +353,16 @@ async fn waiting_on_a_failed_child_reports_the_failure() {
 
 #[tokio::test]
 async fn waiting_on_a_running_child_times_out_without_pretending_it_finished() {
-    // The child never completes: nothing publishes a terminal state, so the wait must be refused
-    // rather than silently returning `running` as if it were an answer.
     let registry = SubagentRegistry::shared();
     let id = registry.record_start("never ends", Depth::root());
 
     let tool = subagent_wait_tool(Arc::clone(&registry));
-    let result = call(&tool, serde_json::json!({ "id": id, "timeout_ms": 1 })).await;
+    let result = call(&tool, serde_json::json!({ "agent": id, "timeout_ms": 1 })).await;
 
-    assert!(result.is_error, "a timeout is not a success");
+    assert!(!result.is_error, "upstream wait_agent reports timedOut=true cleanly");
     let text = text_of(&result);
     assert!(text.contains("still running"), "{text}");
-    assert!(
-        text.contains("not failed"),
-        "the model must not conclude the child broke: {text}"
-    );
-    // And the registry still holds it as running, so a later listing can retry it.
+    assert_eq!(result.value, Some(girder_core::ToolValue::Json(serde_json::json!({ "timedOut": true, "agent": id }))));
     assert!(registry.get(&id).expect("recorded").is_running());
 }
 
@@ -401,29 +395,23 @@ async fn a_running_child_is_woken_by_the_task_that_finishes_it() {
 #[tokio::test]
 async fn waiting_on_an_unknown_id_says_where_to_look() {
     let tool = subagent_wait_tool(SubagentRegistry::shared());
-    let result = call(&tool, serde_json::json!({ "id": "sa-404" })).await;
+    let result = call(&tool, serde_json::json!({ "agent": "sa-404" })).await;
 
     assert!(result.is_error);
     let text = text_of(&result);
     assert!(text.contains("sa-404"), "{text}");
     assert!(
-        text.contains("subagent_list"),
+        text.contains("list_agents"),
         "say what to do next: {text}"
     );
 }
 
 #[tokio::test]
-async fn waiting_without_an_id_is_refused_before_waiting() {
+async fn waiting_without_running_agents_returns_cleanly() {
     let tool = subagent_wait_tool(SubagentRegistry::shared());
-    for args in [
-        serde_json::json!({}),
-        serde_json::json!({ "id": "   " }),
-        serde_json::json!({ "id": 7 }),
-    ] {
-        let result = call(&tool, args).await;
-        assert!(result.is_error, "expected a refusal");
-        assert!(text_of(&result).contains("`id` is required"), "{result:?}");
-    }
+    let result = call(&tool, serde_json::json!({})).await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(text_of(&result).contains("no running subagents"), "{result:?}");
 }
 
 #[tokio::test]
@@ -494,7 +482,7 @@ async fn sending_to_a_running_child_refuses_and_names_what_is_missing() {
     let tool = subagent_send_tool(registry);
     let result = call(
         &tool,
-        serde_json::json!({ "id": id, "message": "also check the tests" }),
+        serde_json::json!({ "agent": id, "message": "also check the tests" }),
     )
     .await;
 
@@ -524,7 +512,7 @@ async fn sending_to_a_child_with_an_inbox_is_read_before_the_next_step() {
     let tool = subagent_send_tool(registry);
     let result = call(
         &tool,
-        serde_json::json!({ "id": id, "message": "also check the tests" }),
+        serde_json::json!({ "agent": id, "message": "also check the tests" }),
     )
     .await;
 
@@ -544,7 +532,7 @@ async fn sending_to_a_finished_child_refuses_too() {
     let tool = subagent_send_tool(registry);
     let result = call(
         &tool,
-        serde_json::json!({ "id": id, "message": "one more thing" }),
+        serde_json::json!({ "agent": id, "message": "one more thing" }),
     )
     .await;
 
@@ -562,8 +550,8 @@ async fn sending_requires_both_an_id_and_a_message() {
 
     for args in [
         serde_json::json!({}),
-        serde_json::json!({ "id": id }),
-        serde_json::json!({ "id": id, "message": "   " }),
+        serde_json::json!({ "agent": id }),
+        serde_json::json!({ "agent": id, "message": "   " }),
     ] {
         let result = call(&tool, args).await;
         assert!(result.is_error);
@@ -576,14 +564,14 @@ async fn sending_to_an_unknown_child_points_at_the_listing() {
     let tool = subagent_send_tool(SubagentRegistry::shared());
     let result = call(
         &tool,
-        serde_json::json!({ "id": "sa-404", "message": "hello" }),
+        serde_json::json!({ "agent": "sa-404", "message": "hello" }),
     )
     .await;
 
     assert!(result.is_error);
     let text = text_of(&result);
     assert!(text.contains("sa-404"), "{text}");
-    assert!(text.contains("subagent_list"), "{text}");
+    assert!(text.contains("list_agents"), "{text}");
 }
 
 // ---- the traced spawn ---------------------------------------------------------------------------
@@ -711,9 +699,9 @@ fn registration_mounts_the_subagent_tools() {
     let names = tools.names();
     for expected in [
         "subagent",
-        "subagent_list",
-        "subagent_send",
-        "subagent_wait",
+        "list_agents",
+        "send_message",
+        "wait_agent",
         "subagent_fork",
     ] {
         assert!(

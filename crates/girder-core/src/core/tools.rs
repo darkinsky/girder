@@ -88,6 +88,8 @@ pub struct ToolRunContext {
     pub escalation: Option<Arc<crate::sandbox::policy::ApproverBridge>>,
     /// The session log for tools that persist session-scoped events (`todo_write`).
     pub session: Option<Arc<dyn crate::session::Session>>,
+    /// The background job registry for tools that support `run_in_background` (`bash`, `pwsh`, `workflow`).
+    pub jobs: Option<Arc<crate::jobs::JobRegistry>>,
 }
 
 impl std::fmt::Debug for ToolRunContext {
@@ -104,6 +106,7 @@ impl std::fmt::Debug for ToolRunContext {
             .field("outside_granted", &self.outside_granted)
             .field("escalation", &self.escalation)
             .field("has_session", &self.session.is_some())
+            .field("has_jobs", &self.jobs.is_some())
             .finish()
     }
 }
@@ -131,6 +134,7 @@ impl Default for ToolRunContext {
             outside_granted: false,
             escalation: None,
             session: None,
+            jobs: None,
         }
     }
 }
@@ -151,6 +155,7 @@ impl ToolRunContext {
             outside_granted: false,
             escalation: None,
             session: None,
+            jobs: None,
         }
     }
 
@@ -358,6 +363,16 @@ impl ToolResult {
         }];
         Self {
             content,
+            value: Some(ToolValue::Json(value)),
+            is_error: false,
+        }
+    }
+
+    /// A successful structured result rendered with explicit model-facing text.
+    #[must_use]
+    pub fn with_value(text: impl Into<String>, value: serde_json::Value) -> Self {
+        Self {
+            content: vec![ContentBlock::Text { text: text.into() }],
             value: Some(ToolValue::Json(value)),
             is_error: false,
         }

@@ -150,8 +150,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use girder_core::{
-    Answer, BoxFut, Declaration, Question, QuestionError, QuestionOption, QuestionReply,
-    QuestionShape, RemoteCall, RemoteError, RemoteRegistry, now_millis,
+    Answer, BoxFut, Declaration, Question, QuestionError, QuestionReply, QuestionShape, RemoteCall,
+    RemoteError, RemoteRegistry, now_millis,
 };
 
 // ---- surface constants ------------------------------------------------------------------------
@@ -1229,6 +1229,10 @@ pub fn ask_user_question_tool_with_bus(
                         },
                         "required": ["id", "question"]
                     }
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Seconds to wait before returning a pending handle (-1 for no timeout, or 1 to 2147483; default 120)."
                 }
             },
             "required": ["questions"]
@@ -1242,6 +1246,27 @@ pub fn ask_user_question_tool_with_bus(
                         tool: "ask_user_question".to_owned(),
                         message: "`questions` must be an array".to_owned(),
                     });
+                };
+                let timeout_secs: Option<u64> = match args.get("timeout") {
+                    None | Some(Value::Null) => Some(120),
+                    Some(v) => {
+                        let Some(n) = v.as_i64() else {
+                            return Err(girder_core::ToolError::InvalidArguments {
+                                tool: "ask_user_question".to_owned(),
+                                message: "`timeout` must be an integer (-1 or 1..=2147483)".to_owned(),
+                            });
+                        };
+                        if n == -1 {
+                            None
+                        } else if (1..=2_147_483).contains(&n) {
+                            Some(n as u64)
+                        } else {
+                            return Err(girder_core::ToolError::InvalidArguments {
+                                tool: "ask_user_question".to_owned(),
+                                message: "`timeout` must be -1 or an integer between 1 and 2147483".to_owned(),
+                            });
+                        }
+                    }
                 };
                 if let Some(bus) = bus.clone() {
                     let call_id = context.execution.call_id.to_string();
@@ -1274,37 +1299,57 @@ pub fn ask_user_question_tool_with_bus(
                             wait: json!({ "callId": waiter_id }),
                         },),
                     );
-                    let timed = tokio::select! {
-                        biased;
-                        () = context.cancel.cancelled() => {
-                            guard.settled = true;
-                            let _ = questions.cancel(&call_id, Some("cancelled".to_owned()));
-                            return Err(girder_core::ToolError::Cancelled {
-                                tool: "ask_user_question".to_owned(),
-                            });
-                        }
-                        value = tokio::time::timeout(
-                            girder_core::DEFAULT_QUESTION_TIMEOUT,
-                            receiver,
-                        ) => value,
+                    let wait_result = match timeout_secs {
+                        Some(secs) => tokio::select! {
+                            biased;
+                            () = context.cancel.cancelled() => {
+                                guard.settled = true;
+                                let _ = questions.cancel(&call_id, Some("cancelled".to_owned()));
+                                return Err(girder_core::ToolError::Cancelled {
+                                    tool: "ask_user_question".to_owned(),
+                                });
+                            }
+                            value = tokio::time::timeout(
+                                std::time::Duration::from_secs(secs),
+                                receiver,
+                            ) => match value {
+                                Ok(inner) => Some(inner),
+                                Err(_) => None,
+                            },
+                        },
+                        None => tokio::select! {
+                            biased;
+                            () = context.cancel.cancelled() => {
+                                guard.settled = true;
+                                let _ = questions.cancel(&call_id, Some("cancelled".to_owned()));
+                                return Err(girder_core::ToolError::Cancelled {
+                                    tool: "ask_user_question".to_owned(),
+                                });
+                            }
+                            inner = receiver => Some(inner),
+                        },
                     };
-                    let value = timed
-                        .map_err(|_| {
-                            guard.settled = true;
-                            let _ = questions.cancel(&call_id, Some("timed out".to_owned()));
-                            girder_core::ToolError::Failed {
-                                tool: "ask_user_question".to_owned(),
-                                message: "the question was not answered".to_owned(),
-                            }
-                        })?
-                        .map_err(|_| {
-                            guard.settled = true;
-                            let _ = questions.cancel(&call_id, None);
-                            girder_core::ToolError::Failed {
-                                tool: "ask_user_question".to_owned(),
-                                message: "the question waterfall closed".to_owned(),
-                            }
-                        })?;
+                    let Some(received) = wait_result else {
+                        // Timed mode: keep the question pending so the user may answer later.
+                        guard.settled = true;
+                        let pending_val = json!({
+                            "pending": true,
+                            "callId": call_id,
+                            "message": "The user has not answered yet; the question remains pending.",
+                        });
+                        return Ok(girder_core::ToolResult::with_value(
+                            pending_val.to_string(),
+                            pending_val,
+                        ));
+                    };
+                    let value = received.map_err(|_| {
+                        guard.settled = true;
+                        let _ = questions.cancel(&call_id, None);
+                        girder_core::ToolError::Failed {
+                            tool: "ask_user_question".to_owned(),
+                            message: "the question waterfall closed".to_owned(),
+                        }
+                    })?;
                     guard.settled = true;
                     if value.get("cancelled").and_then(Value::as_bool) == Some(true) {
                         let _ = questions.cancel(&call_id, Some("declined".to_owned()));
@@ -1323,30 +1368,53 @@ pub fn ask_user_question_tool_with_bus(
                     return Ok(girder_core::ToolResult::json(value));
                 }
                 let mut answers = Vec::with_capacity(items.len());
-                for item in items {
+                for (index, item) in items.iter().enumerate() {
                     let Some(prompt) = item.get("question").and_then(Value::as_str) else {
                         return Err(girder_core::ToolError::InvalidArguments {
                             tool: "ask_user_question".to_owned(),
                             message: "each question needs a string `question`".to_owned(),
                         });
                     };
+                    let q_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("q{}", index + 1));
+                    let multi = item
+                        .get("multi_select")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let shape = if let Some(options) = item.get("options").and_then(Value::as_array)
                     {
-                        let options = options
+                        let options: Vec<girder_core::QuestionOption> = options
                             .iter()
                             .filter_map(|option| {
+                                let label = option
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| option.get("value").and_then(Value::as_str))
+                                    .or_else(|| option.as_str())?;
                                 let value = option
                                     .get("value")
                                     .and_then(Value::as_str)
-                                    .or_else(|| option.as_str())?;
-                                let label =
-                                    option.get("label").and_then(Value::as_str).unwrap_or(value);
+                                    .unwrap_or(label);
                                 Some(girder_core::QuestionOption::new(value).labelled(label))
                             })
                             .collect();
-                        girder_core::QuestionShape::Choice {
-                            label: prompt.to_owned(),
-                            options,
+                        if multi {
+                            let max = options.len().max(1);
+                            girder_core::QuestionShape::Multiple {
+                                label: prompt.to_owned(),
+                                options,
+                                min: 0,
+                                max,
+                            }
+                        } else {
+                            girder_core::QuestionShape::Choice {
+                                label: prompt.to_owned(),
+                                options,
+                            }
                         }
                     } else {
                         girder_core::QuestionShape::Text {
@@ -1354,7 +1422,11 @@ pub fn ask_user_question_tool_with_bus(
                             optional: false,
                         }
                     };
-                    let request = AskRequest::new(girder_core::Question::new(shape)).attributed_to(
+                    let mut question = girder_core::Question::new(shape);
+                    if let Some(secs) = timeout_secs {
+                        question = question.with_timeout(std::time::Duration::from_secs(secs));
+                    }
+                    let request = AskRequest::new(question).attributed_to(
                         Some(context.execution.agent_id.as_str().to_owned()),
                         Some(context.execution.call_id.to_string()),
                     );
@@ -1373,14 +1445,26 @@ pub fn ask_user_question_tool_with_bus(
                             });
                         }
                     };
-                    let answer = match reply.answer {
-                        girder_core::Answer::Text(value) | girder_core::Answer::Chosen(value) => {
-                            serde_json::json!(value)
-                        }
-                        girder_core::Answer::ChosenMany(values) => serde_json::json!(values),
-                        girder_core::Answer::Confirmed(value) => serde_json::json!(value),
+                    let answer_item = match reply.answer {
+                        girder_core::Answer::Text(value) => json!({
+                            "id": q_id,
+                            "selected": [],
+                            "custom": value,
+                        }),
+                        girder_core::Answer::Chosen(value) => json!({
+                            "id": q_id,
+                            "selected": [value],
+                        }),
+                        girder_core::Answer::ChosenMany(values) => json!({
+                            "id": q_id,
+                            "selected": values,
+                        }),
+                        girder_core::Answer::Confirmed(value) => json!({
+                            "id": q_id,
+                            "selected": [if value { CONFIRM_YES } else { CONFIRM_NO }],
+                        }),
                     };
-                    answers.push(answer);
+                    answers.push(answer_item);
                 }
                 Ok(girder_core::ToolResult::json(serde_json::json!({
                     "answers": answers,
@@ -1412,12 +1496,6 @@ pub fn register_question_answers(
         Declaration::destructive(RESOURCE_KIND),
     );
 
-    let list_queue = Arc::clone(&questions);
-    registry.register(NAMESPACE, LIST_METHOD, move |call: RemoteCall| {
-        let queue = Arc::clone(&list_queue);
-        Box::pin(async move { list(&call.args, &queue) })
-    });
-
     let answer_queue = Arc::clone(&questions);
     let answer_catalog = catalog.clone();
     let answer_agents = agents.clone();
@@ -1431,12 +1509,6 @@ pub fn register_question_answers(
             }
             answer(&call.args, &queue)
         })
-    });
-
-    let cancel_queue = Arc::clone(&questions);
-    registry.register(NAMESPACE, CANCEL_METHOD, move |call: RemoteCall| {
-        let queue = Arc::clone(&cancel_queue);
-        Box::pin(async move { cancel(&call.args, &queue) })
     });
 
     registry.declare(
@@ -1456,8 +1528,9 @@ async fn follow_attach_wait(open: girder_core::StreamOpen, queue: Arc<QuestionQu
         let _ = open.fail(invalid(ATTACH_WAIT_METHOD, "`callId` is required"));
         return;
     };
-    let session =
-        argument(&open.call.args, "sessionId").or_else(|| argument(&open.call.args, "agentId"));
+    let session = argument(&open.call.args, "sessionId")
+        .or_else(|| argument(&open.call.args, "agent"))
+        .or_else(|| argument(&open.call.args, "agentId"));
     let Some(record) = matching_open(&queue, call_id, session) else {
         return;
     };
@@ -1511,24 +1584,6 @@ fn remaining_ms(record: &PendingQuestion) -> u64 {
 
 // ---- requests ---------------------------------------------------------------------------------
 
-/// The body of `userQuestions.list`.
-#[derive(Debug, Deserialize)]
-struct ListRequest {
-    /// Restricts the listing to one session's questions.
-    #[serde(default, rename = "sessionId", alias = "session_id")]
-    session_id: Option<String>,
-    /// `open`, `answered`, `cancelled`, or `expired`. Defaults to `open`: the listing exists to show
-    /// what can still be answered.
-    #[serde(default)]
-    state: Option<String>,
-    /// Page size. Refused rather than clamped when out of range.
-    #[serde(default)]
-    limit: Option<u32>,
-    /// Records to skip after sorting.
-    #[serde(default)]
-    offset: Option<u32>,
-}
-
 /// The body of `userQuestions.answer`.
 #[derive(Debug, Deserialize)]
 struct AnswerRequest {
@@ -1555,78 +1610,11 @@ struct AnswerItemRequest {
     custom: Option<String>,
 }
 
-/// The body of `userQuestions.cancel`.
-#[derive(Debug, Deserialize)]
-struct CancelRequest {
-    /// The question's id.
-    #[serde(default)]
-    id: Option<String>,
-    /// Why it is being cancelled, recorded so a later reader knows what ended it.
-    #[serde(default)]
-    reason: Option<String>,
-}
-
 // ---- handlers ---------------------------------------------------------------------------------
 //
 // The handlers are plain functions, not `async fn`s: every queue call is synchronous, so there is
 // nothing to await, and clippy's `unused_async` is right that the keyword would be noise. The futures
 // lie one layer up, in the registration closures, which is the only place `RemoteMethod` requires one.
-
-/// Runs one `userQuestions.list`.
-fn list(args: &Value, queue: &Arc<QuestionQueue>) -> Result<Value, RemoteError> {
-    let request: ListRequest = parse_request(args, LIST_METHOD)?;
-    let limit = request.limit.unwrap_or(DEFAULT_LIST_LIMIT);
-    if limit == 0 || limit > MAX_LIST_LIMIT {
-        return Err(invalid(
-            LIST_METHOD,
-            format!("`limit` must be between 1 and {MAX_LIST_LIMIT}, got {limit}"),
-        ));
-    }
-    let offset = request.offset.unwrap_or(0);
-    let wanted = match request.state.as_deref().map(str::trim) {
-        None | Some("") => STATE_OPEN,
-        Some(state) => match state {
-            STATE_OPEN | STATE_ANSWERED | STATE_CANCELLED | STATE_EXPIRED => state,
-            other => {
-                return Err(invalid(
-                    LIST_METHOD,
-                    format!(
-                        "`state` must be `{STATE_OPEN}`, `{STATE_ANSWERED}`, `{STATE_CANCELLED}`, \
-                         or `{STATE_EXPIRED}`, got `{other}`"
-                    ),
-                ));
-            }
-        },
-    };
-
-    let records: Vec<PendingQuestion> = queue
-        .pending()
-        .into_iter()
-        .filter(|record| record.state.as_str() == wanted)
-        .filter(|record| {
-            request
-                .session_id
-                .as_deref()
-                .is_none_or(|session| record.session_id.as_deref() == Some(session))
-        })
-        .collect();
-
-    let total = u32::try_from(records.len()).unwrap_or(u32::MAX);
-    let items: Vec<Value> = records
-        .iter()
-        .skip(offset as usize)
-        .take(limit as usize)
-        .map(entry)
-        .collect();
-
-    Ok(json!({
-        "items": items,
-        "shown": items.len(),
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-    }))
-}
 
 /// Whether this call is a late reply to a continued `ask_user_question`.
 fn continued_reply(args: &Value) -> bool {
@@ -1844,30 +1832,6 @@ fn answer(args: &Value, queue: &Arc<QuestionQueue>) -> Result<Value, RemoteError
     }
 }
 
-/// Runs one `userQuestions.cancel`.
-fn cancel(args: &Value, queue: &Arc<QuestionQueue>) -> Result<Value, RemoteError> {
-    let request: CancelRequest = parse_request(args, CANCEL_METHOD)?;
-    let id = require_id(request.id.as_deref(), CANCEL_METHOD)?;
-
-    let settled = queue
-        .cancel(&id, request.reason.clone())
-        .map_err(|error| store_error(CANCEL_METHOD, &error))?;
-
-    match settled.state {
-        QuestionState::Cancelled { reason } => Ok(json!({
-            "id": settled.id,
-            "state": STATE_CANCELLED,
-            "cancelled": true,
-            "reason": reason,
-        })),
-        other => Err(RemoteError::Failed(format!(
-            "`{NAMESPACE}.{CANCEL_METHOD}`: question `{id}` was recorded as `{}` after being \
-             cancelled",
-            other.as_str()
-        ))),
-    }
-}
-
 // ---- answer decoding --------------------------------------------------------------------------
 
 /// Decodes one wire answer against the shape its question declared.
@@ -1991,96 +1955,6 @@ fn single(values: &[String]) -> Option<&str> {
 }
 
 // ---- response pieces --------------------------------------------------------------------------
-
-/// One record as a listing reports it.
-fn entry(record: &PendingQuestion) -> Value {
-    let mut value = json!({
-        "id": record.id,
-        "sessionId": record.session_id,
-        "callId": record.call_id,
-        "state": record.state.as_str(),
-        "shape": shape_json(&record.question.shape),
-        "context": record.question.context,
-        // Milliseconds, because a client counts down in whatever unit its timer uses and a
-        // pre-formatted duration would be a string it has to parse back.
-        "timeoutMs": u64::try_from(record.question.timeout.as_millis()).unwrap_or(u64::MAX),
-        // Whether a timeout takes the default, so a client can tell "nobody answered and the caller
-        // chose X" from "nobody answered and the call will fail".
-        "hasDefault": record.question.default.is_some(),
-        "createdAt": record.created_at,
-    });
-    if let QuestionState::Answered(reply) = &record.state {
-        // The recorded answer and its author, on the same record: a client that showed an answer
-        // without `by` would present a default as a person's decision.
-        if let Some(map) = value.as_object_mut() {
-            map.insert("answer".to_owned(), answer_item(&reply.answer));
-            map.insert("by".to_owned(), json!(reply.by.as_str()));
-        }
-    }
-    if let QuestionState::Cancelled {
-        reason: Some(reason),
-    } = &record.state
-    {
-        if let Some(map) = value.as_object_mut() {
-            map.insert("reason".to_owned(), json!(reason));
-        }
-    }
-    value
-}
-
-/// The wire form of a shape, as a client needs it to render a control before anything is typed.
-fn shape_json(shape: &QuestionShape) -> Value {
-    match shape {
-        QuestionShape::Text { label, optional } => json!({
-            "kind": "text",
-            "label": label,
-            "optional": optional,
-        }),
-        QuestionShape::Choice { label, options } => json!({
-            "kind": "choice",
-            "label": label,
-            "options": options.iter().map(option_json).collect::<Vec<Value>>(),
-        }),
-        QuestionShape::Multiple {
-            label,
-            options,
-            min,
-            max,
-        } => json!({
-            "kind": "multiple",
-            "label": label,
-            "options": options.iter().map(option_json).collect::<Vec<Value>>(),
-            // Published because a client that offered every box and accepted none would produce an
-            // answer this build rejects, one round trip later.
-            "min": min,
-            "max": max,
-        }),
-        QuestionShape::Confirm { label } => json!({
-            "kind": "confirm",
-            "label": label,
-            // A confirmation has no option list of its own, so it is published with the two values
-            // `decode_answer` accepts. Without them a client would have to guess the encoding of a
-            // boolean answer.
-            "options": [
-                {"value": CONFIRM_YES, "label": "Yes", "detail": Value::Null},
-                {"value": CONFIRM_NO, "label": "No", "detail": Value::Null},
-            ],
-        }),
-    }
-}
-
-/// The wire form of one option.
-///
-/// `value` and `label` both travel: the value is what comes back in an answer and the label is what a
-/// person reads, and a client given only one of them would either show an identifier or send human
-/// wording as the answer.
-fn option_json(option: &QuestionOption) -> Value {
-    json!({
-        "value": option.value,
-        "label": option.label,
-        "detail": option.detail,
-    })
-}
 
 /// The wire form of a recorded answer, as upstream's `AskUserQuestionAnswerItem`.
 fn answer_item(answer: &Answer) -> Value {

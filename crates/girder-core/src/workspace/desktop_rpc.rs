@@ -98,9 +98,6 @@ pub const CAN_OPEN_METHOD: &str = "canOpenWorkspacePath";
 /// Lists the applications registered to open one workspace path.
 pub const PATH_APPLICATIONS_METHOD: &str = "workspacePathApplications";
 
-/// The resource kind a desktop description reads.
-const RESOURCE_KIND_HOST: &str = "host";
-
 /// The resource kind a path-association query reads.
 ///
 /// `workspace` rather than `host`: the query is about one file inside the workspace, and a policy
@@ -476,28 +473,13 @@ pub fn register_workspace_desktop_methods_with(
 
     registry.declare(
         NAMESPACE,
-        DESKTOP_METHOD,
-        Declaration::read(RESOURCE_KIND_HOST),
-    );
-    registry.register(NAMESPACE, DESKTOP_METHOD, {
-        let environment = Arc::clone(&environment);
-        move |_call: RemoteCall| {
-            let environment = Arc::clone(&environment);
-            Box::pin(async move { desktop_value(&environment) })
-        }
-    });
-
-    registry.declare(
-        NAMESPACE,
         CAN_OPEN_METHOD,
-        Declaration::read(RESOURCE_KIND_HOST),
+        Declaration::read(RESOURCE_KIND_WORKSPACE),
     );
-    registry.register(NAMESPACE, CAN_OPEN_METHOD, {
-        let environment = Arc::clone(&environment);
-        move |_call: RemoteCall| {
-            let environment = Arc::clone(&environment);
-            Box::pin(async move { Ok(Value::Bool(environment.available())) })
-        }
+    let can_open_env = Arc::clone(&environment);
+    registry.register(NAMESPACE, CAN_OPEN_METHOD, move |_call: RemoteCall| {
+        let environment = Arc::clone(&can_open_env);
+        Box::pin(async move { Ok(Value::Bool(environment.available())) })
     });
 
     // Declared as a read: the query only lists. It is a read of the workspace, because what it
@@ -559,15 +541,6 @@ fn register_path_applications(
             })
         })
     });
-}
-
-/// Answers `session.workspaceDesktop`.
-fn desktop_value(environment: &DesktopEnvironment) -> Result<Value, RemoteError> {
-    serde_json::to_value(environment.desktop_info()).map_err(|error| {
-        failed(format!(
-            "the desktop description could not be encoded: {error}"
-        ))
-    })
 }
 
 /// Resolves `requested` inside `root`, refusing anything that leaves it.

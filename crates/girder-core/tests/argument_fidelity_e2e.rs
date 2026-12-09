@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use girder_core::{
     ArgumentLimitKind, ArgumentLimits, ContentBlock, ToolResult, ToolRunContext, check_arguments,
-    default_argument_limits, is_text_safe, move_tool, scan_text, validate_tool_arguments,
+    default_argument_limits, is_text_safe, scan_text, validate_tool_arguments,
 };
 
 /// `2^53 + 1`, the smallest positive integer a `f64` cannot represent.
@@ -227,48 +227,6 @@ fn unicode_arguments_survive_the_limits_check_byte_for_byte() {
 
 // ---- NUL and size refusals ----------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_nul_byte_is_refused_with_a_reason_that_names_the_nul() {
-    // A NUL cannot travel in a Unix path argument: it truncates the name at the syscall boundary, so
-    // a checked string and the path the OS sees would differ. The refusal has to *say* NUL, because
-    // "invalid path" would send the model looking for a typo in a name that is byte-correct.
-    let dir = std::env::temp_dir().join(format!("girder-fidelity-nul-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch directory exists");
-
-    let arguments = json!({ "source": "a\u{0}b", "destination": "c.txt" });
-    let text = arguments.to_string();
-
-    // The size checker sees nothing wrong — a NUL is one byte and the call is tiny. Pinned here
-    // because it locates the guard: the rejection below is the *tool*'s, not the checker's.
-    assert_eq!(check_arguments(&default_argument_limits(), &text), None);
-    // The NUL does survive the JSON round trip, so it is genuinely present when the tool sees it.
-    let reparsed: Value = serde_json::from_str(&text).expect("valid JSON");
-    assert_eq!(reparsed["source"].as_str(), Some("a\u{0}b"));
-
-    let tool = move_tool(dir.clone());
-    let result = (tool.execute)(arguments, ToolRunContext::default())
-        .await
-        .expect("the tool answers with a result");
-    assert!(result.is_error, "a NUL in a path must be refused");
-    let message = text_of(&result);
-    assert!(
-        message.contains("NUL"),
-        "the refusal must name the NUL byte, got: {message}"
-    );
-    assert!(
-        message.contains("source"),
-        "the refusal must name the offending field, got: {message}"
-    );
-
-    // `text_safety` locates the same byte, which is what a caller that reports hazards would use.
-    assert!(!is_text_safe("a\u{0}b"));
-    let hazards = scan_text("a\u{0}b");
-    assert_eq!(hazards.len(), 1);
-    assert_eq!(hazards[0].at, 1, "the NUL is the second byte");
-    assert_eq!(hazards[0].kind, girder_core::HazardKind::Control);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 #[test]
 fn an_oversized_string_is_refused_and_the_report_states_the_limit() {

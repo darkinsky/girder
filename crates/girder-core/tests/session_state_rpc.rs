@@ -276,8 +276,6 @@ async fn observe_event_stream_reports_ready_then_new_events() {
     assert_eq!(event["event"]["seq"], 2);
     assert_eq!(event["event"]["type"], "user/message");
     assert_eq!(event["event"]["surfaceOp"], "append");
-    girder_core::session::client::assert_session_wire_event(&event["event"])
-        .expect("wire envelope");
 
     cancel.cancel();
     let _ = running.await;

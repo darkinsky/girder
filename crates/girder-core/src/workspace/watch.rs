@@ -75,11 +75,14 @@ use std::path::Path;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use girder_core::api::controller::path_key;
 use girder_core::{
     FsInfo, FsType, FsVersion, normalize_path, relative_to, resolve_in_workspace,
     workspace_contains,
 };
+
+fn path_key(path: &str) -> String {
+    path.replace('\\', "/")
+}
 
 /// Upstream's error code for a provider that cannot watch.
 pub const WATCH_UNSUPPORTED: &str = "workspace-file/watch-unsupported";

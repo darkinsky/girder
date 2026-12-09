@@ -597,60 +597,6 @@ pub fn retain_visible(session_ids: &mut Vec<String>, preferences: &dyn Workspace
 /// "only when" is the whole point -- a client calls it on every start, so a version that always
 /// created would add a workspace per launch.
 ///
-/// The directory comes from `documents`, which is the deployment's decision, not the caller's: a
-/// server that picked a directory itself would be writing into a path nobody chose. A `None` answers
-/// `initialized: false` rather than guessing, which is what upstream does when its documents lookup
-/// times out.
-#[allow(
-    dead_code,
-    reason = "called from `serve`, which the `#[path]` test target does not compile; reachable in the library"
-)]
-pub fn register_workspace_initialize_default(
-    registry: &mut RemoteRegistry,
-    workspaces: &Arc<WorkspaceRegistry>,
-    documents: Option<std::path::PathBuf>,
-    now: u64,
-) {
-    let workspaces = Arc::clone(workspaces);
-    registry.register(NAMESPACE, "initializeDefault", move |_call: RemoteCall| {
-        let workspaces = Arc::clone(&workspaces);
-        let documents = documents.clone();
-        Box::pin(async move {
-            // Already has one: return without touching it, and say so.
-            if !workspaces.list().is_empty() {
-                return Ok(serde_json::json!({ "initialized": false }));
-            }
-            let Some(documents) = documents else {
-                return Ok(serde_json::json!({
-                    "initialized": false,
-                    "code": "no_documents_directory",
-                    "message": "this deployment has no documents directory to create a default workspace in",
-                }));
-            };
-            let path = girder_core::default_workspace_path(&documents);
-            // The registry refuses a duplicate path by returning the existing id, which cannot
-            // happen here -- the list was empty a moment ago -- but is handled rather than assumed
-            // away, because a concurrent start would hit it.
-            match workspaces.register("default", &path, None, now) {
-                Ok(workspace) => Ok(serde_json::json!({
-                    "initialized": true,
-                    "workspace": { "id": workspace.id, "path": workspace.path },
-                })),
-                Err(existing) => Ok(serde_json::json!({
-                    "initialized": false,
-                    "code": "already_registered",
-                    "workspaceId": existing,
-                })),
-            }
-        })
-    });
-    registry.declare(
-        NAMESPACE,
-        "initializeDefault",
-        girder_core::Declaration::write("workspace"),
-    );
-}
-
 /// Host capability for inspecting and stopping running work on a session being archived.
 pub trait SessionActivityControl: Send + Sync {
     /// Running activity kinds (turns, jobs, subagents) on `session_id`.
@@ -683,37 +629,6 @@ pub fn register_workspace_extra_methods_with_activity(
     sessions: &Arc<dyn SessionCatalog>,
     activity: Option<&Arc<dyn SessionActivityControl>>,
 ) {
-    // `workspace.list` is re-registered so the listing applies the archive filter. Registering it here rather than
-    // threading a preference store through the original registration keeps that registration usable by a deployment
-    // with no preferences at all -- and `retain_visible` was exported with a doc comment saying callers must filter,
-    // which nothing did until this call existed.
-    let list_workspaces = Arc::clone(workspaces);
-    let list_preferences = Arc::clone(preferences);
-    registry.register("workspace", "list", move |_call: RemoteCall| {
-        let workspaces = Arc::clone(&list_workspaces);
-        let preferences = Arc::clone(&list_preferences);
-        Box::pin(async move {
-            let now = girder_core::now_millis();
-            let views: Vec<serde_json::Value> = workspaces
-                .list()
-                .into_iter()
-                .map(|workspace| {
-                    let mut view = workspace.view(now);
-                    retain_visible(&mut view.session_ids, preferences.as_ref());
-                    serde_json::json!({
-                        "workspaceId": view.workspace_id,
-                        "path": view.path,
-                        "title": view.title,
-                        "sessionIds": view.session_ids,
-                        "createdAt": girder_core::workspace::controller::iso_millis(view.created_at),
-                        "updatedAt": girder_core::workspace::controller::iso_millis(view.updated_at),
-                    })
-                })
-                .collect();
-            Ok(serde_json::json!({ "workspaces": views }))
-        })
-    });
-
     register_rename(registry, workspaces);
     register_insert_before(registry, workspaces);
     register_insert_session_before(registry, workspaces);

@@ -262,16 +262,6 @@ fn inspect_path(entries: &Registry, path: &str) -> Value {
     answer
 }
 
-fn no_install(method: &str) -> Value {
-    json!({
-        "ok": false,
-        "code": "no_install",
-        "message": format!(
-            "`pluginManager.{method}` has no install in progress; a local install finishes before the call returns"
-        ),
-    })
-}
-
 /// Registers the fifteen `pluginManager` methods.
 pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &Arc<Registry>) {
     let listing = Arc::clone(entries);
@@ -476,7 +466,7 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 match entries.install_job(id.as_deref()) {
-                    None => return Ok(no_install("waitForInstall")),
+                    None => return Ok(Value::Null),
                     Some(job) if job["status"] == "running" => {
                         if std::time::Instant::now() > deadline {
                             return Ok(job);
@@ -510,41 +500,6 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
         NAMESPACE,
         "waitForInstall",
         crate::guard::access::Declaration::read("plugin"),
-    );
-    let reloading = Arc::clone(entries);
-    registry.register(NAMESPACE, "reload", move |call: RemoteCall| {
-        let entries = Arc::clone(&reloading);
-        Box::pin(async move {
-            let name = call
-                .args
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let joined = tokio::task::spawn_blocking(move || entries.reload_live(name.as_deref()))
-                .await
-                .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
-            Ok(joined)
-        })
-    });
-    registry.declare(
-        NAMESPACE,
-        "reload",
-        crate::guard::access::Declaration::write("plugin"),
-    );
-    let polling = Arc::clone(entries);
-    registry.register(NAMESPACE, "poll", move |_call: RemoteCall| {
-        let entries = Arc::clone(&polling);
-        Box::pin(async move {
-            let joined = tokio::task::spawn_blocking(move || entries.poll_plugins())
-                .await
-                .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
-            Ok(joined)
-        })
-    });
-    registry.declare(
-        NAMESPACE,
-        "poll",
-        crate::guard::access::Declaration::write("plugin"),
     );
 }
 
@@ -606,18 +561,6 @@ mod tests {
     fn every_upstream_method_is_accounted_for() {
         // Fifteen marks upstream; reads plus mutations plus the one progress method.
         assert_eq!(READS.len() + MUTATIONS.len() + 1, 15);
-    }
-
-    #[test]
-    fn a_cancel_names_that_nothing_is_in_progress() {
-        let refusal = no_install("cancelInstall");
-        assert_eq!(refusal["code"], "no_install");
-        assert!(
-            refusal["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("cancelInstall")
-        );
     }
 
     #[test]

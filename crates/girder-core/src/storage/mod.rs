@@ -35,7 +35,6 @@ pub mod domain;
 pub mod per_record;
 pub mod persistence_lease;
 pub mod persistence_win32;
-pub mod quota;
 pub mod sqlite;
 
 use std::collections::BTreeMap;

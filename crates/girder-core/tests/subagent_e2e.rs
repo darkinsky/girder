@@ -692,7 +692,7 @@ async fn interrupting_a_running_child_is_recorded_and_the_result_says_it_was_int
         "nothing has interrupted it yet"
     );
 
-    let interrupt_result = call(&interrupt_tool, serde_json::json!({ "id": "sa-0" })).await;
+    let interrupt_result = call(&interrupt_tool, serde_json::json!({ "agent": "sa-0" })).await;
     assert!(
         !interrupt_result.is_error,
         "asking a running child to stop is not a failure: {}",
@@ -704,8 +704,8 @@ async fn interrupting_a_running_child_is_recorded_and_the_result_says_it_was_int
         "the outcome must be the recorded request: {interrupt_text}"
     );
     assert!(
-        interrupt_text.contains("may still be working"),
-        "the tool must not claim the child already stopped: {interrupt_text}"
+        interrupt_text.contains("\"accepted\":true"),
+        "the tool reports accepted=true: {interrupt_text}"
     );
     assert!(
         child_token.is_cancelled(),

@@ -1,212 +1,161 @@
-//! Tests for the `goal` tool.
-//!
-//! The tool's job is to let a model ask what it is working toward after its context was compacted, so the properties
-//! are about what a read returns and what a refusal looks like: a refusal is a result the model can act on, not an
-//! error that ends the turn.
+//! Tests for `get_goal`, `create_goal`, and `update_goal` aligned with upstream `tool-goal`.
 
 use std::sync::{Arc, Mutex};
 
-use girder_core::{GoalState, ToolResult, ToolRunContext, goal_tool};
+use girder_core::{
+    GoalState, ToolResult, ToolRunContext, ToolValue, create_goal_tool, get_goal_tool,
+    update_goal_tool,
+};
 
 fn state() -> Arc<Mutex<GoalState>> {
     Arc::new(Mutex::new(GoalState::new()))
 }
 
-fn text_of(result: &ToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            girder_core::ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
+fn json_of(result: &ToolResult) -> serde_json::Value {
+    match &result.value {
+        Some(ToolValue::Json(v)) => v.clone(),
+        other => panic!("expected Json ToolValue, got {other:?}"),
+    }
 }
 
-async fn run(state: &Arc<Mutex<GoalState>>, args: serde_json::Value) -> ToolResult {
-    let tool = goal_tool(Arc::clone(state));
+async fn get(state: &Arc<Mutex<GoalState>>) -> ToolResult {
+    let tool = get_goal_tool(Arc::clone(state));
+    (tool.execute)(serde_json::json!({}), ToolRunContext::default())
+        .await
+        .expect("get_goal")
+}
+
+async fn create(state: &Arc<Mutex<GoalState>>, args: serde_json::Value) -> ToolResult {
+    let tool = create_goal_tool(Arc::clone(state));
     (tool.execute)(args, ToolRunContext::default())
         .await
-        .expect("a goal action is a result")
+        .expect("create_goal")
+}
+
+async fn update(state: &Arc<Mutex<GoalState>>, args: serde_json::Value) -> ToolResult {
+    let tool = update_goal_tool(Arc::clone(state));
+    (tool.execute)(args, ToolRunContext::default())
+        .await
+        .expect("update_goal")
 }
 
 #[tokio::test]
-async fn status_without_a_goal_says_so() {
+async fn get_goal_without_goal_returns_null() {
     let state = state();
-
-    let text = text_of(&run(&state, serde_json::json!({"action": "status"})).await);
-
-    assert!(text.contains("no goal"), "{text}");
+    let res = get(&state).await;
+    assert!(!res.is_error);
+    assert_eq!(json_of(&res), serde_json::json!({ "goal": null }));
 }
 
 #[tokio::test]
-async fn creating_a_goal_returns_it_and_makes_it_current() {
+async fn create_edit_block_resume_and_complete_goal_with_cas() {
     let state = state();
 
-    let text = text_of(
-        &run(
-            &state,
-            serde_json::json!({"action": "create", "objective": "ship the feature", "max_rounds": 4}),
-        )
-        .await,
-    );
-
-    assert!(text.contains("ship the feature"), "{text}");
-    assert!(text.contains("created goal"), "{text}");
-    // The status afterwards proves the state actually changed rather than only the message.
-    let after = text_of(&run(&state, serde_json::json!({"action": "status"})).await);
-    assert!(after.contains("ship the feature"), "{after}");
-}
-
-#[tokio::test]
-async fn creating_without_an_objective_is_refused() {
-    let state = state();
-
-    let result = run(&state, serde_json::json!({"action": "create"})).await;
-
-    assert!(result.is_error);
-    assert!(text_of(&result).contains("objective"));
-}
-
-#[tokio::test]
-async fn completing_a_goal_changes_its_phase() {
-    let state = state();
-    run(
+    let created = create(
         &state,
-        serde_json::json!({"action": "create", "objective": "do the thing"}),
+        serde_json::json!({ "objective": "ship the feature", "max_goal_rounds": 4 }),
     )
     .await;
+    assert!(!created.is_error);
+    let val = json_of(&created);
+    let id = val["goal"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(val["goal"]["revision"], 1);
+    assert_eq!(val["goal"]["objective"], "ship the feature");
+    assert_eq!(val["goal"]["maxGoalRounds"], 4);
+    assert_eq!(val["goal"]["phase"], "active");
+    assert_eq!(val["activation"], "armed");
 
-    let text = text_of(&run(&state, serde_json::json!({"action": "complete"})).await);
-
-    assert!(text.contains("completed"), "{text}");
-}
-
-#[tokio::test]
-async fn a_mutation_without_a_goal_is_refused_rather_than_failing() {
-    // The model can correct this; an error would end the turn and lose the rest of what it was doing.
-    let state = state();
-
-    let result = run(&state, serde_json::json!({"action": "complete"})).await;
-
-    assert!(result.is_error);
-    assert!(text_of(&result).contains("no goal"));
-}
-
-#[tokio::test]
-async fn blocking_requires_a_reason() {
-    // A blocked goal with no reason is one nobody can unblock: the reason is the whole record of what is wrong.
-    let state = state();
-    run(
+    // Stale revision fails CAS.
+    let stale = update(
         &state,
-        serde_json::json!({"action": "create", "objective": "x"}),
+        serde_json::json!({ "goal_id": id, "revision": 99, "action": "complete" }),
     )
     .await;
+    assert!(stale.is_error);
 
-    let result = run(&state, serde_json::json!({"action": "block"})).await;
+    // Edit objective and cap.
+    let edited = update(
+        &state,
+        serde_json::json!({
+            "goal_id": id,
+            "revision": 1,
+            "action": "edit",
+            "objective": "ship v2",
+            "max_goal_rounds": 6
+        }),
+    )
+    .await;
+    assert!(!edited.is_error);
+    let val = json_of(&edited);
+    assert_eq!(val["goal"]["revision"], 2);
+    assert_eq!(val["goal"]["objective"], "ship v2");
+    assert_eq!(val["goal"]["maxGoalRounds"], 6);
 
-    assert!(result.is_error);
-    assert!(text_of(&result).contains("reason"));
+    // Block with model-reported reason.
+    let blocked = update(
+        &state,
+        serde_json::json!({
+            "goal_id": id,
+            "revision": 2,
+            "action": "blocked",
+            "blocked_reason": "waiting on review"
+        }),
+    )
+    .await;
+    assert!(!blocked.is_error);
+    let val = json_of(&blocked);
+    assert_eq!(val["goal"]["revision"], 3);
+    assert_eq!(val["goal"]["phase"], "blocked");
+    assert_eq!(val["goal"]["blockedReason"]["code"], "model-reported");
+    assert_eq!(val["goal"]["blockedReason"]["message"], "waiting on review");
+
+    // Model may resume a blocked goal.
+    let resumed = update(
+        &state,
+        serde_json::json!({ "goal_id": id, "revision": 3, "action": "resume" }),
+    )
+    .await;
+    assert!(!resumed.is_error);
+    assert_eq!(json_of(&resumed)["goal"]["phase"], "active");
+    assert_eq!(json_of(&resumed)["goal"]["revision"], 4);
+
+    // Complete.
+    let completed = update(
+        &state,
+        serde_json::json!({ "goal_id": id, "revision": 4, "action": "complete" }),
+    )
+    .await;
+    assert!(!completed.is_error);
+    assert_eq!(json_of(&completed)["goal"]["phase"], "complete");
+    assert_eq!(json_of(&completed)["activation"], "disarmed");
 }
 
 #[tokio::test]
-async fn blocking_with_a_reason_shows_it_in_the_status() {
+async fn model_cannot_resume_a_paused_goal() {
     let state = state();
-    run(
+    let created = create(&state, serde_json::json!({ "objective": "pause me" })).await;
+    let id = json_of(&created)["goal"]["id"].as_str().unwrap().to_owned();
+
+    let paused = update(
         &state,
-        serde_json::json!({"action": "create", "objective": "x"}),
+        serde_json::json!({ "goal_id": id, "revision": 1, "action": "pause" }),
     )
     .await;
+    assert!(!paused.is_error);
+    assert_eq!(json_of(&paused)["goal"]["phase"], "paused");
 
-    run(
+    let refused = update(
         &state,
-        serde_json::json!({"action": "block", "reason": "waiting on a review"}),
+        serde_json::json!({ "goal_id": id, "revision": 2, "action": "resume" }),
     )
     .await;
-
-    let text = text_of(&run(&state, serde_json::json!({"action": "status"})).await);
-    assert!(text.contains("waiting on a review"), "{text}");
+    assert!(refused.is_error);
 }
 
 #[tokio::test]
-async fn an_unknown_action_names_the_valid_ones() {
+async fn create_requires_non_empty_objective_and_refuses_duplicate_open_goal() {
     let state = state();
-
-    let result = run(&state, serde_json::json!({"action": "explode"})).await;
-
-    assert!(result.is_error);
-    let text = text_of(&result);
-    assert!(
-        text.contains("status"),
-        "the valid actions are listed: {text}"
-    );
-}
-
-#[tokio::test]
-async fn a_missing_action_is_refused() {
-    let state = state();
-
-    let result = run(&state, serde_json::json!({})).await;
-
-    assert!(result.is_error);
-    assert!(text_of(&result).contains("action"));
-}
-
-#[tokio::test]
-async fn the_status_reports_the_rounds_and_activation() {
-    // A model told "disarmed" knows its next turn is the last, and one that did not know would plan work it will not
-    // get to do.
-    let state = state();
-    run(
-        &state,
-        serde_json::json!({"action": "create", "objective": "y", "max_rounds": 3}),
-    )
-    .await;
-
-    let text = text_of(&run(&state, serde_json::json!({"action": "status"})).await);
-    assert!(text.contains("0/3"), "the round budget is shown: {text}");
-    // Creating a goal arms it: the model asked to work toward something, and a goal that did not continue would need
-    // a second action to start the work it just described.
-    assert!(text.contains("armed"), "the activation is shown: {text}");
-}
-
-#[tokio::test]
-async fn pausing_and_resuming_round_trip() {
-    let state = state();
-    run(
-        &state,
-        serde_json::json!({"action": "create", "objective": "z"}),
-    )
-    .await;
-
-    let paused = text_of(&run(&state, serde_json::json!({"action": "pause"})).await);
-    assert!(paused.contains("paused"), "{paused}");
-
-    let resumed = text_of(&run(&state, serde_json::json!({"action": "resume"})).await);
-    assert!(resumed.contains("resumed"), "{resumed}");
-}
-
-#[tokio::test]
-async fn two_creates_with_one_objective_keep_one_goal() {
-    // The id is derived from the objective's digest, so the same intent is the same goal.
-    let state = state();
-    run(
-        &state,
-        serde_json::json!({"action": "create", "objective": "same"}),
-    )
-    .await;
-    let second = run(
-        &state,
-        serde_json::json!({"action": "create", "objective": "same"}),
-    )
-    .await;
-
-    assert!(
-        second.is_error,
-        "an open goal with the same objective is refused"
-    );
-    assert!(
-        state.lock().expect("unpoisoned").current().is_some(),
-        "the original goal survives"
-    );
+    assert!(create(&state, serde_json::json!({})).await.is_error);
+    assert!(!create(&state, serde_json::json!({ "objective": "one" })).await.is_error);
+    assert!(create(&state, serde_json::json!({ "objective": "two" })).await.is_error);
 }

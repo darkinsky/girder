@@ -19,7 +19,7 @@ use clap::Parser as _;
 use futures::StreamExt as _;
 use girder_core::{
     AgentId, EventBus, LoopContext, LoopStep, MemorySession, SessionStore, StreamChunk,
-    ToolDefinition, ToolRegistry, ToolRegistryView, ToolResult,
+    ToolRegistry, ToolRegistryView,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -54,23 +54,9 @@ struct Cli {
     #[arg(long, default_value = "workspace-write")]
     sandbox: String,
 
-    /// Print what boot mounted, skipped, or failed, then exit without sending a prompt.
-    ///
-    /// The report is the whole point of having a boot step: a process that starts and then
-    /// misbehaves needs to say which parts it actually has.
-    #[arg(long)]
-    boot_report: bool,
-
     /// Print the session events after the answer.
     #[arg(long)]
     verbose: bool,
-
-    /// Which document `schema` prints: `rpc` (the default), `openapi`, `catalog`, `metrics`, `disk`,
-    /// `csv`, `health`, `tools-mcp`, or `tools-openai`.
-    // Logic: the list was four names long while nine formats existed, so five were undiscoverable from help -- the same
-    // class of gap as a method that is implemented and never documented.
-    #[arg(long, value_name = "FORMAT")]
-    schema_format: Option<String>,
 
     /// Tool the offline provider asks for when the prompt mentions files, for example `bash`, `read` or `write`.
     ///
@@ -125,9 +111,6 @@ enum Command {
         tls_key: Option<std::path::PathBuf>,
     },
 
-    /// Print the RPC JSON Schema that the client side is checked against.
-    Schema,
-
     /// Speak the Agent Client Protocol on stdin and stdout.
     ///
     /// Handled before boot so stdout stays a protocol stream.
@@ -161,15 +144,12 @@ enum Mode {
         tls_cert: Option<std::path::PathBuf>,
         tls_key: Option<std::path::PathBuf>,
     },
-    Schema,
     /// Explain one installation spec.
     Plugin(String),
     /// ACP on stdio, before boot.
     Acp,
     /// SDK JSON-RPC on stdio, before boot.
     Sdk,
-    /// Print what boot assembled, then exit.
-    BootReport,
 }
 
 #[tokio::main]
@@ -203,12 +183,10 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
         },
-        (Some(Command::Schema), _) => Mode::Schema,
         (Some(Command::Acp), _) => Mode::Acp,
         (Some(Command::Sdk), _) => Mode::Sdk,
         (Some(Command::Plugin { spec }), _) => Mode::Plugin(spec),
         (None, Some(prompt)) => Mode::Prompt(prompt),
-        (None, None) if cli.boot_report => Mode::BootReport,
         (None, None) => {
             use clap::CommandFactory as _;
             Cli::command().print_help()?;
@@ -267,54 +245,14 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Mode::Prompt(_)
-        | Mode::Serve { .. }
-        | Mode::Schema
-        | Mode::Plugin(_)
-        | Mode::BootReport => {}
+        Mode::Prompt(_) | Mode::Serve { .. } | Mode::Plugin(_) => {}
     }
 
     // Every mode starts from the same assembled system, so a component that failed is reported once
     // rather than differently per command.
-    let booted = girder_core::boot(&girder_core::BootConfig::from_env())?;
-    if matches!(mode, Mode::BootReport) {
-        print!("{}", booted.report.render());
-        for (component, reason) in booted.report.failures() {
-            eprintln!("[boot] {component} failed: {reason}");
-        }
-        // The report is the one place a deployment says what it assembled, so it is also the place the
-        // `.env` layers belong. Under every other mode they are stderr noise around a prompt, and a
-        // deployment that wants the report was previously unable to see them at all.
-        match boot_check(&cli) {
-            Ok(Some(env)) => print!("{env}"),
-            Ok(None) => {}
-            // A refusal is the report's most important line, so it is printed rather than returned: a
-            // failed start would otherwise print the component report and then an error with no
-            // `.env` section saying which layer was refused.
-            Err(error) => {
-                eprintln!("{error}");
-                return Err(anyhow::anyhow!("the boot report found a fatal finding"));
-            }
-        }
-        // The audit of what the process actually mounted. A component line says a registry was built;
-        // this says whether the entries that registry is supposed to carry are in it, which is the
-        // difference between "started" and "can answer".
-        let names = probe_tool_names();
-        if let Some(audit) = audit_tool_report(&names) {
-            print!("{audit}");
-        }
-        println!("unmounted (compiled, no caller on the running path):");
-        for (module, reason) in girder_core::unmounted_gaps() {
-            println!("  {module}: {reason}");
-        }
-        return Ok(());
-    }
+    let _booted = girder_core::boot(&girder_core::BootConfig::from_env())?;
 
     match mode {
-        Mode::Schema => {
-            print_schema(cli.schema_format.as_deref())?;
-            return Ok(());
-        }
         Mode::Plugin(spec) => {
             explain_spec(&spec)?;
             return Ok(());
@@ -330,8 +268,6 @@ async fn main() -> Result<()> {
             serve(cli, bind, watch, dist_index, gzip, tls_cert, tls_key).await?;
             return Ok(());
         }
-        // Handled above: the report prints and returns before any mode runs.
-        Mode::BootReport => Ok(()),
         // Handled above, before boot, so this arm is only reached if that return is removed.
         Mode::Acp | Mode::Sdk => Ok(()),
         Mode::Prompt(prompt) => run_prompt(cli, prompt).await,
@@ -371,12 +307,6 @@ fn enter_landlock_launcher() {
         std::process::exit(girder_core::sandbox::windows_acl::windows_acl_run(
             &args[2..],
         ));
-    }
-    if args.get(1).and_then(|arg| arg.to_str()) == Some("userns-run") {
-        std::process::exit(girder_core::sandbox::userns::userns_run(&args[2..]));
-    }
-    if args.get(1).and_then(|arg| arg.to_str()) == Some("userns-inside") {
-        std::process::exit(girder_core::sandbox::userns::userns_inside(&args[2..]));
     }
 }
 
@@ -490,11 +420,6 @@ fn register_terminal_surface(
 ) {
     let launcher: Arc<dyn girder_core::TerminalLauncher> =
         Arc::new(girder_core::LocalLauncher::new());
-    girder_core::register_terminal_extra_methods_with_sessions(
-        remote,
-        Some(Arc::clone(&sessions)),
-        Some(workspace.clone()),
-    );
     let terminals = Arc::new(girder_core::TerminalRegistry::new());
     girder_core::register_terminal_rpc_methods_with_sessions(
         remote,
@@ -506,52 +431,9 @@ fn register_terminal_surface(
     // `terminal.rename`: names a terminal a person can tell apart in a list. The bounds are the
     // controller's, not the store's, so a second caller cannot store an unusable title.
     girder_core::register_terminal_rename_method(remote, &terminals);
-    // `terminal.retain`: saves a transcript so it survives the process. The store is per-deployment
-    // because it writes to disk, which is a decision a caller makes rather than one this derives.
-    girder_core::register_terminal_retain_method(
-        remote,
-        Arc::new(girder_core::TerminalPersistStore::new(
-            sessions_root().join("terminals"),
-        )),
-        &terminals,
-    );
-    // `terminal.readScreen`: the rendered grid, which is what a terminal pane draws. Every other
-    // method on this namespace answers with the raw transcript; a client that wanted a screen got
-    // `NOT_IMPLEMENTED` while `terminal::controller::Screen` -- a full grid, cursor, scrolling
-    // regions and wide-character widths -- sat in the crate with no caller.
-    //
-    // The screen is parsed on demand from the session's transcript rather than kept live beside it.
-    // That is sound rather than merely convenient: the transcript *is* the byte stream the shell
-    // produced, and `Screen` is that stream's parser, so a page rendered here and one rendered by a
-    // screen that had been fed the same bytes agree by construction. The cost is re-parsing per
-    // call, bounded by the transcript's own byte ceiling. Keeping one screen live per session would
-    // avoid the re-parse and is the better end state, but it needs the pty read loop to feed it on
-    // every chunk -- a change to the read path, not a registration, so it does not belong here.
-    let screens = Arc::clone(&terminals);
-    girder_core::terminal::screen_rpc::register_screen_method(remote, move |args| {
-        // `id`, like every sibling method on this namespace. The module itself reads no key -- it
-        // takes a lookup closure precisely so the deployment names its own terminals.
-        let id = args.get("id").and_then(serde_json::Value::as_str)?;
-        let session = screens.get(id)?;
-        let size = session.size();
-        let mut screen = girder_core::terminal::controller::Screen::new(
-            usize::from(size.columns),
-            usize::from(size.rows),
-            SCREEN_SCROLLBACK_ROWS,
-        )
-        .ok()?;
-        screen.feed_str(&session.transcript());
-        Some(screen)
-    });
+    // `terminal.retain`: holds a retention lease stream while a client keeps the terminal alive.
+    girder_core::register_terminal_retain_method(remote, &terminals);
 }
-
-/// How many scrolled-off rows a rendered screen keeps.
-///
-/// Matched to `screen_rpc::MAX_COUNT`, the largest page a client may ask for: retaining rows no
-/// request can reach would cost memory to render something unreadable, and retaining fewer than a
-/// request may ask for would make the ceiling a lie. The transcript's own byte limit is the real
-/// bound on how much there is to retain.
-const SCREEN_SCROLLBACK_ROWS: usize = girder_core::terminal::screen_rpc::MAX_COUNT;
 
 /// The route table: the built-in provider, plus whatever the settings file declares.
 ///
@@ -718,10 +600,13 @@ async fn serve(
     // parses to learn the endpoint, and a multi-line prefix in front of it would break that parse. Nothing is
     // dropped — a server that started from a `.env` layer and never said so leaves an operator reading the exported
     // environment and finding none of the values actually in force.
-    if let Some(env) = boot_check(&cli)? {
+    if let Some(env) = boot_env_layers().map_err(|msg| anyhow::anyhow!("{msg}"))
+        .map(|layers| boot_env_report(&layers))?
+    {
         eprint!("{env}");
     }
-    let bus = Arc::new(EventBus::new());
+    let cordis = girder_core::CordisHost::new();
+    let bus = cordis.bus();
     girder_core::session::bind_event_bus(Arc::clone(&bus));
     let endpoint = resolve_bind(&bind)?;
     let tls = load_tls(&tls_cert, &tls_key)?;
@@ -740,20 +625,7 @@ async fn serve(
     // Resolved before the banner so the banner reports what is actually forwarded: printing "no events
     // forwarded" and then forwarding one would make the line lie.
     let selected = if watch.is_empty() {
-        vec![
-            <girder_core::AgentTurn as girder_core::Event>::NAME,
-            <girder_core::SessionActivity as girder_core::Event>::NAME,
-            <girder_core::SessionAgentError as girder_core::Event>::NAME,
-            <girder_core::SessionAdded as girder_core::Event>::NAME,
-            <girder_core::SessionRemoved as girder_core::Event>::NAME,
-            <girder_core::SessionStatus as girder_core::Event>::NAME,
-            <girder_core::session::SessionCreated as girder_core::Event>::NAME,
-            <girder_core::session::SessionDisposed as girder_core::Event>::NAME,
-            <girder_core::session::SessionEventNotice as girder_core::Event>::NAME,
-            <girder_core::core::fs_events::FsObserved as girder_core::Event>::NAME,
-            <girder_core::ApprovalRequestEvent as girder_core::Event>::NAME,
-            <girder_core::UserQuestionRequest as girder_core::Event>::NAME,
-        ]
+        girder_core::forwarded_event_names().to_vec()
     } else {
         resolve_watched(&watch)
     };
@@ -834,9 +706,7 @@ async fn serve(
     let schedules: Arc<dyn girder_core::schedule::rpc::ScheduleStore> =
         Arc::clone(&live_schedules) as _;
     let tools = girder_core::ToolRegistry::new();
-    tools.register(list_tool());
     girder_core::register_list_session_tool(&tools, Arc::clone(&catalog));
-    tools.register(girder_core::session_search_catalog_tool(session_catalog()));
     // The same file, search, todo, and web tools a one-shot prompt registers. The server used to
     // stop at `list` and `bash`, so a client turn could not read or edit a file.
     let (directory, plans, teams) = register_tools_with_bus(
@@ -907,12 +777,39 @@ async fn serve(
     if let Some(directory) = directory {
         girder_core::AgentRuntime::set_working_directory(&mut runtime, directory);
     }
-    girder_core::AgentRuntime::set_tool_settings(
-        &mut runtime,
-        std::sync::Arc::new(girder_core::FileSettingsStore::open(
-            sessions_root().join("settings.json"),
+    let settings_file = Arc::new(girder_core::FileSettingsStore::open(
+        sessions_root().join("settings.json"),
+    ));
+    settings_file.spawn_hot_reload(
+        std::time::Duration::from_secs(2),
+        cordis.cancellation(),
+    );
+    let settings_store: Arc<dyn girder_core::SettingsStore> = Arc::clone(&settings_file) as _;
+    let _ = cordis.provide::<girder_core::SessionCatalogKey>(
+        "session-catalog",
+        Arc::clone(&catalog),
+    );
+    let _ = cordis.provide::<girder_core::ToolsKey>(
+        "core-tools",
+        Arc::clone(&tools) as Arc<dyn girder_core::ToolRegistryView>,
+    );
+    let _ = cordis.provide::<girder_core::SettingsStoreKey>(
+        "settings-file",
+        Arc::clone(&settings_store),
+    );
+    let _ = cordis.provide::<girder_core::SettingsSchemasKey>(
+        "settings-schemas",
+        Arc::new(std::sync::Mutex::new(
+            girder_core::SettingsSchemaRegistry::new(),
         )),
     );
+    let _ = cordis.provide::<girder_core::SystemPromptKey>(
+        "system-prompt",
+        Arc::new(std::sync::Mutex::new(
+            girder_core::ScopedPromptRegistry::default(),
+        )),
+    );
+    girder_core::AgentRuntime::set_tool_settings(&mut runtime, Arc::clone(&settings_store));
     girder_core::AgentRuntime::set_request_retry(&mut runtime, call_retry_policy(&cli.model));
     girder_core::AgentRuntime::set_refine_titles(&mut runtime, true);
     girder_core::AgentRuntime::set_plan_sessions(&mut runtime, Arc::clone(&plans));
@@ -934,7 +831,6 @@ async fn serve(
     let mut remote = girder_core::registry_with_routes(&catalog, &runtime, &routes);
     // Upload and read share one directory. The registry is built with an in-memory shelf that
     // disappears when the process stops; replacing both methods points them at the same files.
-    girder_core::register_attachment_upload_method(&mut remote, &attachments);
     girder_core::register_attachment_method(&mut remote, &attachments);
     girder_core::register_file_uploads_method(&mut remote, &catalog, &attachments, &staged_uploads);
 
@@ -950,11 +846,7 @@ async fn serve(
     // Background jobs, with the registry the server keeps for this process.
     let jobs = Arc::new(girder_core::JobRegistry::new(256 * 1024));
 
-    // Extensions are listed and approved over RPC. An approval is its own method rather than a side effect of
-    // activation, because an approval nobody was asked for is the defect the flow exists to prevent.
-    let extensions = Arc::new(girder_core::ExtensionRegistry::new());
-
-    register_runtime_surfaces(&mut remote, &projections, &jobs, &extensions);
+    register_runtime_surfaces(&mut remote, &projections, &jobs);
 
     // Terminals are listed and driven over RPC. The launcher is the same one the tools get, so a terminal a client
     // opens is one a model can see: two launchers would produce two sets of terminals.
@@ -969,6 +861,10 @@ async fn serve(
     girder_core::register_job_follow(&mut remote, &jobs);
 
     girder_core::register_job_tools(&tools, Arc::clone(&jobs));
+    tools.register(girder_core::bash_tool_with_jobs(
+        path_policy(&cli.sandbox, &workspace)?,
+        Some(Arc::clone(&jobs)),
+    ));
     // The capability tools, including `goal`, register against the state defined above: a second `GoalState` here
     // would be the exact defect being fixed, because the model would edit a copy the loop never reads.
     // The workflow registry is the same one `workflow.*` uses, so a run a model starts is the run a client polls.
@@ -1016,7 +912,6 @@ async fn serve(
         &attachments,
         &bus,
         local_credentials.clone(),
-        Arc::clone(&workflows),
         &tools,
     );
     tools.register(girder_core::ask_user_question_tool_with_bus(
@@ -1111,7 +1006,16 @@ async fn serve(
         )));
     }
 
+    let remote_connection = Arc::new(girder_core::RemoteConnectionService::default());
+    girder_core::register_remote_connection_methods(&mut remote, &remote_connection);
+    let _ = cordis.provide::<girder_core::AgentRuntimeKey>("agent-runtime", Arc::clone(&runtime));
+    let _ = cordis.provide::<girder_core::RemoteConnectionKey>(
+        "remote-connection",
+        Arc::clone(&remote_connection),
+    );
+
     let remote = Arc::new(remote);
+    let _ = cordis.provide::<girder_core::RemoteKey>("remote-gateway", Arc::clone(&remote));
     println!(
         "girder rpc exposing {} Remote method(s): {}",
         remote.len(),
@@ -1123,7 +1027,7 @@ async fn serve(
             .join(", ")
     );
 
-    let cancel = CancellationToken::new();
+    let cancel = cordis.cancellation();
     {
         let schedules = Arc::clone(&live_schedules);
         let runtime = Arc::clone(&runtime);
@@ -1140,45 +1044,35 @@ async fn serve(
         girder_core::host::webserver::DEFAULT_COMPRESSION_LEVEL,
         girder_core::host::webserver::DEFAULT_COMPRESSION_THRESHOLD_BYTES,
     ));
-    let file_uploads = Some(girder_rpc::FileUploadsContext {
-        catalog: session_catalog(),
-        attachments: Arc::clone(&attachments),
-        staged: Arc::clone(&staged_uploads),
-    });
-    match directory {
-        Some(directory) => {
-            girder_rpc::serve_with_options_and_uploads(
-                listener,
-                bus,
-                selected,
-                Some(remote),
-                Some(directory),
-                static_frontend,
-                browser_auth,
-                gzip,
-                tls.clone(),
-                file_uploads,
-                cancel,
-            )
-            .await?;
-        }
-        None => {
-            girder_rpc::serve_with_options_and_uploads(
-                listener,
-                bus,
-                selected,
-                Some(remote),
-                None,
-                static_frontend,
-                browser_auth,
-                gzip,
-                tls,
-                file_uploads,
-                cancel,
-            )
-            .await?;
-        }
+    let mut rpc_server = girder_rpc::RpcServer::new(Arc::clone(&bus))
+        .watching(selected)
+        .with_remote(Arc::clone(&remote))
+        .with_session_catalog(session_catalog())
+        .with_file_uploads(
+            session_catalog(),
+            Arc::clone(&attachments),
+            Arc::clone(&staged_uploads),
+        )
+        .with_remote_connection(Arc::clone(&remote_connection))
+        .with_shutdown(cancel.clone());
+    if let Some(directory) = directory {
+        rpc_server = rpc_server.with_peer_directory(directory);
     }
+    if let Some(static_frontend) = static_frontend {
+        rpc_server = rpc_server.with_static_frontend(static_frontend);
+    }
+    if let Some(browser_auth) = browser_auth {
+        rpc_server = rpc_server.with_browser_auth(browser_auth);
+    }
+    if let Some((level, threshold)) = gzip {
+        rpc_server = rpc_server.with_gzip(level, threshold);
+    }
+    if let Some((cert, key)) = tls {
+        rpc_server = rpc_server.with_tls(cert, key);
+    }
+    let serve_result = girder_rpc::serve_server(listener, rpc_server, cancel).await;
+    cordis.dispose().await;
+    serve_result?;
     Ok(())
 }
 
@@ -1303,10 +1197,6 @@ fn register_tools_with_bus(
     tools.register(girder_core::write_tool(workspace.to_path_buf()));
     tools.register(girder_core::edit_tool(workspace.to_path_buf()));
     tools.register(girder_core::patch_tool(workspace.to_path_buf()));
-    // Moving, copying, deleting, and making a directory. Upstream's model is expected to reach for a shell for these,
-    // which works and costs a round trip through quoting; a tool is the same capability with the paths checked before
-    // anything happens on disk.
-    girder_core::register_fs_tools(tools, workspace.to_path_buf());
     tools.register(girder_core::glob_tool(workspace.to_path_buf()));
     tools.register(girder_core::grep_tool(workspace.to_path_buf()));
     girder_core::document::tools::register_office_tools(tools);
@@ -1449,9 +1339,6 @@ fn register_lifecycle_surface(
     attachments: &Arc<girder_core::AttachmentFileStore>,
     schedules: &Arc<dyn girder_core::schedule::rpc::ScheduleStore>,
 ) {
-    // Resuming confirms a session can be reopened and reports where its log ends, so a client knows from which sequence
-    // to continue rather than re-reading the whole conversation to find out.
-    girder_core::register_session_resume_method(remote, &session_catalog(), runtime);
     // One snapshot of everything a client renders: counts, the log cursor, the title, and every projection. Without it
     // a client makes one call per projection and re-derives what the server already folded.
     // The runtime knows which sessions have a turn in flight, so `running` comes from it rather than from the default
@@ -1475,13 +1362,7 @@ fn register_lifecycle_surface(
     // Scheduled tasks live in process memory: a restart forgets them. Tasks that name an existing
     // session are armed by the loop started below; a task without a session stays stored.
     girder_core::register_schedule_methods(remote, schedules);
-
-    girder_core::register_session_lifecycle_methods_with_archive_and_events(
-        remote,
-        &session_catalog(),
-        archive,
-        Some(&bus),
-    );
+    let _ = (bus, archive);
 }
 
 /// Registers the workspace file methods: the tree plus the per-entry calls a browser needs.
@@ -1560,18 +1441,13 @@ fn register_workspace_file_surface(
     attachments: &Arc<girder_core::AttachmentFileStore>,
     bus: &Arc<EventBus>,
     local_credentials: Option<Arc<girder_core::LocalCredentialSource>>,
-    workflows: Arc<girder_core::WorkflowRegistry>,
     tools: &Arc<girder_core::ToolRegistry>,
 ) -> Arc<girder_core::QuestionQueue> {
     // Settings share this function rather than `serve` because they are the other half of what a client configures --
     // and because `serve` has been at the length limit three times now, which is the lint saying the same thing.
     register_settings_surface(remote);
     register_goal_surface(remote, bus);
-    register_workflow_surface(remote, workflows);
     let questions = register_question_surface(remote);
-    // Task-graph validation, so a client can refuse a cyclic plan before submitting it: every
-    // individual edit in such a graph is valid, and the plan then never starts.
-    girder_core::register_team_graph_method(remote);
     // The rest of the `workspace` surface -- renaming, ordering, pinning, archiving. The module has
     // held all seven of upstream's mutations since it was written and nothing called it, so
     // `workspace.rename` and `workspace.archiveSession` were declared in the schema and absent from
@@ -1731,6 +1607,15 @@ fn register_workspace_file_surface(
         });
     }
     girder_core::boot::plugin_manager_rpc::register_plugin_manager_methods(remote, &plugin_entries);
+    let plugin_events = Arc::new(girder_core::PluginEventsHub::default());
+    girder_core::register_plugin_events_methods(remote, &plugin_events);
+    let registry_probe = Arc::new(girder_core::PluginRegistryProbe::default());
+    girder_core::register_plugin_registry_probe_methods(remote, &registry_probe);
+    let tool_results = Arc::new(girder_core::ToolResultsStore::default());
+    tool_results.bind_bus(&bus);
+    girder_core::register_tool_results_methods(remote, &tool_results);
+    let product_analytics = Arc::new(girder_core::ProductAnalyticsService::default());
+    girder_core::register_product_analytics_methods(remote, &product_analytics);
     girder_core::boot::stable_tools::register_plugin_manager_tool(
         &tools,
         Arc::clone(&plugin_entries),
@@ -1770,7 +1655,6 @@ fn register_workspace_file_surface(
         platform_origin,
         platform_transport,
     );
-    girder_core::bridge::register_bridge_methods(remote);
     // `connectorAccounts.*`: the Plugins page can list Feishu, DingTalk, WeCom, Tencent Meeting,
     // Linear, Notion, and Tencent Docs. An operation refuses with `connector/not-configured` until
     // its CLI path or MCP URL is set, and with `connector/not-authorized` after that, because this
@@ -1888,131 +1772,11 @@ fn register_runtime_surfaces(
     remote: &mut girder_core::RemoteRegistry,
     projections: &Arc<girder_core::ProjectionRegistry>,
     jobs: &Arc<girder_core::JobRegistry>,
-    extensions: &Arc<girder_core::ExtensionRegistry>,
 ) {
     girder_core::register_projection_methods(remote, projections);
     girder_core::register_job_methods(remote, jobs);
-    girder_core::register_extension_methods(remote, extensions);
-    // Activating an extension runs it. The runtime is the shell one: a definition's source is a script, and a script
-    // that cannot be run is refused before a person is asked to approve it.
-    let runtime: Arc<dyn girder_core::ExtensionRuntime> =
-        Arc::new(girder_core::ExtensionShellRuntime::new());
-    girder_core::register_extension_run_methods(remote, extensions, &runtime);
 }
 
-/// Reports what a deployment is missing, and refuses to start when it is fatal.
-/// Prints one of the documents `girder schema` can produce.
-///
-/// Extracted from `main` rather than written inline: `main` had reached the length the linter enforces, and a match
-/// with five arms is a function whether or not it has a name.
-fn print_schema(format: Option<&str>) -> Result<()> {
-    // Three audiences read this one command: a client author wants the wire schema, a tool ecosystem wants OpenAPI, and
-    // an MCP or OpenAI integration wants the tool list. One command with a format is easier to discover than three
-    // commands nobody remembers.
-    match format {
-        None | Some("rpc") => {
-            println!("{}", serde_json::to_string_pretty(&girder_rpc::schema())?);
-        }
-        Some("openapi") => {
-            // The three catalogues are separate because the namespaces were written separately; a document
-            // that showed one of them would be a document of a third of the surface.
-            let mut catalogue = girder_core::api::session::session_catalogue();
-            for other in [
-                girder_core::api::config::config_catalogue(),
-                girder_core::api::job::job_catalogue(),
-            ] {
-                for method in other.methods {
-                    catalogue.add(method);
-                }
-                for (name, schema) in other.types {
-                    catalogue.types.entry(name).or_insert(schema);
-                }
-            }
-            let info = girder_core::OpenApiInfo {
-                title: "Girder".to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                description: Some(
-                    "The RPC surface a client can call over /api/remote.invoke.".to_owned(),
-                ),
-            };
-            // The document must describe what a server serves, and this catalogue is three namespaces of the
-            // thirteen a server registers. `openapi_full` reads the registry instead, so a method that exists cannot
-            // be missing from the document -- the listing of `catalogue` above stays because it carries the type
-            // definitions that give the schemas names.
-            let _ = &catalogue;
-            let names = girder_core::registered_method_names();
-            let described = serde_json::json!({
-                "title": info.title,
-                "version": info.version,
-                "description": info.description,
-            });
-            let full = girder_core::openapi_document_from_names(&names, &described);
-            println!("{}", serde_json::to_string_pretty(&full)?);
-        }
-        Some("metrics") => print_metrics(),
-        Some("disk") => print_disk(),
-        Some("csv") => print_csv(),
-        Some("surface") => print_surface(),
-        Some("mcp") => print_mcp()?,
-        Some("health") => print_health(),
-        Some("catalog") => {
-            // What the framework offers, as a machine-readable list. The service names come from the
-            // registry's own key constants, so a name that is not published cannot appear here.
-            let catalogue = girder_core::Catalog::from_registry(
-                &[
-                    "services",
-                    "events",
-                    "tools",
-                    "sessions",
-                    "workspace",
-                    "settings",
-                    "terminal",
-                ],
-                &[
-                    ("agent/turn", vec!["emit"]),
-                    ("agent/pre-step", vec!["waterfall"]),
-                    ("tools/pre-execute", vec!["waterfall"]),
-                    ("session/created", vec!["emit"]),
-                ],
-            );
-            println!("{}", serde_json::to_string_pretty(&catalogue.to_json())?);
-        }
-        Some("tools-mcp" | "tools-openai") => {
-            let tools = std::sync::Arc::new(girder_core::ToolRegistry::new());
-            let workspace = std::env::current_dir()?;
-            register_tools(&tools, &workspace, "workspace-write")?;
-            // The capability tools are the other half of the tool list: a document that showed fourteen of
-            // thirty-one would describe a smaller harness than the one being documented.
-            let goals =
-                std::sync::Arc::new(std::sync::Mutex::new(girder_core::GoalState::default()));
-            register_capability_tools(&tools, &workspace, &goals);
-            // The tools that need a live collaborator get the same one a server builds. Without this the document
-            // described twenty-four of thirty-two and a client integrating against it would not know the rest existed.
-            register_standalone_tools(&tools, &workspace);
-            // What is still missing here is the tools that need a live collaborator: a job registry, a subagent
-            // registry, a terminal launcher, a web provider. They are registered by `serve`, which builds those, and a
-            // schema command has none of them. The document therefore describes a subset, and the count says so rather
-            // than printing a number that would not match what a running server offers.
-            let document = if format == Some("tools-mcp") {
-                girder_core::to_mcp(&tools)
-            } else {
-                girder_core::to_openai(&tools)
-            };
-            println!("{}", serde_json::to_string_pretty(&document)?);
-        }
-        Some(other) => {
-            anyhow::bail!(
-                "unknown schema format `{other}`; expected rpc, openapi, catalog, metrics, disk, csv, health, surface, mcp, tools-mcp, or tools-openai"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Prints the aggregated conversation counts in Prometheus text format.
-///
-/// Extracted from `print_schema` rather than left inline: that function had reached the length the linter enforces,
-/// and a block that reads every session to total its counters is a function whether or not it has a name.
 /// Tells the runtime what the configured model accepts.
 ///
 /// Extracted from `serve` rather than left inline: that function had reached the length the linter enforces, and a
@@ -2055,42 +1819,6 @@ fn apply_model_limits(
     // it drops the block and answers about what it never saw -- so this is read here rather than
     // discovered from a provider's complaint.
     girder_core::AgentRuntime::set_accepts_images(runtime, limits.images);
-}
-
-/// Prints how healthy this deployment's sessions are.
-///
-/// A score per session, then the fleet rate. The score is a reading of one log -- whether its calls pair, its turns close,
-/// its events order -- and the rate is what an operator actually watches, because a single bad log is normal and a third of
-/// them is not.
-fn print_health() {
-    let layout = girder_core::SessionLayout::new(sessions_root());
-    let mut logs: Vec<Vec<girder_core::SessionEvent>> = Vec::new();
-    if let Ok(ids) = layout.ids() {
-        for id in ids {
-            let Ok(files) = layout.files(&id) else {
-                continue;
-            };
-            if let Ok(events) = girder_core::read_session_file(&files.log) {
-                logs.push(events);
-            }
-        }
-    }
-    let sample = girder_core::sample_health(&logs, girder_core::now_millis());
-    println!("sessions: {}", sample.sessions);
-    println!("healthy: {}", sample.healthy);
-    println!("errors: {}", sample.errors);
-    println!("mean score: {:.1}", sample.mean_score);
-    // The issues, grouped: one log with five problems and five logs with one each look the same in a count and are
-    // different situations.
-    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for events in &logs {
-        for issue in girder_core::diagnose_health(events) {
-            *counts.entry(format!("{:?}", issue.kind)).or_insert(0) += 1;
-        }
-    }
-    for (kind, count) in counts {
-        println!("  {kind}: {count}");
-    }
 }
 
 /// The MCP servers written under `mcp.servers`. A missing or unreadable list is no servers.
@@ -2138,222 +1866,6 @@ async fn mount_mcp(
     (Arc::new(configs), registry)
 }
 
-/// Starts the MCP servers the settings document configures, and reports what each one offered.
-///
-/// The command exists because the pieces were all present and nothing joined them: a transport that can spawn a server, a
-/// parser for the server list, and no code that reads the list. Running it is the only way to learn whether a configured
-/// server works -- `tools-mcp` prints the tool set this build declares, which is a different question.
-fn print_mcp() -> Result<()> {
-    let settings: Arc<dyn girder_core::SettingsStore> = Arc::new(
-        girder_core::FileSettingsStore::open(sessions_root().join("settings.json")),
-    );
-    let configured = match settings.get("mcp.servers") {
-        Some(value) => girder_core::parse_mcp_config(&value).map_err(|error| {
-            anyhow::anyhow!("`mcp.servers` is not a usable server list: {error}")
-        })?,
-        None => Vec::new(),
-    };
-    if configured.is_empty() {
-        println!("no MCP servers configured (`mcp.servers` in settings.json)");
-        return Ok(());
-    }
-    for started in girder_core::start_mcp_servers(&configured) {
-        match started.failed {
-            Some(reason) => println!("{}: failed ({reason})", started.name),
-            None => println!("{}: {} tool(s)", started.name, started.tools),
-        }
-    }
-    Ok(())
-}
-
-/// Prints the declared method surface and checks it against what the registry serves.
-///
-/// Two numbers that must agree: the declaration table and a registry built from the same registration functions a server
-/// calls. A `schema` command that reported one without the other would leave the reader to trust it.
-fn print_surface() {
-    let surface = girder_core::declared_surface();
-    println!("declared: {}", surface.methods.len());
-    println!("needs collaborator: {}", surface.needs_collaborator.len());
-    let mut namespaces: Vec<&str> = surface
-        .methods
-        .iter()
-        .filter_map(|method| method.split('.').next())
-        .collect();
-    namespaces.sort_unstable();
-    namespaces.dedup();
-    for namespace in namespaces {
-        let count = surface
-            .methods
-            .iter()
-            .filter(|method| method.starts_with(&format!("{namespace}.")))
-            .count();
-        println!("  {namespace}: {count}");
-    }
-    // The names that need a collaborator, listed because they are the difference between what this build declares and what
-    // a registry assembled from nothing can serve. A caller that sees them knows which dependencies to supply.
-    for name in surface.needs_collaborator.iter().take(8) {
-        println!("  needs collaborator: {name}");
-    }
-    if surface.needs_collaborator.len() > 8 {
-        println!("  ... and {} more", surface.needs_collaborator.len() - 8);
-    }
-}
-
-/// Prints the tool usage table as CSV.
-///
-/// A table rather than the metrics format because the question is different: Prometheus answers "is the fleet healthy"
-/// and a spreadsheet answers "which tool is expensive, and by how much". The escaping and the formula neutralisation
-/// live in `stats_csv`, so a session title beginning with `=` cannot become a formula here.
-fn print_csv() {
-    let layout = girder_core::SessionLayout::new(sessions_root());
-    let mut all: Vec<girder_core::ToolStats> = Vec::new();
-    if let Ok(ids) = layout.ids() {
-        for id in ids {
-            let Ok(files) = layout.files(&id) else {
-                continue;
-            };
-            let Ok(events) = girder_core::read_session_file(&files.log) else {
-                continue;
-            };
-            all.extend(girder_core::tool_usage(&events));
-        }
-    }
-    // Merged across sessions, because the table answers a fleet question: a tool that is cheap once and called a
-    // thousand times is the expensive one, and a per-session table would hide that.
-    let mut merged: std::collections::BTreeMap<String, girder_core::ToolStats> =
-        std::collections::BTreeMap::new();
-    for stats in all {
-        let entry = merged
-            .entry(stats.name.clone())
-            .or_insert(girder_core::ToolStats {
-                name: stats.name.clone(),
-                calls: 0,
-                failures: 0,
-                argument_bytes: 0,
-                result_bytes: 0,
-            });
-        entry.calls = entry.calls.saturating_add(stats.calls);
-        entry.failures = entry.failures.saturating_add(stats.failures);
-        entry.argument_bytes = entry.argument_bytes.saturating_add(stats.argument_bytes);
-        entry.result_bytes = entry.result_bytes.saturating_add(stats.result_bytes);
-    }
-    let mut rows: Vec<girder_core::ToolStats> = merged.into_values().collect();
-    rows.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.name.cmp(&b.name)));
-    print!("{}", girder_core::tool_table(&rows).render());
-}
-
-/// Prints what the session directory occupies.
-///
-/// The question "how full is this disk" had no answer short of `du`, and `du` cannot say which sessions a deployment
-/// could evict. The order is oldest first, which is the order an eviction would take them.
-fn print_disk() {
-    let layout = girder_core::SessionLayout::new(sessions_root());
-    let footprints = layout.footprints();
-    let usage = girder_core::storage_usage(&footprints);
-    println!("sessions: {}", usage.sessions);
-    // The persistence layer's own bytes, which the log total above does not include: checkpoints, terminal transcripts and
-    // the search cache all live beside the logs and all occupy disk. A `disk` command that reported only logs would
-    // understate a deployment by however much the search index has grown.
-    // The tool budget the settings document currently asks for. Printed because a stored setting that never reaches a
-    // reader is the failure this whole path exists to make visible: `tools.maxCalls` was write-only before the watcher.
-    let settings: Arc<dyn girder_core::SettingsStore> = Arc::new(
-        girder_core::FileSettingsStore::open(sessions_root().join("settings.json")),
-    );
-    let budget = girder_core::ToolBudgetWatcher::from_arc(Arc::clone(&settings));
-    println!("tool call budget: {} per tool", budget.current().max_calls);
-    // The goal state, which decides whether a turn ends the session or continues it. A goal that is active but disarmed
-    // is the state a restart leaves, and it is why the loop stops instead of continuing -- worth printing, because
-    // "the agent went quiet" and "the goal is disarmed" look the same from outside.
-    let goal = girder_core::GoalState::new();
-    match goal.current() {
-        Some(current) => println!(
-            "goal: {} rev {} [{}] ({:?}, may continue: {})",
-            current.id.as_str(),
-            current.revision,
-            current.phase.as_str(),
-            goal.activation(),
-            goal.may_continue()
-        ),
-        None => println!("goal: none"),
-    }
-    let persistence = girder_core::Persistence::new(sessions_root());
-    let persist = persistence.footprint();
-    println!("logs: {}", usage.total_bytes);
-    println!("checkpoints: {}", persist.checkpoints_bytes);
-    println!("terminals: {}", persist.terminals_bytes);
-    println!("search index: {}", persist.search_index_bytes);
-    println!(
-        "bytes: {}",
-        usage.total_bytes.saturating_add(persist.total())
-    );
-    let mut oldest: Vec<&girder_core::Footprint> = footprints.iter().collect();
-    oldest.sort_by_key(|footprint| (footprint.modified_ms, footprint.session.as_str()));
-    for footprint in oldest.iter().take(20) {
-        println!(
-            "  {:<40} {:>12} bytes  (log {}, sidecars {})",
-            footprint.session,
-            footprint.total(),
-            footprint.log_bytes,
-            footprint.sidecar_bytes
-        );
-    }
-    if footprints.len() > 20 {
-        println!("  ... and {} more", footprints.len() - 20);
-    }
-}
-
-fn print_metrics() {
-    // The same counts `session.state` reports, rendered in the format a scraper reads. A deployment that
-    // already runs Prometheus should not have to write an exporter to see whether conversations are finishing
-    // or failing.
-    // The layout rather than the catalog: this is a synchronous command, and the catalog's listing is async
-    // because a real deployment reads over a network. The layout reads the directory it names.
-    let layout = girder_core::SessionLayout::new(sessions_root());
-    let mut all = girder_core::SessionStats::default();
-    if let Ok(ids) = layout.ids() {
-        for id in ids {
-            let Ok(files) = layout.files(&id) else {
-                continue;
-            };
-            let Ok(events) = girder_core::read_session_file(&files.log) else {
-                continue;
-            };
-            let stats = girder_core::SessionStats::of(&events);
-            all.turns = all.turns.saturating_add(stats.turns);
-            all.steps = all.steps.saturating_add(stats.steps);
-            all.tool_calls = all.tool_calls.saturating_add(stats.tool_calls);
-            all.failed_tool_calls = all
-                .failed_tool_calls
-                .saturating_add(stats.failed_tool_calls);
-            all.unanswered_tool_calls = all
-                .unanswered_tool_calls
-                .saturating_add(stats.unanswered_tool_calls);
-            all.user_messages = all.user_messages.saturating_add(stats.user_messages);
-            all.assistant_messages = all
-                .assistant_messages
-                .saturating_add(stats.assistant_messages);
-            all.input_tokens = all.input_tokens.saturating_add(stats.input_tokens);
-            all.output_tokens = all.output_tokens.saturating_add(stats.output_tokens);
-        }
-    }
-    // Aggregated rather than per session: this command runs once, and the process-wide totals are what a
-    // scraper pointed at a one-shot command can actually use.
-    print!(
-        "{}",
-        girder_core::to_prometheus(&girder_core::to_aggregate_samples(&all))
-    );
-}
-
-/// The retry policy to use for `model`, read from the model's call configuration.
-///
-/// Read from a table rather than assumed because a reasoning model and a fast one do not fail alike: the fast one
-/// recovers from a transient 429 in a second, and the reasoning one is better retried fewer times with a longer wait
-/// than five times with a short one.
-/// Builds the provider chain: transport, retry, cache -- or the scripted one.
-///
-/// Extracted from `run_prompt`, which had reached the length the linter enforces. The chain's order is the interesting
-/// part and it reads better named than inline: the cache sits outside the retry so a hit never reaches the transport,
-/// and a retry that failed is retried again.
 fn credentials_file_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("GIRDER_CREDENTIALS_FILE")
         && !path.trim().is_empty()
@@ -2411,11 +1923,6 @@ fn lookup_credential(
         .or_else(|| std::env::var(name).ok().filter(|val| !val.is_empty()))
 }
 
-fn build_provider(cli: &Cli) -> Arc<dyn girder_core::LlmProvider> {
-    let creds = local_credentials().ok();
-    build_provider_with_lookup(cli, |name| lookup_credential(creds.as_deref(), name))
-}
-
 fn build_provider_with_lookup(
     cli: &Cli,
     lookup: impl Fn(&str) -> Option<String>,
@@ -2433,23 +1940,7 @@ fn build_provider_with_lookup(
         });
     };
     eprintln!("[provider] live: {}", cli.model);
-    // Cached outside the agent loop's retry: a hit should never reach the transport. An unstated
-    // temperature is not cached -- the provider's default is invisible here, and caching a sampled
-    // answer would make the second call return the first call's dice roll.
-    Arc::new(girder_core::CachingProvider::new(
-        provider,
-        temperature_from_env(),
-    ))
-}
-
-/// The temperature the deployment configured, if it stated one.
-///
-/// Read from the environment rather than from `LlmRequest` because the request does not carry it: temperature lives in
-/// the call configuration and is applied by the provider, so a cache that read it from the request would read nothing.
-fn temperature_from_env() -> Option<f32> {
-    std::env::var("GIRDER_TEMPERATURE")
-        .ok()
-        .and_then(|value| value.parse::<f32>().ok())
+    provider
 }
 
 fn call_retry_policy(model: &str) -> girder_core::RetryPolicy {
@@ -2535,43 +2026,33 @@ fn harness_home() -> String {
 fn read_env_layer(
     dir: &str,
     home: &str,
-) -> Result<Option<girder_core::boot::app::EnvLayer>, girder_core::Finding> {
+) -> Result<Option<girder_core::boot::app::EnvLayer>, String> {
     let path = std::path::Path::new(dir).join(".env");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        // Not `Refused`: nothing about the contents is known. A file that cannot be inspected must not
-        // be applied either, which is the same conclusion reached the other way round.
         Err(error) => {
-            return Err(girder_core::Finding::fatal(
-                format!("`{}` cannot be read", path.display()),
-                format!("{error}; this build will not start from an environment it cannot inspect"),
+            return Err(format!(
+                "`{}` cannot be read: {error}; this build will not start from an environment it cannot inspect",
+                path.display()
             ));
         }
     };
     girder_core::boot::app::check_env_layer(dir, home, &text)
         .map(Some)
         .map_err(|refusal| match refusal.kind {
-            girder_core::boot::app::EnvErrorKind::Refused => girder_core::Finding::fatal(
-                format!(
-                    "`{}` sets `{}`, which only the launching environment may set",
-                    refusal.path, refusal.name
-                ),
-                refusal.remedy,
+            girder_core::boot::app::EnvErrorKind::Refused => format!(
+                "`{}` sets `{}`, which only the launching environment may set: {}",
+                refusal.path, refusal.name, refusal.remedy
             ),
-            girder_core::boot::app::EnvErrorKind::Unreadable => girder_core::Finding::fatal(
-                format!("`{}` cannot be read", refusal.path),
-                refusal.remedy,
-            ),
+            girder_core::boot::app::EnvErrorKind::Unreadable => {
+                format!("`{}` cannot be read: {}", refusal.path, refusal.remedy)
+            }
         })
 }
 
 /// Reads and validates both `.env` layers, and layers them over the inherited environment.
-///
-/// # Errors
-///
-/// Returns the fatal finding for a layer that may not be applied, or that cannot be read.
-fn boot_env_layers() -> Result<EnvLayers, girder_core::Finding> {
+fn boot_env_layers() -> Result<EnvLayers, String> {
     use girder_core::boot::app as env;
     let dir =
         std::env::current_dir().map_or_else(|_| ".".to_owned(), |path| path.display().to_string());
@@ -2672,219 +2153,6 @@ fn boot_env_report(layers: &EnvLayers) -> Option<String> {
 ///
 /// The registries behind the tools are throwaway: a `JobRegistry` and a `GoalState` that nobody reads.
 /// Nothing is executed, so an empty one costs nothing and reports the same names a live one would.
-fn probe_tool_names() -> Vec<String> {
-    let tools = std::sync::Arc::new(girder_core::ToolRegistry::new());
-    let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    // `serve` registers `list` and `bash` before the shared set, and `list` is only there: a run that
-    // audited `register_tools` alone would report the server's own extra tool as absent.
-    tools.register(list_tool());
-    // The audit asks what this build *has*, not what a run was configured with, so the mode is the
-    // default one; a policy that refused here would make the audit report a tool list it could not
-    // build rather than the one it ships.
-    register_tools(&tools, &workspace, "workspace-write").expect("the default mode parses");
-    let goals = Arc::new(std::sync::Mutex::new(girder_core::GoalState::new()));
-    register_capability_tools(&tools, &workspace, &goals);
-    girder_core::register_job_tools(&tools, Arc::new(girder_core::JobRegistry::new(64 * 1024)));
-    tools.names()
-}
-
-/// Audits the settled tool set against the entries this build says a usable application has.
-///
-/// `boot_app_gap` implements upstream's `auditStartupEntries` as a pure function over the *inactive*
-/// rows a loader reported: a required entry that did not activate is fatal, and the same list carried
-/// as a warning when only optional ones are inactive. The loader this build has is not a Cordis entry
-/// tree, so the rows have to be derived — one row per
-/// [`girder_core::boot::app::REQUIRED_STARTUP_ENTRY_IDS`] id whose tools this build registers.
-///
-/// The mapping is the point. Each id names a capability the list is *for*: `tool-executor-native` is
-/// the native tools, `tool-executor-ptc` the programmatic ones, `webserver` the job tools,
-/// `agent-loop` the loop's own. When the registry holds none of an id's tools, that id is inactive —
-/// the state a person needs to see, because the alternative is a server that starts and then answers
-/// "no tool named" one call at a time.
-///
-/// The two kinds of inactivity are kept apart, because conflating them is how this audit would become
-/// noise nobody reads:
-///
-/// - [`Expect::Registered`] — a capability this build mounts unconditionally. Its absence is a build
-///   defect, so the row is `required` with a `Failed` outcome and the verdict is an error.
-/// - [`Expect::Waiting`] — a capability whose tools are mounted only when a collaborator exists. The
-///   web tools need a web provider (`GIRDER_FETCH_ENDPOINT` unset means the deployment chose no web),
-///   and the subagent tools need a `LoopContext`, which only a prompt run builds — `register_capability_tools`'
-///   own comment says so. Those rows are `Pending` with the missing service named, and the verdict is
-///   a warning. Reporting them as fatal would make every credential-free start look broken, which is
-///   the exact mistake the audit's two severities exist to avoid.
-///
-/// `acp` and `sdk-jsonrpc-server` have stdio commands, and `modules` and `connection` still have no
-/// capability here. None of them is a `girder serve` startup item, so this audit does not require
-/// them to activate: a serve process that never opens those stdio streams is not a failed start.
-fn audit_tool_surface(tool_names: &[String]) -> girder_core::boot::app::StartupVerdict {
-    use girder_core::boot::app::{InactiveEntry, InactiveOutcome, REQUIRED_STARTUP_ENTRY_IDS};
-
-    /// What an entry id's inactivity means.
-    #[derive(Clone, Copy)]
-    enum Expect {
-        /// The tools are mounted unconditionally; absence is a defect.
-        Registered,
-        /// The tools are mounted when a collaborator exists; absence is that collaborator, named.
-        Waiting(&'static [&'static str]),
-    }
-
-    /// The id, what it stands for, the tools that prove it active, and what its absence means.
-    ///
-    /// The tool list is a set rather than a count: an entry is active when *any* of its tools is
-    /// registered, because a deployment that registered only `read` still has a working executor.
-    const ENTRIES: &[(&str, &str, &[&str], Expect)] = &[
-        (
-            "agent-loop",
-            "the loop's own tools",
-            &["todo_write", "instructions", "skill"],
-            Expect::Registered,
-        ),
-        (
-            "tool-executor-native",
-            "the native file and shell tools",
-            &["bash", "read", "write", "edit", "glob", "grep"],
-            Expect::Registered,
-        ),
-        (
-            "tool-executor-ptc",
-            "the programmatic tools",
-            &["apply_patch", "workflow_run"],
-            Expect::Registered,
-        ),
-        (
-            "webserver",
-            "the server's job tools",
-            &["job_start", "job_list", "job_output"],
-            Expect::Registered,
-        ),
-        (
-            "web-runtime",
-            "the web tools",
-            &["web_fetch", "web_search"],
-            Expect::Waiting(&["a web provider (set GIRDER_FETCH_ENDPOINT)"]),
-        ),
-        (
-            "headless-runner",
-            "the subagent tools",
-            &["subagent", "subagent_list"],
-            Expect::Waiting(&["a loop context (only a prompt run builds one)"]),
-        ),
-    ];
-
-    let mut inactive = Vec::new();
-    for (id, purpose, tools, expect) in ENTRIES {
-        debug_assert!(
-            REQUIRED_STARTUP_ENTRY_IDS.contains(id),
-            "{id} is not a required id"
-        );
-        if tools
-            .iter()
-            .any(|tool| tool_names.iter().any(|name| name == tool))
-        {
-            continue;
-        }
-        let registered = matches!(expect, Expect::Registered);
-        let detail = format!(
-            "none of {} is registered",
-            tools
-                .iter()
-                .map(|tool| format!("`{tool}`"))
-                .collect::<Vec<String>>()
-                .join(", ")
-        );
-        inactive.push(InactiveEntry {
-            id: (*id).to_owned(),
-            module: (*purpose).to_owned(),
-            required: registered,
-            outcome: match expect {
-                Expect::Registered => InactiveOutcome::Failed {
-                    phase: None,
-                    detail,
-                },
-                Expect::Waiting(missing) => InactiveOutcome::Pending {
-                    missing: missing.iter().map(|name| (*name).to_owned()).collect(),
-                },
-            },
-        });
-    }
-    girder_core::boot::app::audit_startup_entries("girder", &inactive)
-}
-
-/// Renders the startup audit's verdict as lines, or `None` when every claimed entry activated.
-///
-/// The text is the module's own, not a rewrite: [`girder_core::boot::app::startup_diagnostic`] and
-/// [`girder_core::boot::app::activation_diagnostic`] are what the upstream suites pin verbatim, and
-/// a second phrasing here would be the copy that drifts.
-fn audit_tool_report(tool_names: &[String]) -> Option<String> {
-    let verdict = audit_tool_surface(tool_names);
-    if let Some(error) = verdict.error {
-        return Some(format!(
-            "startup audit: a claimed capability did not activate\n{error}\n"
-        ));
-    }
-    verdict
-        .warning
-        .map(|warning| format!("startup audit: {warning}"))
-}
-
-/// Checks that this deployment can start, and answers with the `.env` section of the report.
-///
-/// # Errors
-///
-/// Returns an error when a finding is fatal: a `.env` layer the bootstrap-only policy refuses, or a
-/// deployment check that says the process cannot work.
-fn boot_check(cli: &Cli) -> Result<Option<String>> {
-    // The `.env` layers are judged before the deployment is looked at. A file that may not be applied
-    // stops the start on its own, and a workspace problem discovered after it would bury the one
-    // finding that is about a repository deciding how this process runs.
-    let layers = match boot_env_layers() {
-        Ok(layers) => layers,
-        Err(refusal) => anyhow::bail!(
-            "this deployment cannot start:\n{}",
-            girder_core::boot_report(&[refusal])
-        ),
-    };
-    let workspace = std::env::current_dir().ok();
-    let has_provider = match local_credentials() {
-        Ok(creds) => {
-            girder_core::provider_from_environment_lookup(|name| creds.resolve_value(name)).is_ok()
-        }
-        Err(_) => girder_core::provider_from_environment().is_ok(),
-    };
-    let deployment = girder_core::Deployment {
-        provider: has_provider,
-        sessions_root: Some(sessions_root()),
-        workspace,
-        terminal: true,
-        desktop: girder_core::SystemOpener::detect().is_ok(),
-        // Discovered on PATH rather than read from SHELL: the variable is a preference, and a shell that is named but
-        // not installed would be reported as present.
-        shell: !girder_core::discover_shells("/bin/sh", &["sh", "bash"]).is_empty(),
-    };
-    let findings = girder_core::check_deployment(&deployment);
-    if girder_core::boot_is_fatal(&findings) {
-        let report = girder_core::boot_report(&findings);
-        anyhow::bail!("this deployment cannot start:\n{report}");
-    }
-    // Notes and degradations are printed rather than swallowed: a deployment that works with a piece missing should
-    // still be told which piece.
-    for finding in findings {
-        if finding.severity != girder_core::Severity::Note {
-            eprintln!(
-                "{}: {}",
-                match finding.severity {
-                    girder_core::Severity::Degraded => "degraded",
-                    _ => "note",
-                },
-                finding.subject
-            );
-        }
-    }
-    let _ = cli;
-    Ok(boot_env_report(&layers))
-}
-
 /// Registers the `goal` namespace.
 ///
 /// A goal decides whether a turn ends the session or continues it, and 575 lines of state machine were reachable only from
@@ -2895,18 +2163,6 @@ fn register_goal_surface(remote: &mut girder_core::RemoteRegistry, bus: &Arc<Eve
     goals.bind_bus(Arc::clone(bus));
     let goals: Arc<dyn girder_core::GoalStore> = goals;
     girder_core::register_goal_methods(remote, &goals);
-}
-
-/// Registers the `workflow` namespace.
-///
-/// Upstream has no RPC surface for workflows -- it exposes a Cordis service, lifecycle events and a model tool -- so these
-/// four methods are shaped for a client rather than copied from one. `start` returns an id immediately instead of awaiting
-/// the run, because a caller that is not handed an id can neither poll nor cancel.
-fn register_workflow_surface(
-    remote: &mut girder_core::RemoteRegistry,
-    workflows: Arc<girder_core::WorkflowRegistry>,
-) {
-    girder_core::register_workflow_methods(remote, workflows);
 }
 
 /// Registers the `userQuestions` namespace.
@@ -2936,7 +2192,6 @@ fn register_settings_surface(remote: &mut girder_core::RemoteRegistry) {
 }
 
 fn register_host_surface(remote: &mut girder_core::RemoteRegistry, workspace: &std::path::Path) {
-    girder_core::register_host_methods(remote, workspace);
     let opener: Arc<dyn girder_core::Opener> = match girder_core::SystemOpener::detect() {
         Ok(opener) => Arc::new(opener),
         Err(reason) => Arc::new(girder_core::UnavailableOpener::new(reason)),
@@ -2945,20 +2200,6 @@ fn register_host_surface(remote: &mut girder_core::RemoteRegistry, workspace: &s
     // What the desktop can do with a path: whether opening is possible at all, which file manager, and -- on Linux,
     // where the probe is real -- which applications would accept it.
     girder_core::register_workspace_desktop_methods(remote, workspace, &opener);
-}
-
-/// Registers the tools that need a collaborator, against throwaway ones.
-///
-/// A schema command has no server and no sessions, so the registries here are fresh and empty: what matters is that each
-/// tool publishes a definition, not that anything is running behind it.
-fn register_standalone_tools(tools: &girder_core::ToolRegistry, workspace: &std::path::Path) {
-    girder_core::register_job_tools(tools, Arc::new(girder_core::JobRegistry::new(64 * 1024)));
-    // The subagent tools need a `LoopContext`, which needs a provider and a session: a schema command has neither, and
-    // building a fake one to enumerate definitions would be a second construction path for something that already has
-    // one. They are therefore absent from this document and named as absent.
-    let _ = workspace;
-    // `terminal_start`, `terminal_send`, and `terminal_read` are experimental model tools. The
-    // stable terminal surface is the RPC controller, which is registered separately.
 }
 
 fn register_capability_tools(
@@ -2980,12 +2221,7 @@ fn register_capability_tools_with(
     goals: &std::sync::Arc<std::sync::Mutex<girder_core::GoalState>>,
     workflows: Arc<girder_core::WorkflowRegistry>,
 ) {
-    // The instruction files are the project's own rules; a model that cannot see them cannot follow them.
-    tools.register(girder_core::instructions_tool(
-        workspace.to_path_buf(),
-        std::env::var("HOME").ok().map(std::path::PathBuf::from),
-    ));
-    tools.register(girder_core::goal_tool(std::sync::Arc::clone(goals)));
+    girder_core::register_goal_tools(tools, std::sync::Arc::clone(goals));
 
     // Skills are discovered from the workspace rather than left to a registry nobody fills: a registry created empty
     // at the registration site offers a `skill` tool that can only ever answer "no skills", which is
@@ -3000,6 +2236,7 @@ fn register_capability_tools_with(
 
     // A workflow needs an engine. Without one the run tool reports that rather than accepting work it cannot do.
     girder_core::register_workflow_tools(tools, workflows);
+    #[cfg(windows)]
     girder_core::register_pwsh_tool(tools);
     girder_core::boot::stable_tools::register_load_workspace_dependencies_tool(tools);
     girder_core::boot::stable_tools::register_cordis_inspect_tool(tools);
@@ -3364,44 +2601,29 @@ fn offline_arguments(tool: &str) -> String {
     // same token sequence, so clippy saw arms with identical bodies even where the JSON differed. Writing the text
     // directly also keeps each arm readable as the thing it is.
     match tool {
-        "bash" => r#"{"command":"ls -1 | head -5"}"#,
-        // A pattern that matches the files a test workspace normally holds, so the result is non-empty and the
-        // rendering path is exercised rather than an empty-list branch.
+        "bash" => r#"{"description":"list workspace files","command":"ls -1 | head -5"}"#,
         "glob" => r#"{"pattern":"*"}"#,
-        // Matching everything keeps the search independent of what the workspace happens to contain.
-        "grep" => r#"{"pattern":".","limit":5}"#,
-        "read" => r#"{"path":"README.md"}"#,
-        // `\n` as an escape, not a literal newline: a raw string cannot carry one inside a JSON string, and the argument
-        // parser rejected the call before the tool ever ran. The offline provider's every value has to be valid JSON or
-        // the tool path it exists to exercise is never reached.
+        "grep" => r#"{"pattern":"."}"#,
+        "read" => r#"{"file_path":"README.md"}"#,
         "write" => {
-            r#"{"path":"offline-written.txt","content":"written by the offline provider\n"}"#
+            r#"{"file_path":"offline-written.txt","content":"written by the offline provider\n"}"#
         }
-        // A plain string because the replacement text contains `"#`, which would close a raw string early.
-        "edit" => "{\"path\":\"README.md\",\"old\":\"#\",\"new\":\"#\"}",
+        "edit" => "{\"file_path\":\"README.md\",\"old_string\":\"#\",\"new_string\":\"# \"}",
         "apply_patch" => {
-            r#"{"patch":"*** Begin Patch
+            r#"{"input":"*** Begin Patch
 *** End Patch
 "}"#
         }
-        "ask_user" => r#"{"question":"which file?","options":["a","b"]}"#,
         "todo_write" => r#"{"todos":[{"content":"look around","status":"in_progress"}]}"#,
-        "session_search" => r#"{"limit":3}"#,
         "web_fetch" => r#"{"url":"https://example.com"}"#,
-        "web_search" => r#"{"query":"example","limit":3}"#,
-        "present" => r#"{"path":"README.md","title":"The readme"}"#,
+        "web_search" => r#"{"queries":["example"]}"#,
+        "present" => r#"{"files":[{"path":"README.md"}]}"#,
         "office_render" => r#"{"input":"report.docx"}"#,
         "office_convert" | "office_recalculate" => r#"{"input":"report.docx","format":"pdf"}"#,
-        "job_start" => r#"{"command":"echo job"}"#,
-        "job_list" | "workflow_status" | "subagent_list" | "instructions" | "skill" => "{}",
-        // A distinct shape from `{}` even though both are short: clippy compares the arms structurally and calls these
-        // two identical, so the id is built rather than written out.
-        "job_output" | "job_kill" | "terminal_read" => {
-            return format!(r#"{{"id":"{}"}}"#, "missing");
-        }
-        "lsp" => r#"{"operation":"hover","path":"README.md","line":1,"character":1}"#,
-        "goal" => r#"{"action":"status"}"#,
-        "terminal_start" => r#"{"shell":"sh"}"#,
+        "job_list" | "list_agents" | "get_goal" => "{}",
+        "job_output" | "job_kill" => r#"{"job_id":"missing"}"#,
+        "terminal_read" => r#"{"id":"missing"}"#,
+        "lsp" => r#"{"operation":"hover","file_path":"README.md","line":1,"character":1}"#,
         "terminal_send" => {
             r#"{"id":"missing","input":"ls
 "}"#
@@ -3414,42 +2636,6 @@ fn offline_arguments(tool: &str) -> String {
         _ => r#"{"path":"."}"#,
     }
     .to_owned()
-}
-
-/// A tool that lists a directory, standing in for phase 5's real `ls`/`bash`.
-fn list_tool() -> ToolDefinition {
-    ToolDefinition::new(
-        "list",
-        "Lists the files in a directory",
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string", "description": "Directory to list" }
-            },
-            "required": ["path"]
-        }),
-        Arc::new(|args: serde_json::Value, _ctx| {
-            Box::pin(async move {
-                let path = args
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(".")
-                    .to_owned();
-                let entries: Vec<String> = std::fs::read_dir(&path)
-                    .map(|dir| {
-                        dir.filter_map(std::result::Result::ok)
-                            .filter_map(|entry| entry.file_name().into_string().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if entries.is_empty() {
-                    Ok(ToolResult::text(format!("{path}: (empty or unreadable)")))
-                } else {
-                    Ok(ToolResult::text(entries.join("\n")))
-                }
-            })
-        }),
-    )
 }
 
 /// A provider that answers offline.

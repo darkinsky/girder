@@ -956,6 +956,7 @@ fn forward_event(
     let entry = girder_core::forwarded_event(event.name)?;
     let args = match &event.args {
         serde_json::Value::Array(items) => items.clone(),
+        serde_json::Value::Null => Vec::new(),
         other => vec![other.clone()],
     };
     girder_core::validate_args(event.name, &args).ok()?;

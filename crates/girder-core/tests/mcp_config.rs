@@ -100,6 +100,10 @@ impl Fixture {
             name: name.to_owned(),
             command: "sh".to_owned(),
             args: vec![self.script.to_string_lossy().into_owned()],
+            url: None,
+            headers: Default::default(),
+            oauth: None,
+            env: Default::default(),
             enabled: true,
         }
     }
@@ -152,6 +156,10 @@ fn a_valid_list_becomes_server_configs() {
                 name: "files".to_owned(),
                 command: "npx".to_owned(),
                 args: vec!["-y".to_owned(), "server-files".to_owned()],
+                url: None,
+                headers: Default::default(),
+                oauth: None,
+                env: Default::default(),
                 enabled: true,
             },
             // No `args` and no `enabled`: an entry that takes no arguments and is not switched off is
@@ -161,6 +169,10 @@ fn a_valid_list_becomes_server_configs() {
                 name: "git".to_owned(),
                 command: "git-mcp".to_owned(),
                 args: Vec::new(),
+                url: None,
+                headers: Default::default(),
+                oauth: None,
+                env: Default::default(),
                 enabled: true,
             },
         ]
@@ -380,6 +392,10 @@ fn one_failing_server_does_not_stop_the_others() {
             name: "broken".to_owned(),
             command: NO_SUCH_COMMAND.to_owned(),
             args: Vec::new(),
+            url: None,
+            headers: Default::default(),
+            oauth: None,
+            env: Default::default(),
             enabled: true,
         },
         fixture.config("third"),
@@ -416,6 +432,10 @@ fn a_disabled_server_is_reported_but_not_started() {
         name: "off".to_owned(),
         command: NO_SUCH_COMMAND.to_owned(),
         args: Vec::new(),
+        url: None,
+        headers: Default::default(),
+        oauth: None,
+        env: Default::default(),
         enabled: false,
     }];
 

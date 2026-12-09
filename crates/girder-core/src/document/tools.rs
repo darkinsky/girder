@@ -44,7 +44,7 @@ fn office_render() -> ToolDefinition {
                 "dpi": {"type": "integer", "description": "Resolution from 24 to 600; default 144."}
             }
         }),
-        false,
+        true,
     )
 }
 
@@ -63,6 +63,7 @@ fn office_convert() -> ToolDefinition {
                 },
                 "format": {
                     "type": "string",
+                    "enum": ["pdf", "docx", "odt", "txt", "xlsx", "ods", "csv", "pptx", "odp"],
                     "description": "Output format selected for the input document family."
                 },
                 "sheet": {"type": "string", "description": "Exact worksheet name for CSV output."}
@@ -85,7 +86,11 @@ fn office_recalculate() -> ToolDefinition {
                     "type": "string",
                     "description": "Path to an xls, xlsx, or ods workbook; not modified."
                 },
-                "format": {"type": "string", "description": "Output workbook format."}
+                "format": {
+                    "type": "string",
+                    "enum": ["xlsx", "ods"],
+                    "description": "Output workbook format."
+                }
             }
         }),
         false,
@@ -200,6 +205,34 @@ fn check_arguments(
                 name,
                 "pages does not apply to spreadsheets; select sheet and range instead".to_owned(),
             ));
+        }
+        if let Some(pages_val) = args.get("pages") {
+            let Some(pages) = pages_val.as_array() else {
+                return Err(invalid(name, "pages must be an array of positive integers".to_owned()));
+            };
+            if pages.is_empty() {
+                return Err(invalid(name, "pages must not be empty".to_owned()));
+            }
+            let mut seen = std::collections::HashSet::with_capacity(pages.len());
+            for page in pages {
+                let Some(n) = page.as_i64() else {
+                    return Err(invalid(name, "every page must be a positive integer".to_owned()));
+                };
+                if n < 1 {
+                    return Err(invalid(name, "every page must be >= 1".to_owned()));
+                }
+                if !seen.insert(n) {
+                    return Err(invalid(name, format!("duplicate page number {n} in pages")));
+                }
+            }
+        }
+        if let Some(sheet_val) = args.get("sheet") {
+            let Some(sheet) = sheet_val.as_str() else {
+                return Err(invalid(name, "sheet must be a string".to_owned()));
+            };
+            if sheet.trim().is_empty() {
+                return Err(invalid(name, "sheet must not be blank".to_owned()));
+            }
         }
         if family != "spreadsheet" && args.get("sheet").is_some() {
             return Err(invalid(

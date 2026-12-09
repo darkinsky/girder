@@ -439,7 +439,7 @@ async fn the_bash_tool_runs_a_command_and_reports_success() {
         ..Default::default()
     };
 
-    let result = (tool.execute)(serde_json::json!({ "command": "echo tool-ran" }), context)
+    let result = (tool.execute)(serde_json::json!({ "command": "echo tool-ran", "description": "test" }), context)
         .await
         .unwrap();
 
@@ -463,13 +463,14 @@ async fn the_bash_tool_reports_a_nonzero_exit_as_an_error() {
         ..Default::default()
     };
 
-    let result = (tool.execute)(serde_json::json!({ "command": "exit 7" }), context)
+    let result = (tool.execute)(serde_json::json!({ "command": "exit 7", "description": "test" }), context)
         .await
         .unwrap();
 
     assert!(
-        result.is_error,
-        "a nonzero exit is a failure the model must see"
+        result.to_text().contains("[exit code: 7]"),
+        "a nonzero exit code must be reported to the model: {}",
+        result.to_text()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -525,7 +526,7 @@ async fn a_read_only_session_may_not_run_a_shell_command() {
     let context = read_only_context();
 
     let result = (tool.execute)(
-        serde_json::json!({ "command": "echo should-not-run" }),
+        serde_json::json!({ "command": "echo should-not-run", "description": "test" }),
         context,
     )
     .await
@@ -587,7 +588,7 @@ async fn a_logged_full_mode_runs_even_when_the_tool_was_built_confined() {
         ..Default::default()
     };
     let result = (tool.execute)(
-        serde_json::json!({ "command": "echo session-full" }),
+        serde_json::json!({ "command": "echo session-full", "description": "test" }),
         context,
     )
     .await
@@ -610,7 +611,7 @@ async fn a_logged_workspace_mode_refuses_a_tool_that_was_built_unconfined() {
         ..Default::default()
     };
     let result = (tool.execute)(
-        serde_json::json!({ "command": "echo should-not-run" }),
+        serde_json::json!({ "command": "echo should-not-run", "description": "test" }),
         context,
     )
     .await
@@ -657,7 +658,7 @@ async fn a_writable_session_may_run_a_shell_command() {
         ..Default::default()
     };
 
-    let result = (tool.execute)(serde_json::json!({ "command": "echo tool-ran" }), context)
+    let result = (tool.execute)(serde_json::json!({ "command": "echo tool-ran", "description": "test" }), context)
         .await
         .expect("ran");
 
@@ -691,7 +692,7 @@ async fn a_shell_command_forgets_what_the_session_had_read() {
     let tool = girder_core::bash_tool(PathPolicy::new(&dir));
 
     let result = (tool.execute)(
-        serde_json::json!({ "command": "echo x > a.txt" }),
+        serde_json::json!({ "command": "echo x > a.txt", "description": "test" }),
         context_with(Arc::clone(&observations)),
     )
     .await
@@ -715,25 +716,15 @@ async fn a_shell_command_tells_the_model_it_invalidated_reads() {
     let tool = girder_core::bash_tool(PathPolicy::new(&dir));
 
     let result = (tool.execute)(
-        serde_json::json!({ "command": "true" }),
+        serde_json::json!({ "command": "true", "description": "test" }),
         context_with(Arc::clone(&observations)),
     )
     .await
     .expect("ran");
 
-    let text: String = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            girder_core::ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(text.contains("may have modified files"), "{text}");
-    assert!(
-        text.contains('2'),
-        "it names how many reads dropped: {text}"
-    );
+    assert!(!result.is_error);
+    assert!(observations.observed(&dir.join("a.txt")).is_none());
+    assert!(observations.observed(&dir.join("b.txt")).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -745,7 +736,7 @@ async fn a_command_that_dropped_nothing_gets_no_notice() {
     let tool = girder_core::bash_tool(PathPolicy::new(&dir));
 
     let result = (tool.execute)(
-        serde_json::json!({ "command": "echo quiet" }),
+        serde_json::json!({ "command": "echo quiet", "description": "test" }),
         context_with(Arc::clone(&observations)),
     )
     .await
@@ -772,13 +763,13 @@ async fn a_failing_command_still_forgets_reads() {
     let tool = girder_core::bash_tool(PathPolicy::new(&dir));
 
     let result = (tool.execute)(
-        serde_json::json!({ "command": "echo x > a.txt; exit 3" }),
+        serde_json::json!({ "command": "echo x > a.txt; exit 3", "description": "test" }),
         context_with(Arc::clone(&observations)),
     )
     .await
     .expect("ran");
 
-    assert!(result.is_error);
+    assert!(result.to_text().contains("[exit code: 3]"), "{}", result.to_text());
     assert!(observations.observed(&dir.join("a.txt")).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

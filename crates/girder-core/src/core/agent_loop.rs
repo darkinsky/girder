@@ -1250,14 +1250,14 @@ fn refresh_tool_budget(context: &LoopContext) {
     }
 }
 
-fn compact_history(context: &LoopContext, messages: &mut Vec<Message>) {
+async fn compact_history(
+    context: &LoopContext,
+    messages: &mut Vec<Message>,
+    cancel: CancellationToken,
+) {
     let Some(policy) = &context.compaction else {
         return;
     };
-    // Decided and applied under one borrow so a concurrent read cannot see the intermediate vector.
-    // The plan is computed from a shared view of the same vector it is applied to: `plan` returns positions in the
-    // input, so the borrow ends before the assignment below.
-    // Built in the loop's own order, so an index in the plan addresses the message it was computed from.
     let recorded: Vec<crate::session::message::Message> = messages
         .iter()
         .enumerate()
@@ -1281,39 +1281,79 @@ fn compact_history(context: &LoopContext, messages: &mut Vec<Message>) {
     match plan {
         crate::compaction::hook::Plan::KeepAll | crate::compaction::hook::Plan::Refuse { .. } => {}
         crate::compaction::hook::Plan::Compact { keep, .. } => {
-            // What is dropped is summarised before it is removed. Without this the conversation became a transcript
-            // with a hole in it, and a request made before the cut -- "keep the old spelling for one release" -- was
-            // gone, not shortened.
             let dropped: Vec<crate::session::message::Message> = recorded
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| !keep.contains(index))
                 .map(|(_, message)| message.clone())
                 .collect();
-            let summary = (!dropped.is_empty()).then(|| {
-                crate::compaction::summary::render(&crate::compaction::summary::summarize(&dropped))
-            });
-            // The indices were computed against this vector and are used against it: `plan` returns positions in the
-            // input, so applying them to a different vector would drop the wrong messages.
+            let dropped_llm: Vec<Message> = messages
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !keep.contains(index))
+                .map(|(_, message)| message.clone())
+                .collect();
             let kept: Vec<Message> = keep
                 .into_iter()
                 .filter_map(|index| messages.get(index).cloned())
                 .collect();
-            if !kept.is_empty() {
-                // The note goes in front, where a reader starts: it describes what came before the first kept message,
-                // and putting it anywhere else would read as a remark about the middle of the conversation.
-                let mut next: Vec<Message> = summary
-                    .filter(|text| !text.is_empty())
-                    .map(|text| Message {
-                        role: crate::llm::Role::User,
-                        content: vec![ContentBlock::Text { text }],
-                        tool_call_id: None,
-                    })
-                    .into_iter()
-                    .collect();
-                next.extend(kept);
-                *messages = next;
+            if kept.is_empty() || dropped.is_empty() {
+                return;
             }
+            let compaction_id = format!("compact-{}", crate::now_millis());
+            let _ = context
+                .session
+                .append(SessionEvent::CompactionStart {
+                    compaction_id: compaction_id.clone(),
+                    trigger: "auto".to_owned(),
+                })
+                .await;
+            let summary_text = match crate::compaction::collect_model_summary(
+                Arc::clone(&context.provider),
+                context.model.clone(),
+                dropped_llm,
+                cancel,
+            )
+            .await
+            {
+                Ok(model_summary) => crate::compaction::checkpoint_text(&model_summary),
+                Err(_) => crate::compaction::summary::render(
+                    &crate::compaction::summary::summarize(&dropped),
+                ),
+            };
+            let shadowed: Vec<String> = dropped
+                .iter()
+                .map(|m| m.id.as_str().to_owned())
+                .collect();
+            if !summary_text.is_empty() {
+                let _ = context
+                    .session
+                    .append(SessionEvent::CompactionCheckpoint {
+                        id: compaction_id.clone(),
+                        summary: summary_text.clone(),
+                        shadowed,
+                        trigger: "auto".to_owned(),
+                    })
+                    .await;
+            }
+            let _ = context
+                .session
+                .append(SessionEvent::CompactionEnd {
+                    compaction_id,
+                    outcome: "compacted".to_owned(),
+                })
+                .await;
+
+            let mut next: Vec<Message> = (!summary_text.is_empty())
+                .then(|| Message {
+                    role: crate::llm::Role::User,
+                    content: vec![ContentBlock::Text { text: summary_text }],
+                    tool_call_id: None,
+                })
+                .into_iter()
+                .collect();
+            next.extend(kept);
+            *messages = next;
         }
     }
 }
@@ -1636,7 +1676,7 @@ pub fn run_blocks(
             // Compacted before the step, not after: a step that ran on an oversized history would pay for the
             // window it was about to exceed, and the provider would refuse the request rather than the loop
             // shrinking it.
-            compact_history(&context, &mut messages);
+            compact_history(&context, &mut messages, cancel.clone()).await;
 
             // Each step is forwarded as it is produced. `run_steps` used to return the whole
             // step, so a tool call that never finished hid the deltas that had already arrived.
@@ -2092,7 +2132,10 @@ async fn run_steps(
 /// cache treats as "cannot verify" and therefore as a miss.
 fn read_mtime(execution: &ToolExecution) -> Option<u64> {
     let arguments: serde_json::Value = serde_json::from_str(&execution.arguments).ok()?;
-    let path = arguments.get("path")?.as_str()?;
+    let path = arguments
+        .get("file_path")
+        .or_else(|| arguments.get("path"))?
+        .as_str()?;
     let metadata = std::fs::metadata(path).ok()?;
     metadata
         .modified()
@@ -3097,9 +3140,12 @@ async fn settle_one(
     // A tool that returned structured data says so with `value`, and nothing read that field: the text block was
     // the only thing the model ever saw, so a table was however the tool happened to stringify it. Rendering here
     // makes the canonical value the thing that reaches the model, and leaves a text-only result untouched.
-    let rendered = match &result.value {
-        Some(value) => value.to_content(),
-        None => result.content.clone(),
+    let rendered = if !result.content.is_empty() {
+        result.content.clone()
+    } else if let Some(value) = &result.value {
+        value.to_content()
+    } else {
+        Vec::new()
     };
     let blocks = spill_if_needed(context, rendered).await;
     // A failed tool is where a model most often repeats itself: the error names what went wrong and not what to

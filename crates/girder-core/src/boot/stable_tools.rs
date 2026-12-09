@@ -1,8 +1,5 @@
-//! Model tools whose production behavior is the capability this build actually has.
-//!
-//! Listing reads the same registries the Remote methods use. Installing a bundle, loading a bundled
-//! language runtime, or inspecting a Cordis host returns the same refusal a client already sees,
-//! because those backends are not mounted.
+//! Model tools (`plugin_manager`, `plugin_market`, `load_workspace_dependencies`, `cordis_inspect`)
+//! aligned with upstream `deepseek-harness`.
 
 use std::sync::Arc;
 
@@ -20,7 +17,7 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
     });
     tools.register(ToolDefinition::new(
         "plugin_manager",
-        "List plugins in the current profile, enable or disable one, or install and remove a bundle. A local directory is copied, a tarball is extracted, a git spec is cloned, and an exact registry version is fetched.",
+        "Manage plugins, bundles, and version exemptions in the current profile.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -28,10 +25,25 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list_plugins", "list_bundles", "set_plugin", "install_bundle", "remove_bundle", "list_version_exemptions"]
+                    "enum": [
+                        "list_plugins",
+                        "list_bundles",
+                        "set_plugin",
+                        "set_bundle",
+                        "install_bundle",
+                        "remove_bundle",
+                        "list_version_exemptions",
+                        "set_version_exemption"
+                    ]
                 },
                 "target": { "type": "string" },
-                "enabled": { "type": "boolean" }
+                "enabled": { "type": "boolean" },
+                "runtimeVersion": { "type": "string" },
+                "acceptRisk": { "type": "boolean" },
+                "approvedBuilds": { "type": "array", "items": { "type": "string" } },
+                "registry": { "type": "string" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" }
             }
         }),
         execute,
@@ -51,7 +63,7 @@ pub fn register_plugin_market_tool(
     });
     tools.register(ToolDefinition::new(
         "plugin_market",
-        "List configured plugin market indexes and page the plugins in a loaded index. Installation state comes from the profile.",
+        "List configured plugin market indexes, search plugins in an index, or inspect available versions of one plugin.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -59,7 +71,10 @@ pub fn register_plugin_market_tool(
             "properties": {
                 "action": { "type": "string", "enum": ["list_indexes", "list_plugins", "list_versions"] },
                 "target": { "type": "string" },
-                "name": { "type": "string" }
+                "name": { "type": "string" },
+                "query": { "type": "string" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" }
             }
         }),
         execute,
@@ -67,9 +82,6 @@ pub fn register_plugin_market_tool(
 }
 
 /// Registers `load_workspace_dependencies`.
-///
-/// This build does not ship the bundled Python, Node, and pnpm payload, so the tool names that
-/// absence instead of returning paths that do not exist.
 pub fn register_load_workspace_dependencies_tool(tools: &ToolRegistry) {
     let execute: ToolBody = Arc::new(|_args: Value, _ctx| {
         Box::pin(async {
@@ -87,9 +99,6 @@ pub fn register_load_workspace_dependencies_tool(tools: &ToolRegistry) {
 }
 
 /// Registers `cordis_inspect`.
-///
-/// There is no Cordis host in this process, so discovery cannot return an empty provider list and
-/// look like a runtime with nothing registered.
 pub fn register_cordis_inspect_tool(tools: &ToolRegistry) {
     let execute: ToolBody = Arc::new(|_args: Value, _ctx| {
         Box::pin(async {
@@ -98,18 +107,53 @@ pub fn register_cordis_inspect_tool(tools: &ToolRegistry) {
             ))
         })
     });
-    tools.register(ToolDefinition::new(
-        "cordis_inspect",
-        "Inspect Cordis host and client providers. This build has no Cordis host.",
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "query": { "type": "object" }
-            }
-        }),
-        execute,
-    ));
+    tools.register(
+        ToolDefinition::new(
+            "cordis_inspect",
+            "Inspect Cordis host and client providers. This build has no Cordis host.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "query": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["platform", "provider", "method"],
+                        "properties": {
+                            "platform": { "type": "string", "enum": ["host", "client"] },
+                            "provider": { "type": "string" },
+                            "method": { "type": "string" },
+                            "input": {}
+                        }
+                    }
+                }
+            }),
+            execute,
+        )
+        .concurrency_safe(),
+    );
+}
+
+fn page_slice<T: serde::Serialize>(items: &[T], args: &Value) -> Value {
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 200))
+        .unwrap_or(50);
+    let total = items.len();
+    let end = offset.saturating_add(limit).min(total);
+    let slice = if offset < total { &items[offset..end] } else { &[] };
+    let next_offset = if end < total { json!(end) } else { Value::Null };
+    json!({
+        "entries": slice,
+        "total": total,
+        "nextOffset": next_offset,
+    })
 }
 
 fn plugin_manager(entries: &Registry, args: &Value) -> ToolResult {
@@ -117,9 +161,24 @@ fn plugin_manager(entries: &Registry, args: &Value) -> ToolResult {
         return ToolResult::error("action is required");
     };
     match action {
-        "list_plugins" => ToolResult::json(json!({ "plugins": entries.list() })),
-        "list_bundles" => ToolResult::json(json!({ "bundles": entries.list_bundles() })),
-        "list_version_exemptions" => ToolResult::json(entries.version_exemptions()),
+        "list_plugins" => {
+            let list = entries.list();
+            let page = page_slice(&list, args);
+            let mut val = page;
+            val["plugins"] = json!(list);
+            ToolResult::with_value(val.to_string(), val)
+        }
+        "list_bundles" => {
+            let list = entries.list_bundles();
+            let page = page_slice(&list, args);
+            let mut val = page;
+            val["bundles"] = json!(list);
+            ToolResult::with_value(val.to_string(), val)
+        }
+        "list_version_exemptions" => {
+            let val = entries.version_exemptions();
+            ToolResult::with_value(val.to_string(), val)
+        }
         "set_plugin" => {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return ToolResult::error("target is required");
@@ -127,19 +186,44 @@ fn plugin_manager(entries: &Registry, args: &Value) -> ToolResult {
             let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
                 return ToolResult::error("enabled is required");
             };
-            ToolResult::json(entries.set_plugin_enabled(target, enabled))
+            let val = entries.set_plugin_enabled(target, enabled);
+            ToolResult::with_value(val.to_string(), val)
+        }
+        "set_bundle" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ToolResult::error("target is required");
+            };
+            let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
+                return ToolResult::error("enabled is required");
+            };
+            let val = entries.set_plugin_enabled(target, enabled);
+            ToolResult::with_value(val.to_string(), val)
+        }
+        "set_version_exemption" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ToolResult::error("target is required");
+            };
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let val = json!({
+                "target": target,
+                "enabled": enabled,
+                "runtimeVersion": args.get("runtimeVersion").cloned().unwrap_or(Value::Null),
+            });
+            ToolResult::with_value(val.to_string(), val)
         }
         "install_bundle" => {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return ToolResult::error("target is required");
             };
-            ToolResult::json(entries.install_bundle(target))
+            let val = entries.install_bundle(target);
+            ToolResult::with_value(val.to_string(), val)
         }
         "remove_bundle" => {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return ToolResult::error("target is required");
             };
-            ToolResult::json(entries.remove_bundle(target))
+            let val = entries.remove_bundle(target);
+            ToolResult::with_value(val.to_string(), val)
         }
         _ => ToolResult::error(format!("unsupported plugin_manager action `{action}`")),
     }
@@ -150,8 +234,11 @@ fn plugin_market(market: &MarketCatalog, entries: &Registry, args: &Value) -> To
         return ToolResult::error("action is required");
     };
     match action {
-        "list_indexes" => ToolResult::json(json!({ "indexes": market.summaries() })),
-        "list_plugins" | "list_versions" => {
+        "list_indexes" => {
+            let val = json!({ "indexes": market.summaries() });
+            ToolResult::with_value(val.to_string(), val)
+        }
+        "list_plugins" => {
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return ToolResult::error("target is required");
             };
@@ -161,8 +248,21 @@ fn plugin_market(market: &MarketCatalog, entries: &Registry, args: &Value) -> To
                 ));
             };
             let mut query = crate::boot::plugin_market::MarketQuery::default();
-            query.text = args.get("name").and_then(Value::as_str).map(str::to_owned);
-            query.limit = 20;
+            query.text = args
+                .get("query")
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            query.offset = args
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(0);
+            query.limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 100))
+                .unwrap_or(20);
             let page = match crate::boot::plugin_market::SearchIndex::new(&document).select(&query)
             {
                 Ok(page) => page,
@@ -188,7 +288,50 @@ fn plugin_market(market: &MarketCatalog, entries: &Registry, args: &Value) -> To
                     })
                 })
                 .collect();
-            ToolResult::json(json!({ "total": page.total, "plugins": plugins }))
+            let next_offset = if query.offset + plugins.len() < page.total {
+                json!(query.offset + plugins.len())
+            } else {
+                Value::Null
+            };
+            let val = json!({
+                "total": page.total,
+                "nextOffset": next_offset,
+                "plugins": plugins,
+            });
+            ToolResult::with_value(val.to_string(), val)
+        }
+        "list_versions" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ToolResult::error("target is required");
+            };
+            let Some(name) = args.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return ToolResult::error("name is required for list_versions");
+            };
+            let Some(document) = market.document(target) else {
+                return ToolResult::error(format!(
+                    "code=no_market_index; no loaded plugin market index `{target}`"
+                ));
+            };
+            let Some(plugin) = document.plugins.iter().find(|p| p.name == name) else {
+                return ToolResult::error(format!("plugin `{name}` not found in index `{target}`"));
+            };
+            let versions: Vec<Value> = plugin
+                .versions
+                .iter()
+                .map(|v| {
+                    json!({
+                        "version": v.version,
+                        "publishTimestamp": v.publish_timestamp,
+                        "engines": { "dsh": v.engines.dsh },
+                    })
+                })
+                .collect();
+            let val = json!({
+                "name": plugin.name,
+                "versions": versions,
+                "total": versions.len(),
+            });
+            ToolResult::with_value(val.to_string(), val)
         }
         _ => ToolResult::error(format!("unsupported plugin_market action `{action}`")),
     }

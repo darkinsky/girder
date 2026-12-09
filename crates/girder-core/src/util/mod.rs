@@ -2,7 +2,6 @@
 
 pub mod atomic_write;
 pub mod backoff;
-pub mod bounded_queue;
 pub mod brand;
 pub mod canonical;
 pub mod chunked_list;
@@ -12,7 +11,6 @@ pub mod home_paths;
 pub mod json;
 pub mod launch_environment;
 pub mod limits;
-pub mod list_render;
 pub mod name_suggest;
 pub mod partial_json;
 pub mod paths;

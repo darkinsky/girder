@@ -183,6 +183,13 @@ fn list_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
                         "limit must be an integer from 1 through 100",
                     ));
                 }
+                let has_owner = args.get("owner").is_some_and(|v| !v.is_null());
+                let has_unowned = args.get("unowned").is_some_and(|v| !v.is_null());
+                if has_owner && has_unowned {
+                    return Ok(ToolResult::error(
+                        "owner and unowned cannot be combined",
+                    ));
+                }
                 let status = match args.get("status").and_then(Value::as_str) {
                     None => None,
                     Some(status) => match TeamTaskStatus::parse(status) {

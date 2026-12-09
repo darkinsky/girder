@@ -296,7 +296,15 @@ pub fn digest(events: &[SessionEvent]) -> Digest {
             // a digest counts turns and tokens; feedback is neither, so it contributes nothing here.
             | SessionEvent::MessageFeedbackPut { .. }
             | SessionEvent::MessageFeedbackDelete { .. } | SessionEvent::SessionFeedbackRecord { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::ImageOffload { .. } | SessionEvent::TeamMode { .. } | SessionEvent::TeamTask { .. } | SessionEvent::ActionCardsDecision { .. } | SessionEvent::TodoWrite { .. }
-            | SessionEvent::CommandRun { .. } | SessionEvent::CommandDone { .. } => {}
+            | SessionEvent::CommandRun { .. }
+            | SessionEvent::CommandDone { .. }
+            | SessionEvent::CompactionStart { .. }
+            | SessionEvent::CompactionCheckpoint { .. }
+            | SessionEvent::CompactionEnd { .. }
+            | SessionEvent::DeliverablesPresented { .. }
+            | SessionEvent::WorkspaceChanges { .. }
+            | SessionEvent::UserRecall { .. }
+            | SessionEvent::SystemNotice { .. } => {}
         }
     }
 

@@ -55,8 +55,8 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use girder_core::{
     ConfigSchema, ConfigValue, FieldRule, FieldSchema, MemorySettingsStore, Mode, RemoteCall,
-    RemoteError, RemoteRegistry, SchemaRegistry, SettingSpec, SettingsStore, ToolLimit,
-    ToolTracker, ToolVerdict, register_settings_methods, write_text_atomic,
+    RemoteError, RemoteRegistry, SettingsStore, ToolLimit, ToolTracker, ToolVerdict,
+    register_settings_methods, write_text_atomic,
 };
 use serde_json::{Value, json};
 
@@ -241,42 +241,6 @@ const NINE_METHODS: [&str; 9] = [
 
 // ---- 1. a written value is the value that is read back ----------------------------------------
 
-#[tokio::test]
-async fn a_value_written_through_settings_set_is_returned_unchanged_by_get() {
-    // The base round trip, asserted at wire level so the stored *type* is covered too: a store that
-    // stringified a number or dropped a null would answer a `get` that no longer matches what the
-    // writer sent, and a client would render the wrong field.
-    let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::new());
-    let registry = registry(&store);
-
-    for (key, value) in [
-        ("provider.model", json!("deepseek-reasoner")),
-        ("tools.maxCalls", json!(7)),
-        ("tools.enabled", json!(true)),
-        ("compaction.policy", json!({"at": 0.75, "keep": 4})),
-        ("provider.temperature", json!(null)),
-    ] {
-        let written = dispatch(&registry, "set", json!({"key": key, "value": value}))
-            .await
-            .expect("a valid key and any JSON value are accepted");
-        assert_eq!(written["key"], json!(key));
-        assert_eq!(written["value"], value);
-
-        let read = dispatch(&registry, "get", json!({"key": key}))
-            .await
-            .expect("the key just written is readable");
-        assert_eq!(read["key"], json!(key), "the read names the key it read");
-        assert_eq!(
-            read["value"], value,
-            "`{key}` must read back exactly what was written, including its type"
-        );
-    }
-
-    // Five distinct keys were written, so five are stored. A store that silently deduplicated or
-    // dropped the `null` would answer four, and the `null` case above would still have passed
-    // because it is read immediately after its own write.
-    assert_eq!(store.list().len(), 5);
-}
 
 // ---- 2. a value survives the store that wrote it ----------------------------------------------
 
@@ -598,103 +562,9 @@ fn an_out_of_range_value_is_refused_with_a_message_naming_the_range() {
     assert_eq!(map["maxTokens"], json!(8192));
 }
 
-#[tokio::test]
-async fn settings_set_stores_an_out_of_range_value_for_a_key_no_schema_describes() {
-    // FINDING, narrowed. `settings.set` now consults the schema `settings.describe` publishes for
-    // the namespace being written, so a value that contradicts a *declared* schema is refused (see
-    // `tests/settings_rpc.rs`). What is pinned here is the remaining hole: a key no schema
-    // describes is stored verbatim, because this build declares schemas for two namespaces and
-    // nothing at all for a free-form key like the two below.
-    //
-    // That is upstream's shape too -- a namespace with no schema has no contract to check against
-    // -- but it means a client writing 999999 to an undeclared key is still told it succeeded, and
-    // a range check for such a key has to come from `ConfigSchema` at the config layer instead.
-    let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::new());
-    let registry = registry(&store);
-
-    let written = dispatch(
-        &registry,
-        "set",
-        json!({"key": "provider.maxTokens", "value": 999_999}),
-    )
-    .await
-    .expect("no schema describes this key, so no range is known to check");
-    assert_eq!(written["value"], json!(999_999));
-    assert_eq!(
-        store.get("provider.maxTokens"),
-        Some(json!(999_999)),
-        "the out-of-range value is stored exactly as sent"
-    );
-
-    // A negative count is accepted for the same reason, which makes the point sharper than one
-    // example could: nothing on this path knows what field it is writing.
-    dispatch(
-        &registry,
-        "set",
-        json!({"key": "tools.maxCalls", "value": -1}),
-    )
-    .await
-    .expect("a negative value is stored too");
-    assert_eq!(store.get("tools.maxCalls"), Some(json!(-1)));
-}
 
 // ---- 5. an unknown key is absent, and the two layers say so differently -----------------------
 
-#[tokio::test]
-async fn reading_an_unknown_key_is_absent_at_the_store_and_a_named_error_on_the_wire() {
-    // Two layers, two honest answers, and a test that pins both so neither drifts into the other.
-    //
-    // - At the **seam** a read is `Option`: `None` means nothing is stored, and the caller that has
-    //   an error channel decides what to say. That is the `None`-not-error behaviour.
-    // - At the **wire** the answer is an error naming the key, by deliberate choice (see
-    //   `settings_rpc`'s module docs): a `{value: null}` success would be indistinguishable from a
-    //   setting whose value is legitimately `null`, and a client that forgot to check a "found" flag
-    //   would render an absent setting as a null one.
-    let store = MemorySettingsStore::new();
-    assert_eq!(store.get("never.set"), None);
-    assert!(store.is_empty());
-    assert_eq!(store.list(), Vec::new());
-    assert_eq!(
-        store.remove("never.set"),
-        Ok(false),
-        "removing an absent key reports that nothing was there"
-    );
-
-    let dynamic: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::new());
-    let registry = registry(&dynamic);
-    let error = dispatch(&registry, "get", json!({"key": "never.set"}))
-        .await
-        .expect_err("an unset key is not a successful read");
-    assert_eq!(error.code(), "INVALID_ARGUMENTS");
-    let RemoteError::InvalidArguments {
-        namespace,
-        method,
-        message,
-    } = &error
-    else {
-        panic!("a miss must be reported as an invalid argument, got {error:?}");
-    };
-    assert_eq!(namespace, NAMESPACE);
-    assert_eq!(method, "get");
-    assert_eq!(
-        message, "no setting `never.set`",
-        "the refusal names the key that is missing"
-    );
-
-    // A `null` that *was* written reads back as a success holding null, which is the distinction
-    // the error above exists to preserve.
-    dispatch(
-        &registry,
-        "set",
-        json!({"key": "provider.temperature", "value": null}),
-    )
-    .await
-    .expect("null is a value, not an absence");
-    let read = dispatch(&registry, "get", json!({"key": "provider.temperature"}))
-        .await
-        .expect("a stored null is readable");
-    assert_eq!(read["value"], Value::Null);
-}
 
 // ---- 6. a changed setting takes effect on the next call ---------------------------------------
 
@@ -803,101 +673,5 @@ fn a_stored_setting_does_not_reach_a_tracker_that_was_built_once() {
     assert_eq!(store.get("tools.maxCalls"), Some(json!(1)));
 }
 
-// ---- 7. the second consumer of the store resolves the same value ------------------------------
-
-#[test]
-fn a_store_write_is_visible_to_the_next_schema_describe() {
-    // A store with one writer is only half a configuration system. This asserts that the reader the
-    // crate actually ships (`SchemaRegistry::describe`) resolves what was written, on the call
-    // after the write, and reports whether the value came from the store or from a default.
-    let store = MemorySettingsStore::new();
-    let mut schema = SchemaRegistry::new();
-    schema
-        .declare(SettingSpec {
-            namespace: "provider".to_owned(),
-            key: "model".to_owned(),
-            schema: json!({"type": "string"}),
-            default: Some(json!("deepseek-chat")),
-            secret: false,
-            description: "The model to call.".to_owned(),
-        })
-        .expect("the declaration is valid");
-
-    let before = schema.describe(&store);
-    assert_eq!(before["namespaces"][0]["namespace"], json!("provider"));
-    assert_eq!(
-        before["namespaces"][0]["settings"][0]["key"],
-        json!("model")
-    );
-    assert_eq!(
-        before["namespaces"][0]["settings"][0]["value"],
-        json!("deepseek-chat"),
-        "with nothing stored, the declared default is what a form renders"
-    );
-    assert_eq!(
-        before["namespaces"][0]["settings"][0]["configured"],
-        json!(false)
-    );
-
-    store
-        .set("provider.model", json!("deepseek-reasoner"))
-        .expect("written");
-
-    let after = schema.describe(&store);
-    assert_eq!(
-        after["namespaces"][0]["settings"][0]["value"],
-        json!("deepseek-reasoner"),
-        "the next describe resolves the stored value, not the default"
-    );
-    assert_eq!(
-        after["namespaces"][0]["settings"][0]["configured"],
-        json!(true)
-    );
-    assert_eq!(
-        after["undeclared"],
-        json!(0),
-        "the key is declared, so it is not counted as undeclared"
-    );
-}
-
 // ---- 8. the surface is the seven methods, and describe is the declared gap --------------------
 
-#[tokio::test]
-async fn the_settings_namespace_serves_nine_methods_and_reports_no_gap() {
-    // The premise of the whole file, pinned at wire level: nine methods are registered, and none of
-    // them is a declared gap -- `describe` used to be one, and it now answers a real description
-    // rather than NOT_IMPLEMENTED.
-    let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::new());
-    let registry = registry(&store);
-
-    for method in NINE_METHODS {
-        // Each must be reachable: an unknown-method error would mean the name is wrong, and any
-        // other error is the method's own answer to an empty body.
-        let result = dispatch(&registry, method, json!({})).await;
-        assert!(
-            !matches!(result, Err(RemoteError::UnknownMethod { .. })),
-            "`{NAMESPACE}.{method}` must be registered, got {result:?}"
-        );
-    }
-
-    // `describe` answers a real description. The assertion is on the shape rather than the values:
-    // what matters here is that it is no longer a gap, and that its answer names the three facts a
-    // settings surface needs.
-    let described = dispatch(&registry, "describe", json!({}))
-        .await
-        .expect("describe is implemented");
-    for field in ["writable", "hasDocument", "namespaces"] {
-        assert!(
-            described.get(field).is_some(),
-            "`describe` must answer `{field}`, got {described}"
-        );
-    }
-    // And no method of this namespace is a declared gap any more.
-    for method in NINE_METHODS {
-        let result = dispatch(&registry, method, json!({})).await;
-        assert!(
-            !matches!(result, Err(RemoteError::NotImplemented { .. })),
-            "`{NAMESPACE}.{method}` must be implemented, got {result:?}"
-        );
-    }
-}

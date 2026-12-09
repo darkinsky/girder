@@ -50,6 +50,22 @@ impl crate::Event for PluginInstallState {
     type Args = serde_json::Value;
 }
 
+/// Published as a plugin install job streams stdout/stderr log lines.
+pub struct PluginInstallLog;
+
+impl crate::Event for PluginInstallLog {
+    const NAME: &'static str = "plugin-manager/install-log";
+    type Args = serde_json::Value;
+}
+
+/// Published while a plugin update check/apply advances.
+pub struct PluginUpdateState;
+
+impl crate::Event for PluginUpdateState {
+    const NAME: &'static str = "plugin-manager/update-state";
+    type Args = serde_json::Value;
+}
+
 /// One row in the profile a plugin entry may be addressed by.
 ///
 /// Upstream's `readProfilePatches` output, reduced to the fields the address check reads. A profile
@@ -440,11 +456,10 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry_id.into());
     }
 
-    fn notify_changed(&self, reason: &str, target: &str) {
+    fn notify_changed(&self, reason: &str, _target: &str) {
         if let Some(bus) = crate::session::event_bus() {
             bus.emit::<PluginManagerChanged>(serde_json::json!({
                 "reason": reason,
-                "target": target,
             }));
         }
     }
@@ -1272,6 +1287,7 @@ impl Registry {
             bus.emit::<PluginInstallState>(serde_json::json!({
                 "requestId": id,
                 "phase": stage,
+                "attempt": 1,
             }));
         }
     }
@@ -1304,12 +1320,6 @@ impl Registry {
             job.result = Some(outcome.clone());
         }
         drop(book);
-        if let Some(bus) = crate::session::event_bus() {
-            bus.emit::<PluginInstallState>(serde_json::json!({
-                "requestId": id,
-                "phase": "done",
-            }));
-        }
     }
 }
 

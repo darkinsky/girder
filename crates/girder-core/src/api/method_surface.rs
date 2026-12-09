@@ -102,29 +102,9 @@ const DECLARED: &[Declared] = &[
         capability: None,
     },
     Declared {
-        method: "session.stream",
-        registration: "register_stream",
-        capability: Some("live session events"),
-    },
-    Declared {
-        method: "session.version",
-        registration: "register_session_core",
-        capability: None,
-    },
-    Declared {
-        method: "session.export",
-        registration: "register_session_export_method",
-        capability: None,
-    },
-    Declared {
         method: "session.rename",
         registration: "register_rename",
         capability: Some("session catalog with a title sidecar"),
-    },
-    Declared {
-        method: "session.delete",
-        registration: "register_delete",
-        capability: Some("session catalog that can remove"),
     },
     Declared {
         method: "session.fork",
@@ -186,24 +166,9 @@ const DECLARED: &[Declared] = &[
         capability: Some("Opener"),
     },
     Declared {
-        method: "session.workspaceDesktop",
-        registration: "register_workspace_desktop_methods",
-        capability: Some("Opener + desktop probe"),
-    },
-    Declared {
-        method: "session.canOpenWorkspacePath",
-        registration: "register_workspace_desktop_methods",
-        capability: Some("Opener + desktop probe"),
-    },
-    Declared {
         method: "session.workspacePathApplications",
         registration: "register_workspace_desktop_methods",
         capability: Some("Opener + desktop probe"),
-    },
-    Declared {
-        method: "session.resume",
-        registration: "register_session_resume_method",
-        capability: Some("AgentRuntime"),
     },
     Declared {
         method: "session.state",
@@ -396,16 +361,6 @@ const DECLARED: &[Declared] = &[
         capability: Some("Registry"),
     },
     Declared {
-        method: "pluginManager.reload",
-        registration: "register_plugin_manager_methods",
-        capability: Some("Registry"),
-    },
-    Declared {
-        method: "pluginManager.poll",
-        registration: "register_plugin_manager_methods",
-        capability: Some("Registry"),
-    },
-    Declared {
         method: "officeKit.generation",
         registration: "register_office_kit_methods",
         capability: Some("officeKit"),
@@ -462,11 +417,6 @@ const DECLARED: &[Declared] = &[
     },
     Declared {
         method: "account.hasRunningAccountTasks",
-        registration: "register_account_methods",
-        capability: Some("CredentialSource"),
-    },
-    Declared {
-        method: "account.watchState",
         registration: "register_account_methods",
         capability: Some("CredentialSource"),
     },
@@ -580,11 +530,6 @@ const DECLARED: &[Declared] = &[
         capability: Some("TerminalPersistStore"),
     },
     Declared {
-        method: "terminal.readScreen",
-        registration: "register_screen_method",
-        capability: Some("TerminalRegistry"),
-    },
-    Declared {
         method: "workspace.rename",
         registration: "register_workspace_extra_methods",
         capability: Some("WorkspaceRegistry + WorkspacePreferences"),
@@ -628,7 +573,7 @@ const DECLARED: &[Declared] = &[
         // Creates the first workspace, and only when there is none: a client calls it on every
         // start, so a version that always created would add a workspace per launch.
         method: "workspace.initializeDefault",
-        registration: "register_workspace_initialize_default",
+        registration: "register_initialize_default_with_sessions",
         capability: Some("WorkspaceRegistry"),
     },
     Declared {
@@ -778,16 +723,6 @@ const DECLARED: &[Declared] = &[
         capability: Some("AgentRuntime (live turns)"),
     },
     Declared {
-        method: "session.duplicate",
-        registration: "register_session_lifecycle_methods_with_archive",
-        capability: Some("ArchiveStore"),
-    },
-    Declared {
-        method: "session.archive",
-        registration: "register_session_lifecycle_methods_with_archive",
-        capability: Some("ArchiveStore"),
-    },
-    Declared {
         method: "session.updateQueue",
         registration: "register_session_queue_methods",
         capability: Some("QueueAgentSource"),
@@ -824,44 +759,9 @@ const DECLARED: &[Declared] = &[
         capability: Some("JobRegistry for follow"),
     },
     // ---- extension -------------------------------------------------------------------------
-    Declared {
-        method: "extension.list",
-        registration: "register_extension_methods",
-        capability: Some("ExtensionRegistry"),
-    },
-    Declared {
-        method: "extension.approve",
-        registration: "register_extension_methods",
-        capability: Some("ExtensionRegistry"),
-    },
     // Running an approved extension needs a way to run it. The shell runtime is one choice a host
     // makes, so the registration takes the choice rather than assuming it.
-    Declared {
-        method: "extension.activate",
-        registration: "register_extension_run_methods",
-        capability: Some("ExtensionRuntime"),
-    },
-    Declared {
-        method: "extension.deactivate",
-        registration: "register_extension_run_methods",
-        capability: Some("ExtensionRuntime"),
-    },
-    Declared {
-        method: "extension.status",
-        registration: "register_extension_run_methods",
-        capability: Some("ExtensionRuntime"),
-    },
     // ---- host ------------------------------------------------------------------------------
-    Declared {
-        method: "host.openPath",
-        registration: "register_host_methods",
-        capability: Some("Opener"),
-    },
-    Declared {
-        method: "host.revealInFileManager",
-        registration: "register_host_methods",
-        capability: Some("Opener"),
-    },
     // ---- terminal --------------------------------------------------------------------------
     // The two environment probes read nothing: one reports deployment constants, the other probes
     // `PATH`, so `register_terminal_extra_methods` takes no registry and no launcher.
@@ -878,20 +778,10 @@ const DECLARED: &[Declared] = &[
     Declared {
         method: "terminal.list",
         registration: "register_terminal_methods",
-        capability: Some("TerminalRegistry + TerminalLauncher"),
+        capability: Some("TerminalRegistry"),
     },
     Declared {
         method: "terminal.create",
-        registration: "register_terminal_methods",
-        capability: Some("TerminalRegistry + TerminalLauncher"),
-    },
-    Declared {
-        method: "terminal.send",
-        registration: "register_terminal_methods",
-        capability: Some("TerminalRegistry + TerminalLauncher"),
-    },
-    Declared {
-        method: "terminal.read",
         registration: "register_terminal_methods",
         capability: Some("TerminalRegistry + TerminalLauncher"),
     },
@@ -909,6 +799,72 @@ const DECLARED: &[Declared] = &[
         method: "terminal.watch",
         registration: "register_terminal_methods",
         capability: Some("TerminalRegistry + TerminalLauncher"),
+    },
+    // ---- session desktop, toolResults, pluginEvents, registryProbe, analytics, remoteConnection ----
+    Declared {
+        method: "session.canOpenWorkspacePath",
+        registration: "register_workspace_desktop_methods",
+        capability: Some("DesktopEnvironment"),
+    },
+    Declared {
+        method: "toolResults.watch",
+        registration: "register_tool_results_methods",
+        capability: Some("ToolResultsStore"),
+    },
+    Declared {
+        method: "pluginEvents.follow",
+        registration: "register_plugin_events_methods",
+        capability: Some("PluginEventsHub"),
+    },
+    Declared {
+        method: "pluginRegistryProbe.fastest",
+        registration: "register_plugin_registry_probe_methods",
+        capability: Some("PluginRegistryProbe"),
+    },
+    Declared {
+        method: "productAnalytics.enabled",
+        registration: "register_product_analytics_methods",
+        capability: Some("ProductAnalyticsService"),
+    },
+    Declared {
+        method: "productAnalytics.watchPolicy",
+        registration: "register_product_analytics_methods",
+        capability: Some("ProductAnalyticsService"),
+    },
+    Declared {
+        method: "productAnalytics.report",
+        registration: "register_product_analytics_methods",
+        capability: Some("ProductAnalyticsService"),
+    },
+    Declared {
+        method: "remoteConnection.status",
+        registration: "register_remote_connection_methods",
+        capability: Some("RemoteConnectionService"),
+    },
+    Declared {
+        method: "remoteConnection.create",
+        registration: "register_remote_connection_methods",
+        capability: Some("RemoteConnectionService"),
+    },
+    Declared {
+        method: "remoteConnection.loginUrl",
+        registration: "register_remote_connection_methods",
+        capability: Some("RemoteConnectionService"),
+    },
+    Declared {
+        method: "remoteConnection.cancel",
+        registration: "register_remote_connection_methods",
+        capability: Some("RemoteConnectionService"),
+    },
+    Declared {
+        method: "remoteConnection.pairingRequests",
+        registration: "register_remote_connection_methods",
+        capability: Some("RemoteConnectionService"),
+    },
+    Declared {
+        method: "remoteConnection.decidePairing",
+        registration: "register_remote_connection_methods",
+        capability: Some("RemoteConnectionService"),
     },
     // ---- workspace -------------------------------------------------------------------------
     Declared {
@@ -942,20 +898,6 @@ const DECLARED: &[Declared] = &[
         capability: Some("FileSystem + WorkspaceRegistry"),
     },
     Declared {
-        method: "workspaceFiles.watch",
-        registration: "register_workspace_file_methods",
-        capability: Some("FileSystem + WorkspaceRegistry"),
-    },
-    // The three registry-backed workspace methods take a `WorkspaceRegistry`, but the declaration of
-    // their *names* also comes from the `api_config` catalogue, which is why a listing with no
-    // workspace table still reports them. `list` is registered twice -- once here and once, with
-    // archive filtering, by the optional preferences surface -- and is declared once.
-    Declared {
-        method: "workspace.list",
-        registration: "register_workspace_methods",
-        capability: Some("FileSystem"),
-    },
-    Declared {
         method: "workspace.create",
         registration: "register_workspace_methods",
         capability: Some("workspace registry"),
@@ -983,26 +925,6 @@ const DECLARED: &[Declared] = &[
     },
     // ---- settings --------------------------------------------------------------------------
     Declared {
-        method: "settings.get",
-        registration: "register_settings_methods",
-        capability: Some("SettingsStore"),
-    },
-    Declared {
-        method: "settings.set",
-        registration: "register_settings_methods",
-        capability: Some("SettingsStore"),
-    },
-    Declared {
-        method: "settings.list",
-        registration: "register_settings_methods",
-        capability: Some("SettingsStore"),
-    },
-    Declared {
-        method: "settings.delete",
-        registration: "register_settings_methods",
-        capability: Some("SettingsStore"),
-    },
-    Declared {
         method: "settings.update",
         registration: "register_settings_methods",
         capability: Some("SettingsStore"),
@@ -1020,11 +942,6 @@ const DECLARED: &[Declared] = &[
     // ---- goal ------------------------------------------------------------------
     Declared {
         method: "goals.get",
-        registration: "register_goal_methods",
-        capability: Some("GoalStore"),
-    },
-    Declared {
-        method: "goals.list",
         registration: "register_goal_methods",
         capability: Some("GoalStore"),
     },
@@ -1059,32 +976,7 @@ const DECLARED: &[Declared] = &[
         capability: Some("GoalStore"),
     },
     // ---- workflow ------------------------------------------------------------------
-    Declared {
-        method: "workflow.list",
-        registration: "register_workflow_methods",
-        capability: Some("WorkflowRegistry"),
-    },
-    Declared {
-        method: "workflow.get",
-        registration: "register_workflow_methods",
-        capability: Some("WorkflowRegistry"),
-    },
-    Declared {
-        method: "workflow.start",
-        registration: "register_workflow_methods",
-        capability: Some("WorkflowRegistry"),
-    },
-    Declared {
-        method: "workflow.cancel",
-        registration: "register_workflow_methods",
-        capability: Some("WorkflowRegistry"),
-    },
     // ---- userQuestions ------------------------------------------------------------------
-    Declared {
-        method: "userQuestions.list",
-        registration: "register_question_methods",
-        capability: Some("QuestionQueue"),
-    },
     Declared {
         method: "userQuestions.answer",
         registration: "register_question_methods",
@@ -1095,99 +987,9 @@ const DECLARED: &[Declared] = &[
         registration: "register_question_methods",
         capability: Some("QuestionQueue"),
     },
-    Declared {
-        method: "userQuestions.cancel",
-        registration: "register_question_methods",
-        capability: Some("QuestionQueue"),
-    },
     // ---- acp -------------------------------------------------------------------------------
     // The stdio command and these Remote methods share one handler. Nothing here starts a model turn.
-    Declared {
-        method: "acp.initialize",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.authenticate",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.newSession",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.listSessions",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.resumeSession",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.closeSession",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.setSessionConfigOption",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.prompt",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "acp.cancel",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
     // ---- sdk -------------------------------------------------------------------------------
-    Declared {
-        method: "sdk.initialize",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.prompt",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.query",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.resume",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.wait",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.workingDirectoryGet",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.workingDirectorySet",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
-    Declared {
-        method: "sdk.shutdown",
-        registration: "register_bridge_methods",
-        capability: None,
-    },
     // ---- connectorAccounts -----------------------------------------------------------------
     // watch shows the seven upstream connectors. start refuses until a CLI or MCP location is
     // configured, and still refuses the vendor command after that location is present.

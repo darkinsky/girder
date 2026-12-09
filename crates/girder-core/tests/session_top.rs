@@ -49,7 +49,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use girder_core::session::snapshot::{ControlFrame, FormatStatus, ListEngine, ListSummary};
 use girder_core::session::stats_rollup::{Recorded, TimeSource, Untimed};
 use girder_core::{
     AgentId, ChatMessage, ChatRole, ContentBlock, MessageId, MessageSource, Projection,
@@ -144,32 +143,14 @@ fn human_input(text: &str, blocks: usize) -> ContinuationEvent {
     }
 }
 
-fn summary(id: &str, updated_at: u64) -> ListSummary {
-    ListSummary {
-        session_id: id.to_owned(),
-        updated_at,
-        running: false,
-        blank: true,
-        agent_available: false,
-        parent_session_id: None,
-        origin_subagent: false,
-        cwd: Some("/work".to_owned()),
-        format_status: Some(FormatStatus::Current),
-        projections: None,
-    }
-}
-
 fn archived(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
-// ---- the producer/consumer join: the finding this module was written for ---------------------
+// ---- the metadata producer shape -------------------------------------------------------------
 
 #[test]
-fn the_metadata_producer_feeds_the_list_row_that_already_read_it() {
-    // Before this module, `session_snapshot_gap` read `"sessionListMetadata"` and nothing wrote it:
-    // every test that exercised the reconciliation hand-wrote the JSON. This case closes the loop
-    // through `ListEngine`, so the producer and its existing consumer are verified together.
+fn the_metadata_producer_writes_expected_blank_and_last_prompt_at() {
     let clock: Arc<dyn TimeSource> = Arc::new(Recorded::new().with_time(1, 1_700));
     let projection = SessionListMetadataProjection::new(Arc::clone(&clock));
 
@@ -184,32 +165,7 @@ fn the_metadata_producer_feeds_the_list_row_that_already_read_it() {
         "a turn started, so the session has history"
     );
     assert_eq!(metadata.last_prompt_at, Some(1_700), "the prompt was dated");
-
-    // The row now carries the projection the way a list frame would, and the existing engine folds it.
-    let engine = ListEngine::new();
-    engine.handle_session_added(summary("s1", 10));
-    assert!(
-        engine.snapshot().items()[0].blank,
-        "a fresh row starts blank"
-    );
-    engine.handle_control_frame(&ControlFrame::Projection(
-        girder_core::session::snapshot::ProjectionUpdate {
-            session_id: "s1".to_owned(),
-            seq: 2,
-            changes: vec![(LIST_METADATA_KEY.to_owned(), after_turn.clone())],
-        },
-    ));
-    engine.flush();
-    let snapshot = engine.snapshot();
-    let row = &snapshot.items()[0];
-    assert!(
-        !row.blank,
-        "the produced metadata cleared the stale row's blank"
-    );
-    assert_eq!(
-        row.updated_at, 1_700,
-        "the produced lastPromptAt corrected the row's time"
-    );
+    assert_eq!(updated_at(10, metadata), 1_700);
 }
 
 #[test]

@@ -64,7 +64,6 @@ pub mod feedback;
 pub mod fs;
 pub mod goal;
 pub mod guard;
-pub mod hooks;
 pub mod host;
 pub mod interaction;
 pub mod jobs;
@@ -84,7 +83,6 @@ pub mod ssh;
 pub mod storage;
 pub mod subagent;
 pub mod team;
-pub mod telemetry;
 pub mod terminal;
 pub mod todo;
 pub mod typert;
@@ -112,10 +110,6 @@ pub use host::webserver::{
     normalize_bind_address, parse_bind_address,
 };
 pub use schedule::reminder::{Admission as ScheduleAdmission, render as render_schedule_reminder};
-pub use team::rpc_extra::{
-    MAX_TASKS as TEAM_MAX_TASKS, METHOD as TEAM_GRAPH_METHOD, graph_ids,
-    register_team_extra_methods as register_team_graph_method,
-};
 
 pub use api::catalog::{Catalog, CatalogError, EventEntry, MethodEntry, ServiceEntry};
 pub use api::config::WorkspaceRegistry;
@@ -125,10 +119,18 @@ pub use api::method_surface::{
     Discrepancy as SurfaceDiscrepancy, Surface as MethodSurface, declared as declared_surface,
     reconcile as reconcile_surface, registration_of as surface_registration_of,
 };
-pub use api::openapi::{Info as OpenApiInfo, document as openapi_document};
-pub use api::openapi_full::{
-    Operation as FullOpenApiOperation, document as full_openapi_document,
-    document_from_names as openapi_document_from_names, operations as openapi_operations,
+pub use api::product_analytics_rpc::{
+    ProductAnalyticsService, ProductEvent, register_product_analytics_methods,
+};
+pub use api::remote_connection_rpc::{
+    PairingDecision, PairingDecisionResult, PairingStatus, PairingTicket, PendingPairingRequest,
+    RemoteAvailability, RemoteConnectionConfig, RemoteConnectionService, RemoteLoginState,
+    register_remote_connection_methods,
+};
+pub use api::tool_results_rpc::{ToolResultsStore, register_tool_results_methods};
+pub use extensions::plugin_events_rpc::{PluginEventsHub, register_plugin_events_methods};
+pub use extensions::registry_probe_rpc::{
+    PluginRegistryProbe, register_plugin_registry_probe_methods,
 };
 pub use api::remote::{
     BinaryRemoteMethod, BinaryRemoteResult, DirectoryCatalog, RemoteAttachment,
@@ -138,7 +140,7 @@ pub use api::remote::{
     SessionPageRequest, SessionPromptRequest, SessionPromptValue, SessionRecord, SessionSummary,
     StreamOpen, StreamYield, bind_session_places, bind_session_places_with_bus,
     bind_session_places_with_bus_and_archive, declared_gaps, default_registry,
-    register_attachment_method, register_command_methods, register_extension_methods,
+    register_attachment_method, register_command_methods,
     register_job_methods, register_model_catalog, register_projection_methods,
     register_select_model, register_session_methods, register_workspace_methods,
     registered_method_names, registry_with_routes, registry_with_runtime,
@@ -163,19 +165,14 @@ pub use api::remotes::{
     forward_waterfall, forwarded_event, forwarded_event_names, is_forwardable, project_request,
     resources_of, source_end_reason, validate_allowlist, validate_args,
 };
-pub use api::result_paging::{
-    Cursor as PageCursor, CursorError, Page as ResultPage, Request as PageRequest,
-    page as page_result, page_from as page_result_from,
-};
 pub use api::rpc_limits::{Limiter, Permit, Quota, Refusal as QuotaRefusal};
 /// The session Remote surface, namespaced because its wire types share names with the
 /// service-side request types in `remote`.
 pub use api::session as session_api;
-pub use api::share_link::{Share, ShareError, Shares};
 pub use attachment::limits::{
     Policy as AttachmentPolicy, RejectReason, Verdict, check as check_attachment, is_image,
 };
-pub use attachment::rpc::{register_attachment_upload_method, register_file_uploads_method};
+pub use attachment::rpc::register_file_uploads_method;
 pub use attachment::{
     ACCEPTED_IMAGE_TYPES, AttachmentError, AttachmentStore,
     DEFAULT_CAPACITY as ATTACHMENT_CAPACITY, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_PIXELS,
@@ -185,16 +182,6 @@ pub use attachment::{
     decode_base64_canonical, detect_media_type, encode_base64, image_dimensions,
     storage_key as attachment_storage_key, store_batch,
 };
-pub use boot::check::{
-    Deployment, Finding, Severity, check as check_deployment, is_fatal as boot_is_fatal,
-    may_be_a_directory, report as boot_report, unmounted_gaps,
-};
-pub use boot::plugin_lifecycle::{
-    Cause as LifecycleCause, History as LifecycleHistory, State as LifecycleState,
-    Transition as LifecycleTransition, TransitionError as LifecycleError,
-    allows as transition_allowed,
-};
-pub use boot::stages::{BootTrace, Stage as BootStage, StageOutcome as BootStageOutcome};
 pub use boot::{
     BootConfig, BootError, BootReport, Booted, DEFAULT_ENDPOINT, DEFAULT_MODEL,
     Outcome as BootOutcome, boot,
@@ -228,10 +215,6 @@ pub use context::instructions::{
     INSTRUCTION_FILE_NAME, InstructionFile, InstructionLimits, InstructionState, LoadedInstruction,
     RenderedInstructions, TruncatedInstruction, USER_GLOBAL_DIRECTORY, digest,
     discover as discover_instructions, load as load_instructions, render as render_instructions,
-};
-pub use context::instructions_tool::{
-    MAX_OUTPUT_BYTES as INSTRUCTIONS_MAX_OUTPUT_BYTES, TOOL_NAME as INSTRUCTIONS_TOOL_NAME,
-    instructions_tool,
 };
 pub use core::agent::{
     Agent, AgentHandle, AgentOptions, AgentSpec, ModelSelection, ModelSelectionState,
@@ -271,7 +254,6 @@ pub use core::observation::{
     Version as FileVersion, replace_exactly_once, replace_lines, version_of,
 };
 pub use core::present_tool::present_tool;
-pub use core::prompt_template::{TemplateError, Variables, render as render_template};
 pub use core::registry::{Label, Registry, RegistryContext, RegistryError};
 pub use core::runtime::{
     AgentEvent, AgentRuntime, AgentTurn, RuntimeConfig, RuntimeError, SessionActivity,
@@ -288,11 +270,16 @@ pub use core::surface::{
     open_step_closers, open_turn_closers, open_turn_closers_over_events, tool_result_content,
     validate_surface_metadata,
 };
+pub use core::container::{
+    AgentRuntimeKey, CordisHost, EventBusKey, RemoteConnectionKey, RemoteKey, SessionCatalogKey,
+    SettingsSchemasKey, SettingsStoreKey, SystemPromptKey,
+};
 pub use core::system_prompt::{
+    CommittedSections as PromptCommittedSections,
     ContextSnapshotSection as PromptContextSnapshotSection, ContextSpec as PromptContextSpec,
     Parts as PromptParts, PromptError, Registry as PromptRegistry,
-    SectionSpec as PromptSectionSpec, assemble as assemble_prompt,
-    context_order as prompt_context_order, join_context_sections,
+    ScopedRegistry as ScopedPromptRegistry, SectionSpec as PromptSectionSpec,
+    assemble as assemble_prompt, context_order as prompt_context_order, join_context_sections,
     section_order as prompt_section_order,
 };
 pub use core::tool_budget_config::{
@@ -305,9 +292,6 @@ pub use core::tool_cache::{
 };
 pub use core::tool_contracts::{
     FailureKind, Violation, validate_arguments as validate_tool_arguments,
-};
-pub use core::tool_extract::{
-    Extracted as ExtractedOutput, extract as extract_output, glob_paths, grep_paths,
 };
 pub use core::tool_idempotency::{
     Decision as IdempotencyDecision, Executed, Idempotency, decide as decide_idempotent,
@@ -325,7 +309,6 @@ pub use core::tool_retry::{
 pub use core::tool_retry_plan::{
     Failure as RetryFailure, Kind as RetryKind, Plan as RetryPlan, plan as plan_tool_retry,
 };
-pub use core::tool_schema_export::{same_tool_set, to_mcp, to_openai};
 pub use core::tool_trace::{
     Phase as ToolPhase, Summary as ToolTraceSummary, Trace as ToolTrace,
     summarize as summarize_tool_traces,
@@ -341,9 +324,6 @@ pub use core::turn_closure::{
     Closure as TurnClosure, evaluate as evaluate_turn_closure, is_interrupted as turns_interrupted,
     open_turn_of as open_turn_number,
 };
-pub use credentials::credential_ref::{
-    CredentialRef as SecretRef, KNOWN_PREFIXES, RefError as SecretRefError, redact,
-};
 pub use credentials::permissions::{
     Approval, Catalogue as PermissionCatalogue, Entry as PermissionEntry, Knobs, PermissionError,
     Preset, State as PermissionState,
@@ -353,26 +333,11 @@ pub use credentials::{
     Store as CredentialStore, valid_environment,
 };
 pub use deliverables::deliverable::{Deliverable, Kind as DeliverableKind, Set as DeliverableSet};
-pub use document::office_document::{
-    Format as DocumentFormat, detect as detect_document, explain as explain_document,
-    from_extension as document_from_extension, is_document, is_readable as document_is_readable,
-};
-pub use extensions::extension_run_rpc::{
-    register_extension_run_methods, register_extension_run_methods_with_services,
-};
-pub use extensions::extension_runtime::{
-    NoopRuntime as ExtensionNoopRuntime, ShellRuntime as ExtensionShellRuntime, assert_runnable,
-};
-pub use extensions::{
-    Definition as ExtensionDefinition, ExtensionError, ExtensionId, Registry as ExtensionRegistry,
-    Run as ExtensionRun, Runtime as ExtensionRuntime, Status as ExtensionStatus,
-};
 pub use fs::diff_patch::{
     Hunk as DiffHunk, Patch as DiffPatch, PatchError as PatchErrorKind, apply as apply_diff_patch,
     parse as parse_diff_patch,
 };
-pub use fs::file_lock::{Contention, Lock as FileLock, Locks as FileLocks};
-pub use fs::file_tools::{MAX_READ_BYTES, ask_tool, edit_tool, patch_tool, read_tool, write_tool};
+pub use fs::file_tools::{MAX_READ_BYTES, edit_tool, patch_tool, read_tool, write_tool};
 pub use fs::file_watch::{
     Change as FileChange, ChangeKind as FileChangeKind, PollingWatcher, snapshot as watch_snapshot,
     stamp as watch_stamp,
@@ -382,7 +347,6 @@ pub use fs::patch::{
     Operation as PatchOperation, ParseError as PatchParseError, Reason as PatchFailureReason,
     apply as apply_patch, parse as parse_patch,
 };
-pub use fs::rpc::{DEFAULT_LIST_LIMIT as FS_LIST_LIMIT, register_fs_methods};
 pub use fs::search_tools::{DEFAULT_LIMIT as SEARCH_DEFAULT_LIMIT, glob_tool, grep_tool};
 pub use fs::search_view::{
     FileMatches, GLOB_MAX_RESULTS, GREP_MAX_LINE_BYTES, GREP_MAX_MATCHES, GlobSample, GrepMatch,
@@ -394,7 +358,6 @@ pub use fs::search_view::{
 pub use fs::str_replace_editor::{
     EditFailure as ReplaceFailure, Replacement, apply as apply_replacements,
 };
-pub use fs::tools::{copy_tool, delete_tool, make_dir_tool, move_tool, register_fs_tools};
 pub use fs::{
     FileSystem, FsDirEntry, FsError, FsInfo, FsTarget, FsTargetKey, FsType, FsVersion,
     LocalFileSystem, read_file as read_file_via_fs, target_at,
@@ -404,7 +367,10 @@ pub use goal::rpc::{
     GoalStore, METHODS as GOAL_METHODS, MemoryGoalStore, STARTS_ROUNDS, UnavailableGoalStore,
     register_goal_methods,
 };
-pub use goal::tool::goal_tool;
+pub use goal::tool::{
+    DEFAULT_BLOCKED_AFTER_CONSECUTIVE_ROUNDS, create_goal_tool, get_goal_tool,
+    register_goal_tools, update_goal_tool,
+};
 pub use goal::{
     Activation, BlockReason, DEFAULT_MAX_GOAL_ROUNDS, Goal, GoalError, GoalId, GoalRef, GoalState,
     Phase, check_reference as check_goal_reference,
@@ -421,9 +387,7 @@ pub use guard::text_safety::{
     Hazard as TextHazard, Kind as HazardKind, is_safe as is_text_safe, sanitize as sanitize_text,
     scan as scan_text,
 };
-pub use host::rpc::{
-    Opener, SystemOpener, UnavailableOpener, register_host_methods, register_host_methods_with,
-};
+pub use host::rpc::{Opener, SystemOpener, UnavailableOpener};
 pub use interaction::action_cards_rpc::{
     ActionCards, register_action_card_methods, register_action_card_methods_with,
 };
@@ -437,7 +401,6 @@ pub use interaction::approval_rules::{
     Action as ApprovalAction, Decision as ApprovalDecision, Rule as ApprovalRule,
     Rules as ApprovalRules,
 };
-pub use interaction::builtin_commands::register_builtin_commands;
 pub use interaction::commands::{
     Arguments as CommandArguments, CommandError, CommandId, CommandResult,
     Definition as CommandDefinition, DefinitionId as CommandDefinitionId,
@@ -456,17 +419,13 @@ pub use interaction::questions_rpc::{
 };
 pub use jobs::job_follow_rpc::register_job_follow;
 pub use jobs::job_tools::{
-    job_kill_tool, job_list_tool, job_output_tool, job_start_tool, register_job_tools,
+    job_kill_tool, job_list_tool, job_output_tool, register_job_tools,
 };
 pub use jobs::{
     Channel as JobChannel, Job, JobChunk, JobError, JobId, JobProducer, JobRegistry,
     JobRegistryHandle, Outcome as JobOutcome, OutputRing, Status as JobStatus, spawn_job,
 };
 pub use llm::block_assembler::{Assembler as BlockAssembler, AssemblyError};
-pub use llm::cost_estimate::{
-    Batch as CostBatch, Estimate as CostEstimate, Price as ModelPrice, Table as PriceTable,
-    Usage as CostUsage, estimate as estimate_cost, estimate_batch as estimate_cost_batch,
-};
 pub use llm::deepseek::{
     DeepSeekConfig, DeepSeekProvider, ImageUploadPlan, SseEvent, SseParser, Translator,
     UploadDecision, provider_from_env, provider_from_lookup,
@@ -494,13 +453,8 @@ pub use llm::providers::{
     RouteRegistry, deepseek_route, deepseek_route_with_models, fits as model_fits, window_of,
 };
 pub use llm::remote::{LlmRuntimeKey, register_llm_remote};
-pub use llm::response_cache::{
-    Cache as ResponseCache, CachedResponse, CachingProvider, DEFAULT_CAPACITY as CACHE_CAPACITY,
-    Fingerprint, Stats as CacheStats, is_cacheable,
-};
 pub use llm::retry::{Backoff, FailureCode, RetryError, RetryMode, RetryPolicy, run_with_retry};
 pub use llm::retrying_provider::RetryingProvider;
-pub use llm::stats::Stats as LlmStats;
 pub use llm::stream_blocks::{StreamObserver, assemble_message};
 pub use llm::stream_method::{StreamError, StreamHandle, StreamMethod, Streams};
 pub use llm::stream_stall::{
@@ -508,10 +462,6 @@ pub use llm::stream_stall::{
 };
 pub use llm::token_meter::{
     Price, cost as token_cost, estimate_blocks, estimate_message, estimate_text, price_for,
-};
-pub use llm::usage_quota::{
-    Quota as UsageQuota, Totals as UsageTotals, Tracker as UsageTracker, Usage as UsageRecord,
-    Verdict as UsageVerdict,
 };
 pub use llm::{
     AssembleError, AssistantMessage, ChunkStream, ContentBlock, FinishReason, LlmError, LlmKey,
@@ -533,10 +483,11 @@ pub use mcp::client::{
     split_qualified_name, validate_server_name,
 };
 pub use mcp::config::{
-    ConfigError as McpConfigError, ServerConfig as McpServerConfig,
-    StartedServer as StartedMcpServer, parse_config as parse_mcp_config,
-    start_all as start_mcp_servers,
+    ConfigError as McpConfigError, McpOAuthConfig, McpTransportConfig,
+    ServerConfig as McpServerConfig, StartedServer as StartedMcpServer,
+    parse_config as parse_mcp_config, start_all as start_mcp_servers,
 };
+pub use settings::config_schema::SettingsSchemaRegistry;
 pub use mcp::http::Http as McpHttp;
 pub use mcp::process::{
     ExitReason, Fleet as McpFleet, FleetError as McpFleetError, Lifecycle, State as McpState,
@@ -602,41 +553,24 @@ pub use session::checkpoint_store::{
     StoreError as CheckpointError,
 };
 pub use session::digest::{Digest, digest as digest_session, one_line as digest_one_line};
-pub use session::engine::{
-    Channel as ProjectionChannel, ListenerId as ProjectionListenerId, Notifier,
-    ProjectionValueStore, Publish, PublishKind, SeqCursor,
-};
-pub use session::export_rpc::register_session_export_method;
 pub use session::filter::{
     Filter as SessionFilter, Order as SessionOrder, SessionSummary as FilterSummary,
     apply as apply_session_filter,
-};
-pub use session::health::{
-    Issue as HealthIssue, Kind as HealthKind, Severity as HealthSeverity,
-    diagnose as diagnose_health, is_healthy, score as health_score,
 };
 pub use session::layout::{
     Layout as SessionLayout, LayoutError as SessionLayoutError, SessionFiles,
 };
 pub use session::lifecycle_rpc::{
-    ARCHIVE_METHOD, ArchiveError, ArchiveStore, COPY_SUFFIX,
-    DECLARED_ACCESS as SESSION_LIFECYCLE_ACCESS, DUPLICATE_METHOD, MAX_COPY_TITLE_CHARS,
-    MemoryArchiveStore, NAMESPACE as SESSION_LIFECYCLE_NAMESPACE, UnavailableArchiveStore,
-    register_session_lifecycle_methods, register_session_lifecycle_methods_with_archive,
-    register_session_lifecycle_methods_with_archive_and_events, retain_visible,
+    ArchiveError, ArchiveStore, MemoryArchiveStore, UnavailableArchiveStore, retain_visible,
 };
 pub use session::link::{
     Graph as SessionLinkGraph, Kind as SessionLinkKind, Link as CrossSessionLink,
     LinkError as SessionLinkError,
 };
-pub use session::log_compact::{Compacted, compact as compact_log, is_compactable};
 pub use session::log_integrity::{Integrity as LogIntegrity, inspect as inspect_log_integrity};
 pub use session::message::{
     CONTEXT_SUMMARY_MAX_CHARS, ContextForm, ContextSnapshotSection, Message as ChatMessage,
     MessageError, MessageSource, Role as ChatRole, bound_context_summary, check_history,
-};
-pub use session::metrics::{
-    Sample, to_aggregate_samples, to_prometheus, to_samples as session_metric_samples,
 };
 pub use session::migration::{
     FormatVersion, Migration, MigrationError, Migrator, detect as detect_format,
@@ -644,13 +578,6 @@ pub use session::migration::{
 };
 pub use session::migration_chain::{RestoredSession, read_session_artifact};
 pub use session::model_tools::{register_list_session_tool, register_session_send_message_tool};
-pub use session::persistence::{
-    Footprint as PersistenceFootprint, Persistence, Pruned as PrunedData,
-};
-pub use session::portable::{
-    Bundle as SessionBundle, BundleError, VERSION as BUNDLE_VERSION, export as export_bundle,
-    import as import_bundle,
-};
 pub use session::preview::{
     Preview as SessionPreview, preview as preview_session,
     preview_from_tail as preview_session_tail,
@@ -682,17 +609,6 @@ pub use session::queue_rpc::{
     AgentQueueMap, DECLARED_ACCESS as SESSION_QUEUE_ACCESS, QueueAgentSource, QueueError,
     register_session_queue_methods, register_session_queue_methods_with_uploads,
 };
-pub use session::recovery::{
-    Diagnosis, Recovery, diagnose as diagnose_session, repair as repair_session,
-};
-pub use session::replay::{
-    Diff as ReplayDiff, Snapshot as ReplaySnapshot, diff as diff_events, divergence_turn,
-    replay_until, snapshot as snapshot_events,
-};
-pub use session::resume_point::{
-    Point as ResumePoint, Reason as ResumeReason, find as find_resume, is_safe as resume_is_safe,
-};
-pub use session::resume_rpc::register_session_resume_method;
 pub use session::retention::{
     ItemRetainer, ItemStrategy, Omitted, RetainedItems, RetainedText, TextRetainer, TextStrategy,
 };
@@ -702,12 +618,6 @@ pub use session::search_persist::{
     PersistError, Record as SearchRecord, Snapshot as SearchSnapshot,
     VERSION as SEARCH_INDEX_VERSION, load as load_search_index, path_in as search_index_path,
     save as save_search_index,
-};
-pub use session::search_tool::{
-    DEFAULT_HITS as SESSION_SEARCH_DEFAULT_HITS, session_search_catalog_tool, session_search_tool,
-};
-pub use session::session_static::{
-    Page as StaticPage, escape as escape_html, render as render_static_export,
 };
 pub use session::sqlite_catalog::{
     SessionImportFailure, SessionImportReport, SqliteSessionCatalog,
@@ -719,7 +629,6 @@ pub use session::state_rpc::{
 };
 pub use session::stats::Stats as SessionStats;
 pub use session::stream::{EndReason as StreamEndReason, Frame as SessionFrame, SessionStream};
-pub use session::tag::{Source as TagSource, Tag, TagError, TagSet, normalize as normalize_tag};
 pub use session::telemetry::{
     Attribute as TelemetryAttribute, Channel as TelemetryChannel, Policy as TelemetryPolicy,
     Record as TelemetryRecord, SessionFacts as TelemetrySessionFacts,
@@ -733,10 +642,6 @@ pub use session::telemetry::{
 };
 pub use session::timeline::{Segment as TimelineSegment, open_turn, outline as session_outline};
 pub use session::title::{Source as TitleSource, derive as derive_title};
-pub use session::transcript::{
-    Format as TranscriptFormat, Message as TranscriptMessage, Transcript as SessionTranscript,
-    export as export_transcript, to_json as transcript_to_json,
-};
 pub use session::workspace::{
     Association as WorkspaceAssociation, Index as WorkspaceIndex,
     WorkspaceError as WorkspacePathError, WorkspaceId as WorkspaceRoot,
@@ -750,15 +655,14 @@ pub use settings::config::{
     ConfigError, ConfigSchema, ConfigValue, Entry, EntryList, Environment, FieldError, FieldRule,
     FieldSchema, Owner, Patch, PatchWarning, Template, When, parse_entries, parse_patches,
 };
-pub use settings::config_edit::{SchemaError, SchemaRegistry, SettingSpec};
 pub use settings::file::FileSettingsStore;
 pub use settings::rpc::{
     MemorySettingsStore, SettingsStore, UnavailableSettingsStore, register_settings_methods,
 };
 pub use shell::exec::{
     AdvisorySandbox, Enforcement, ExecError, ExecOptions, ExecOutput, PathPolicy, Sandbox,
-    bash_tool, bwrap_usable, has_program, landlock_abi, read_file, register_pwsh_tool, run_bash,
-    run_shell, sandbox_host_line,
+    bash_tool, bash_tool_with_jobs, bwrap_usable, has_program, landlock_abi, read_file,
+    register_pwsh_tool, run_bash, run_shell, sandbox_host_line,
 };
 pub use shell::process_group::{GroupError, GroupGuard, run_isolated};
 pub use shell::render::{
@@ -809,10 +713,6 @@ pub use storage::per_record::{
     is_safe_record_key, is_valid_unit_name as is_safe_unit_name, parse_record, record_path,
     serialize_record, unit_directory,
 };
-pub use storage::quota::{
-    Footprint, Quota as StorageQuota, Usage as StorageUsage, evict as evict_storage, is_oversized,
-    usage as storage_usage,
-};
 pub use storage::sqlite::SqliteBackend;
 pub use storage::{
     FileBackend, KvBackend, Layout, Records, Snapshot, StorageError, Unit, UnitDescriptor,
@@ -831,6 +731,10 @@ pub use subagent::providers::{
     Capabilities as SubagentCapabilities, ChildHandle, ProviderHandle, ProviderRegistry,
     StartError, StartRequest, SubagentProvider,
 };
+pub use subagent::structured::{
+    STRUCTURED_OUTPUT_INSTRUCTION, STRUCTURED_OUTPUT_TOOL, StructuredAttachment,
+    structured_output_tool,
+};
 pub use subagent::tools::{
     DEFAULT_CONCURRENCY, StartRefusal, Status as SubagentStatus, SubagentEntry, SubagentRegistry,
     WaitError, register_live_subagent_tools, register_subagent_tools, subagent_fork_tool,
@@ -841,38 +745,13 @@ pub use subagent::{
     DelegationResult, Depth, DepthLimitedTools, ScriptedDelegator, SubagentError, delegate,
     delegate_with, subagent_tool,
 };
-pub use telemetry::attribution::Attribution as ContentAttribution;
-pub use telemetry::health_trend::{
-    HEALTH_RATE_DROP, SCORE_DROP, Sample as HealthSample, Trend as HealthTrend,
-    analyze as analyze_health_trend, sample as sample_health,
-};
-pub use telemetry::stats_csv::{Table as CsvTable, escape_field, session_table, tool_table};
-pub use telemetry::stats_trend::{
-    Comparison as TrendComparison, Point as TrendPoint, Trend, analyze as analyze_trend,
-    compare as compare_windows, outliers as trend_outliers,
-};
-pub use telemetry::trace_span::{Span as TraceSpan, Tracer};
 pub use terminal::attach::{Attachment as TerminalAttachment, Fanout as TerminalFanout};
-pub use terminal::attach_rpc::{AttachResponse, TerminalFrame};
 pub use terminal::buffer::{Buffer as TerminalBuffer, Chunk as TerminalChunk};
 pub use terminal::env::{
     Environment as TerminalEnvironment, Shell as AvailableShell, detect as detect_terminal_env,
     detect_shells,
 };
 pub use terminal::local::{LocalLauncher, ProcessShell};
-pub use terminal::meta::{
-    Meta as TerminalMeta, MetaError as TerminalMetaError, Retention as TerminalRetention,
-    Store as TerminalMetaStore,
-};
-pub use terminal::persist::{PersistError as TerminalPersistError, Store as TerminalPersistStore};
-pub use terminal::retain::{
-    Request as RetainRequest, RetainError, Retained as RetainedOutput, read as read_retained,
-    retain,
-};
-pub use terminal::retain_rpc::{
-    Args as RetainArgs, description as retain_description, execute as execute_retain,
-    parse_args as parse_retain_args,
-};
 pub use terminal::rpc::{
     DEFAULT_READ_WAIT_MS as TERMINAL_DEFAULT_READ_WAIT_MS, MAX_WAIT_MS as TERMINAL_MAX_WAIT_MS,
     register_terminal_methods as register_terminal_rpc_methods,
@@ -883,17 +762,16 @@ pub use terminal::rpc_extra::{
     TerminalShell, discover_shells, register_terminal_extra_methods,
     register_terminal_extra_methods_with_sessions,
 };
-pub use terminal::tool::{
-    TerminalLauncher, UnavailableLauncher, register_terminal_tools, terminal_read_tool,
-    terminal_send_tool, terminal_start_tool,
-};
+pub use terminal::tool::{TerminalLauncher, UnavailableLauncher};
 pub use terminal::{
     DEFAULT_MAX_BYTES as DEFAULT_TRANSCRIPT_BYTES, Launch as TerminalLaunch,
     Registry as TerminalRegistry, Session as TerminalSession, Shell,
     ShellMetadata as TerminalShellMetadata, Size as TerminalSize, Status as TerminalStatus,
     TerminalError, Transcript,
 };
-pub use todo::tool::{Status as TodoStatus, Todo, read_todos, todo_tool};
+pub use todo::tool::{
+    Status as TodoStatus, Todo, read_todos, todo_tool, todo_tool_with_options,
+};
 pub use tokio_util::sync::CancellationToken;
 pub use typert::json::{catalogue_to_json_schema, method_to_json_schema, to_json_schema};
 pub use typert::loader::{
@@ -908,7 +786,6 @@ pub use util::atomic_write::{
 pub use util::backoff::{
     Retryable as BackoffRetryable, Strategy as BackoffStrategy, should_retry as should_retry_after,
 };
-pub use util::bounded_queue::{BoundedQueue, Closed, Overflow};
 pub use util::brand::{
     AgentId, AgentIdBrand, Brand, Id, IdError, MAX_ID_LEN, MessageId, MessageIdBrand, SessionId,
     SessionIdBrand, ToolCallId, ToolCallIdBrand, WorkspaceId, WorkspaceIdBrand,
@@ -930,10 +807,6 @@ pub use util::launch_environment::{
     is_ambient, is_forbidden, resolve as resolve_launch_environment,
 };
 pub use util::limits::{Budget, Ceiling, Session as SessionBudget};
-pub use util::list_render::{
-    FileEntry, MatchEntry, parse_glob_output, parse_grep_output, render_files as render_file_list,
-    render_matches as render_match_list,
-};
 pub use util::name_suggest::{
     Candidate as NameCandidate, closest as closest_names, distance as name_distance,
     suggest_tool as suggest_tool_name,
@@ -953,11 +826,21 @@ pub use util::time::{
 pub use web::tools::{DEFAULT_SOURCES as WEB_DEFAULT_SOURCES, fetch_tool, search_tool};
 pub use web::{
     EndpointProvider, FetchBody, FetchProvider, FetchRequest, FetchResult, SearchProvider,
-    SearchRequest, SearchResult, SearchSource, Web, WebError, build_web_from_env,
+    SearchRequest, SearchResult, SearchSource, Web, WebError, WebProvidersChanged,
+    build_web_from_env,
 };
+pub use boot::plugin_entries::{PluginInstallLog, PluginInstallState, PluginManagerChanged, PluginUpdateState};
+pub use boot::plugin_market_rpc::PluginMarketChanged;
+pub use credentials::account::{ModelSignInRequired, SessionExpired};
+pub use credentials::permission_presets_rpc::PermissionPresetsCatalogChanged;
+pub use extensions::{
+    CordisDynamicPackage, CordisDynamicRetract, CordisInspectQuery, CordisInspectQueryResolved,
+    CordisRequestRun, CordisRequestRunResolved,
+};
+pub use llm::remote::ModelsUpdated;
+pub use settings::file::DocumentUpdated;
 pub use workflow::node::NodeScriptEngine;
-pub use workflow::rpc::register_workflow_methods;
-pub use workflow::tool::{register_workflow_tools, workflow_run_tool, workflow_status_tool};
+pub use workflow::tool::{register_workflow_tools, workflow_run_tool, workflow_tool};
 pub use workflow::{
     AgentRecord as WorkflowAgentRecord, Engine as WorkflowEngine, Event as WorkflowEvent,
     Phase as WorkflowPhase, Registry as WorkflowRegistry, Run as WorkflowRun, RunId,
@@ -999,7 +882,7 @@ pub use workspace::rpc_extra::{
     FilePreferences, InMemoryPreferences, SessionActivityControl, UnavailablePreferences,
     WorkspacePreferences, register_workspace_extra_methods,
     register_workspace_extra_methods_with_activity,
-    register_workspace_extra_methods_without_preferences, register_workspace_initialize_default,
+    register_workspace_extra_methods_without_preferences,
 };
 
 pub use shell::persistent_shell::{

@@ -138,12 +138,6 @@ pub const VIEW_METHOD: &str = "view";
 /// would never call one.
 pub const DELETE_INACTIVE_METHOD: &str = "deleteInactive";
 
-/// Stops a task from firing without removing it.
-pub const PAUSE_METHOD: &str = "pause";
-
-/// Lets a paused task resume from its next occurrence.
-pub const RESUME_METHOD: &str = "resume";
-
 /// The resource kind these methods touch, as reported to an access policy.
 const RESOURCE_KIND: &str = "schedule";
 
@@ -542,11 +536,6 @@ pub fn register_schedule_methods(registry: &mut RemoteRegistry, store: &Arc<dyn 
             Box::pin(async move { Ok(delete_inactive(&store)) })
         },
     );
-
-    // `pause` and `resume` are not registered: upstream has neither endpoint, and a schedule's
-    // activity changes through `edit`. `set_active` stays as the store operation both would have
-    // called, so a deployment with its own surface can still toggle.
-    let _ = set_active;
 }
 
 /// The declaration every mutating method except `delete` reports.
@@ -813,34 +802,6 @@ fn delete_inactive(store: &Arc<dyn ScheduleStore>) -> Value {
     // Partial success is reported rather than rolled back: an id that failed is still there, and a
     // caller that retried the whole call would try to remove what already went.
     json!({ "deleted": deleted, "failures": failures })
-}
-
-/// Runs one `schedule.pause` or `schedule.resume`.
-///
-/// One function for both because the only difference is the flag; two would be two copies of the
-/// existence check and the response shape, and the day one was fixed the other would not be.
-fn set_active(
-    args: &Value,
-    store: &Arc<dyn ScheduleStore>,
-    active: bool,
-) -> Result<Value, RemoteError> {
-    let method = if active { RESUME_METHOD } else { PAUSE_METHOD };
-    let request: IdRequest = parse_request(args, method)?;
-    let id = require_id(&request, method)?;
-
-    let stored = store
-        .set_active(&id, active)
-        .map_err(|error| store_failure(method, &error))?;
-    let Some(schedule) = stored else {
-        return Err(no_schedule(method, &id));
-    };
-
-    Ok(json!({
-        "id": schedule.id.as_str(),
-        "status": status_of(&schedule),
-        "armed": armed_for(store.as_ref(), &schedule),
-        "updatedAt": schedule.updated_at,
-    }))
 }
 
 // ---- rule construction ------------------------------------------------------------------------

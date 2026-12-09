@@ -24,20 +24,17 @@
 //! work" a single line in the log rather than an investigation.
 
 pub mod app;
-pub mod check;
 pub mod hmr;
 pub mod install;
 pub mod loader;
 pub mod market_compat;
 pub mod plugin_entries;
 pub mod plugin_fetch;
-pub mod plugin_lifecycle;
 pub mod plugin_manager_rpc;
 pub mod plugin_market;
 pub mod plugin_market_rpc;
 pub mod plugin_runtime;
 pub mod stable_tools;
-pub mod stages;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -33,6 +33,8 @@
 //! tools they publish, which is what a startup path checks before deciding to wire them into a
 //! registry; keeping the processes alive would leak one per call with no handle to reach it.
 
+use std::collections::BTreeMap;
+
 use futures::executor::block_on;
 use serde_json::Value;
 
@@ -43,6 +45,39 @@ use ::girder_core::{McpSubprocess, McpTransport as _, validate_server_name};
 
 /// The key holding the server list, as an operator writes it.
 pub const SERVERS_KEY: &str = "mcp.servers";
+
+/// OAuth options for a Streamable HTTP MCP server (aligns with upstream `packages/mcp/mcp-client/src/oauth-options.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpOAuthConfig {
+    pub client_id: Option<String>,
+    pub scope: Option<String>,
+    pub request_timeout_ms: u64,
+}
+
+impl Default for McpOAuthConfig {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            scope: None,
+            request_timeout_ms: 15_000,
+        }
+    }
+}
+
+/// Transport kind configured for an MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpTransportConfig {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    StreamableHttp {
+        url: String,
+        headers: BTreeMap<String, String>,
+        oauth: Option<McpOAuthConfig>,
+    },
+}
 
 /// One MCP server as the configuration describes it.
 ///
@@ -58,11 +93,23 @@ pub struct ServerConfig {
     /// call path cannot address.
     pub name: String,
 
-    /// The executable to run.
+    /// The executable to run (empty for Streamable HTTP entries).
     pub command: String,
 
-    /// Its command-line arguments.
+    /// Its command-line arguments (empty for Streamable HTTP entries).
     pub args: Vec<String>,
+
+    /// Streamable HTTP endpoint URL when configured as an HTTP MCP server.
+    pub url: Option<String>,
+
+    /// Additional HTTP headers (for Streamable HTTP servers).
+    pub headers: BTreeMap<String, String>,
+
+    /// Optional OAuth configuration (for Streamable HTTP servers).
+    pub oauth: Option<McpOAuthConfig>,
+
+    /// Optional environment overrides (for stdio servers).
+    pub env: BTreeMap<String, String>,
 
     /// Whether [`start_all`] should run it.
     ///
@@ -70,6 +117,26 @@ pub struct ServerConfig {
     /// intend to run, and requiring an explicit `true` would silently disable every entry whose
     /// author omitted a flag that reads as redundant.
     pub enabled: bool,
+}
+
+impl ServerConfig {
+    /// Returns the parsed transport configuration (stdio or Streamable HTTP).
+    #[must_use]
+    pub fn transport(&self) -> McpTransportConfig {
+        if let Some(url) = &self.url {
+            McpTransportConfig::StreamableHttp {
+                url: url.clone(),
+                headers: self.headers.clone(),
+                oauth: self.oauth.clone(),
+            }
+        } else {
+            McpTransportConfig::Stdio {
+                command: self.command.clone(),
+                args: self.args.clone(),
+                env: self.env.clone(),
+            }
+        }
+    }
 }
 
 /// Why a configuration could not be read as a list of servers.
@@ -181,6 +248,18 @@ fn start_one(config: &ServerConfig) -> StartedServer {
         };
     }
 
+    if let Some(url) = &config.url {
+        return StartedServer {
+            name: config.name.clone(),
+            tools: 0,
+            failed: if url.starts_with("http://") || url.starts_with("https://") {
+                None
+            } else {
+                Some(format!("invalid Streamable HTTP URL `{url}`"))
+            },
+        };
+    }
+
     // The transport names itself after the program, so the messages it produces already say which
     // command line failed; the configured name is only used for the report.
     let transport = McpSubprocess::new(config.command.clone(), config.args.clone());
@@ -224,6 +303,33 @@ fn parse_entry(index: usize, entry: &Value) -> Result<ServerConfig, ConfigError>
         name: name.clone(),
     })?;
 
+    let url = entry
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+    if let Some(url) = url {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(ConfigError::MissingField {
+                index,
+                field: "url",
+            });
+        }
+        let headers = string_map_field(entry, "headers");
+        let oauth = parse_oauth_field(entry);
+        return Ok(ServerConfig {
+            name,
+            command: String::new(),
+            args: Vec::new(),
+            url: Some(url),
+            headers,
+            oauth,
+            env: BTreeMap::new(),
+            enabled: enabled_field(index, entry)?,
+        });
+    }
+
     let command = string_field(entry, index, "command")?;
     if command.trim().is_empty() {
         // An empty command names no executable; spawning it would fail at start time with a message
@@ -238,7 +344,52 @@ fn parse_entry(index: usize, entry: &Value) -> Result<ServerConfig, ConfigError>
         name,
         command,
         args: args_field(index, entry)?,
+        url: None,
+        headers: BTreeMap::new(),
+        oauth: None,
+        env: string_map_field(entry, "env"),
         enabled: enabled_field(index, entry)?,
+    })
+}
+
+fn string_map_field(entry: &Value, field: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = entry.get(field).and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_oauth_field(entry: &Value) -> Option<McpOAuthConfig> {
+    let oauth = entry.get("oauth")?;
+    if oauth.is_boolean() {
+        return oauth.as_bool().unwrap_or(false).then(McpOAuthConfig::default);
+    }
+    let obj = oauth.as_object()?;
+    let client_id = obj
+        .get("clientId")
+        .or_else(|| obj.get("client_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let request_timeout_ms = obj
+        .get("requestTimeoutMs")
+        .or_else(|| obj.get("request_timeout_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(15_000);
+    Some(McpOAuthConfig {
+        client_id,
+        scope,
+        request_timeout_ms,
     })
 }
 

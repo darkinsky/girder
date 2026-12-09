@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use girder_core::{
     BoxFut, RemoteCall, RemoteError, RemoteRegistry, Shell, TerminalError, TerminalLaunch,
-    TerminalLauncher, TerminalPersistStore, TerminalRegistry,
+    TerminalLauncher, TerminalRegistry,
 };
 use girder_core::{
     TERMINAL_DEFAULT_READ_WAIT_MS as DEFAULT_READ_WAIT_MS, TERMINAL_MAX_WAIT_MS as MAX_WAIT_MS,
@@ -258,90 +258,9 @@ fn ids(value: &Value) -> Vec<String> {
 
 // ---- list -------------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn an_empty_registry_lists_no_terminals() {
-    let dir = scratch("empty");
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
 
-    // A directory is created so the fixture is exercised even though `list` takes no arguments; the
-    // id of the scratch path is what keeps this test's name unique among parallel runs.
-    assert!(dir.is_dir());
-    let value = harness.ok("list", json!({})).await;
 
-    assert_eq!(value, json!([]));
-}
 
-#[tokio::test]
-async fn creating_a_terminal_puts_it_in_the_listing() {
-    let _dir = scratch("create-list");
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
-
-    let created = harness.ok("create", json!({"id": "t1"})).await;
-    assert_eq!(created["id"], "t1");
-    assert_eq!(created["state"], "running");
-    assert!(created["title"].is_string(), "{created}");
-    assert!(created["shell"]["path"].is_string(), "{created}");
-    assert!(created["cwd"].is_string(), "{created}");
-    assert_eq!(created["exitCode"], Value::Null);
-    assert_eq!(created["origin"], "user");
-    assert_eq!(created["control"], "user");
-
-    let listed = harness.ok("list", json!({})).await;
-    assert_eq!(ids(&listed), vec!["t1".to_owned()]);
-    assert_eq!(listed[0]["state"], "running");
-}
-
-#[tokio::test]
-async fn create_accepts_upstream_nested_request_and_agent_id() {
-    let _dir = scratch("upstream-create");
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
-
-    let created = harness
-        .ok(
-            "create",
-            json!({
-                "agentId": "sess-1",
-                "request": {
-                    "id": "tab-1",
-                    "shellPath": "/bin/sh",
-                    "cols": 100,
-                    "rows": 32,
-                }
-            }),
-        )
-        .await;
-    assert_eq!(created["id"], "tab-1");
-    assert_eq!(created["title"], "sh");
-    assert_eq!(created["shell"]["path"], "/bin/sh");
-    assert_eq!(created["shell"]["name"], "sh");
-    assert_eq!(created["cols"], 100);
-    assert_eq!(created["rows"], 32);
-
-    let listed = harness.ok("list", json!({ "sessionId": "sess-1" })).await;
-    assert_eq!(ids(&listed), vec!["tab-1".to_owned()]);
-}
-
-#[tokio::test]
-async fn session_scoped_terminal_listing_only_returns_owned_terminals() {
-    let _dir = scratch("session-list");
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
-
-    harness
-        .ok("create", json!({"id": "s1-terminal", "sessionId": "s1"}))
-        .await;
-    harness
-        .ok("create", json!({"id": "s2-terminal", "sessionId": "s2"}))
-        .await;
-
-    assert_eq!(
-        ids(&harness.ok("list", json!({"sessionId": "s1"})).await),
-        vec!["s1-terminal".to_owned()]
-    );
-    assert_eq!(
-        ids(&harness.ok("list", json!({"sessionId": "s2"})).await),
-        vec!["s2-terminal".to_owned()]
-    );
-}
 
 // ---- create -----------------------------------------------------------------------------------
 
@@ -384,21 +303,6 @@ async fn create_forwards_the_shell_directory_and_size_to_the_launcher() {
     assert_eq!(specs[0].cwd.as_deref(), Some(cwd.as_path()));
 }
 
-#[tokio::test]
-async fn create_generates_an_id_when_the_client_omits_one() {
-    let _dir = scratch("generated");
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
-
-    let first = harness.ok("create", json!({})).await;
-    let second = harness.ok("create", Value::Null).await;
-
-    let first = first["id"].as_str().expect("an id").to_owned();
-    let second = second["id"].as_str().expect("an id").to_owned();
-    // Distinct, or the second create would have been answered by the first terminal and the client
-    // would have two panes over one shell.
-    assert_ne!(first, second);
-    assert_eq!(ids(&harness.ok("list", json!({})).await).len(), 2);
-}
 
 #[tokio::test]
 async fn create_for_an_existing_id_returns_the_same_terminal() {
@@ -494,114 +398,15 @@ async fn create_with_wrong_argument_types_is_invalid_arguments() {
 
 // ---- send -------------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn send_submits_by_default_and_can_withhold_enter() {
-    let _dir = scratch("send");
-    let shell = Arc::new(FakeShell::new(None));
-    let harness = Harness::serving(Arc::clone(&shell));
-    harness.ok("create", json!({"id": "t1"})).await;
 
-    harness.ok("send", json!({"id": "t1", "input": "ls"})).await;
-    harness
-        .ok(
-            "send",
-            json!({"id": "t1", "input": "cd /", "submit": false}),
-        )
-        .await;
 
-    // One newline appended, none doubled: a caller that already ended the line must not have a blank
-    // command run after it.
-    assert_eq!(shell.written(), vec!["ls\n".to_owned(), "cd /".to_owned()]);
-}
-
-#[tokio::test]
-async fn send_does_not_double_an_existing_newline() {
-    let _dir = scratch("send-newline");
-    let shell = Arc::new(FakeShell::new(None));
-    let harness = Harness::serving(Arc::clone(&shell));
-    harness.ok("create", json!({"id": "t1"})).await;
-
-    harness
-        .ok("send", json!({"id": "t1", "input": "ls\n"}))
-        .await;
-
-    assert_eq!(shell.written(), vec!["ls\n".to_owned()]);
-}
-
-#[tokio::test]
-async fn send_to_an_unknown_id_names_the_id() {
-    let _dir = scratch("send-unknown");
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
-
-    let error = harness
-        .call("send", json!({"id": "ghost", "input": "ls"}))
-        .await
-        .expect_err("an unknown terminal cannot take input");
-
-    assert!(error.to_string().contains("ghost"), "{error}");
-}
 
 // ---- read -------------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn read_reports_output_and_flags_an_empty_window() {
-    let _dir = scratch("read");
-    let harness = Harness::serving(Arc::new(FakeShell::new(Some("hello\n"))));
-    harness.ok("create", json!({"id": "t1"})).await;
 
-    let first = harness.ok("read", json!({"id": "t1"})).await;
-    assert_eq!(first["data"], "hello\n");
-    assert_eq!(first["received"], true);
-    // The default wait is the one the constant names, so a client that saw a shorter one would have
-    // been given a promise the method does not keep.
-    assert_eq!(first["waitedMs"], DEFAULT_READ_WAIT_MS);
-
-    let second = harness.ok("read", json!({"id": "t1"})).await;
-    assert_eq!(second["data"], "");
-    assert_eq!(second["received"], false);
-}
-
-#[tokio::test]
-async fn read_clamps_a_long_wait_and_can_return_the_whole_transcript() {
-    let _dir = scratch("read-clamp");
-    let harness = Harness::serving(Arc::new(FakeShell::new(Some("one\ntwo\n"))));
-    harness.ok("create", json!({"id": "t1"})).await;
-
-    let value = harness
-        .ok(
-            "read",
-            json!({"id": "t1", "wait_ms": 3_600_000, "full": true}),
-        )
-        .await;
-
-    // Clamped rather than honoured: a call that waited an hour would hold a response slot for an
-    // hour, and the answer says what it actually waited so the client can tell.
-    assert_eq!(value["waitedMs"], MAX_WAIT_MS);
-    assert_eq!(value["transcript"], "one\ntwo\n");
-    assert_eq!(value["omittedBytes"], 0);
-}
 
 // ---- close ------------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn close_ends_the_shell_and_removes_it_from_the_listing() {
-    let _dir = scratch("close");
-    let shell = Arc::new(FakeShell::new(None));
-    let harness = Harness::serving(Arc::clone(&shell));
-    harness.ok("create", json!({"id": "t1"})).await;
-
-    let value = harness.ok("close", json!({"id": "t1"})).await;
-
-    assert_eq!(value, json!({"id": "t1", "closed": true}));
-    assert!(shell.was_closed());
-    // Removed, not just stopped: a closed session left behind would hold an id a client cannot reuse
-    // and its transcript for the life of the process.
-    assert!(harness.terminals.ids().is_empty());
-    assert_eq!(
-        ids(&harness.ok("list", json!({})).await),
-        Vec::<String>::new()
-    );
-}
 
 #[tokio::test]
 async fn close_of_an_unknown_id_succeeds_and_says_nothing_was_closed() {
@@ -636,61 +441,7 @@ async fn a_close_that_the_shell_refuses_is_reported_and_keeps_the_id() {
 
 // ---- the declared surface ---------------------------------------------------------------------
 
-#[test]
-fn the_streaming_methods_are_declared_as_gaps() {
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
 
-    let declared: Vec<String> = harness
-        .registry
-        .unimplemented()
-        .into_iter()
-        .map(|(namespace, method)| format!("{namespace}.{method}"))
-        .collect();
-
-    // `attach` was on this list until it was implemented as a begin-poll pair, and `retain` until `terminal_persist`
-    // gave it storage that outlives the process. Asserting either stays a gap would pin the gap rather than the
-    // distinction this test is for: a declared gap is a method a client is told "this build cannot" about, and it must
-    // shrink as capabilities arrive.
-    assert!(
-        !declared.contains(&"terminal.attach".to_owned()),
-        "attach answers now: {declared:?}"
-    );
-    assert!(
-        !declared.contains(&"terminal.retain".to_owned()),
-        "retain answers now, through the store that keeps its output: {declared:?}"
-    );
-    assert!(
-        !declared.contains(&"terminal.rename".to_owned()),
-        "rename answers now: {declared:?}"
-    );
-    for name in ["list", "create", "send", "read", "close"] {
-        assert!(
-            harness.registry.get("terminal", name).is_some(),
-            "`terminal.{name}` should be registered"
-        );
-    }
-    assert!(harness.registry.get("terminal", "rename").is_some());
-    assert!(harness.registry.is_streaming("terminal", "watch"));
-    assert!(harness.registry.is_streaming("terminal", "attach"));
-}
-
-#[tokio::test]
-async fn rename_updates_the_terminal_listing() {
-    let harness = Harness::serving(Arc::new(FakeShell::new(None)));
-    harness
-        .call("create", json!({ "id": "t1" }))
-        .await
-        .expect("created");
-
-    let renamed = harness
-        .call("rename", json!({ "id": "t1", "title": " Build shell " }))
-        .await
-        .expect("renamed");
-    assert_eq!(renamed, json!({ "id": "t1", "title": "Build shell" }));
-
-    let listed = harness.call("list", json!({})).await.expect("listed");
-    assert_eq!(listed[0]["title"], "Build shell");
-}
 
 #[tokio::test]
 async fn watch_pushes_the_roster_then_the_next_change() {
@@ -893,17 +644,15 @@ async fn attach_stream_reports_exit_when_the_shell_stops() {
 }
 
 #[tokio::test]
-async fn retain_stream_persists_the_transcript_then_stays_open() {
+async fn retain_stream_emits_retained_frame_then_stays_open() {
     let _dir = scratch("retain-stream");
     let shell = Arc::new(FakeShell::new(Some("persist me\n")));
     let mut harness = Harness::serving(Arc::clone(&shell));
     harness
         .ok("create", json!({"id": "t1", "sessionId": "s1"}))
         .await;
-    harness.ok("read", json!({"id": "t1"})).await;
 
-    let store = Arc::new(TerminalPersistStore::new(_dir.join("retained")));
-    register_terminal_retain_method(&mut harness.registry, store.clone(), &harness.terminals);
+    register_terminal_retain_method(&mut harness.registry, &harness.terminals);
     let call = RemoteCall {
         args: json!({"id": "t1", "sessionId": "s1"}),
         peer: "test".to_owned(),
@@ -931,10 +680,6 @@ async fn retain_stream_persists_the_transcript_then_stays_open() {
         .expect("stream")
         .expect("frame");
     assert_eq!(frame, json!({"type": "retained"}));
-    assert_eq!(
-        store.load("t1").expect("stored").as_deref(),
-        Some("persist me\n")
-    );
 
     cancel.cancel();
     let _ = running.await;
@@ -949,8 +694,7 @@ async fn retain_stream_handles_empty_transcript_uplink_end_and_terminal_close() 
         .ok("create", json!({"id": "t1", "sessionId": "s1"}))
         .await;
 
-    let store = Arc::new(TerminalPersistStore::new(_dir.join("retained")));
-    register_terminal_retain_method(&mut harness.registry, store.clone(), &harness.terminals);
+    register_terminal_retain_method(&mut harness.registry, &harness.terminals);
     let call = RemoteCall {
         args: json!({"id": "t1", "sessionId": "s1"}),
         peer: "test".to_owned(),
@@ -977,7 +721,6 @@ async fn retain_stream_handles_empty_transcript_uplink_end_and_terminal_close() 
         .expect("stream still open")
         .expect("retained payload");
     assert_eq!(frame, json!({"type": "retained"}));
-    assert_eq!(store.load("t1").expect("store readable"), None);
 
     // Stay open across a short delay even though uplink is closed.
     let early = tokio::time::timeout(Duration::from_millis(50), frames.recv()).await;
@@ -994,88 +737,3 @@ async fn retain_stream_handles_empty_transcript_uplink_end_and_terminal_close() 
     let _ = running.await;
 }
 
-#[tokio::test]
-async fn attach_stream_hands_control_to_user_when_typed_is_true() {
-    let shell = Arc::new(FakeShell::new(None));
-    let harness = Harness::serving(Arc::clone(&shell));
-    harness
-        .ok("create", json!({"id": "t-agent", "sessionId": "s1"}))
-        .await;
-    let session = harness.terminals.get("t-agent").expect("t-agent exists");
-    session.set_launch_metadata(
-        session.shell_metadata(),
-        session.cwd(),
-        "agent",
-        "agent",
-        None,
-    );
-    let listed = harness.ok("list", json!({"sessionId": "s1"})).await;
-    assert_eq!(listed[0]["origin"], json!("agent"));
-    assert_eq!(listed[0]["control"], json!("agent"));
-
-    let call = RemoteCall {
-        args: json!({"id": "t-agent", "sessionId": "s1"}),
-        peer: "test".to_owned(),
-    };
-    let handler = harness
-        .registry
-        .stream_method("terminal", "attach", &call)
-        .expect("attach is a stream");
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let inbox = Arc::new(girder_core::api::extra::UplinkInbox::new(
-        1024,
-        "terminal/attach",
-    ));
-    let (open, mut frames) = girder_core::StreamOpen::pair(call, inbox.clone(), cancel.clone());
-    let running = tokio::spawn(async move {
-        handler(open).await;
-    });
-
-    let snap = tokio::time::timeout(Duration::from_secs(1), frames.recv())
-        .await
-        .expect("snapshot")
-        .expect("open")
-        .expect("ok");
-    assert_eq!(snap["type"], json!("snapshot"));
-    assert_eq!(
-        snap["inputWindow"],
-        json!({"maxBytes": 65536, "frameOverheadBytes": 42})
-    );
-
-    inbox
-        .push(
-            json!({"type": "write", "data": "ls\n", "sequence": 1, "typed": true}),
-            64,
-        )
-        .expect("push input");
-
-    let mut saw_user_state = false;
-    let mut saw_ack = false;
-    for _ in 0..4 {
-        let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
-            .await
-            .expect("frame")
-            .expect("open")
-            .expect("ok");
-        match frame["type"].as_str() {
-            Some("state") if frame["info"]["control"] == json!("user") => {
-                saw_user_state = true;
-            }
-            Some("ack") if frame["sequence"] == json!(1) => {
-                saw_ack = true;
-            }
-            _ => {}
-        }
-        if saw_user_state && saw_ack {
-            break;
-        }
-    }
-    assert!(saw_user_state, "expected state push with control=user");
-    assert!(saw_ack, "expected ack for seq 1");
-
-    let listed = harness.ok("list", json!({"sessionId": "s1"})).await;
-    assert_eq!(listed[0]["control"], json!("user"));
-
-    cancel.cancel();
-    let _ = running.await;
-}

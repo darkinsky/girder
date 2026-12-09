@@ -599,7 +599,7 @@ pub fn traced_subagent_tool(
     tracked_child_tool(
         "subagent",
         "Delegates a self-contained task to a child agent and returns its answer. \
-         The spawn is tracked: `subagent_list` shows what this session started and `subagent_wait` \
+         The spawn is tracked: `list_agents` shows what this session started and `wait_agent` \
          collects a result.",
         "A complete, self-contained task description",
         false,
@@ -663,9 +663,33 @@ fn tracked_child_tool(
                 "prompt": {
                     "type": "string",
                     "description": prompt_description
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Short 3-5 word summary of the delegated task"
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional agent name for reuse and messaging"
+                },
+                "agent_preset": {
+                    "type": "string",
+                    "description": "Optional agent preset name"
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider route override"
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override"
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort level"
                 }
             },
-            "required": ["prompt"]
+            "required": ["prompt", "description"]
         }),
         Arc::new(move |args: Value, ctx: ToolRunContext| {
             let parent = parent.clone();
@@ -827,77 +851,112 @@ fn tracked_child_tool(
     .concurrency_safe()
 }
 
-/// Builds the `subagent_list` tool.
+/// Builds the `list_agents` tool (upstream `tool-subagent-control/src/list-agents.ts`).
 pub fn subagent_list_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
     ToolDefinition::new(
-        "subagent_list",
-        "Lists every subagent this session has spawned, oldest first, with its id, description, and \
-         state (running, finished, or failed). An id is what `subagent_wait` takes.",
-        serde_json::json!({ "type": "object", "properties": {} }),
+        "list_agents",
+        "Lists every subagent this session has spawned, oldest first, with its name, status, and \
+         description.",
+        serde_json::json!({ "type": "object", "additionalProperties": false, "properties": {} }),
         Arc::new(move |_args: Value, _ctx: ToolRunContext| {
             let registry = Arc::clone(&registry);
             Box::pin(async move {
                 let entries = registry.entries();
+                let running = entries.iter().filter(|e| e.is_running()).count();
+                let agents: Vec<Value> = entries
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "name": e.id,
+                            "status": e.status.label(),
+                            "description": e.description,
+                        })
+                    })
+                    .collect();
+                let value = serde_json::json!({
+                    "running": running,
+                    "limit": 16,
+                    "agents": agents,
+                });
                 if entries.is_empty() {
-                    return Ok(ToolResult::text(NO_SUBAGENTS));
+                    return Ok(ToolResult::with_value(NO_SUBAGENTS, value));
                 }
                 let mut text = format!("{} subagent(s) tracked by this session:", entries.len());
                 for entry in entries {
                     text.push('\n');
                     let _ = write!(text, "{entry}");
                 }
-                Ok(ToolResult::text(text))
+                Ok(ToolResult::with_value(text, value))
             })
         }),
     )
-    // Upstream `subagent/tool-subagent-control/src/list-agents.ts:59`. The other two control tools
-    // (`subagent_wait`, `subagent_send`) stay exclusive: upstream declares neither.
     .concurrency_safe()
 }
 
-/// Builds the `subagent_wait` tool.
+/// Builds the `wait_agent` tool (upstream `tool-subagent-control/src/wait-agent.ts`).
 pub fn subagent_wait_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
     ToolDefinition::new(
-        "subagent_wait",
-        "Waits for one subagent to finish and returns its final answer. Returns at once when it has \
-         already finished. A child started by this agent has always finished before the spawn call \
-         returns, so this tool is useful for a child started elsewhere; when it times out the child \
-         is still running.",
+        "wait_agent",
+        "Waits for running subagents to settle or until `timeout_ms` elapses (10000..=3600000).",
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "The id from `subagent_list`, such as `sa-0`"
-                },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "How long to wait, in milliseconds. Defaults to 30000, capped at 600000."
+                    "minimum": 10_000,
+                    "maximum": 3_600_000,
+                    "description": "How long to wait in milliseconds (10000 to 3600000)."
                 }
-            },
-            "required": ["id"]
+            }
         }),
         Arc::new(move |args: Value, ctx: ToolRunContext| {
             let registry = Arc::clone(&registry);
             Box::pin(async move {
-                let Some(id) = string_arg(&args, "id") else {
-                    return Ok(ToolResult::error(
-                        "`id` is required; call `subagent_list` for the ids this session spawned",
-                    ));
-                };
-                let timeout = Duration::from_millis(wait_timeout_ms(&args));
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .map(|ms| ms.clamp(100, 3_600_000))
+                    .unwrap_or(DEFAULT_WAIT_MS);
+                let timeout = Duration::from_millis(timeout_ms);
 
-                match registry.wait(id, timeout, &ctx.cancel).await {
-                    Ok(entry) => Ok(wait_succeeded(&entry)),
+                // If a caller supplied an explicit agent/id (or if there is a running entry), wait on it.
+                let target_id = string_arg(&args, "agent")
+                    .or_else(|| string_arg(&args, "id"))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        registry
+                            .entries()
+                            .into_iter()
+                            .find(|e| e.is_running())
+                            .map(|e| e.id)
+                    });
+
+                let Some(id) = target_id else {
+                    let val = serde_json::json!({ "timedOut": false });
+                    return Ok(ToolResult::with_value("no running subagents to wait for", val));
+                };
+
+                match registry.wait(&id, timeout, &ctx.cancel).await {
+                    Ok(entry) => {
+                        let mut res = wait_succeeded(&entry);
+                        res.value = Some(girder_core::ToolValue::Json(serde_json::json!({
+                            "timedOut": false,
+                            "agent": entry.id,
+                            "status": entry.status.label(),
+                        })));
+                        Ok(res)
+                    }
                     Err(WaitError::Unknown { id }) => Ok(ToolResult::error(format!(
-                        "no subagent named `{id}`; call `subagent_list` to see what this session \
-                         spawned"
+                        "no subagent named `{id}`; call `list_agents` to see active agents"
                     ))),
-                    Err(WaitError::Timeout { id, millis }) => Ok(ToolResult::error(format!(
-                        "`{id}` was still running after {millis}ms. It has not failed; it is simply \
-                         not done. If it was spawned by this agent's own `subagent` call it cannot \
-                         still be running, so check the id with `subagent_list`."
-                    ))),
+                    Err(WaitError::Timeout { id, millis }) => {
+                        let val = serde_json::json!({ "timedOut": true, "agent": id });
+                        Ok(ToolResult::with_value(
+                            format!("`{id}` was still running after {millis}ms"),
+                            val,
+                        ))
+                    }
                     Err(WaitError::Cancelled { id }) => Ok(ToolResult::error(format!(
                         "cancelled while waiting for `{id}`"
                     ))),
@@ -907,64 +966,57 @@ pub fn subagent_wait_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
     )
 }
 
-/// Builds the `subagent_send` tool.
-///
-/// The tool always refuses, and the refusal is the deliverable: it names every missing piece of the
-/// delegation API. It is registered anyway so a model that tries to steer finds out *why* it cannot,
-/// instead of concluding the harness has no notion of a subagent at all.
+/// Builds the `send_message` tool (upstream `tool-subagent-control/src/send-message.ts`).
 pub fn subagent_send_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
     ToolDefinition::new(
-        "subagent_send",
-        "Sends a message to a running subagent. The child reads it before its next step. A child \
-         that has already finished, or that was started without an inbox, returns an error.",
+        "send_message",
+        "Sends a message to a running subagent by agent name.",
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "id": {
+                "agent": {
                     "type": "string",
-                    "description": "The id from `subagent_list`"
+                    "description": "Target agent name from `list_agents`"
                 },
                 "message": {
                     "type": "string",
-                    "description": "What to say to the subagent"
+                    "description": "Message text to deliver to the agent"
                 }
             },
-            "required": ["id", "message"]
+            "required": ["agent", "message"]
         }),
         Arc::new(move |args: Value, _ctx: ToolRunContext| {
             let registry = Arc::clone(&registry);
             Box::pin(async move {
                 let (Some(id), Some(text)) =
-                    (string_arg(&args, "id"), string_arg(&args, "message"))
+                    (string_arg(&args, "agent"), string_arg(&args, "message"))
                 else {
                     return Ok(ToolResult::error(
-                        "`id` and `message` are both required and must not be empty",
+                        "`agent` and `message` are both required and must not be empty",
                     ));
                 };
 
-                // The registry lookup is what makes the refusal specific: whether the child is
-                // running, finished, or unknown changes what the model should do next.
                 let Some(entry) = registry.get(id) else {
                     return Ok(ToolResult::error(format!(
-                        "no subagent named `{id}`; call `subagent_list` to see what this session \
-                         spawned"
+                        "no subagent named `{id}`; call `list_agents` to see active agents"
                     )));
                 };
                 if entry.is_running() {
                     if let Some(agent) = registry.agent(id) {
-                        let message_id = girder_core::MessageId::new(format!(
-                            "steer-{id}-{}",
-                            girder_core::now_millis()
-                        ))
-                        .unwrap_or_else(|_| {
-                            girder_core::MessageId::new("steer").expect("constant is valid")
-                        });
+                        let raw_id = format!("steer-{id}-{}", girder_core::now_millis());
+                        let message_id = girder_core::MessageId::new(raw_id.clone())
+                            .unwrap_or_else(|_| {
+                                girder_core::MessageId::new("steer").expect("constant is valid")
+                            });
                         agent.steer(girder_core::session::message::Message::user(
                             message_id, text,
                         ));
-                        return Ok(ToolResult::text(format!(
-                            "delivered to `{id}`; the child reads it before its next step"
-                        )));
+                        let val = serde_json::json!({ "messageId": raw_id });
+                        return Ok(ToolResult::with_value(
+                            format!("delivered to `{id}`; the child reads it before its next step"),
+                            val,
+                        ));
                     }
                 }
                 Ok(ToolResult::error(steering_unavailable(&entry)))
@@ -1014,7 +1066,7 @@ pub fn register_live_subagent_tools(
     tools.register(tracked_child_tool(
         "subagent",
         "Delegates a self-contained task to a child agent and returns its answer. \
-         The spawn is tracked: `subagent_list` shows what this session started and `subagent_wait` \
+         The spawn is tracked: `list_agents` shows what this session started and `wait_agent` \
          collects a result.",
         "A complete, self-contained task description",
         false,

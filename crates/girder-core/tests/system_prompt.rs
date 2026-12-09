@@ -17,8 +17,7 @@
     reason = "tests assert by panicking; a failed unwrap is a failed test"
 )]
 
-#[path = "../src/core/system_prompt.rs"]
-pub mod system_prompt;
+use girder_core::core::system_prompt;
 
 use std::path::PathBuf;
 
@@ -705,9 +704,4 @@ fn goal_and_pwsh_guidance_names_the_mounted_tools() {
     assert!(rendered.contains("action resume"));
     assert!(!rendered.contains("create_goal"));
     assert!(rendered.contains("[exit code: N]"));
-}
-
-// Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
-mod core {
-    pub use super::system_prompt;
 }

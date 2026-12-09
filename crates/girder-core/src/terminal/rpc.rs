@@ -53,11 +53,6 @@ const METHOD_LIST: &str = "list";
 /// The method name of the allocator.
 const METHOD_CREATE: &str = "create";
 
-/// The method name of the input writer.
-const METHOD_SEND: &str = "send";
-
-/// The method name of the output reader.
-const METHOD_READ: &str = "read";
 const METHOD_ATTACH: &str = "attach";
 const METHOD_SHELLS: &str = "shells";
 const METHOD_ENVIRONMENT: &str = "environment";
@@ -140,30 +135,6 @@ struct CreateRequest {
     flat: CreateInnerRequest,
 }
 
-/// The arguments of `terminal.send`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct SendRequest {
-    /// Target terminal.
-    id: String,
-    /// Text to type.
-    input: String,
-    /// Whether to press Enter after it. Defaults to true.
-    submit: Option<bool>,
-}
-
-/// The arguments of `terminal.read`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct ReadRequest {
-    /// Target terminal.
-    id: String,
-    /// How long to wait for output, before clamping.
-    wait_ms: Option<u64>,
-    /// Whether to answer with the whole retained transcript.
-    full: Option<bool>,
-}
-
 /// The arguments of `terminal.close`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -202,9 +173,9 @@ pub fn register_terminal_methods_with_sessions(
     sessions: Option<Arc<dyn crate::api::remote::SessionCatalog>>,
     fallback_cwd: Option<PathBuf>,
 ) {
-    let listed = Arc::clone(terminals);
+    let listed_terminals = Arc::clone(terminals);
     registry.register(NAMESPACE, METHOD_LIST, move |call: RemoteCall| {
-        let terminals = Arc::clone(&listed);
+        let terminals = Arc::clone(&listed_terminals);
         Box::pin(async move { Ok(list(&terminals, &call.args)) })
     });
 
@@ -227,18 +198,6 @@ pub fn register_terminal_methods_with_sessions(
             )
             .await
         })
-    });
-
-    let send_terminals = Arc::clone(terminals);
-    registry.register(NAMESPACE, METHOD_SEND, move |call: RemoteCall| {
-        let terminals = Arc::clone(&send_terminals);
-        Box::pin(async move { send(&terminals, &call.args).await })
-    });
-
-    let read_terminals = Arc::clone(terminals);
-    registry.register(NAMESPACE, METHOD_READ, move |call: RemoteCall| {
-        let terminals = Arc::clone(&read_terminals);
-        Box::pin(async move { read(&terminals, &call.args).await })
     });
 
     let close_terminals = Arc::clone(terminals);
@@ -676,58 +635,6 @@ async fn create(
     Ok(info(&session))
 }
 
-/// Writes input to a terminal.
-///
-/// Pressing Enter is the default for the same reason as in the tool: a client typing a command almost
-/// always means to run it, and a forgotten newline reads as a shell that ignored the input.
-async fn send(terminals: &TerminalRegistry, args: &Value) -> Result<Value, RemoteError> {
-    let request: SendRequest = parse(args, METHOD_SEND)?;
-    let session = lookup(terminals, &request.id)?;
-
-    let mut payload = request.input;
-    if request.submit.unwrap_or(true) && !payload.ends_with('\n') {
-        payload.push('\n');
-    }
-    session
-        .send(&payload)
-        .await
-        .map_err(|error| failure(&error))?;
-
-    Ok(json!({ "id": request.id, "bytes": payload.len() }))
-}
-
-/// Returns what a terminal printed, optionally with the whole retained transcript.
-async fn read(terminals: &TerminalRegistry, args: &Value) -> Result<Value, RemoteError> {
-    let request: ReadRequest = parse(args, METHOD_READ)?;
-    let session = lookup(terminals, &request.id)?;
-    let waited = request
-        .wait_ms
-        .unwrap_or(DEFAULT_READ_WAIT_MS)
-        .min(MAX_WAIT_MS);
-
-    let chunk = session
-        .read(Duration::from_millis(waited))
-        .await
-        .map_err(|error| failure(&error))?;
-    // An empty chunk and no chunk are the same fact to a client: nothing printable arrived. The
-    // `received` flag states which answer this is, so an empty string never has to be interpreted.
-    let data = chunk.unwrap_or_default();
-    let status = session.status();
-
-    let mut value = json!({
-        "id": session.id(),
-        "state": status.as_str(),
-        "data": data,
-        "received": !data.is_empty(),
-        "waitedMs": waited,
-    });
-    if request.full.unwrap_or(false) {
-        value["transcript"] = json!(session.transcript());
-        value["omittedBytes"] = json!(session.omitted().count().unwrap_or(0));
-    }
-    Ok(value)
-}
-
 /// Ends a terminal and releases its id.
 async fn close(terminals: &TerminalRegistry, args: &Value) -> Result<Value, RemoteError> {
     let request: CloseRequest = parse(args, METHOD_CLOSE)?;
@@ -792,17 +699,6 @@ fn info(session: &TerminalSession) -> Value {
         info["sandboxMode"] = json!(mode);
     }
     info
-}
-
-/// Resolves an id to a session, naming the id in the failure.
-///
-/// `RemoteError::Failed` rather than a dedicated code: this build's error channel has no details
-/// field, so the message is the only place the id can travel, and a client that shows the message has
-/// then shown which terminal was missing.
-fn lookup(terminals: &TerminalRegistry, id: &str) -> Result<Arc<TerminalSession>, RemoteError> {
-    terminals.get(id).ok_or_else(|| {
-        RemoteError::Failed(TerminalError::Unknown { id: id.to_owned() }.to_string())
-    })
 }
 
 /// Turns a terminal failure into a Remote failure without losing its wording.
@@ -996,17 +892,15 @@ pub fn register_terminal_rename_method(
     });
 }
 
-/// Registers `terminal.retain`, which keeps output where a restarted process can find it.
+/// Registers `terminal.retain`, holding a live retention lease stream until cancelled or closed.
 pub fn register_terminal_retain_method(
     registry: &mut RemoteRegistry,
-    store: std::sync::Arc<crate::terminal::persist::Store>,
     terminals: &std::sync::Arc<TerminalRegistry>,
 ) {
     let terminals = std::sync::Arc::clone(terminals);
     registry.register_stream(NAMESPACE, "retain", move |open| {
-        let store = std::sync::Arc::clone(&store);
         let terminals = std::sync::Arc::clone(&terminals);
-        Box::pin(async move { retain_stream(open, store, terminals).await })
+        Box::pin(async move { retain_stream(open, terminals).await })
     });
     registry.declare(
         NAMESPACE,
@@ -1015,27 +909,32 @@ pub fn register_terminal_retain_method(
     );
 }
 
-/// Persists any available transcript and keeps the physical window hold open.
+/// Holds an active retention lease on a terminal until the stream is cancelled or the terminal closes.
 async fn retain_stream(
     open: girder_core::StreamOpen,
-    store: std::sync::Arc<crate::terminal::persist::Store>,
     terminals: std::sync::Arc<TerminalRegistry>,
 ) {
-    let parsed = match crate::terminal::retain_rpc::parse_args(&open.call.args) {
-        Ok(parsed) => parsed,
-        Err(detail) => {
-            let _ = open.fail(RemoteError::InvalidArguments {
-                namespace: NAMESPACE.to_owned(),
-                method: "retain".to_owned(),
-                message: detail,
-            });
-            return;
-        }
+    let id = open
+        .call
+        .args
+        .get("id")
+        .or_else(|| open.call.args.get("terminalId"))
+        .or_else(|| open.call.args.get("1"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let Some(id) = id else {
+        let _ = open.fail(RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: "retain".to_owned(),
+            message: "`id` is required".to_owned(),
+        });
+        return;
     };
-    let Some(session) = terminals.get(&parsed.id) else {
+    let Some(session) = terminals.get(&id) else {
         let _ = open.fail(RemoteError::Failed(format!(
-            "terminal/unavailable: no terminal `{}` is known to this deployment",
-            parsed.id
+            "terminal/unavailable: no terminal `{id}` is known to this deployment"
         )));
         return;
     };
@@ -1043,20 +942,8 @@ async fn retain_stream(
         && session.owner_session_id().as_deref() != Some(owner)
     {
         let _ = open.fail(RemoteError::Failed(format!(
-            "terminal/unavailable: terminal `{}` is not owned by session `{owner}`",
-            parsed.id
+            "terminal/unavailable: terminal `{id}` is not owned by session `{owner}`"
         )));
-        return;
-    }
-    let transcript = session.transcript();
-    if !transcript.is_empty()
-        && let Err(detail) = crate::terminal::retain_rpc::execute(&store, &parsed, &transcript)
-    {
-        let _ = open.fail(RemoteError::InvalidArguments {
-            namespace: NAMESPACE.to_owned(),
-            method: "retain".to_owned(),
-            message: detail,
-        });
         return;
     }
     if !open.push(serde_json::json!({ "type": "retained" })) {
@@ -1065,7 +952,7 @@ async fn retain_stream(
     let mut uplink_open = true;
     loop {
         let notified = terminals.notified();
-        if terminals.get(&parsed.id).is_none() {
+        if terminals.get(&id).is_none() {
             return;
         }
         tokio::select! {

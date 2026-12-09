@@ -245,7 +245,7 @@ async fn a_search_lists_its_sources_with_urls() {
         content: None,
     });
 
-    let text = text_of(&run_search(web, serde_json::json!({"query": "x"})).await);
+    let text = text_of(&run_search(web, serde_json::json!({"queries": ["x"]})).await);
 
     assert!(text.contains("https://a.example"), "{text}");
     assert!(text.contains('A'), "{text}");
@@ -265,7 +265,7 @@ async fn a_source_without_a_title_shows_its_url() {
         content: None,
     });
 
-    let text = text_of(&run_search(web, serde_json::json!({"query": "x"})).await);
+    let text = text_of(&run_search(web, serde_json::json!({"queries": ["x"]})).await);
 
     assert!(text.contains("https://b.example"), "{text}");
 }
@@ -277,7 +277,7 @@ async fn a_summary_is_shown_before_the_sources() {
         content: Some("a summary of the answer".to_owned()),
     });
 
-    let text = text_of(&run_search(web, serde_json::json!({"query": "x"})).await);
+    let text = text_of(&run_search(web, serde_json::json!({"queries": ["x"]})).await);
 
     assert!(text.contains("a summary"), "{text}");
     assert!(text.contains("no sources"), "{text}");
@@ -290,7 +290,7 @@ async fn a_search_with_no_sources_says_so() {
         content: None,
     });
 
-    let text = text_of(&run_search(web, serde_json::json!({"query": "x"})).await);
+    let text = text_of(&run_search(web, serde_json::json!({"queries": ["x"]})).await);
 
     assert!(text.contains("no sources"), "{text}");
 }
@@ -305,14 +305,14 @@ async fn a_missing_query_is_refused() {
     let result = run_search(web, serde_json::json!({})).await;
 
     assert!(result.is_error);
-    assert!(text_of(&result).contains("required"));
+    assert!(text_of(&result).contains("queries"));
 }
 
 #[tokio::test]
 async fn no_search_provider_is_reported_as_a_result() {
     let web = Arc::new(Web::new());
 
-    let result = run_search(web, serde_json::json!({"query": "x"})).await;
+    let result = run_search(web, serde_json::json!({"queries": ["x"]})).await;
 
     assert!(result.is_error);
 }

@@ -239,9 +239,8 @@ pub fn register_account_methods_with(
         });
     }
 
-    // Upstream's wire name is `watch`. `watchState` is the TypeScript method name, kept as the same
-    // stream so an existing caller still receives the opening snapshot.
-    for method in ["watch", "watchState"] {
+    // Upstream's wire name is `watch`.
+    for method in ["watch"] {
         let store = Arc::clone(credentials);
         let hub = Arc::clone(&hub);
         registry.register_stream(NAMESPACE, method, move |open| {
@@ -323,14 +322,6 @@ pub fn register_account_methods_with(
         NAMESPACE,
         "watchExpiry",
         crate::guard::access::Declaration::read("account"),
-    );
-
-    // `hasRunningAccountTasks` answers false rather than refusing: no sign-in attempt this build
-    // runs can be in flight, so "no tasks" is a fact rather than a gap.
-    registry.register(
-        NAMESPACE,
-        "hasRunningAccountTasks",
-        move |_call: RemoteCall| Box::pin(async move { Ok(json!({ "running": false })) }),
     );
 }
 

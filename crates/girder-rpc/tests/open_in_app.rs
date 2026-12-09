@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use girder_core::api::gateway::{Interactions, PeerDirectory, Principal};
 use girder_core::{EventBus, OpenInAppHostFacts, OpenInAppService};
-use girder_rpc::server::PEER_HEADER;
-use girder_rpc::{RpcServer, serve_server};
+use girder_rpc::{BrowserAuth, ConnectAuth, RpcServer, serve_server};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
@@ -367,19 +366,50 @@ async fn non_owner_peer_is_forbidden_from_open_in_app_routes() {
         application_roots: Vec::new(),
         launch_watch: Duration::from_millis(20),
     });
+    let auth = Arc::new(BrowserAuth::new(
+        "open-in-app-token",
+        [7u8; 32],
+        Duration::from_secs(3600),
+    ));
     let server = RpcServer::new(Arc::new(EventBus::new()))
         .with_peer_directory(directory)
+        .with_browser_auth(Arc::clone(&auth))
         .with_open_in_app(service);
     let (addr, cancel) = spawn_server(server).await;
+
+    let issue_cookie = |peer_id: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", addr.parse().unwrap());
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        match auth.authorize_connect(
+            &axum::http::Method::GET,
+            "/connect?token=open-in-app-token",
+            &headers,
+            false,
+            now_ms,
+            |_| peer_id.to_owned(),
+        ) {
+            ConnectAuth::Redirect { set_cookie, .. } => set_cookie
+                .split(';')
+                .next()
+                .expect("cookie pair")
+                .to_owned(),
+            other => panic!("unexpected connect outcome: {other:?}"),
+        }
+    };
 
     let (status, _, _) = send_http(&addr, "GET", "/open-in-app/apps", &[], b"").await;
     assert_eq!(status, 401);
 
+    let guest_cookie = issue_cookie(guest.id().as_str());
     let (status, _, guest_body) = send_http(
         &addr,
         "GET",
         "/open-in-app/apps",
-        &[(PEER_HEADER, guest.id().as_str())],
+        &[("Cookie", guest_cookie.as_str())],
         b"",
     )
     .await;
@@ -389,11 +419,12 @@ async fn non_owner_peer_is_forbidden_from_open_in_app_routes() {
         json!({ "code": "forbidden", "message": "owner access required" })
     );
 
+    let owner_cookie = issue_cookie(owner.id().as_str());
     let (status, _, owner_body) = send_http(
         &addr,
         "GET",
         "/open-in-app/apps",
-        &[(PEER_HEADER, owner.id().as_str())],
+        &[("Cookie", owner_cookie.as_str())],
         b"",
     )
     .await;

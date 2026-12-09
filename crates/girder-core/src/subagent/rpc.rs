@@ -212,14 +212,6 @@ impl RunningChildren {
             .and_then(|held| held.get(session_id).cloned())
     }
 
-    /// The ids currently running, so a refusal can name them.
-    fn ids(&self) -> Vec<String> {
-        self.children
-            .lock()
-            .map(|held| held.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
     /// Waits until all currently running descendants of `root_session_id` have stopped.
     ///
     /// Returns whether there was descendant work to wait for. The parent map is maintained at the
@@ -378,9 +370,10 @@ pub fn register_subagent_methods(
         let children = Arc::clone(&sending);
         let stored = stored.clone();
         Box::pin(async move {
-            let child_session_id = call
-                .args
+            let req = call.args.get("request").unwrap_or(&call.args);
+            let child_session_id = req
                 .get("childSessionId")
+                .or_else(|| call.args.get("childSessionId"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| RemoteError::InvalidArguments {
                     namespace: NAMESPACE.to_owned(),
@@ -388,23 +381,29 @@ pub fn register_subagent_methods(
                     message: "`childSessionId` is required".to_owned(),
                 })?
                 .to_owned();
+            if let Some(tz) = req.get("clientTimeZone").and_then(Value::as_str)
+                && tz.trim().is_empty()
+            {
+                return Err(RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "prompt".to_owned(),
+                    message: "`clientTimeZone` must not be empty".to_owned(),
+                });
+            }
             let message = message_from(
-                call.args.get("content").unwrap_or(&Value::Null),
+                req.get("content")
+                    .or_else(|| call.args.get("content"))
+                    .unwrap_or(&Value::Null),
                 stored.as_deref(),
             )?;
-            // `steer` joins the turn in progress; anything else waits for it to end. Upstream's
-            // discriminator is the string `steer`, and an unrecognised value is not a preference --
-            // it is a request this build cannot honour, so it is refused.
-            let delivery = call.args.get("delivery").and_then(Value::as_str);
+            let delivery = req
+                .get("delivery")
+                .or_else(|| call.args.get("delivery"))
+                .and_then(Value::as_str);
             let Some(agent) = children.get(&child_session_id) else {
-                // An idle child is `interruptByUser`'s accepted no-op but not `prompt`'s: a prompt
-                // that nothing will read must not report acceptance.
-                return Ok(json!({
-                    "ok": false,
-                    "code": "subagent_not_running",
-                    "message": format!("no live child `{child_session_id}`"),
-                    "running": children.ids(),
-                }));
+                return Err(RemoteError::Failed(format!(
+                    "subagent/delivery-unavailable: no live child `{child_session_id}`"
+                )));
             };
             let queued = match delivery {
                 Some("steer") => agent.steer(message),
@@ -417,8 +416,12 @@ pub fn register_subagent_methods(
                     });
                 }
             };
+            static NEXT_MSG_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = NEXT_MSG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(json!({
                 "ok": true,
+                "messageId": format!("submsg-{seq}"),
                 "childSessionId": child_session_id,
                 "queued": queued,
             }))
@@ -439,17 +442,14 @@ pub fn register_subagent_methods(
                     message: "`childSessionId` is required".to_owned(),
                 })?
                 .to_owned();
-            // `keep_inbox: true`, because a user interrupt usually wants to keep what they typed.
-            // Upstream's `interrupt` distinguishes the same two cases; the other one is a shutdown.
             if let Some(agent) = children.get(&child_session_id) {
                 agent.cancel(true);
             }
-            // An absent or idle child is an accepted no-op upstream, and saying that is more useful
-            // than a failure: the cancel signal was admitted, not guaranteed to have been running.
+            // Upstream always returns `{ accepted: true }` for `interruptByUser`.
             Ok(json!({
                 "ok": true,
                 "childSessionId": child_session_id,
-                "accepted": children.get(&child_session_id).is_some(),
+                "accepted": true,
             }))
         })
     });
@@ -530,7 +530,6 @@ mod tests {
     fn a_missing_child_is_named_in_the_refusal() {
         let children = RunningChildren::new();
         assert!(children.get("nope").is_none());
-        assert!(children.ids().is_empty());
     }
 
     #[test]

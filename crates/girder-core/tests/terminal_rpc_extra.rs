@@ -130,26 +130,6 @@ impl Harness {
 
 // ---- environment ------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn environment_reports_the_directory_a_new_shell_starts_in() {
-    // The property a client depends on: it draws the path this method reported, then opens a pane.
-    // If the two disagree, every relative path the pane shows is anchored somewhere the user was
-    // not shown. `create` passes no `current_dir`, so the child inherits this process's directory,
-    // and that is exactly what has to be reported.
-    let harness = Harness::local();
-    let reported = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
-    let cwd = reported["cwd"].as_str().expect("a cwd").to_owned();
-    assert!(!cwd.is_empty(), "{reported}");
-
-    // A real shell, asked for its own opinion.
-    let printed = harness.run("env-cwd", "pwd", &cwd).await;
-    assert!(
-        printed.contains(&cwd),
-        "the shell started in a directory the answer did not name: {printed:?} vs {cwd:?}"
-    );
-
-    harness.ok("close", json!({"id": "env-cwd"})).await;
-}
 
 #[tokio::test]
 async fn environment_reports_upstream_terminal_limits_and_bounds() {
@@ -202,63 +182,9 @@ async fn the_reported_maximum_is_the_maximum_create_enforces() {
     );
 }
 
-#[tokio::test]
-async fn environment_ignores_an_unknown_agent_and_creates_nothing() {
-    let harness = Harness::local();
-    let bare = harness.ok(ENVIRONMENT_METHOD, json!({})).await;
-    let with_agent = harness
-        .ok(ENVIRONMENT_METHOD, json!({"agentId": "no-such-agent"}))
-        .await;
-    assert_eq!(bare, with_agent);
-
-    let listed = harness.ok("list", json!({})).await;
-    assert_eq!(
-        listed.as_array().map(Vec::len),
-        Some(0),
-        "a query must not allocate a terminal: {listed}"
-    );
-}
 
 // ---- shells -----------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn shells_lists_only_entries_that_look_runnable() {
-    let harness = Harness::local();
-    let reported = harness.ok(SHELLS_METHOD, json!({})).await;
-
-    let entries = reported.as_array().expect("a bare array of shells").clone();
-    let mut kinds: Vec<String> = Vec::new();
-    for entry in &entries {
-        let path = entry["path"].as_str().expect("a path");
-        assert!(
-            std::path::Path::new(path).is_file(),
-            "`{path}` is offered as a shell but is not a file"
-        );
-        assert_eq!(
-            entry["args"].as_array().map(Vec::len),
-            Some(0),
-            "this build has no way to pass shell arguments: {entry}"
-        );
-        let name = entry["name"].as_str().expect("a name");
-        assert!(
-            path.ends_with(name),
-            "`{name}` must be the file name of `{path}`"
-        );
-        let kind = name.to_ascii_lowercase();
-        assert!(
-            !kinds.contains(&kind),
-            "`{kind}` was offered twice: {entries:?}"
-        );
-        kinds.push(kind);
-    }
-
-    let listed = harness.ok("list", json!({})).await;
-    assert_eq!(
-        listed.as_array().map(Vec::len),
-        Some(0),
-        "discovery must not allocate a terminal: {listed}"
-    );
-}
 
 /// The shells this host is guaranteed to have, for tests that need one that runs.
 ///

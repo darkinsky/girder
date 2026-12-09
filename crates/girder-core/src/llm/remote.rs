@@ -30,6 +30,14 @@ use crate::core::scope::BoxFut;
 use crate::core::service::ServiceKey;
 use crate::llm::llm_final::{ProviderInfo, Runtime};
 
+/// Published when the available LLM models catalog changes.
+pub struct ModelsUpdated;
+
+impl crate::Event for ModelsUpdated {
+    const NAME: &'static str = "llm/models-updated";
+    type Args = ();
+}
+
 /// The `llm` capability.
 ///
 /// The `Service` type is `Runtime` rather than a trait object because upstream's `LlmRuntime` is a
@@ -183,9 +191,10 @@ impl RemoteService for LlmRuntimeKey {
                     // typed record this crate produces, not a wire type, and giving it a
                     // `Deserialize` would let a client's spelling of a field become the runtime's.
                     // The four fields are the four a request has.
+                    let req = call.args.get("request").unwrap_or(&call.args);
                     let text = |key: &str| {
-                        call.args
-                            .get(key)
+                        req.get(key)
+                            .or_else(|| call.args.get(key))
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     };

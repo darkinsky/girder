@@ -99,12 +99,9 @@ pub fn register_mcp_manager_methods(
             };
             if let Some(name) = wanted {
                 if selected.is_empty() {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": "unknown_server",
-                        "message": format!("no MCP server named `{name}` is configured"),
-                        "configured": servers.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
-                    }));
+                    return Err(crate::api::remote::RemoteError::Failed(format!(
+                        "mcp-manager/unknown-server: no MCP server named `{name}` is configured"
+                    )));
                 }
             }
             // `start_all` is blocking by design: it drives a child process over stdio, and the one
@@ -137,11 +134,9 @@ pub fn register_mcp_manager_methods(
                 })?
                 .to_owned();
             let Some(server) = servers.iter().find(|server| server.name == name).cloned() else {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "unknown_server",
-                    "message": format!("no MCP server named `{name}` is configured"),
-                }));
+                return Err(crate::api::remote::RemoteError::Failed(format!(
+                    "mcp-manager/unknown-server: no MCP server named `{name}` is configured"
+                )));
             };
             // A live registry is the connection the model is calling. Stop it before starting
             // again, so the old child is gone and the next call reaches the new process.

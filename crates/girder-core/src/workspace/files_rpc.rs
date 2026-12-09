@@ -166,23 +166,7 @@ pub fn register_workspace_file_methods_with_sessions(
         })
     });
 
-    let watch_workspaces = Arc::clone(workspaces);
-    let watch_sessions = sessions;
-    let watch_fallback = fallback;
-    registry.register(NAMESPACE, "watch", move |call: RemoteCall| {
-        let workspaces = Arc::clone(&watch_workspaces);
-        let sessions = watch_sessions.clone();
-        let fallback = watch_fallback.clone();
-        Box::pin(async move {
-            watch(
-                &call,
-                workspaces.as_ref(),
-                sessions.as_deref(),
-                fallback.as_deref(),
-            )
-            .await
-        })
-    });
+    let _ = (workspaces, sessions, fallback);
 }
 
 /// A path that passed both containment checks.
@@ -887,98 +871,6 @@ fn fingerprint(path: &str) -> Option<String> {
         return Some(children.join("\n"));
     }
     Some(format!("{}:{modified}", metadata.len()))
-}
-
-/// One poll of `workspaceFiles.watch`: the paths that appeared, changed, or vanished since the last poll.
-///
-/// The first poll of a path is the baseline and reports nothing. Later polls scan again. This is a
-/// directory walk, not an operating-system notifier: a file that appears and disappears between two
-/// polls is never reported.
-async fn watch(
-    call: &RemoteCall,
-    workspaces: &WorkspaceRegistry,
-    sessions: Option<&dyn girder_core::SessionCatalog>,
-    fallback: Option<&std::path::Path>,
-) -> Result<Value, RemoteError> {
-    let root =
-        girder_core::workspace_file_root(workspaces, sessions, fallback, &call.args, "watch")?;
-    let requested = optional_str(&call.args, "path").unwrap_or(".");
-    let target = root.join(requested);
-    let info = std::fs::metadata(&target).ok().map(|metadata| {
-        let file_type = if metadata.is_dir() {
-            girder_core::FsType::Directory
-        } else if metadata.is_file() {
-            girder_core::FsType::File
-        } else {
-            girder_core::FsType::Other
-        };
-        girder_core::FsInfo {
-            version: girder_core::FsVersion(metadata.len().to_string()),
-            file_type,
-            size: metadata.len(),
-        }
-    });
-    let plan = girder_core::workspace::watch::plan_watch(Some(&root), requested, info.as_ref())
-        .map_err(|error| invalid("watch", error.to_string()))?;
-    // A file is not a directory. The scan walks its parent and keeps the one name, so a save of
-    // that file is reported and a sibling edit is not.
-    let target_path = std::path::PathBuf::from(&plan.process_path);
-    let (scan_root, only_file) = if plan.kind == girder_core::FsType::File {
-        let name = target_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        let parent = target_path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| target_path.clone());
-        (parent, name)
-    } else {
-        (target_path, None)
-    };
-    let key = plan.absolute_path.clone();
-    let changes = tokio::task::spawn_blocking(move || {
-        let mut watchers = watchers()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let watcher = watchers.entry(key).or_insert_with(|| {
-            girder_core::fs::file_watch::PollingWatcher::new(
-                scan_root,
-                std::time::Duration::from_millis(500),
-            )
-        });
-        let mut changes = watcher.scan();
-        if let Some(name) = only_file {
-            changes.retain(|change| change.path == name);
-        }
-        changes
-    })
-    .await
-    .unwrap_or_default();
-    let changes = changes
-        .into_iter()
-        .map(|change| {
-            serde_json::json!({
-                "path": change.path,
-                "kind": change.kind.as_str(),
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(serde_json::json!({
-        "path": plan.absolute_path,
-        "changes": changes,
-        "done": false,
-    }))
-}
-
-fn watchers() -> &'static std::sync::Mutex<
-    std::collections::BTreeMap<String, girder_core::fs::file_watch::PollingWatcher>,
-> {
-    static WATCHERS: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::BTreeMap<String, girder_core::fs::file_watch::PollingWatcher>,
-        >,
-    > = std::sync::OnceLock::new();
-    WATCHERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 /// A refusal for input the caller can fix.

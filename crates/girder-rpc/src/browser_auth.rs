@@ -277,6 +277,34 @@ impl BrowserAuth {
         }
     }
 
+    /// Issues a signed version-1 browser session cookie bound to the request's `Host` authority.
+    ///
+    /// Used by remote QR login (`POST /?login=qr`) and approved device pairing (`POST /pairing/status`).
+    #[must_use]
+    pub fn issue_browser_cookie(
+        &self,
+        headers: &HeaderMap,
+        secure: bool,
+        now_ms: u64,
+    ) -> Option<String> {
+        let authority = request_audience(headers, secure)?;
+        let expires_at = now_ms.saturating_add(self.max_age.as_millis() as u64);
+        let value = self.encode_cookie(&CookiePayload {
+            version: COOKIE_VERSION,
+            authority: authority.clone(),
+            issued_at: now_ms,
+            expires_at,
+            id: None,
+        });
+        Some(session_cookie(
+            &cookie_name(&authority),
+            &value,
+            expires_at,
+            self.max_age,
+            secure,
+        ))
+    }
+
     /// Checks an authority-bound browser cookie without changing any state.
     ///
     /// An API operator cookie is not a browser session: it must not open the index.

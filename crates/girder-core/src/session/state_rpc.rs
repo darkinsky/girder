@@ -160,8 +160,6 @@ pub struct SessionStateValue {
     /// A client showing "12 turns, 40 steps, 3 failed tool calls" reads this instead of walking the log it already
     /// asked for, which is the same numbers computed twice.
     pub counts: girder_core::SessionStats,
-    /// Characters written by each kind of producer.
-    pub attribution: girder_core::ContentAttribution,
     /// What each turn did, one line each.
     pub timeline: Vec<girder_core::TimelineSegment>,
     /// Per-tool counts, heaviest first.
@@ -1613,10 +1611,6 @@ async fn state(
         // thousands of sessions should record the edge instead -- `crate::session::branch::Forest` is what that would store.
         forks: children_of(&record.id, &directory_ids),
         related: related_of(&record.id, links.as_deref()),
-        // How much of the conversation each producer wrote, in characters. The message count says how many turns
-        // happened; this says who filled the context, and they are different questions -- one long model answer and one
-        // short question is a conversation where the model wrote almost all of it.
-        attribution: girder_core::ContentAttribution::of(&messages_of(&record.events)),
         // One line per turn, so a client rendering a sidebar does not fold the log a second time to find out what
         // happened. The `open` marker is separate from the segments because a turn can be both unfinished and have a
         // complete summary -- guessing from an empty one would report a live turn as a blank.
@@ -1625,22 +1619,6 @@ async fn state(
     };
 
     serde_json::to_value(value).map_err(|error| RemoteError::Failed(error.to_string()))
-}
-
-/// Every message the log carries, in order.
-///
-/// Only the message-bearing events are collected: a step boundary or a tool result describes the conversation without
-/// being part of what either side wrote, and counting them would attribute protocol noise to a producer.
-fn messages_of(events: &[SessionEvent]) -> Vec<girder_core::ChatMessage> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::UserMessage { message }
-            | SessionEvent::AssistantMessage { message, .. }
-            | SessionEvent::DeveloperMessage { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Builds an `INVALID_ARGUMENTS` error for this method.

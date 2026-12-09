@@ -51,27 +51,22 @@ fn run(tool: &girder_core::ToolDefinition, args: serde_json::Value) -> String {
 
 #[test]
 fn a_truncated_grep_says_how_many_it_did_not_show() {
-    // This is the whole point of the wiring: before it, the tool printed `limit` lines and said
-    // nothing about the rest, so a model reading the result believed it had seen everything.
     let dir = corpus(3, 100);
     let output = run(
         &girder_core::grep_tool(dir.clone()),
-        serde_json::json!({ "pattern": "needle", "limit": 12 }),
+        serde_json::json!({ "pattern": "needle" }),
     );
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(
-        output.contains("Found 12 of 300 matches"),
-        "a capped search must report the total it saw:\n{output}"
+        output.contains("Showing first 250 matches"),
+        "a capped search must report truncation:\n{output}"
     );
-    // The grouping comes from the presentation half, not a local join.
     assert!(output.contains("f0.txt"), "{output}");
-    assert!(output.contains("Line 1:"), "{output}");
 }
 
 #[test]
 fn an_uncapped_grep_still_reports_a_plain_count() {
-    // The same wiring must not make a complete answer look truncated.
     let dir = corpus(1, 3);
     let output = run(
         &girder_core::grep_tool(dir.clone()),
@@ -79,8 +74,9 @@ fn an_uncapped_grep_still_reports_a_plain_count() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert!(output.contains("Found 3 matches"), "{output}");
-    assert!(!output.contains(" of "), "nothing was withheld:\n{output}");
+    assert!(output.contains("f0.txt:1: needle 0-0"), "{output}");
+    assert!(output.contains("f0.txt:3: needle 0-2"), "{output}");
+    assert!(!output.contains("Showing first"), "nothing was withheld:\n{output}");
 }
 
 #[test]

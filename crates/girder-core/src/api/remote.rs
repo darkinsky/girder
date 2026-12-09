@@ -744,6 +744,13 @@ impl RemoteRegistry {
             .contains_key(&(namespace.to_owned(), method.to_owned()))
     }
 
+    /// Whether an optional (`Promise<T | undefined>`) unary method is registered.
+    #[must_use]
+    pub fn is_optional(&self, namespace: &str, method: &str) -> bool {
+        self.optional_methods
+            .contains_key(&(namespace.to_owned(), method.to_owned()))
+    }
+
     /// Dispatches a unary call and preserves both `undefined` and binary attachments.
     ///
     /// Returns `Ok(None)` when an optional method resolves to TypeScript `undefined`.
@@ -1964,20 +1971,7 @@ fn register_session_core(
         runtime.map(|runtime| runtime.assistant()),
         attachments.as_ref(),
     );
-    // The version handshake. A client that speaks an older shape asks once and learns it is old, instead of discovering it
-    // from an argument error it cannot interpret -- and a client newer than this build is told to upgrade rather than
-    // silently degraded, which is the one failure a version check exists to prevent.
-    registry.register("session", "version", move |_call| {
-        Box::pin(async move {
-            Ok(serde_json::json!({
-                "version": crate::api::version::Version::CURRENT.as_u32(),
-            }))
-        })
-    });
-    register_stream(registry, catalog);
-    crate::session::export_rpc::register_session_export_method(registry, catalog);
     register_rename(registry, catalog);
-    register_delete(registry, catalog, bus);
     register_fork(registry, catalog, bus);
     if let Some(store) = &attachments {
         register_attachment_method(registry, store);
@@ -2008,7 +2002,6 @@ fn register_session_core(
     // The registry is populated before it is registered. An empty registry behind a working `command.list` is a surface
     // that answers "no commands" to every client, which is indistinguishable from a broken one.
     let commands = Arc::new(crate::interaction::commands::Registry::new());
-    crate::interaction::builtin_commands::register_builtin_commands(&commands);
     register_command_methods(registry, &commands);
 }
 
@@ -2308,7 +2301,6 @@ pub fn bind_session_places_with_bus_and_archive(
     let attachments = runtime.and_then(|r| r.attachments().cloned());
     register_list_with_archive(registry, catalog, runtime, places, archive);
     register_create(registry, catalog, places, workspaces, bus, archive);
-    register_delete(registry, catalog, bus);
     register_fork_with_workspaces(registry, catalog, places, workspaces, bus);
     register_follow_with_attachments(
         registry,
@@ -2472,63 +2464,6 @@ fn register_history_with_attachments(
 /// it saw. That is the honest shape: a method that claimed to push and instead returned one array would be a different
 /// wire contract with the same name, which is what this build refused to do while it was unimplemented.
 ///
-/// The difference from `follow` is the unit. `follow` returns events; this returns frames tagged with the kind a client
-/// dispatches on, and it reports why the stream ended so a client knows whether to ask again.
-fn register_stream(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatalog>) {
-    let catalog: Arc<dyn SessionCatalog> = Arc::clone(catalog);
-    registry.register("session", "stream", move |call| {
-        let catalog: Arc<dyn SessionCatalog> = Arc::clone(&catalog);
-        Box::pin(async move {
-            let session_id = call
-                .args
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RemoteError::InvalidArguments {
-                    namespace: "session".to_owned(),
-                    method: "stream".to_owned(),
-                    message: "`sessionId` is required".to_owned(),
-                })?
-                .to_owned();
-            // Zero means "from the beginning", matching `follow` and `page`: a client that omits it and one that sends
-            // zero mean the same thing.
-            let from = call.args.get("fromSeq").and_then(Value::as_u64).unwrap_or(0);
-            let limit = usize::try_from(
-                call.args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(FOLLOW_LIMIT as u64),
-            )
-            .unwrap_or(FOLLOW_LIMIT)
-            .max(1);
-
-            let Some(record) = catalog.read(&session_id).await else {
-                return Err(RemoteError::Failed(format!(
-                    "no session `{session_id}` is known to this deployment"
-                )));
-            };
-
-            let mut stream = crate::session::stream::SessionStream::new(record.events, from);
-            let mut frames = Vec::new();
-            while frames.len() < limit {
-                let Some(frame) = stream.next_frame() else {
-                    break;
-                };
-                frames.push(serde_json::json!({
-                    "seq": frame.seq,
-                    "kind": frame.kind,
-                    "payload": frame.payload,
-                }));
-            }
-            let next = stream.emitted().saturating_add(from);
-            Ok(serde_json::json!({
-                "frames": frames,
-                "nextSeq": next,
-                "done": matches!(stream.end_reason(), Some(crate::session::stream::EndReason::Exhausted)),
-            }))
-        })
-    });
-}
-
 fn register_follow_with_attachments(
     registry: &mut RemoteRegistry,
     catalog: &Arc<dyn SessionCatalog>,
@@ -4652,32 +4587,6 @@ pub fn register_workspace_methods(
 ) {
     let workspaces = std::sync::Arc::clone(workspaces);
 
-    registry.register("workspace", "list", {
-        let workspaces = std::sync::Arc::clone(&workspaces);
-        move |_call: RemoteCall| {
-            let workspaces = std::sync::Arc::clone(&workspaces);
-            Box::pin(async move {
-                let now = crate::schedule::now_millis();
-                let views: Vec<serde_json::Value> = workspaces
-                    .list()
-                    .into_iter()
-                    .map(|workspace| {
-                        let view = workspace.view(now);
-                        serde_json::json!({
-                            "workspaceId": view.workspace_id,
-                            "path": view.path,
-                            "title": view.title,
-                            "sessionIds": view.session_ids,
-                            "createdAt": crate::workspace::controller::iso_millis(view.created_at),
-                            "updatedAt": crate::workspace::controller::iso_millis(view.updated_at),
-                        })
-                    })
-                    .collect();
-                Ok(serde_json::json!({ "workspaces": views }))
-            })
-        }
-    });
-
     registry.register("workspace", "create", {
         let workspaces = std::sync::Arc::clone(&workspaces);
         move |call: RemoteCall| {
@@ -4881,41 +4790,6 @@ fn register_rename(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
                 })
                 .unwrap_or(1);
             Ok(serde_json::json!({ "title": stored, "seq": seq }))
-        })
-    });
-}
-
-/// Registers `session.delete`.
-fn register_delete(
-    registry: &mut RemoteRegistry,
-    catalog: &Arc<dyn SessionCatalog>,
-    bus: Option<&Arc<crate::core::events::EventBus>>,
-) {
-    let catalog: Arc<dyn SessionCatalog> = Arc::clone(catalog);
-    let bus = bus.cloned();
-    registry.register("session", "delete", move |call| {
-        let catalog: Arc<dyn SessionCatalog> = Arc::clone(&catalog);
-        let bus = bus.clone();
-        Box::pin(async move {
-            let args = call_fields(&call.args);
-            let session_id = args
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RemoteError::InvalidArguments {
-                    namespace: "session".to_owned(),
-                    method: "delete".to_owned(),
-                    message: "`sessionId` is required".to_owned(),
-                })?
-                .to_owned();
-
-            let deleted = catalog.delete(&session_id).await?;
-            if deleted {
-                if let Some(bus) = bus {
-                    bus.emit::<crate::core::runtime::SessionRemoved>((session_id.clone(),));
-                    crate::session::notify_session_disposed(&bus, &session_id);
-                }
-            }
-            Ok(serde_json::json!({ "deleted": deleted }))
         })
     });
 }
@@ -5396,75 +5270,6 @@ pub fn register_command_methods(
                     "isError": true,
                 })),
             }
-        })
-    });
-}
-
-/// Registers the `extension.*` methods.
-///
-/// Extensions are code a deployment adds, and a client needs to see what is installed and approve it before it runs.
-/// The approval is its own method rather than part of `activate`: an approval granted as a side effect of activation
-/// is one nobody was asked for, which is exactly the defect the approval flow was added to fix.
-pub fn register_extension_methods(
-    registry: &mut RemoteRegistry,
-    extensions: &Arc<crate::extensions::Registry>,
-) {
-    let list = Arc::clone(extensions);
-    registry.register("extension", "list", move |_call: RemoteCall| {
-        let list = Arc::clone(&list);
-        Box::pin(async move {
-            let entries: Vec<serde_json::Value> = list
-                .ids()
-                .into_iter()
-                .filter_map(|id| {
-                    let definition = list.definition(&id)?;
-                    let status = list.status(&id)?;
-                    Some(serde_json::json!({
-                        "id": definition.id.as_str(),
-                        "name": definition.name,
-                        "description": definition.description,
-                        "source": definition.source,
-                        "requires": definition.requires,
-                        // Whether it may run is a separate fact from whether it is installed: a client that showed
-                        // "installed" as "running" would misreport every extension waiting for approval.
-                        "approvedBy": definition.approved_by,
-                        "status": status.as_str(),
-                    }))
-                })
-                .collect();
-            Ok(serde_json::json!({ "extensions": entries }))
-        })
-    });
-
-    let approve = Arc::clone(extensions);
-    registry.register("extension", "approve", move |call: RemoteCall| {
-        let approve = Arc::clone(&approve);
-        Box::pin(async move {
-            let id = call
-                .args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RemoteError::InvalidArguments {
-                    namespace: "extension".to_owned(),
-                    method: "approve".to_owned(),
-                    message: "`id` is required".to_owned(),
-                })?
-                .to_owned();
-            let by = call
-                .args
-                .get("by")
-                .and_then(Value::as_str)
-                .unwrap_or("client")
-                .to_owned();
-
-            approve
-                .approve(&id, by)
-                .map_err(|error| RemoteError::InvalidArguments {
-                    namespace: "extension".to_owned(),
-                    method: "approve".to_owned(),
-                    message: error.to_string(),
-                })?;
-            Ok(serde_json::json!({ "approved": true }))
         })
     });
 }

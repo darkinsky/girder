@@ -137,6 +137,14 @@ impl girder_core::Event for SessionExpired {
     type Args = ();
 }
 
+/// Published when a selected DeepSeek-account model requires the user to sign in first.
+pub struct ModelSignInRequired;
+
+impl girder_core::Event for ModelSignInRequired {
+    const NAME: &'static str = "deepseek-account/model-sign-in-required";
+    type Args = serde_json::Value;
+}
+
 // ---- surface constants ------------------------------------------------------------------------
 
 /// The namespace every method here is served under.

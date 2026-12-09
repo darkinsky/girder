@@ -40,10 +40,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use girder_core::{
-    AtomicError, BudgetDecision, ContextBudget, ContextUsage, Diagnosis, DirectoryCatalog, Mode,
-    ProjectionRegistry, Recovery, RemoteCall, RemoteError, RemoteRegistry, SessionCatalog,
-    SessionError, SessionEvent, SessionStore, check_context_budget, diagnose_session,
-    register_session_state_method, repair_session, suggest_tool_name,
+    AtomicError, BudgetDecision, ContextBudget, ContextUsage, DirectoryCatalog, Mode,
+    ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry, SessionCatalog,
+    SessionError, SessionEvent, SessionStore, check_context_budget, register_session_state_method, suggest_tool_name,
 };
 
 /// A fresh scratch tree, with its session directory created.
@@ -309,148 +308,8 @@ async fn an_empty_id_is_refused_without_minting_a_dot_prefixed_log() {
 
 // ---- 4. a log whose tail was never finished -----------------------------------------------------
 
-#[test]
-fn a_torn_tail_is_diagnosed_cut_and_readable_again() {
-    // The state a killed process leaves: complete frames, then the first bytes of one more. Reading
-    // cannot skip it -- the decoder fails on the truncation before it parses a line -- so the whole
-    // conversation is unreadable until the partial frame is removed.
-    let root = scratch("torn-tail");
-    let path = seed(&root, "s1", 2);
-    let whole = std::fs::read(&path).expect("seeded log");
 
-    let torn = frame_for(&SessionEvent::user_text("torn", "never finished"));
-    let keep = 12;
-    assert!(
-        keep < torn.len(),
-        "the kept prefix must leave the frame short"
-    );
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .expect("opened for append");
-    std::io::Write::write_all(&mut file, &torn[..keep]).expect("appended the prefix");
-    drop(file);
 
-    // The error names the layer, so an operator can tell a damaged log from a missing one.
-    let error = girder_core::read_session_file(&path).expect_err("a torn frame does not decode");
-    assert!(
-        matches!(error, SessionError::Compression(_)),
-        "a torn frame is reported as a decode failure: {error}"
-    );
-    assert!(
-        error.to_string().contains("session compression"),
-        "the message says which subsystem failed: {error}"
-    );
-
-    let damaged = std::fs::read(&path).expect("damaged log");
-    let diagnosis = diagnose_session(&path).expect("diagnosed");
-    // Diagnosis is a read: the bytes it just judged are still there, unchanged. A diagnosis that
-    // edited the file would destroy the evidence a repair is about to preserve.
-    assert_eq!(
-        std::fs::read(&path).expect("log after diagnosis"),
-        damaged,
-        "diagnose must not write to the log"
-    );
-
-    assert_eq!(diagnosis.readable, 2, "the two whole frames are readable");
-    assert!(diagnosis.torn_tail, "the file ends inside a frame");
-    assert_eq!(
-        diagnosis.torn_at,
-        Some(u64::try_from(whole.len()).expect("length fits")),
-        "the tear begins exactly where the good frames end"
-    );
-    assert_eq!(
-        diagnosis.action,
-        Recovery::TruncateTo {
-            bytes: u64::try_from(whole.len()).expect("length fits")
-        },
-        "the cut lands on the byte after the last whole frame"
-    );
-
-    repair_session(&path, &diagnosis).expect("a torn tail is repairable");
-
-    let events = girder_core::read_session_file(&path).expect("the repaired log decodes");
-    assert_eq!(events.len(), 2, "the repair removes no readable event");
-    assert!(
-        diagnosis_action_is_healthy(&path),
-        "a repaired log diagnoses healthy"
-    );
-    // The cut bytes are kept beside the log rather than deleted: they are the only record of what
-    // went wrong, and the repair is what destroys them.
-    assert!(
-        sessions(&root).join("s1.jsonl.zst.torn-0").exists(),
-        "the damaged bytes survive as evidence"
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// Whether `path` currently diagnoses as [`Recovery::Healthy`].
-fn diagnosis_action_is_healthy(path: &Path) -> bool {
-    diagnose_session(path).is_ok_and(|diagnosis| diagnosis.action == Recovery::Healthy)
-}
-
-#[test]
-fn a_torn_frame_in_the_middle_is_refused_instead_of_truncated() {
-    // After an unrepaired crash the store appends onto the tear on the next run, so the file
-    // becomes frames, a tear, frames. Cutting at the tear would delete readable events, and no
-    // reader can see them from the prefix alone -- so the only safe answer is to refuse and say
-    // what was found.
-    let root = scratch("torn-middle");
-    let first = frame_for(&SessionEvent::user_text("a", "one"));
-    let second = second_frame();
-    let third = frame_for(&SessionEvent::user_text("c", "written past the tear"));
-    let mut log = Vec::new();
-    log.extend_from_slice(&first);
-    log.extend_from_slice(&second);
-    // The tear: the first 12 bytes of a frame, then a complete one.
-    log.extend_from_slice(&frame_for(&SessionEvent::user_text("b", "never finished"))[..12]);
-    log.extend_from_slice(&third);
-    let path = sessions(&root).join("s1.jsonl.zst");
-    std::fs::write(&path, &log).expect("hand-built log");
-
-    let diagnosis = diagnose_session(&path).expect("diagnosed");
-
-    assert_eq!(diagnosis.readable, 2, "only the frames before the tear");
-    assert!(
-        !diagnosis.torn_tail,
-        "the file does not end inside a frame, so this is not a tail"
-    );
-    assert!(diagnosis.torn_at.is_some(), "the break is located");
-    let reason = match diagnosis.action {
-        Recovery::Unusable { ref reason } => reason.clone(),
-        ref other => panic!("a mid-log tear must be Unusable, got {other:?}"),
-    };
-    assert!(
-        reason.contains("starts at byte"),
-        "the reason locates the damage: {reason}"
-    );
-    assert!(
-        reason.contains("readable frame starts at byte"),
-        "and says why cutting there would lose data: {reason}"
-    );
-
-    let error = repair_session(&path, &diagnosis).expect_err("an unusable log is not repaired");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    let message = error.to_string();
-    assert!(
-        message.contains("cannot be repaired"),
-        "the refusal says the log was not fixed: {message}"
-    );
-    assert!(
-        message.contains("s1.jsonl.zst"),
-        "and names the file it refused to touch: {message}"
-    );
-    assert_eq!(
-        std::fs::read(&path).expect("log after refused repair"),
-        log,
-        "a refused repair must leave the log byte-identical"
-    );
-    assert!(
-        !sessions(&root).join("s1.jsonl.zst.torn-0").exists(),
-        "a refused repair writes no evidence file either"
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
 
 /// A second complete frame, built from a different event than the others.
 ///
@@ -738,33 +597,3 @@ async fn the_same_missing_session_reaches_a_client_as_four_different_answers() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn diagnosing_a_missing_log_is_an_error_rather_than_a_healthy_verdict() {
-    // A missing file is not a healthy log: `Healthy` would send the caller on to read a file that
-    // is not there, and `TruncateTo { bytes: 0 }` would create one. The distinction between "empty
-    // session" and "wrong path" has to survive, so absence is an error.
-    let root = scratch("missing-diagnose");
-    let path = sessions(&root).join("ghost.jsonl.zst");
-
-    let error = diagnose_session(&path).expect_err("a missing log cannot be diagnosed");
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    assert!(
-        !path.exists(),
-        "diagnosing a missing log must not create it"
-    );
-    assert!(entries(&sessions(&root)).is_empty());
-
-    // An *empty* log, by contrast, is healthy and reads as no events: the two states are different.
-    std::fs::write(&path, b"").expect("empty log");
-    let diagnosis: Diagnosis = diagnose_session(&path).expect("an empty log is diagnosable");
-    assert_eq!(diagnosis.action, Recovery::Healthy);
-    assert_eq!(diagnosis.readable, 0);
-    assert!(
-        SessionStore::new(&path)
-            .read_all()
-            .expect("reads")
-            .is_empty(),
-        "an empty log is an empty session, not a broken one"
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}

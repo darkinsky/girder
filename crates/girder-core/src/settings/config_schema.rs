@@ -822,3 +822,67 @@ fn expand_list(
     }
     Ok(parts)
 }
+
+/// Layered namespace schema registry for settings documents (aligns with upstream `packages/settings/settings`).
+///
+/// Plugins declare one [`Schema`] per `SettingsNamespace`. Resolving a namespace validates user
+/// overrides against that schema and fills omitted fields with their declared defaults.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsSchemaRegistry {
+    namespaces: std::collections::BTreeMap<String, Schema>,
+}
+
+impl SettingsSchemaRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers or replaces the schema for `namespace`.
+    pub fn register_namespace(&mut self, namespace: impl Into<String>, schema: Schema) {
+        self.namespaces.insert(namespace.into(), schema);
+    }
+
+    /// Unregisters a namespace schema (used on plugin Scope disposal).
+    pub fn unregister_namespace(&mut self, namespace: &str) -> Option<Schema> {
+        self.namespaces.remove(namespace)
+    }
+
+    /// Lists all registered namespaces in deterministic order.
+    #[must_use]
+    pub fn namespaces(&self) -> Vec<&str> {
+        self.namespaces.keys().map(String::as_str).collect()
+    }
+
+    /// Resolves `raw` against the registered schema for `namespace`, merging defaults and validating types.
+    ///
+    /// If `namespace` has no registered schema, returns `raw` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] when `raw` violates the namespace's schema.
+    pub fn resolve_namespace(&self, namespace: &str, raw: &Value) -> Result<Value, ValidationError> {
+        match self.namespaces.get(namespace) {
+            Some(schema) => resolve(raw, schema),
+            None => Ok(raw.clone()),
+        }
+    }
+
+    /// Resolves a whole layered settings document (`{ "<ns>": { ... } }`) against every registered namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first namespace's `(namespace, ValidationError)` on failure.
+    pub fn resolve_document(
+        &self,
+        document: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<std::collections::BTreeMap<String, Value>, (String, ValidationError)> {
+        let mut out = document.clone();
+        for (ns, schema) in &self.namespaces {
+            let input = document.get(ns).unwrap_or(&Value::Null);
+            let resolved = resolve(input, schema).map_err(|err| (ns.clone(), err))?;
+            out.insert(ns.clone(), resolved);
+        }
+        Ok(out)
+    }
+}

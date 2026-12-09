@@ -7,42 +7,11 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use serde_json::{Value, json};
-
-use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry};
+use serde_json::Value;
 
 use super::acp::Server as AcpServer;
 use super::jsonrpc::{Fault, Frame, decode_line, error_line, result_line};
 use super::sdk::Server as SdkServer;
-
-const ACP_METHODS: &[(&str, &str)] = &[
-    ("initialize", "initialize"),
-    ("authenticate", "authenticate"),
-    ("newSession", "session/new"),
-    ("listSessions", "session/list"),
-    ("resumeSession", "session/resume"),
-    ("closeSession", "session/close"),
-    ("setSessionConfigOption", "session/setConfigOption"),
-    ("prompt", "session/prompt"),
-    ("cancel", "session/cancel"),
-];
-
-const SDK_METHODS: &[(&str, &str)] = &[
-    ("initialize", "initialize"),
-    ("prompt", "session/prompt"),
-    ("query", "session/query"),
-    ("resume", "session/resume"),
-    ("wait", "session/wait"),
-    ("workingDirectoryGet", "session/working-directory/get"),
-    ("workingDirectorySet", "session/working-directory/set"),
-    ("shutdown", "shutdown"),
-];
-
-/// Registers the ACP and SDK methods.
-pub fn register_bridge_methods(registry: &mut RemoteRegistry) {
-    register_table(registry, "acp", ACP_METHODS, Arc::new(AcpServer::new()));
-    register_table(registry, "sdk", SDK_METHODS, Arc::new(SdkServer::new()));
-}
 
 /// Serves ACP on stdio. Stdout receives protocol frames only.
 ///
@@ -186,39 +155,6 @@ fn sdk_server_with(provider: Arc<dyn crate::LlmProvider>, model: impl Into<Strin
         .with_permission_presets(crate::credentials::permission_presets_rpc::default_catalogue())
 }
 
-fn register_table(
-    registry: &mut RemoteRegistry,
-    namespace: &str,
-    methods: &'static [(&str, &str)],
-    server: Arc<dyn Protocol>,
-) {
-    for (wire, protocol) in methods {
-        let server = Arc::clone(&server);
-        let wire_name = (*wire).to_owned();
-        let namespace_name = namespace.to_owned();
-        registry.register(namespace, wire, move |call: RemoteCall| {
-            let server = Arc::clone(&server);
-            let namespace = namespace_name.clone();
-            let method = wire_name.clone();
-            Box::pin(async move {
-                server
-                    .dispatch(protocol, &arguments(&call.args))
-                    .map_err(|fault| {
-                        if fault.code == -32602 {
-                            RemoteError::InvalidArguments {
-                                namespace,
-                                method,
-                                message: fault.message,
-                            }
-                        } else {
-                            RemoteError::Failed(fault.message)
-                        }
-                    })
-            })
-        });
-    }
-}
-
 /// Serves a protocol whose requests may contain a long-running prompt.
 ///
 /// Notifications are dispatched while request workers are running, so an ACP
@@ -299,19 +235,6 @@ where
     input_error.map_or(Ok(()), Err)
 }
 
-fn arguments(args: &Value) -> Value {
-    args.get("0")
-        .filter(|value| value.is_object())
-        .cloned()
-        .unwrap_or_else(|| {
-            if args.is_object() {
-                args.clone()
-            } else {
-                json!({})
-            }
-        })
-}
-
 trait Protocol: Send + Sync {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault>;
 
@@ -381,7 +304,7 @@ mod tests {
                     while !self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
-                    Ok(json!({ "stopReason": "cancelled" }))
+                    Ok(serde_json::json!({ "stopReason": "cancelled" }))
                 }
                 "cancel" => {
                     self.cancelled
@@ -446,108 +369,6 @@ mod tests {
                 .as_str()
                 .is_some_and(|id| id.starts_with("msg-")),
             "{responses:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_methods_share_the_stdio_handlers() {
-        let mut registry = RemoteRegistry::new();
-        register_bridge_methods(&mut registry);
-        let created = registry
-            .dispatch(
-                "acp",
-                "newSession",
-                RemoteCall {
-                    args: json!({ "0": { "cwd": "/tmp" } }),
-                    peer: "test".to_owned(),
-                },
-            )
-            .await
-            .expect("new");
-        let session_id = created["sessionId"].as_str().expect("id").to_owned();
-        let prompt = registry
-            .dispatch(
-                "acp",
-                "prompt",
-                RemoteCall {
-                    args: json!({
-                        "sessionId": session_id,
-                        "prompt": [{ "type": "text", "text": "hello" }]
-                    }),
-                    peer: "test".to_owned(),
-                },
-            )
-            .await
-            .expect_err("prompt");
-        assert!(prompt.to_string().contains("agent runner"));
-        let invalid = registry
-            .dispatch(
-                "acp",
-                "newSession",
-                RemoteCall {
-                    args: json!({ "cwd": "relative" }),
-                    peer: "test".to_owned(),
-                },
-            )
-            .await
-            .expect_err("relative");
-        assert_eq!(invalid.code(), "INVALID_ARGUMENTS");
-
-        let ready = registry
-            .dispatch(
-                "sdk",
-                "initialize",
-                RemoteCall {
-                    args: json!({ "cwd": "/tmp", "provider": "deepseek", "model": "test" }),
-                    peer: "test".to_owned(),
-                },
-            )
-            .await
-            .expect("sdk");
-        assert_eq!(ready["serverInfo"]["name"], "deepseek-harness-sdk-runtime");
-        let receipt = registry
-            .dispatch(
-                "sdk",
-                "prompt",
-                RemoteCall {
-                    args: json!({
-                        "sessionId": "s1",
-                        "contentBlocks": [{ "type": "text", "text": "hello" }]
-                    }),
-                    peer: "test".to_owned(),
-                },
-            )
-            .await
-            .expect("receipt");
-        assert!(
-            receipt["messageId"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("msg-")
-        );
-        registry
-            .dispatch(
-                "sdk",
-                "shutdown",
-                RemoteCall {
-                    args: json!({}),
-                    peer: "test".to_owned(),
-                },
-            )
-            .await
-            .expect("shutdown");
-        assert!(
-            registry
-                .dispatch(
-                    "sdk",
-                    "wait",
-                    RemoteCall {
-                        args: json!({ "sessionId": "s1" }),
-                        peer: "test".to_owned(),
-                    },
-                )
-                .await
-                .is_err()
         );
     }
 

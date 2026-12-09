@@ -113,7 +113,10 @@ impl ActionCards {
         let Some(card) = cards.get_mut(card_id) else {
             return refused("unknown");
         };
-        if let Some(session_id) = args.get("sessionId").and_then(Value::as_str)
+        if let Some(session_id) = args
+            .get("sessionId")
+            .or_else(|| args.get("agent"))
+            .and_then(Value::as_str)
             && session_id != card.session_id
         {
             return refused("unknown");

@@ -83,7 +83,6 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "lsp",
-    "session_search",
     "web_fetch",
     "web_search",
     "ask_user",
@@ -98,7 +97,8 @@ const READ_ONLY_TOOLS: &[&str] = &[
 /// the effect for `move_path`, which removes it, and a destination is always written.
 fn mutated_fields(tool: &str) -> Option<&'static [&'static str]> {
     match tool {
-        "write" | "edit" | "delete_path" | "make_dir" => Some(&["path"]),
+        "write" | "edit" => Some(&["file_path", "path"]),
+        "delete_path" | "make_dir" => Some(&["path"]),
         "copy_path" | "move_path" => Some(&["source", "destination"]),
         _ => None,
     }

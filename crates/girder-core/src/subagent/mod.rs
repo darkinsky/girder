@@ -29,6 +29,7 @@ pub mod model_tool;
 pub mod pool;
 pub mod providers;
 pub mod rpc;
+pub mod structured;
 pub mod subagent_final;
 pub mod tools;
 
@@ -262,9 +263,33 @@ pub fn subagent_tool(context: Arc<LoopContext>, max_depth: u32) -> ToolDefinitio
                 "prompt": {
                     "type": "string",
                     "description": "A complete, self-contained task description"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Short 3-5 word summary of the delegated task"
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional agent name for reuse and messaging"
+                },
+                "agent_preset": {
+                    "type": "string",
+                    "description": "Optional agent preset name"
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider route override"
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override"
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort level"
                 }
             },
-            "required": ["prompt"]
+            "required": ["prompt", "description"]
         }),
         Arc::new(
             move |args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {

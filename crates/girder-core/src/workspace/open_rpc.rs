@@ -52,19 +52,34 @@ pub fn register_open_workspace_path(
 
 /// Runs one open request.
 fn open(args: &Value, workspace: &Path, opener: &Arc<dyn Opener>) -> Result<Value, RemoteError> {
-    let path =
-        args.get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RemoteError::InvalidArguments {
-                namespace: NAMESPACE.to_owned(),
-                method: METHOD.to_owned(),
-                message: "`path` is required".to_owned(),
-            })?;
+    let req = args.get("request").unwrap_or(args);
+    let path = req
+        .get("path")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: METHOD.to_owned(),
+            message: "`path` is required".to_owned(),
+        })?;
+    if let Some(app) = req
+        .get("application")
+        .or_else(|| args.get("application"))
+        .and_then(Value::as_str)
+        && app.trim().is_empty()
+    {
+        return Err(RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: METHOD.to_owned(),
+            message: "`application` must not be empty".to_owned(),
+        });
+    }
 
-    // `action` mirrors upstream: omitted or `open` hands the file to its default program, `reveal` shows it in the file
-    // manager. Any other value is refused rather than defaulted, because a client that asked for something specific and
-    // silently got `open` would report the wrong thing to its user.
-    let reveal = match args.get("action").and_then(Value::as_str) {
+    let reveal = match req
+        .get("action")
+        .or_else(|| args.get("action"))
+        .and_then(Value::as_str)
+    {
         None | Some("open") => false,
         Some("reveal") => true,
         Some(other) => {

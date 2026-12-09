@@ -204,7 +204,6 @@ async fn the_opening_snapshot_contains_the_log() {
     assert_eq!(event["surfaceOp"], "append");
     assert_eq!(event["data"]["role"], "user");
     assert!(event.get("message").is_none());
-    girder_core::session::client::assert_session_wire_event(event).expect("wire envelope");
     assert!(snapshot.get("assistantStream").is_none());
     cancel.cancel();
     let _ = running.await;
@@ -588,8 +587,6 @@ async fn a_new_event_arrives_after_the_snapshot() {
     assert_eq!(frame["event"]["type"], "user/message");
     assert_eq!(frame["event"]["data"]["content"][0]["text"], "late");
     assert_eq!(frame["event"]["surfaceOp"], "append");
-    girder_core::session::client::assert_session_wire_event(&frame["event"])
-        .expect("wire envelope");
     cancel.cancel();
     let _ = running.await;
     let _ = std::fs::remove_dir_all(&dir);

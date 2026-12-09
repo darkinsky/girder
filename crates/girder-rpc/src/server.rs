@@ -20,11 +20,8 @@
 //! rather than merely reconnected.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::bounded_transport::{FrameKind, Outbound, SendOutcome};
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
@@ -42,207 +39,8 @@ use girder_core::host::webserver::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    DownlinkFrame, PendingWaterfalls, REMOTE_STREAM_MUX_PATH, RemoteEventId, RemoteEventOutcome,
-    RemoteEventRejection, RemoteEventResult, SessionState,
-};
+use crate::REMOTE_STREAM_MUX_PATH;
 
-/// The request header naming the API Peer a caller speaks for, in strict mode.
-///
-/// A header rather than the wire's own `peer` field: a body field is written by whoever sent the
-/// body, so admitting on it would make the identity a claim again. This mirrors upstream, where the
-/// credential is the socket's handshake, not the request payload.
-///
-/// A deployment that terminates a proxy or a browser session in front of this server is the one that
-/// sets this header; nothing in this crate mints a credential.
-pub const PEER_HEADER: &str = "x-girder-peer";
-
-/// Counts connection generations across the process, so two clients never share an id.
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// What a waterfall layer returns to the host after asking the client.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ClientAnswer {
-    /// The client delegated back to the host chain.
-    Next,
-    /// The client replaced the value.
-    Value(serde_json::Value),
-    /// The client refused.
-    Rejected(RemoteEventRejection),
-}
-
-/// A failure raised by the transport.
-#[derive(Debug, thiserror::Error)]
-pub enum TransportError {
-    /// The socket closed before the client answered.
-    #[error("connection closed while awaiting client answer")]
-    Closed,
-
-    /// The client's result did not match the pending waterfall.
-    #[error("unexpected result `{event_id}`: {reason}")]
-    UnexpectedResult {
-        /// The id the client sent.
-        event_id: RemoteEventId,
-        /// Why it was rejected.
-        reason: String,
-    },
-}
-
-/// A handle the host uses to push frames to one connected client.
-///
-/// Cloneable and `Send`, so a waterfall layer or an event forwarder can hold one without owning the
-/// socket.
-#[derive(Clone)]
-pub struct ClientHandle {
-    /// This generation's identity.
-    pub client_id: String,
-    outbound: Outbound,
-    /// Resolutions for waterfalls awaiting a client answer.
-    answers: Arc<
-        tokio::sync::Mutex<
-            std::collections::HashMap<RemoteEventId, tokio::sync::oneshot::Sender<ClientAnswer>>,
-        >,
-    >,
-    /// Waterfalls delivered and not yet answered, for diagnostics and disconnect cleanup.
-    pending: Arc<tokio::sync::Mutex<PendingWaterfalls>>,
-    next_id: Arc<AtomicU64>,
-}
-
-impl std::fmt::Debug for ClientHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClientHandle")
-            .field("client_id", &self.client_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl ClientHandle {
-    /// Builds a handle over an existing outbound channel.
-    ///
-    /// For a caller that owns the write half itself — a test, or a future transport that is not a
-    /// WebSocket. The production path constructs the same struct inside [`serve`].
-    #[must_use]
-    pub fn test_handle(client_id: impl Into<String>, outbound: Outbound) -> Self {
-        Self {
-            client_id: client_id.into(),
-            outbound,
-            answers: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-            pending: Arc::new(tokio::sync::Mutex::new(PendingWaterfalls::new())),
-            next_id: Arc::new(AtomicU64::new(1)),
-        }
-    }
-
-    /// Sends a frame, reporting whether the client is still connected.
-    pub fn send(&self, frame: DownlinkFrame) -> bool {
-        // A full queue drops a notification and keeps the connection. A dropped `ready` or
-        // `waterfall` is different: the client cannot join the generation, or the host waits on an
-        // answer that will never arrive. Those are reported as a closed send so `ask` fails the
-        // call instead of parking it.
-        let kind = FrameKind::of(&frame);
-        match self.outbound.send(frame) {
-            SendOutcome::Queued => true,
-            SendOutcome::Closed => false,
-            SendOutcome::Dropped => !matches!(kind, FrameKind::Ready | FrameKind::Waterfall),
-        }
-    }
-
-    /// Asks the client to resolve a waterfall, awaiting its answer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransportError::Closed`] when the connection drops first. That is not an error the
-    /// caller can retry: the generation is gone, so the correct response is to fall back to the
-    /// host's own behaviour rather than wait forever.
-    pub async fn ask(
-        &self,
-        event: impl Into<String>,
-        agent_id: impl Into<String>,
-        request: serde_json::Map<String, serde_json::Value>,
-        cancel: CancellationToken,
-    ) -> Result<ClientAnswer, TransportError> {
-        let event = event.into();
-        let value = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let event_id = format!("{}-{value}", self.client_id);
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut answers = self.answers.lock().await;
-            answers.insert(event_id.clone(), tx);
-        }
-        {
-            let mut pending = self.pending.lock().await;
-            pending.insert(event_id.clone(), event.clone());
-        }
-
-        let frame = DownlinkFrame::Waterfall {
-            event,
-            event_id: event_id.clone(),
-            agent_id: agent_id.into(),
-            request,
-        };
-        if !self.send(frame) {
-            self.forget(&event_id).await;
-            return Err(TransportError::Closed);
-        }
-
-        tokio::select! {
-            () = cancel.cancelled() => {
-                // Tell the client to stop working on it, then abandon.
-                let _ = self.send(DownlinkFrame::Cancel { event_id: event_id.clone() });
-                self.forget(&event_id).await;
-                Err(TransportError::Closed)
-            }
-            answer = rx => {
-                self.forget(&event_id).await;
-                answer.map_err(|_| TransportError::Closed)
-            }
-        }
-    }
-
-    /// Number of waterfalls awaiting an answer.
-    pub async fn pending_count(&self) -> usize {
-        self.pending.lock().await.len()
-    }
-
-    async fn forget(&self, event_id: &str) {
-        self.answers.lock().await.remove(event_id);
-        self.pending.lock().await.take(event_id);
-    }
-
-    /// Applies one uplink result, returning it to the waiting [`ClientHandle::ask`].
-    async fn deliver(&self, result: RemoteEventResult) -> Result<(), TransportError> {
-        if result.client_id != self.client_id {
-            return Err(TransportError::UnexpectedResult {
-                event_id: result.event_id,
-                reason: format!(
-                    "generation mismatch (expected `{}`, got `{}`)",
-                    self.client_id, result.client_id
-                ),
-            });
-        }
-
-        let Some(sender) = self.answers.lock().await.remove(&result.event_id) else {
-            return Err(TransportError::UnexpectedResult {
-                event_id: result.event_id,
-                reason: "no pending waterfall with this id".to_owned(),
-            });
-        };
-        self.pending.lock().await.take(&result.event_id);
-
-        let answer = match result.outcome {
-            RemoteEventOutcome::Next => ClientAnswer::Next,
-            RemoteEventOutcome::Result { value } => {
-                ClientAnswer::Value(value.unwrap_or(serde_json::Value::Null))
-            }
-            RemoteEventOutcome::Rejected { error } => ClientAnswer::Rejected(error),
-        };
-        // The receiver may have been dropped by a cancellation; that is not an error to report.
-        let _ = sender.send(answer);
-        Ok(())
-    }
-}
-
-/// The RPC server: a router plus the state a connection needs.
 #[derive(Clone)]
 pub struct RpcServer {
     bus: Arc<EventBus>,
@@ -281,6 +79,20 @@ pub struct RpcServer {
     file_uploads: Option<FileUploadsContext>,
     /// Host open-in-app catalog, icon, and launch service.
     open_in_app: Arc<girder_core::OpenInAppService>,
+    /// Maximum readable byte size for `GET/HEAD /api/file`.
+    max_file_bytes: u64,
+    /// Desktop environment reported by `GET /api/present.host` and native-open routes.
+    desktop: Arc<girder_core::DesktopEnvironment>,
+    /// Optional session catalog used by `/api/present.open` (falls back to `file_uploads.catalog`).
+    session_catalog: Option<Arc<dyn girder_core::SessionCatalog>>,
+    /// Workspace turn change summaries & diffs served by `/api/changes.*`.
+    workspace_changes: Arc<crate::routes::WorkspaceChangesStore>,
+    /// Plugin detail image roots served by `/api/plugin-{market,manager}/detail-file`.
+    plugin_detail_files: Arc<crate::routes::PluginDetailFilesStore>,
+    /// Remote connection & device pairing state machine shared with `remoteConnection.*` RPCs.
+    remote_connection: Arc<girder_core::RemoteConnectionService>,
+    /// Pending MCP OAuth browser callbacks served by `GET /mcp/oauth/callback/{key}`.
+    mcp_oauth_callbacks: Arc<crate::routes::McpOAuthCallbacks>,
 }
 
 /// Dependencies for `POST /api/session/uploadFileBinary`.
@@ -316,6 +128,13 @@ impl RpcServer {
             tls: None,
             file_uploads: None,
             open_in_app: girder_core::OpenInAppService::from_process(),
+            max_file_bytes: crate::routes::DEFAULT_MAX_FILE_BYTES,
+            desktop: Arc::new(girder_core::DesktopEnvironment::detect()),
+            session_catalog: None,
+            workspace_changes: Arc::new(crate::routes::WorkspaceChangesStore::new()),
+            plugin_detail_files: Arc::new(crate::routes::PluginDetailFilesStore::new()),
+            remote_connection: Arc::new(girder_core::RemoteConnectionService::default()),
+            mcp_oauth_callbacks: Arc::new(crate::routes::McpOAuthCallbacks::new()),
         }
     }
 
@@ -452,6 +271,111 @@ impl RpcServer {
         self
     }
 
+    /// Sets the maximum file byte limit served by `GET/HEAD /api/file`.
+    #[must_use]
+    pub fn with_max_file_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_file_bytes = max_bytes;
+        self
+    }
+
+    /// Replaces the desktop environment metadata served by `GET /api/present.host`.
+    #[must_use]
+    pub fn with_desktop_environment(
+        mut self,
+        desktop: Arc<girder_core::DesktopEnvironment>,
+    ) -> Self {
+        self.desktop = desktop;
+        self
+    }
+
+    /// Sets the session catalog used by deliverables routes (`/api/present.open`).
+    #[must_use]
+    pub fn with_session_catalog(
+        mut self,
+        catalog: Arc<dyn girder_core::SessionCatalog>,
+    ) -> Self {
+        self.session_catalog = Some(catalog);
+        self
+    }
+
+    /// Installs the workspace change summary store served by `/api/changes.*`.
+    #[must_use]
+    pub fn with_workspace_changes(
+        mut self,
+        store: Arc<crate::routes::WorkspaceChangesStore>,
+    ) -> Self {
+        self.workspace_changes = store;
+        self
+    }
+
+    /// Installs the plugin detail file store served by `/api/plugin-{market,manager}/detail-file`.
+    #[must_use]
+    pub fn with_plugin_detail_files(
+        mut self,
+        store: Arc<crate::routes::PluginDetailFilesStore>,
+    ) -> Self {
+        self.plugin_detail_files = store;
+        self
+    }
+
+    /// Installs the shared `RemoteConnectionService` serving `POST /?login=qr` and `/pairing/*`.
+    #[must_use]
+    pub fn with_remote_connection(
+        mut self,
+        service: Arc<girder_core::RemoteConnectionService>,
+    ) -> Self {
+        self.remote_connection = service;
+        self
+    }
+
+    /// Installs the shared MCP OAuth callback registry serving `GET /mcp/oauth/callback/{key}`.
+    #[must_use]
+    pub fn with_mcp_oauth_callbacks(
+        mut self,
+        callbacks: Arc<crate::routes::McpOAuthCallbacks>,
+    ) -> Self {
+        self.mcp_oauth_callbacks = callbacks;
+        self
+    }
+
+    pub(crate) fn max_file_bytes(&self) -> u64 {
+        self.max_file_bytes
+    }
+
+    pub(crate) fn desktop_environment(&self) -> &girder_core::DesktopEnvironment {
+        &self.desktop
+    }
+
+    pub(crate) fn session_catalog(&self) -> Option<&Arc<dyn girder_core::SessionCatalog>> {
+        self.session_catalog
+            .as_ref()
+            .or_else(|| self.file_uploads.as_ref().map(|u| &u.catalog))
+    }
+
+    pub(crate) fn workspace_changes(&self) -> &crate::routes::WorkspaceChangesStore {
+        &self.workspace_changes
+    }
+
+    pub(crate) fn plugin_detail_files(&self) -> &crate::routes::PluginDetailFilesStore {
+        &self.plugin_detail_files
+    }
+
+    pub(crate) fn remote_connection(&self) -> &girder_core::RemoteConnectionService {
+        &self.remote_connection
+    }
+
+    pub(crate) fn mcp_oauth_callbacks(&self) -> &crate::routes::McpOAuthCallbacks {
+        &self.mcp_oauth_callbacks
+    }
+
+    pub(crate) fn browser_auth_ref(&self) -> Option<&crate::BrowserAuth> {
+        self.browser_auth.as_deref()
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     /// The route table that admits production HTTP and upgrade paths.
     ///
     /// Axum still owns the handlers. This table owns the policy: `/oauth/callback` is anonymous,
@@ -473,6 +397,29 @@ impl RpcServer {
                 anonymous.clone(),
             )
             .expect("oauth callback is registered once");
+        routes
+            .register_with_auth(
+                RouteKind::Prefix,
+                "/mcp/oauth/callback",
+                Responder::Handler,
+                anonymous.clone(),
+            )
+            .expect("mcp oauth callback is registered once");
+        for pairing_path in [
+            "/pairing/client.js",
+            "/pairing/request",
+            "/pairing/status",
+            "/pairing/cancel",
+        ] {
+            routes
+                .register_with_auth(
+                    RouteKind::Exact,
+                    pairing_path,
+                    Responder::Handler,
+                    anonymous.clone(),
+                )
+                .expect("pairing route is registered once");
+        }
         routes
             .register_with_auth(
                 RouteKind::Exact,
@@ -500,16 +447,6 @@ impl RpcServer {
                 required.clone(),
             )
             .expect("open-in-app prefix is registered once");
-        if self.remote.is_some() {
-            routes
-                .register_with_auth(
-                    RouteKind::Exact,
-                    INVOKE_PATH,
-                    Responder::Handler,
-                    required.clone(),
-                )
-                .expect("invoke route is registered once");
-        }
         if self.file_uploads.is_some() {
             routes
                 .register_with_auth(
@@ -542,14 +479,57 @@ impl RpcServer {
     pub fn router(self) -> Router {
         let mut router = Router::new()
             .route(REMOTE_STREAM_MUX_PATH, get(upgrade))
-            .route("/oauth/callback", get(oauth_callback));
-        if self.remote.is_some() {
-            router = router.route(
-                INVOKE_PATH,
-                axum::routing::post(invoke)
-                    .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            .route("/oauth/callback", get(oauth_callback))
+            .route(
+                "/mcp/oauth/callback/{key}",
+                axum::routing::any(crate::routes::mcp_oauth_callback),
+            )
+            .route(
+                "/pairing/client.js",
+                axum::routing::any(crate::routes::pairing_client_js),
+            )
+            .route(
+                "/pairing/request",
+                axum::routing::any(crate::routes::pairing_request),
+            )
+            .route(
+                "/pairing/status",
+                axum::routing::any(crate::routes::pairing_status),
+            )
+            .route(
+                "/pairing/cancel",
+                axum::routing::any(crate::routes::pairing_cancel),
+            )
+            .route("/", axum::routing::any(root_dispatch))
+            .route("/api/file", axum::routing::any(crate::routes::api_file))
+            .route(
+                "/api/present.host",
+                axum::routing::any(crate::routes::api_present_host),
+            )
+            .route(
+                "/api/present.open",
+                axum::routing::any(crate::routes::api_present_open),
+            )
+            .route(
+                "/api/changes.summary",
+                axum::routing::any(crate::routes::api_changes_summary),
+            )
+            .route(
+                "/api/changes.diff",
+                axum::routing::any(crate::routes::api_changes_diff),
+            )
+            .route(
+                "/api/changes.open",
+                axum::routing::any(crate::routes::api_changes_open),
+            )
+            .route(
+                "/api/plugin-market/detail-file",
+                axum::routing::any(crate::routes::api_plugin_market_detail_file),
+            )
+            .route(
+                "/api/plugin-manager/detail-file",
+                axum::routing::any(crate::routes::api_plugin_manager_detail_file),
             );
-        }
         if self.file_uploads.is_some() {
             router = router.route(
                 "/api/session/uploadFileBinary",
@@ -558,8 +538,6 @@ impl RpcServer {
             );
         }
         // The browser Connection transport uses one envelope for every `/api/<endpoint>` call.
-        // Keep the older `remote.invoke` shape mounted for existing callers, but reserve the
-        // endpoint namespace so `$events/result` and generated Remote methods share one contract.
         router = router.route(
             "/api/{*endpoint}",
             axum::routing::post(rpc_call)
@@ -671,25 +649,6 @@ async fn gzip_http_response(
 /// the per-connection [`girder_core::Quota::max_request_bytes`].
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
-/// How many downlink frames one connection may have queued.
-///
-/// Past this the producer drops the frame and counts it. `ready` and `waterfall` are treated as a
-/// failed send so the host does not wait on a frame the socket will never write.
-const OUTBOUND_CAPACITY: usize = 256;
-
-/// The admission policy for one WebSocket.
-///
-/// The bucket allows a burst of one second and then refills at the same rate. The reader is the
-/// only caller, so the in-flight ceiling bounds work that is still inside `deliver` or a subscribe
-/// dispatch, not messages sitting in a process-wide queue.
-fn connection_quota() -> girder_core::Quota {
-    girder_core::Quota {
-        in_flight: 32,
-        per_second: 256,
-        max_request_bytes: MAX_REQUEST_BYTES,
-    }
-}
-
 /// Handles the envelope used by the upstream Connection RPC transport.
 async fn rpc_call(
     State(server): State<RpcServer>,
@@ -697,9 +656,6 @@ async fn rpc_call(
     axum::extract::Path(endpoint): axum::extract::Path<String>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    if endpoint == "remote.invoke" && server.remote.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let Some(object) = body.as_object() else {
         return rpc_error_response(
             "",
@@ -1357,6 +1313,17 @@ async fn open_in_app_open(
     }
 }
 
+async fn root_dispatch(
+    State(server): State<RpcServer>,
+    request: axum::extract::Request,
+) -> Response {
+    if request.method() == axum::http::Method::POST && crate::routes::is_qr_login_uri(request.uri())
+    {
+        return crate::routes::remote_qr_login(State(server), request).await;
+    }
+    static_frontend(State(server), request).await
+}
+
 /// Answers a frontend fallback request through the same static-serving contract used by the host
 /// implementation. The index gets the readiness marker and a relative base so a dist bundle works
 /// at both `/` and a mounted path.
@@ -1676,132 +1643,6 @@ fn static_response_response(
     response
 }
 
-/// HTTP endpoint for unary Remote calls.
-///
-/// Upstream carries these over the same mux as logical streams. A separate POST is simpler and
-/// equivalent for a unary call: there is no stream to multiplex.
-pub const INVOKE_PATH: &str = "/api/remote.invoke";
-
-/// Handles one unary Remote call.
-///
-/// # Two modes, one handler
-///
-/// Without a [`PeerDirectory`] this is the legacy path: `request.peer` is copied into the call and
-/// carried unverified, which is what every client of this crate speaks today. With a directory the
-/// request is admitted first, the admitted [`Peer`] builds the call through
-/// [`admitted_call`](girder_core::api::gateway::admitted_call), and `request.peer` is only ever
-/// compared — never used. The two modes are one handler so a deployment cannot end up running a
-/// different code path than the one its tests exercised.
-async fn invoke(
-    State(server): State<RpcServer>,
-    headers: HeaderMap,
-    axum::Json(request): axum::Json<crate::InvokeRemoteRequest>,
-) -> Response {
-    use axum::http::StatusCode;
-
-    let Some(remote) = &server.remote else {
-        return (
-            StatusCode::NOT_FOUND,
-            axum::Json(crate::InvokeResponse::Error {
-                error: crate::RemoteEventRejection {
-                    name: "NotFound".to_owned(),
-                    message: "this server exposes no Remote methods".to_owned(),
-                    code: Some("NOT_IMPLEMENTED".to_owned()),
-                    details: None,
-                },
-            }),
-        )
-            .into_response();
-    };
-
-    // The claim, if there is one. `""` means "no claim" because the request type requires the field
-    // and this crate does not own that type's serde attributes.
-    let claimed = Some(request.peer.as_str()).filter(|peer| !peer.is_empty());
-
-    let call = match &server.directory {
-        None => girder_core::RemoteCall {
-            args: serde_json::Value::Object(request.args),
-            peer: request.peer,
-        },
-        Some(directory) => {
-            let peer = match admit(directory, &server, &headers) {
-                Ok(peer) => peer,
-                Err(rejection) => {
-                    return rejection_response(
-                        status_of(rejection),
-                        format!(
-                            "the request was not admitted to `{}.{}`: {rejection:?}",
-                            request.namespace, request.method
-                        ),
-                    );
-                }
-            };
-            // Only now, with an identity the transport chose, is the wire field worth looking at:
-            // it must agree. A disagreement is refused rather than resolved in the Peer's favour,
-            // because the caller believes it is someone else and silently serving the request would
-            // leave that belief intact.
-            if let Some(claimed) = claimed {
-                if claimed != peer.id().as_str() {
-                    return rejection_response(
-                        StatusCode::FORBIDDEN,
-                        format!(
-                            "the request claims peer `{claimed}` but was admitted as `{}`",
-                            peer.id()
-                        ),
-                    );
-                }
-            }
-            match girder_core::api::gateway::admitted_call(
-                &peer,
-                serde_json::Value::Object(request.args),
-            ) {
-                Ok(call) => call,
-                Err(error) => {
-                    return rejection_response(StatusCode::FORBIDDEN, error.to_string());
-                }
-            }
-        }
-    };
-
-    let response = match remote
-        .dispatch(&request.namespace, &request.method, call)
-        .await
-    {
-        Ok(value) => crate::InvokeResponse::Ok { value },
-        Err(error) => crate::InvokeResponse::Error {
-            error: crate::RemoteEventRejection {
-                name: "RemoteError".to_owned(),
-                message: error.to_string(),
-                code: Some(error.wire_code().into_owned()),
-                details: None,
-            },
-        },
-    };
-
-    // A method that ran and reported a domain failure is a successful HTTP exchange: the transport
-    // did its job. A 500 would make a client retry a call that already has an answer.
-    (StatusCode::OK, axum::Json(response)).into_response()
-}
-
-/// A JSON refusal, so a strict-mode client sees the same envelope as any other answer.
-///
-/// The status carries the admission outcome and the body carries the reason: a client that only
-/// checks the status still learns *that* it was refused, and one that reads the body learns why.
-fn rejection_response(status: axum::http::StatusCode, message: String) -> Response {
-    (
-        status,
-        axum::Json(crate::InvokeResponse::Error {
-            error: crate::RemoteEventRejection {
-                name: "AccessDenied".to_owned(),
-                message,
-                code: Some("remote-access/denied".to_owned()),
-                details: None,
-            },
-        }),
-    )
-        .into_response()
-}
-
 /// Refuses a matched route before its handler reads the body.
 ///
 /// Anonymous routes, including `/oauth/callback`, pass through with no peer. A deny policy is `403`
@@ -1833,6 +1674,15 @@ async fn admit_http(
     let matched = routes
         .match_route(&path)
         .map(|(matched, _, _)| matched.to_owned());
+    // Upstream DNS-rebinding & cross-site source fence (packages/client/connection/src/api-request-trust.ts):
+    // applies to matched anonymous and required routes outside `/connect`.
+    // OAuth browser redirects carry `Sec-Fetch-Site: cross-site` from the IdP, so only the Host fence applies there.
+    if path != "/connect" {
+        let allow_cross_site = path == "/oauth/callback" || path.starts_with("/mcp/oauth/callback/");
+        if !source_is_trusted(request.headers(), &server.trusted_origins, allow_cross_site) {
+            return plain_webserver_response(403, "forbidden".to_owned());
+        }
+    }
     if let Some(policy) = policy.filter(|policy| *policy != WebAuthPolicy::Deny) {
         if let Some(response) = authorize_listener(
             &server,
@@ -1942,16 +1792,7 @@ fn refusal_before_handler(
                 return None;
             }
             match matched? {
-                INVOKE_PATH => {
-                    let directory = server.directory.as_ref()?;
-                    admit(directory, server, headers).err().map(|rejection| {
-                        rejection_response(
-                            status_of(rejection),
-                            format!("the request was not admitted: {rejection:?}"),
-                        )
-                    })
-                }
-                "/open-in-app" => {
+                "/api" | "/open-in-app" => {
                     let directory = server.directory.as_ref()?;
                     admit(directory, server, headers).err().map(|rejection| {
                         (status_of(rejection), format!("{rejection:?}")).into_response()
@@ -2010,25 +1851,73 @@ fn presented_credential(server: &RpcServer, headers: &HeaderMap) -> PresentedCre
         }
         return PresentedCredential::None;
     }
-    match headers
-        .get(PEER_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-    {
-        Some(id) => PresentedCredential::Api(id.to_owned()),
-        None if server.local_owner => PresentedCredential::Browser,
-        None => PresentedCredential::None,
+    if server.local_owner {
+        PresentedCredential::Browser
+    } else {
+        PresentedCredential::None
     }
 }
 
-/// Whether the request passed the Host/Origin fence.
+/// Whether the request passed the Host DNS-rebinding, Fetch-Metadata, and Origin fences.
 ///
-/// A missing `Origin` is trusted: browsers attach it to cross-origin POSTs, so its absence means the
-/// caller is not a page — and a page is the only thing that can be rebound onto this port. A present
-/// `Origin` is trusted when it is loopback (a page served by this host) or when the deployment named
-/// it in [`RpcServer::trusting_origins`]. Everything else, including the literal `null` a sandboxed
-/// frame sends, is refused.
-fn origin_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
+/// Mirrors upstream `packages/client/connection/src/api-request-trust.ts`:
+/// 1. When a `Host` header is present, its hostname must be loopback (`localhost` / loopback IP)
+///    or match one of `trusted_origins` (exact `host:port` or hostname).
+/// 2. Unless `allow_cross_site` is true (external OAuth IdP redirects), `Sec-Fetch-Site: cross-site`
+///    is rejected.
+/// 3. When `Origin` is present, it must be loopback or explicitly listed in `trusted_origins`
+///    (`Origin: null` is rejected).
+fn source_is_trusted(
+    headers: &HeaderMap,
+    trusted_origins: &[String],
+    allow_cross_site: bool,
+) -> bool {
+    if let Some(raw_host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+    {
+        let host_trimmed = raw_host.trim();
+        let parsed = url::Url::parse(&format!("http://{host_trimmed}")).ok();
+        let Some(host_url) = parsed else {
+            return false;
+        };
+        let Some(hostname) = host_url.host_str() else {
+            return false;
+        };
+        let host_ok = hostname.eq_ignore_ascii_case("localhost")
+            || girder_core::is_loopback_host(hostname)
+            || trusted_origins.iter().any(|allowed| {
+                let candidate = allowed.trim().trim_end_matches('/');
+                let candidate_url = if candidate.contains("://") {
+                    url::Url::parse(candidate).ok()
+                } else {
+                    url::Url::parse(&format!("http://{candidate}")).ok()
+                };
+                let Some(cu) = candidate_url else {
+                    return false;
+                };
+                match (cu.port(), host_url.port()) {
+                    (Some(cp), hp) => {
+                        cu.host_str().is_some_and(|ch| ch.eq_ignore_ascii_case(hostname))
+                            && hp == Some(cp)
+                    }
+                    (None, _) => cu
+                        .host_str()
+                        .is_some_and(|ch| ch.eq_ignore_ascii_case(hostname)),
+                }
+            });
+        if !host_ok {
+            return false;
+        }
+    }
+    if !allow_cross_site
+        && headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
+    }
     let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -2049,56 +1938,11 @@ fn origin_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_else(|| hostname_of(authority).to_owned());
-    // `localhost` is a name, not an address, so the literal parser does not accept it — but it is
-    // the spelling a page served from this machine most often sends, and refusing it would make the
-    // loopback rule unusable in practice.
     host.eq_ignore_ascii_case("localhost") || girder_core::is_loopback_host(&host)
 }
 
-/// Rewrites one uplink control to speak for the admitted Peer, or refuses it.
-///
-/// [`SubscriptionHub`](crate::SubscriptionHub) reads the identity from the request it is handed, and
-/// that type belongs to the protocol layer rather than this one. Rather than teaching the hub about
-/// Peers, the transport admits the control here and then *replaces* the claimed identity with the
-/// admitted one: after this function returns, there is no path by which a subscription can speak for
-/// a Peer other than the socket's.
-///
-/// `None` means the control was refused and a [`SubscribeResult`](crate::DownlinkFrame::SubscribeResult)
-/// with `ok: false` has already been sent. The socket stays open — one bad request must not cost the
-/// client its session, which is the same rule the hub applies to its own refusals.
-///
-/// A `subscribe` that names no Peer is accepted: the identity it would otherwise carry is the
-/// connection's, and requiring a redundant echo would break clients that never sent one.
-fn admit_control(
-    peer: &Peer,
-    handle: &ClientHandle,
-    control: crate::SubscriptionControl,
-) -> Option<crate::SubscriptionControl> {
-    let crate::SubscriptionControl::Subscribe(mut request) = control else {
-        // `unsubscribe` carries an id and nothing else, so there is no identity to check.
-        return Some(control);
-    };
-    let claimed = request.peer.clone();
-    let refused = if !claimed.is_empty() && claimed.as_str() != peer.id().as_str() {
-        Some(format!(
-            "this connection was admitted as `{}`, not `{claimed}`",
-            peer.id()
-        ))
-    } else {
-        peer.assert_live(&request.qualified())
-            .err()
-            .map(|error| error.to_string())
-    };
-    if let Some(reason) = refused {
-        handle.send(crate::DownlinkFrame::SubscribeResult {
-            id: request.id,
-            ok: false,
-            error: Some(reason),
-        });
-        return None;
-    }
-    peer.id().as_str().clone_into(&mut request.peer);
-    Some(crate::SubscriptionControl::Subscribe(request))
+fn origin_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
+    source_is_trusted(headers, trusted_origins, false)
 }
 
 /// Admits one socket, returning its [`Connection`] or the status to refuse the upgrade with.
@@ -2179,206 +2023,25 @@ async fn upgrade(
     if let WebserverDecision::Respond { status, body } = decision {
         return plain_webserver_response(status, body);
     }
-    // The upstream stream mux is the protocol on this path. The old event generation remains
-    // available only for callers that explicitly opt into it while local compatibility consumers
-    // migrate; browser, Node, and other clients all get the standard mux by default.
-    let legacy = uri
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .any(|part| part == "legacy=1");
     ws.max_message_size(MAX_REQUEST_BYTES)
         .max_frame_size(MAX_REQUEST_BYTES)
         .on_upgrade(move |socket| async move {
-            if !legacy {
-                crate::mux::serve(
-                    socket,
-                    Arc::clone(&server.bus),
-                    Arc::clone(&server.watch),
-                    server.remote.clone(),
-                    connection,
-                    Arc::clone(&server.event_pending),
-                    Arc::clone(&server.event_cancels),
-                    Arc::clone(&server.event_streams),
-                    server.shutdown.clone(),
-                )
-                .await;
-            } else {
-                let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
-                let client_id = format!("gen-{generation}");
-                let state = Arc::new(SessionState::new(client_id, Arc::clone(&server.bus)));
-                serve_full(
-                    socket,
-                    state,
-                    server.watch.as_ref().clone(),
-                    server.remote.clone(),
-                    connection,
-                )
-                .await;
-            }
+            crate::mux::serve(
+                socket,
+                Arc::clone(&server.bus),
+                Arc::clone(&server.watch),
+                server.remote.clone(),
+                connection,
+                Arc::clone(&server.event_pending),
+                Arc::clone(&server.event_cancels),
+                Arc::clone(&server.event_streams),
+                server.shutdown.clone(),
+            )
+            .await;
         })
         .into_response()
 }
 
-/// Runs one connection to completion.
-///
-/// Split from the axum handler so a test can drive it over a duplex stream without a real socket.
-/// Without a Remote registry there is nothing to subscribe to, so this is [`serve_full`] with the
-/// subscription path turned off.
-pub async fn serve(socket: WebSocket, state: Arc<SessionState>, watch: Vec<&'static str>) {
-    serve_full(socket, state, watch, None, None).await;
-}
-
-/// Runs one connection with an optional subscription hub and an optional admitted Peer.
-///
-/// One reader loop serves both uplinks because the socket is the same: dispatching on `type` costs a
-/// field read, while a second reader would need the socket split and would race for the frames.
-///
-/// # The Peer is the connection's, not the frame's
-///
-/// `connection` is `Some` exactly when this server was built with a [`PeerDirectory`]
-/// *and* the socket was admitted. When it is, every subscription the socket opens speaks for that
-/// Peer: [`admitted_call`] builds the call, a disposed Peer
-/// stops the poller, and the `peer` field on each `subscribe` frame is refused if it disagrees. When
-/// it is `None` the legacy behaviour is unchanged — the frame's own `peer` string is carried.
-async fn serve_full(
-    socket: WebSocket,
-    state: Arc<SessionState>,
-    watch: Vec<&'static str>,
-    remote: Option<Arc<girder_core::RemoteRegistry>>,
-    connection: Option<Connection>,
-) {
-    use futures::stream::StreamExt as _;
-
-    let (outbound_tx, mut outbound_rx) = Outbound::new(OUTBOUND_CAPACITY);
-    let (mut sink, mut stream) = socket.split();
-
-    let handle = ClientHandle {
-        client_id: state.client_id.clone(),
-        outbound: outbound_tx.clone(),
-        answers: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        // Shared, not copied: the same map the session state drains on close.
-        pending: Arc::clone(&state.pending),
-        next_id: Arc::new(AtomicU64::new(1)),
-    };
-
-    // The Peer this socket speaks for. A clone is kept for the teardown so "the socket closed" and
-    // "the Peer is gone" stay one event; `SubscriptionHub` gets its own clone, which shares the same
-    // lifetime because every `Peer` clone shares one.
-    let peer = connection
-        .as_ref()
-        .map(|connection| connection.peer().clone());
-
-    // Built before the first frame is written so a client that subscribes immediately after `ready`
-    // finds a hub rather than a race. Absent when the server exposes no methods: a subscription to a
-    // method nobody registered would only ever fail.
-    let hub = remote.map(|remote| {
-        Arc::new(crate::SubscriptionHub::new(
-            remote,
-            outbound_tx,
-            crate::DEFAULT_SUBSCRIPTION_LIMIT,
-        ))
-    });
-
-    // Subscribe before the first frame is written, so no dispatch is missed between the client
-    // seeing `ready` and the forwarder starting.
-    let forwarder = forward_events(handle.clone(), &state.bus, watch);
-
-    // The first frame on every generation is `ready`: a client must not send a result before it
-    // knows which generation it belongs to.
-    handle.send(state.ready());
-
-    // Pump outbound frames onto the socket.
-    let writer = {
-        use futures::SinkExt as _;
-        tokio::spawn(async move {
-            while let Some(frame) = outbound_rx.recv().await {
-                let Ok(text) = crate::encode_downlink(&frame) else {
-                    continue;
-                };
-                if sink.send(Message::Text(text.into())).await.is_err() {
-                    break;
-                }
-            }
-        })
-    };
-
-    // Read uplinks until the socket closes. One limiter per socket: a client that spends its
-    // quota refuses only itself.
-    {
-        use futures::StreamExt as _;
-        let mut limiter = girder_core::Limiter::new(connection_quota(), std::time::Instant::now());
-        while let Some(message) = stream.next().await {
-            let Ok(message) = message else { break };
-            let Message::Text(text) = message else {
-                continue;
-            };
-            let permit = match limiter.admit(std::time::Instant::now(), text.len()) {
-                Ok(permit) => permit,
-                Err(refusal) => {
-                    tracing::debug!(%refusal, "refusing uplink");
-                    continue;
-                }
-            };
-            // A subscription control is recognised by its `type` before the result parse: both are
-            // tagged, and attempting the result shape first would log every `subscribe` as garbage.
-            if let Ok(control) = serde_json::from_str::<crate::SubscriptionControl>(&text) {
-                let control = match peer.as_ref() {
-                    Some(peer) => admit_control(peer, &handle, control),
-                    None => Some(control),
-                };
-                if let (Some(control), Some(hub)) = (control, hub.as_ref()) {
-                    hub.handle(control);
-                }
-                limiter.release(permit);
-                continue;
-            }
-            let Ok(result) = serde_json::from_str::<RemoteEventResult>(&text) else {
-                // An unparseable uplink is not fatal: the client may be speaking a newer protocol.
-                // Dropping the frame keeps the generation alive for everything else.
-                tracing::debug!(frame = %text, "ignoring unparseable uplink frame");
-                limiter.release(permit);
-                continue;
-            };
-            if let Err(error) = handle.deliver(result).await {
-                tracing::debug!(%error, "ignoring uplink result");
-            }
-            limiter.release(permit);
-        }
-    }
-
-    // Disconnect: nothing can answer the outstanding waterfalls, so they are abandoned rather than
-    // leaked into the next generation. Subscriptions are stopped for the same reason — a poller that
-    // outlived its socket would keep calling methods nobody can read the answers to.
-    if let Some(hub) = hub.as_ref() {
-        hub.shutdown(&crate::EndReason::Failed {
-            reason: "the connection closed".to_owned(),
-        });
-    }
-    let abandoned = state.pending.lock().await.drain();
-    if abandoned > 0 {
-        tracing::debug!(abandoned, "connection closed with pending waterfalls");
-    }
-    // The Peer was the socket's, so the socket ending disposes it. Done after the hub shutdown so a
-    // poller that was mid-call is aborted before its Peer is refused, rather than racing it.
-    //
-    // `release` retires a published Peer from its directory as well as disposing it, which is
-    // `gateway_gap`'s rule: a Peer's lifetime is a socket's lifetime, and an operator identity that
-    // came back after its socket closed would be a new identity anyway. A deployment that expects
-    // reconnects under one credential publishes a fresh Peer per connection; this crate does not
-    // mint or recycle them.
-    if let Some(connection) = connection {
-        connection.release();
-    }
-    writer.abort();
-    forwarder.abort();
-}
-
-/// Serves the mux endpoint on `listener` until `cancel` fires.
-///
-/// # Errors
-///
-/// Returns the underlying I/O error when the listener fails.
 pub async fn serve_on(
     listener: tokio::net::TcpListener,
     bus: Arc<EventBus>,
@@ -2542,54 +2205,4 @@ pub async fn serve_server(
             .with_graceful_shutdown(shutdown)
             .await
     }
-}
-
-/// Forwards bus dispatches to a client as `emit` frames.
-///
-/// A push subscription, not a poll: the bus hands over every dispatch of the watched events with its
-/// arguments. The earlier version polled `active_events` every 50 ms, which reported only *which
-/// names had listeners* — losing the arguments entirely and unable to represent the same event
-/// firing twice. That was the wrong shape, not just an inefficient one.
-///
-/// `events` selects what the client may see. An empty list means nothing is forwarded: the
-/// projection of "which events a client is allowed to observe" is a decision of the caller, and
-/// defaulting to everything would leak host internals to any connected socket.
-pub fn forward_events(
-    handle: ClientHandle,
-    bus: &EventBus,
-    events: Vec<&'static str>,
-) -> tokio::task::JoinHandle<()> {
-    // Subscribe *before* yielding to the runtime. Spawning first and subscribing inside the task
-    // leaves a window in which a dispatch is missed — the caller has no way to know when the
-    // subscription became live, so it would have to sleep, which is not an API.
-    let mut observed = if events.is_empty() {
-        None
-    } else {
-        Some(bus.observe(Some(events)))
-    };
-
-    tokio::spawn(async move {
-        let Some(observed) = observed.as_mut() else {
-            return;
-        };
-        while let Some(event) = observed.recv().await {
-            let args = match event.args {
-                // The wire carries positional arguments; a single-object payload stays one argument
-                // rather than being flattened, so a client's decoder sees the same shape the host
-                // dispatched.
-                serde_json::Value::Array(items) => items,
-                other => vec![other],
-            };
-            if !handle.send(DownlinkFrame::Emit {
-                event: event.name.to_owned(),
-                args,
-            }) {
-                // The client is gone; stop watching.
-                break;
-            }
-            // A slow client is bounded by the bus's observer queue: when it fills, the observer is
-            // dropped and `recv` returns `None`, ending this loop. Buffering without bound would
-            // turn one stalled socket into unbounded memory.
-        }
-    })
 }

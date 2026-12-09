@@ -29,6 +29,14 @@ use std::sync::Arc;
 
 use crate::core::scope::BoxFut;
 
+/// Published when the configured web search/fetch provider list changes.
+pub struct WebProvidersChanged;
+
+impl crate::Event for WebProvidersChanged {
+    const NAME: &'static str = "web/providers-changed";
+    type Args = ();
+}
+
 /// One citeable source.
 ///
 /// `url` is required and everything else is optional because not every provider returns them.

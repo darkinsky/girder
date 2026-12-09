@@ -46,6 +46,8 @@ type Stamp = (u64, Option<(u64, u32)>);
 pub struct FileSettingsStore {
     /// Where the document lives.
     path: PathBuf,
+    /// Upstream `SettingsNamespace` emitted in `settings/document-updated`.
+    namespace: String,
     /// The size and modified time last read, so a reload can tell "changed" from "unchanged".
     stamp: Mutex<Option<Stamp>>,
     /// The last read, kept so a `get` does not touch the disk.
@@ -70,10 +72,18 @@ impl FileSettingsStore {
         let document = read_document(&path).unwrap_or_default();
         Self {
             path,
+            namespace: "settings".to_owned(),
             document: Mutex::new(document),
             stamp: Mutex::new(None),
             revision: AtomicU64::new(0),
         }
+    }
+
+    /// Sets the `SettingsNamespace` emitted in `settings/document-updated`.
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
     }
 
     /// Re-reads the file when it changed on disk, and reports whether it did.
@@ -124,7 +134,30 @@ impl FileSettingsStore {
         if let Ok(mut held) = self.document.lock() {
             *held = document;
         }
+        self.notify_updated();
         Ok(true)
+    }
+
+    /// Spawns a background hot-reload watcher that polls the settings file on disk and emits
+    /// `settings/document-updated` whenever an external edit is observed.
+    pub fn spawn_hot_reload(
+        self: &std::sync::Arc<Self>,
+        interval: std::time::Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let store = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let _ = store.reload_if_changed();
+                    }
+                }
+            }
+        });
     }
 
     /// The settings file this store writes.
@@ -152,7 +185,7 @@ impl FileSettingsStore {
     fn notify_updated(&self) {
         let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(bus) = crate::session::event_bus() {
-            bus.emit::<DocumentUpdated>((self.path.display().to_string(), revision));
+            bus.emit::<DocumentUpdated>((self.namespace.clone(), revision));
         }
     }
 }
@@ -172,6 +205,10 @@ fn read_document(path: &Path) -> Result<BTreeMap<String, Value>, String> {
 }
 
 impl SettingsStore for FileSettingsStore {
+    fn document_path(&self) -> Option<std::path::PathBuf> {
+        Some(self.path.clone())
+    }
+
     fn get(&self, key: &str) -> Option<Value> {
         // A read is the only moment this store is touched by a request path, so it is where an
         // edit made by someone else gets noticed. A reload that fails leaves the last good document

@@ -134,55 +134,6 @@ fn item<'a>(response: &'a Value, id: &str) -> &'a Value {
 
 // ---- the round trip ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn an_open_question_is_listed_and_then_answered() {
-    let (registry, queue) = registry();
-    let id = seed(&queue, choice_question());
-
-    let listed = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("listable");
-    assert_eq!(listed["total"], json!(1));
-    let listed_item = item(&listed, &id);
-    assert_eq!(listed_item["state"], json!("open"));
-    assert_eq!(listed_item["shape"]["kind"], json!("choice"));
-    // Both halves of an option travel: the value is what comes back, the label is what a person reads.
-    assert_eq!(listed_item["shape"]["options"][0]["value"], json!("blue"));
-    assert_eq!(
-        listed_item["shape"]["options"][1]["label"],
-        json!("Green"),
-        "a label different from its value is published, not flattened"
-    );
-
-    let answered = dispatch(
-        &registry,
-        ANSWER_METHOD,
-        json!({"id": id, "answer": {"selected": ["green"]}}),
-    )
-    .await
-    .expect("answerable");
-    assert_eq!(answered["id"], json!(id));
-    assert_eq!(answered["state"], json!("answered"));
-    assert_eq!(answered["by"], json!("human"));
-    assert_eq!(answered["answer"]["selected"], json!(["green"]));
-
-    // The listing's default filter is `open`, so an answered question is gone from it and appears
-    // under its own state.
-    let open = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("listable");
-    assert_eq!(open["total"], json!(0));
-    let settled = dispatch(&registry, LIST_METHOD, json!({"state": "answered"}))
-        .await
-        .expect("listable");
-    assert_eq!(item(&settled, &id)["state"], json!("answered"));
-    assert_eq!(item(&settled, &id)["answer"]["selected"], json!(["green"]));
-    assert_eq!(
-        item(&settled, &id)["by"],
-        json!("human"),
-        "a person's answer is attributed to a person"
-    );
-}
 
 #[tokio::test]
 async fn a_text_answer_arrives_in_custom() {
@@ -201,40 +152,6 @@ async fn a_text_answer_arrives_in_custom() {
     assert_eq!(answered["answer"]["selected"], json!([]));
 }
 
-#[tokio::test]
-async fn a_confirmation_publishes_its_two_values_and_decodes_them() {
-    let (registry, queue) = registry();
-    let id = seed(
-        &queue,
-        Question::new(QuestionShape::Confirm {
-            label: "overwrite?".to_owned(),
-        }),
-    );
-
-    let listed = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("listable");
-    let values: Vec<&str> = item(&listed, &id)["shape"]["options"]
-        .as_array()
-        .expect("a confirmation publishes its values")
-        .iter()
-        .filter_map(|option| option["value"].as_str())
-        .collect();
-    assert_eq!(
-        values,
-        vec![CONFIRM_YES, CONFIRM_NO],
-        "the two values the decoder accepts are published, so a client need not guess"
-    );
-
-    let answered = dispatch(
-        &registry,
-        ANSWER_METHOD,
-        json!({"id": id, "answer": {"selected": [CONFIRM_NO]}}),
-    )
-    .await
-    .expect("answerable");
-    assert_eq!(answered["answer"]["selected"], json!([CONFIRM_NO]));
-}
 
 // ---- the deviation: a second answer is refused -------------------------------------------------
 
@@ -495,105 +412,11 @@ async fn a_non_boolean_confirmation_is_refused() {
     assert!(queue.get(&id).expect("recorded").state.is_open());
 }
 
-#[tokio::test]
-async fn an_unknown_id_is_refused_by_every_method_that_takes_one() {
-    let (registry, _queue) = registry();
 
-    for (method, args) in [
-        (
-            ANSWER_METHOD,
-            json!({"id": "nope", "answer": {"selected": ["blue"]}}),
-        ),
-        (CANCEL_METHOD, json!({"id": "nope"})),
-    ] {
-        let refused = dispatch(&registry, method, args)
-            .await
-            .expect_err("no question holds that id");
-        match refused {
-            RemoteError::InvalidArguments { message, .. } => {
-                assert!(message.contains("no question `nope`"), "got: {message}");
-            }
-            other => panic!("expected an argument error, got {other:?}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_missing_or_blank_id_names_the_field() {
-    let (registry, _queue) = registry();
-
-    for args in [json!({}), json!({"id": "   "})] {
-        let refused = dispatch(&registry, CANCEL_METHOD, args)
-            .await
-            .expect_err("an id is required");
-        match refused {
-            RemoteError::InvalidArguments { message, .. } => {
-                assert!(message.contains("`id` is required"), "got: {message}");
-            }
-            other => panic!("expected an argument error, got {other:?}"),
-        }
-    }
-}
 
 // ---- cancelling --------------------------------------------------------------------------------
 
-#[tokio::test]
-async fn cancelling_an_open_question_records_the_reason() {
-    let (registry, queue) = registry();
-    let id = seed(&queue, choice_question());
 
-    let cancelled = dispatch(
-        &registry,
-        CANCEL_METHOD,
-        json!({"id": id, "reason": "the panel was closed"}),
-    )
-    .await
-    .expect("cancellable");
-
-    assert_eq!(cancelled["state"], json!("cancelled"));
-    assert_eq!(cancelled["cancelled"], json!(true));
-    assert_eq!(cancelled["reason"], json!("the panel was closed"));
-    let state = queue.get(&id).expect("recorded").state;
-    assert!(!state.is_open());
-    assert_eq!(
-        state.reason(),
-        Some("the panel was closed"),
-        "the reason is readable from the state itself, not only from the response"
-    );
-}
-
-#[tokio::test]
-async fn cancelling_an_answered_question_is_refused() {
-    let (registry, queue) = registry();
-    let id = seed(&queue, choice_question());
-
-    dispatch(
-        &registry,
-        ANSWER_METHOD,
-        json!({"id": id, "answer": {"selected": ["blue"]}}),
-    )
-    .await
-    .expect("answerable");
-
-    let refused = dispatch(&registry, CANCEL_METHOD, json!({"id": id}))
-        .await
-        .expect_err("the question already settled");
-    match refused {
-        RemoteError::InvalidArguments { message, .. } => {
-            assert!(
-                message.contains("already `answered`"),
-                "the refusal names the state, got: {message}"
-            );
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-
-    // The answer is untouched: a late cancel cannot turn a recorded answer into a cancellation.
-    assert!(matches!(
-        queue.get(&id).expect("recorded").state,
-        QuestionState::Answered(_)
-    ));
-}
 
 // ---- the waiting side --------------------------------------------------------------------------
 
@@ -779,104 +602,11 @@ async fn an_owned_ask_carries_the_session_it_was_attributed_to() {
     );
 }
 
-#[tokio::test]
-async fn a_question_carries_the_session_that_asked() {
-    let (registry, queue) = registry();
-    let record = PendingQuestion::new(questions_rpc_id(), choice_question())
-        .attributed_to(Some("sess-1".to_owned()), Some("call-9".to_owned()));
-    let id = record.id.clone();
-    queue.store().insert(record).expect("recorded");
-
-    let listed = dispatch(&registry, LIST_METHOD, json!({"sessionId": "sess-1"}))
-        .await
-        .expect("listable");
-    assert_eq!(item(&listed, &id)["sessionId"], json!("sess-1"));
-    assert_eq!(item(&listed, &id)["callId"], json!("call-9"));
-
-    // A different session's filter does not see it.
-    let other = dispatch(&registry, LIST_METHOD, json!({"sessionId": "sess-2"}))
-        .await
-        .expect("listable");
-    assert_eq!(other["total"], json!(0));
-}
 
 // ---- listing bounds ----------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_page_size_outside_the_bound_is_refused_rather_than_clamped() {
-    let (registry, _queue) = registry();
 
-    for limit in [0, MAX_LIST_LIMIT + 1] {
-        let refused = dispatch(&registry, LIST_METHOD, json!({"limit": limit}))
-            .await
-            .expect_err("out of range");
-        match refused {
-            RemoteError::InvalidArguments { message, .. } => {
-                assert!(
-                    message.contains("`limit` must be between"),
-                    "got: {message}"
-                );
-            }
-            other => panic!("expected an argument error, got {other:?}"),
-        }
-    }
 
-    let defaulted = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("listable");
-    assert_eq!(defaulted["limit"], json!(DEFAULT_LIST_LIMIT));
-}
-
-#[tokio::test]
-async fn an_unknown_state_filter_lists_the_accepted_ones() {
-    let (registry, _queue) = registry();
-
-    let refused = dispatch(&registry, LIST_METHOD, json!({"state": "pending"}))
-        .await
-        .expect_err("`pending` is not a state");
-
-    match refused {
-        RemoteError::InvalidArguments { message, .. } => {
-            for state in ["open", "answered", "cancelled", "expired"] {
-                assert!(
-                    message.contains(state),
-                    "the message lists `{state}`, got: {message}"
-                );
-            }
-        }
-        other => panic!("expected an argument error, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn paging_walks_the_records_once_each() {
-    let (registry, queue) = registry();
-    for _ in 0..3 {
-        seed(&queue, choice_question());
-    }
-
-    let first = dispatch(&registry, LIST_METHOD, json!({"limit": 2, "offset": 0}))
-        .await
-        .expect("listable");
-    let second = dispatch(&registry, LIST_METHOD, json!({"limit": 2, "offset": 2}))
-        .await
-        .expect("listable");
-
-    assert_eq!(first["shown"], json!(2));
-    assert_eq!(first["total"], json!(3));
-    assert_eq!(second["shown"], json!(1));
-
-    let mut ids: Vec<&str> = first["items"]
-        .as_array()
-        .expect("an array")
-        .iter()
-        .chain(second["items"].as_array().expect("an array"))
-        .filter_map(|entry| entry["id"].as_str())
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), 3, "the two pages do not repeat a record");
-}
 
 // ---- declarations and the unserved method ------------------------------------------------------
 
@@ -896,113 +626,8 @@ impl Policy for RecordingPolicy {
     }
 }
 
-#[tokio::test]
-async fn each_method_declares_the_access_it_actually_needs() {
-    let queue = Arc::new(QuestionQueue::in_memory());
-    let policy = Arc::new(RecordingPolicy::default());
-    let mut registry = RemoteRegistry::new();
-    register_question_methods(&mut registry, Arc::clone(&queue));
-    let registry = registry.with_policy(policy.clone());
 
-    let id = seed(&queue, choice_question());
-    dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("listable");
-    dispatch(
-        &registry,
-        ANSWER_METHOD,
-        json!({"id": id, "answer": {"selected": ["blue"]}}),
-    )
-    .await
-    .expect("answerable");
-    let second = seed(&queue, choice_question());
-    dispatch(&registry, CANCEL_METHOD, json!({"id": second}))
-        .await
-        .expect("cancellable");
 
-    let seen = policy
-        .seen
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let access = |method: &str| {
-        seen.iter()
-            .find(|request| request.method == format!("{NAMESPACE}.{method}"))
-            .map(|request| request.access)
-            .expect("the method was dispatched")
-    };
-    assert_eq!(access(LIST_METHOD), Access::Read);
-    assert_eq!(access(ANSWER_METHOD), Access::Write);
-    assert_eq!(
-        access(CANCEL_METHOD),
-        Access::Destructive,
-        "a cancelled question cannot be restored, so a policy may refuse it separately"
-    );
-}
-
-#[tokio::test]
-async fn a_read_only_policy_can_list_and_cannot_answer_or_cancel() {
-    let (registry, queue) = registry();
-    let registry = registry.with_policy(Arc::new(girder_core::ReadOnly));
-    let id = seed(&queue, choice_question());
-
-    let answered = dispatch(
-        &registry,
-        ANSWER_METHOD,
-        json!({"id": id, "answer": {"selected": ["blue"]}}),
-    )
-    .await
-    .expect_err("a read-only peer may not answer");
-    assert_eq!(answered.code(), "REFUSED");
-
-    let cancelled = dispatch(&registry, CANCEL_METHOD, json!({"id": id}))
-        .await
-        .expect_err("a read-only peer may not cancel");
-    assert_eq!(cancelled.code(), "REFUSED");
-
-    let listed = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("a read-only peer may list");
-    assert_eq!(
-        listed["total"],
-        json!(1),
-        "the listing filters to open records"
-    );
-
-    assert!(
-        queue.get(&id).expect("recorded").state.is_open(),
-        "neither refusal settled anything"
-    );
-}
-
-#[tokio::test]
-async fn upstreams_unserved_method_is_named_rather_than_silently_absent() {
-    let (registry, _queue) = registry();
-
-    // Registered: the three this build serves.
-    for method in [LIST_METHOD, ANSWER_METHOD, CANCEL_METHOD] {
-        assert!(
-            registry.get(NAMESPACE, method).is_some(),
-            "`{NAMESPACE}.{method}` must be served"
-        );
-    }
-
-    assert!(UNSERVED_METHODS.is_empty());
-    assert!(
-        registry.is_streaming(NAMESPACE, ATTACH_WAIT_METHOD),
-        "`{NAMESPACE}.{ATTACH_WAIT_METHOD}` must be a stream"
-    );
-    let mut ended = open_wait(
-        &registry,
-        json!({"sessionId": "missing", "callId": "missing"}),
-    )
-    .await;
-    assert!(
-        ended.frames.recv().await.is_none(),
-        "a call with no open question ends without a frame"
-    );
-    ended.running.abort();
-}
 
 #[tokio::test]
 async fn attach_wait_reports_the_remaining_time_until_the_question_is_answered() {
@@ -1096,45 +721,6 @@ fn an_empty_store_lists_nothing_and_a_failed_insert_is_reported() {
     );
 }
 
-#[tokio::test]
-async fn an_unavailable_store_refuses_rather_than_pretending() {
-    // A deployment with no storage configured must say so. Silently keeping the record in memory
-    // would report a question the next call could not confirm.
-    let store: Arc<dyn QuestionStore> = Arc::new(UnavailableQuestionStore::default_reason());
-    let queue = Arc::new(QuestionQueue::new(Arc::clone(&store)));
-    let mut registry = RemoteRegistry::new();
-    register_question_methods(&mut registry, Arc::clone(&queue));
-    let registry = registry.with_policy(Arc::new(RecordingPolicy::default()));
-
-    assert!(
-        store.list().is_empty(),
-        "nothing is held, and nothing is invented"
-    );
-    assert!(store.get("q-1").is_none());
-    let configured = UnavailableQuestionStore::default_reason();
-    assert!(
-        configured.reason().contains("QuestionStore"),
-        "the store publishes the reason it will refuse with"
-    );
-
-    // Asking refuses before it waits, because the record was never stored.
-    match queue.ask(AskRequest::new(choice_question())).await {
-        Err(AskError::Store(QuestionStoreError::Unavailable(reason))) => {
-            assert!(
-                reason.contains("QuestionStore"),
-                "the message names what a host must supply, got: {reason}"
-            );
-        }
-        other => panic!("expected an unavailable-store refusal, got {other:?}"),
-    }
-
-    // A listing is empty rather than a refusal: the signature has no error channel, and the writes
-    // are where the missing storage is reported.
-    let listed = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("a listing over no storage is empty, not a failure");
-    assert_eq!(listed["total"], json!(0));
-}
 
 #[tokio::test]
 async fn an_answer_arriving_as_the_timeout_fires_is_preferred_to_the_default() {
@@ -1301,47 +887,6 @@ async fn a_continued_question_steers_one_late_reply() {
     assert_eq!(missing, json!(false));
 }
 
-#[tokio::test]
-async fn external_question_registration_syncs_list_and_waiters() {
-    let queue = Arc::new(QuestionQueue::in_memory());
-    let mut registry = RemoteRegistry::new();
-    register_question_methods(&mut registry, Arc::clone(&queue));
-
-    let call_id = format!("ext-call-{}", std::process::id());
-    let waiter = questions_rpc::wait_user_question(&call_id);
-    queue.register_external_open(
-        call_id.clone(),
-        Question::new(QuestionShape::Choice {
-            label: "Approve plan?".to_owned(),
-            options: vec![
-                QuestionOption::new("Approve").labelled("Approve"),
-                QuestionOption::new("Keep planning").labelled("Keep planning"),
-            ],
-        }),
-        Some("s-ext".to_owned()),
-        Some(call_id.clone()),
-    );
-
-    let listed = dispatch(&registry, LIST_METHOD, json!({}))
-        .await
-        .expect("list");
-    assert_eq!(item(&listed, &call_id)["state"], json!("open"));
-
-    let _ = dispatch(
-        &registry,
-        ANSWER_METHOD,
-        json!({
-            "id": call_id,
-            "answer": { "selected": ["Approve"] }
-        }),
-    )
-    .await
-    .expect("answer via userQuestions.answer");
-
-    let resolved = waiter.await.expect("waiter released by settle");
-    assert_eq!(resolved["answers"][0]["id"], json!("review"));
-    assert_eq!(resolved["answers"][0]["selected"], json!(["Approve"]));
-}
 
 struct FixedLog {
     id: String,

@@ -180,7 +180,7 @@ impl Server {
             .unwrap_or_default();
         let approved = matches!(
             option_id,
-            "allow_once" | "allow_always" | "approve" | "approved"
+            "allow_once" | "approve" | "approved"
         ) || result
             .and_then(|value| value.get("outcome"))
             .and_then(Value::as_str)
@@ -624,7 +624,6 @@ impl crate::interaction::approval::Approver for AcpApprover {
                             },
                             "options": [
                                 { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
-                                { "optionId": "allow_always", "name": "Allow always", "kind": "allow_always" },
                                 { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
                             ]
                         }

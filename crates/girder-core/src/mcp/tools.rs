@@ -187,12 +187,13 @@ fn resource_tool(
                 };
                 let mut params = serde_json::json!({});
                 if let Some(cursor) = args.get("cursor").and_then(serde_json::Value::as_str) {
-                    if !cursor.is_empty() {
-                        params["cursor"] = serde_json::json!(cursor);
-                    }
+                    params["cursor"] = serde_json::json!(cursor);
                 }
                 match registry.request(&server, method, params).await {
-                    Ok(value) => Ok(ToolResult::text(render_resource(&server, &value))),
+                    Ok(value) => Ok(ToolResult::with_value(
+                        render_resource(&server, &value),
+                        value,
+                    )),
                     Err(error) => Ok(ToolResult::error(error.to_string())),
                 }
             })
@@ -228,7 +229,10 @@ fn read_resource_tool(mcp: &Arc<Registry>) -> ToolDefinition {
                     .request(&server, "resources/read", serde_json::json!({ "uri": uri }))
                     .await
                 {
-                    Ok(value) => Ok(ToolResult::text(render_resource(&server, &value))),
+                    Ok(value) => Ok(ToolResult::with_value(
+                        render_resource(&server, &value),
+                        value,
+                    )),
                     Err(error) => Ok(ToolResult::error(error.to_string())),
                 }
             })

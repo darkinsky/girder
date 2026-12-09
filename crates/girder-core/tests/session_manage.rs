@@ -189,23 +189,6 @@ async fn a_deleted_session_disappears_from_the_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn the_registry_requires_a_session_id() {
-    let dir = scratch("delete-args");
-    let catalog: Arc<dyn SessionCatalog> = Arc::new(DirectoryCatalog::new(&dir));
-    let registry = default_registry(catalog);
-
-    let error = registry
-        .dispatch("session", "delete", call(json!({})))
-        .await
-        .expect_err("missing id");
-
-    assert!(matches!(
-        error,
-        girder_core::RemoteError::InvalidArguments { .. }
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 // ---- the gap list -----------------------------------------------------------------------------
 
@@ -214,7 +197,7 @@ fn an_implemented_method_is_not_declared_a_gap() {
     // A name in the gap list makes a client show "not implemented" while the method works.
     let names = girder_core::registered_method_names();
 
-    for method in ["session.rename", "session.delete", "session.projections"] {
+    for method in ["session.rename", "session.projections"] {
         assert!(
             names.contains(&method.to_owned()),
             "{method} must be listed"

@@ -149,7 +149,6 @@ pub const CLEAR_METHOD: &str = "clear";
 /// [`register_goal_methods`] and guessing at the names.
 pub const METHODS: &[&str] = &[
     CREATE_METHOD,
-    LIST_METHOD,
     GET_METHOD,
     EDIT_METHOD,
     PAUSE_METHOD,
@@ -424,21 +423,12 @@ pub fn register_goal_methods(registry: &mut RemoteRegistry, goals: &Arc<dyn Goal
         CLEAR_METHOD,
         Declaration::destructive(RESOURCE_KIND),
     );
-    registry.declare(NAMESPACE, LIST_METHOD, Declaration::read(RESOURCE_KIND));
     registry.declare(NAMESPACE, GET_METHOD, Declaration::read(RESOURCE_KIND));
 
     let create_store = Arc::clone(goals);
     registry.register(NAMESPACE, CREATE_METHOD, move |call: RemoteCall| {
         let store = Arc::clone(&create_store);
         Box::pin(async move { create(&call.args, &store) })
-    });
-
-    let list_store = Arc::clone(goals);
-    registry.register(NAMESPACE, LIST_METHOD, move |call: RemoteCall| {
-        let store = Arc::clone(&list_store);
-        // A listing reads every goal and can fail at nothing: the store's `list` has no error to
-        // report, so there is no failure for this handler to propagate.
-        Box::pin(async move { Ok(list(&call.args, &store)) })
     });
 
     let get_store = Arc::clone(goals);
@@ -534,27 +524,6 @@ fn create(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError
     store.set_activation(state.activation());
     notify_activation(args, Some(&goal), state.activation());
     Ok(view_at(&goal, state.activation(), now))
-}
-
-/// `goal.list`: every goal this store holds.
-///
-/// Upstream has no list method — a client reads its live agent's current goal with `get`. This one
-/// exists because the task's surface requires a listing, and because a store keyed by id has to be
-/// enumerable or a goal that is no longer current becomes unreachable. `activation` describes the
-/// store's live arming, which applies to at most the current goal.
-fn list(_args: &Value, store: &Arc<dyn GoalStore>) -> Value {
-    let activation = store.activation();
-    let goals = store.list();
-    let items: Vec<Value> = goals
-        .iter()
-        .map(|goal| view(goal, activation_for(goal, activation)))
-        .collect();
-    let total = items.len();
-    json!({
-        "items": items,
-        "total": total,
-        "activation": activation_name(activation),
-    })
 }
 
 /// `goal.get`: one goal, or the current one when no id is given.
@@ -714,7 +683,7 @@ fn clear(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError>
         notify_activation(args, None, state.activation());
         return Ok(json!({
             "id": goal.id.as_str(),
-            "revision": goal.revision,
+            "revision": goal.revision + 1,
             "cleared": true,
             "clearedAt": now_millis(),
             "activation": activation_name(state.activation()),
@@ -727,7 +696,7 @@ fn clear(args: &Value, store: &Arc<dyn GoalStore>) -> Result<Value, RemoteError>
     notify_activation(args, None, state.activation());
     Ok(json!({
         "id": goal.id.as_str(),
-        "revision": goal.revision,
+        "revision": goal.revision + 1,
         "cleared": true,
         "clearedAt": now_millis(),
         "activation": activation_name(state.activation()),
@@ -874,7 +843,12 @@ fn view_at(goal: &Goal, activation: Activation, updated_at: u64) -> Value {
             json!({ "code": reason.code, "message": reason.message }),
         );
     }
+    object.insert(
+        "ref".to_owned(),
+        json!({ "id": goal.id.as_str(), "revision": goal.revision }),
+    );
     object.insert("maxRounds".to_owned(), json!(goal.max_rounds));
+    object.insert("maxGoalRounds".to_owned(), json!(goal.max_rounds));
     object.insert("roundsStarted".to_owned(), json!(goal.rounds_started));
     object.insert("createdAt".to_owned(), json!(goal.created_at));
     object.insert("updatedAt".to_owned(), json!(updated_at));

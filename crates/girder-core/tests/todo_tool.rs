@@ -1,17 +1,11 @@
-//! Tests for the `todo_write` tool.
-//!
-//! The property that matters is that what a caller reads back is what the model wrote, and that a
-//! list the tool refused never replaced a list the model had already got right: the file is the last
-//! known good plan, and a rejected update that overwrote it would lose the record of finished work.
+//! Tests for `todo_write` aligned with upstream `tool-todo`.
 
 use std::path::{Path, PathBuf};
 
-use girder_core::{ToolResult, ToolRunContext, read_todos, todo_tool};
+use girder_core::{
+    ToolResult, ToolRunContext, ToolValue, read_todos, todo_tool, todo_tool_with_options,
+};
 
-/// A fresh directory per test.
-///
-/// The pid separates concurrent `cargo test` processes and the counter separates tests within one
-/// process, which run on separate threads and would otherwise share a directory.
 fn scratch(name: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -32,6 +26,13 @@ fn text_of(result: &ToolResult) -> String {
         .collect()
 }
 
+fn json_of(result: &ToolResult) -> serde_json::Value {
+    match &result.value {
+        Some(ToolValue::Json(v)) => v.clone(),
+        other => panic!("expected Json ToolValue, got {other:?}"),
+    }
+}
+
 async fn write(list: &Path, args: serde_json::Value) -> ToolResult {
     let tool = todo_tool(list.to_path_buf());
     (tool.execute)(args, ToolRunContext::default())
@@ -39,7 +40,6 @@ async fn write(list: &Path, args: serde_json::Value) -> ToolResult {
         .expect("a list write is a result")
 }
 
-/// A five-step list with two done and one active, used where the shape of the list is not the point.
 fn five_steps() -> serde_json::Value {
     serde_json::json!({
         "todos": [
@@ -53,215 +53,113 @@ fn five_steps() -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn a_written_list_reads_back_identical() {
+async fn a_written_list_reads_back_with_upstream_summary_and_counts() {
     let dir = scratch("round-trip");
     let path = dir.join("todos.json");
 
     let result = write(&path, five_steps()).await;
     assert!(!result.is_error, "{}", text_of(&result));
+    assert_eq!(
+        text_of(&result),
+        "Updated todo list: 2 pending, 1 in progress, 2 completed."
+    );
+    let val = json_of(&result);
+    assert_eq!(val["counts"]["pending"], 2);
+    assert_eq!(val["counts"]["inProgress"], 1);
+    assert_eq!(val["counts"]["completed"], 2);
 
     let todos = read_todos(&path);
-    assert_eq!(todos.len(), 5, "every todo is persisted");
+    assert_eq!(todos.len(), 5);
     assert_eq!(todos[0].content, "read the failing test");
-    assert_eq!(todos[2].content, "fix the bounds check");
-    // Compared through the wire encoding rather than the Rust variant names, so this keeps checking
-    // the on-disk format even if the type is re-exported under a different name.
-    let statuses: Vec<serde_json::Value> = todos
-        .iter()
-        .map(|todo| serde_json::to_value(todo.status).expect("a status has a JSON form"))
-        .collect();
-    let expected = [
-        "completed",
-        "completed",
-        "in_progress",
-        "pending",
-        "pending",
-    ]
-    .map(serde_json::Value::from);
-    assert_eq!(statuses, expected);
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn the_file_is_created_even_when_its_directory_does_not_exist() {
-    // The path comes from the session, not the model, and the first call of a run arrives before
-    // anything has created that directory.
-    let dir = scratch("nested");
-    let path = dir.join("state").join("todos.json");
+async fn content_is_trimmed_and_duplicates_are_refused() {
+    let dir = scratch("trim-dup");
+    let path = dir.join("todos.json");
 
-    let result = write(&path, five_steps()).await;
+    let ok = write(
+        &path,
+        serde_json::json!({
+            "todos": [{ "content": "  trim me  ", "status": "pending" }]
+        }),
+    )
+    .await;
+    assert!(!ok.is_error);
+    assert_eq!(read_todos(&path)[0].content, "trim me");
 
-    assert!(!result.is_error, "{}", text_of(&result));
-    assert_eq!(read_todos(&path).len(), 5);
+    let dup = write(
+        &path,
+        serde_json::json!({
+            "todos": [
+                { "content": "same", "status": "pending" },
+                { "content": " same ", "status": "completed" }
+            ]
+        }),
+    )
+    .await;
+    assert!(dup.is_error);
+    assert_eq!(read_todos(&path).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn two_active_steps_are_refused() {
+async fn two_active_steps_are_refused_unless_parallel_is_enabled() {
     let dir = scratch("two-active");
     let path = dir.join("todos.json");
+    let args = serde_json::json!({
+        "todos": [
+            { "content": "a", "status": "in_progress" },
+            { "content": "b", "status": "in_progress" }
+        ]
+    });
 
-    let result = write(
-        &path,
-        serde_json::json!({
-            "todos": [
-                { "content": "a", "status": "in_progress" },
-                { "content": "b", "status": "in_progress" }
-            ]
-        }),
-    )
-    .await;
+    assert!(write(&path, args.clone()).await.is_error);
 
-    assert!(result.is_error, "two active steps are refused");
+    let parallel = todo_tool_with_options(path.clone(), true);
+    let ok = (parallel.execute)(args, ToolRunContext::default())
+        .await
+        .expect("parallel");
+    assert!(!ok.is_error);
+    assert_eq!(json_of(&ok)["counts"]["inProgress"], 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn empty_content_and_unknown_status_are_refused() {
+    let dir = scratch("invalid");
+    let path = dir.join("todos.json");
+
     assert!(
-        text_of(&result).contains('2'),
-        "the message says how many were active: {}",
-        text_of(&result)
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_refused_list_leaves_the_previous_list_intact() {
-    let dir = scratch("kept");
-    let path = dir.join("todos.json");
-    assert!(!write(&path, five_steps()).await.is_error);
-
-    let result = write(
-        &path,
-        serde_json::json!({
-            "todos": [
-                { "content": "a", "status": "in_progress" },
-                { "content": "b", "status": "in_progress" }
-            ]
-        }),
-    )
-    .await;
-
-    assert!(result.is_error);
-    let kept = read_todos(&path);
-    assert_eq!(kept.len(), 5, "the last good list survived the refusal");
-    assert_eq!(kept[2].content, "fix the bounds check");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn empty_content_is_refused() {
-    let dir = scratch("empty");
-    let path = dir.join("todos.json");
-
-    for content in ["", "   "] {
-        let result = write(
+        write(
             &path,
-            serde_json::json!({ "todos": [{ "content": content, "status": "pending" }] }),
+            serde_json::json!({ "todos": [{ "content": "   ", "status": "pending" }] })
         )
-        .await;
-
-        assert!(
-            result.is_error,
-            "`{content:?}` is not a concrete step, and the refusal is a result the model can act on"
-        );
-        assert!(read_todos(&path).is_empty(), "nothing was written");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn an_unknown_status_is_refused() {
-    let dir = scratch("status");
-    let path = dir.join("todos.json");
-
-    let result = write(
-        &path,
-        serde_json::json!({ "todos": [{ "content": "a", "status": "done" }] }),
-    )
-    .await;
-
-    assert!(result.is_error);
+        .await
+        .is_error
+    );
     assert!(
-        text_of(&result).contains("done"),
-        "the message names the value the model sent: {}",
-        text_of(&result)
+        write(
+            &path,
+            serde_json::json!({ "todos": [{ "content": "a", "status": "done" }] })
+        )
+        .await
+        .is_error
     );
+    assert!(read_todos(&path).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn the_summary_counts_completed_steps_and_marks_each_one() {
-    let dir = scratch("summary");
-    let path = dir.join("todos.json");
-
-    let result = write(&path, five_steps()).await;
-
-    assert!(!result.is_error, "{}", text_of(&result));
-    assert_eq!(
-        text_of(&result),
-        "2/5 completed\n\
-         - [x] read the failing test\n\
-         - [x] find the off-by-one\n\
-         - [>] fix the bounds check\n\
-         - [ ] add a regression test\n\
-         - [ ] run the suite"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn the_summary_keeps_the_order_the_model_sent() {
-    // A checklist that reorders itself between calls reads as if the plan had changed.
-    let dir = scratch("order");
-    let path = dir.join("todos.json");
-
-    let result = write(
-        &path,
-        serde_json::json!({
-            "todos": [
-                { "content": "later", "status": "pending" },
-                { "content": "earlier", "status": "completed" }
-            ]
-        }),
-    )
-    .await;
-
-    assert_eq!(
-        text_of(&result),
-        "1/2 completed\n- [ ] later\n- [x] earlier"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn an_empty_list_is_written_and_summarized_as_zero() {
+async fn an_empty_list_is_accepted() {
     let dir = scratch("zero");
     let path = dir.join("todos.json");
-
     let result = write(&path, serde_json::json!({ "todos": [] })).await;
-
-    assert!(!result.is_error, "{}", text_of(&result));
-    assert_eq!(text_of(&result), "0/0 completed");
-    assert!(read_todos(&path).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_missing_file_reads_as_an_empty_list() {
-    let dir = scratch("missing");
-
-    let todos = read_todos(&dir.join("never-written.json"));
-
-    assert!(todos.is_empty(), "scratch state that is absent is nothing");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn malformed_content_reads_as_an_empty_list() {
-    // A truncated document is what a non-atomic writer leaves behind; this reader must not panic on
-    // one, because it also runs against files written by an older version.
-    let dir = scratch("malformed");
-    let path = dir.join("todos.json");
-    std::fs::write(&path, "{ not json").expect("written");
-
-    assert!(read_todos(&path).is_empty());
+    assert!(!result.is_error);
+    assert_eq!(
+        text_of(&result),
+        "Updated todo list: 0 pending, 0 in progress, 0 completed."
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

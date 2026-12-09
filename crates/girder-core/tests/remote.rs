@@ -903,8 +903,6 @@ fn a_tool_pair_uses_the_browser_field_names() {
     assert_eq!(message["content"][0]["text"], "ok");
     assert_eq!(result_wire["event"]["surfaceOp"], "append");
     assert!(result_wire["event"]["data"].get("is_error").is_none());
-    girder_core::session::client::assert_session_wire_event(&result_wire["event"])
-        .expect("tool result envelope");
 }
 
 #[test]

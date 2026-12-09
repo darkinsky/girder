@@ -36,19 +36,19 @@ async fn run(tools: &ToolRegistry, args: Value, mode: Option<SandboxMode>) -> To
 }
 
 #[tokio::test]
-async fn an_unknown_language_is_refused_before_node_starts() {
+async fn a_missing_description_is_refused_before_node_starts() {
     let tools = Arc::new(ToolRegistry::new());
     register_run_code_tool(&tools);
     let result = run(
         &tools,
-        json!({"code": "return 1", "language": "python"}),
+        json!({"code": "return 1"}),
         Some(SandboxMode::Full),
     )
     .await;
     assert!(result.is_error);
     assert!(
-        text(&result).contains("not enabled"),
-        "the refusal names the policy: {}",
+        text(&result).contains("description"),
+        "the refusal names the missing required field: {}",
         text(&result)
     );
 }
@@ -66,6 +66,7 @@ async fn a_program_can_call_a_registered_tool_and_cannot_call_run_code() {
     let result = run(
         &tools,
         json!({
+            "description": "call registered ping and block nested run_code",
             "code": r#"
                 const pong = await tools.ping({ n: 1 });
                 let nested;
@@ -113,6 +114,7 @@ async fn nested_calls_stop_at_the_quota() {
     let result = run(
         &tools,
         json!({
+            "description": "call registered ping and block nested run_code",
             "code": r#"
                 let accepted = 0;
                 let error = "";
@@ -154,7 +156,7 @@ async fn nested_calls_stop_at_the_quota() {
 async fn workspace_write_uses_the_sandbox_or_refuses() {
     let tools = Arc::new(ToolRegistry::new());
     register_run_code_tool(&tools);
-    let result = run(&tools, json!({"code": "return 1 + 1"}), None).await;
+    let result = run(&tools, json!({"description": "simple arithmetic", "code": "return 1 + 1"}), None).await;
     if result.is_error {
         let message = text(&result);
         assert!(

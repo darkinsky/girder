@@ -41,8 +41,8 @@ use serde_json::Value;
 
 use girder_core::{SubagentRegistry, ToolDefinition, ToolResult, ToolRunContext};
 
-/// The name the model calls.
-const TOOL_NAME: &str = "subagent_interrupt";
+/// The name the model calls (upstream `tool-subagent-control/src/interrupt-agent.ts`).
+const TOOL_NAME: &str = "interrupt_agent";
 
 /// What asking a subagent to stop produced.
 ///
@@ -90,26 +90,27 @@ pub fn subagent_interrupt_tool(
         "Requests that a tracked subagent stop its current work. This is a request, not a kill: the \
          subagent stops at its next safe point, so this call returning does not mean it has \
          stopped. The subagent's unfinished work is discarded — anything it had not yet delivered \
-         when it stops is lost, and it produces no answer. Returns immediately; use `subagent_wait` \
+         when it stops is lost, and it produces no answer. Returns immediately; use `wait_agent` \
          afterwards to learn when it actually stopped. A subagent that already ended is reported as \
-         such, not as an error. Ids come from `subagent_list`.",
+         such, not as an error. Agent names come from `list_agents`.",
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "id": {
+                "agent": {
                     "type": "string",
-                    "description": "The id from `subagent_list`, such as `sa-0`"
+                    "description": "The agent name from `list_agents`, such as `sa-0`"
                 }
             },
-            "required": ["id"]
+            "required": ["agent"]
         }),
         Arc::new(move |args: Value, _ctx: ToolRunContext| {
             let registry = Arc::clone(&registry);
             let interrupter = Arc::clone(&interrupter);
             Box::pin(async move {
-                let Some(id) = string_arg(&args, "id") else {
+                let Some(id) = string_arg(&args, "agent") else {
                     return Ok(ToolResult::error(
-                        "`id` is required; call `subagent_list` for the ids this session spawned",
+                        "`agent` is required; call `list_agents` for active agent names",
                     ));
                 };
 
@@ -123,15 +124,14 @@ pub fn subagent_interrupt_tool(
                 }
 
                 match interrupter.interrupt(id) {
-                    InterruptOutcome::Requested => Ok(ToolResult::json(serde_json::json!({
-                        "id": id,
-                        "outcome": "requested",
-                        "note": "the request was made, not the stop; the subagent may still be \
-                                 working until it reaches a safe point",
-                    }))),
-                    // The interrupter saw a state newer than the snapshot above. Its answer wins:
-                    // whichever of the two raced, the caller is told what happened rather than what
-                    // this tool intended to cause.
+                    InterruptOutcome::Requested => {
+                        let val = serde_json::json!({
+                            "accepted": true,
+                            "agent": id,
+                            "outcome": "requested",
+                        });
+                        Ok(ToolResult::with_value(val.to_string(), val))
+                    }
                     InterruptOutcome::AlreadyFinished { status } => {
                         Ok(already_finished(id, &status))
                     }

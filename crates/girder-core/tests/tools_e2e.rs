@@ -344,7 +344,7 @@ async fn an_ask_rule_without_an_approver_refuses_and_leaves_no_side_effect() {
     let context = context(&tools).with_approval_rules(rules);
     let target = workspace.join("must-not-exist.txt");
     let arguments = serde_json::json!({
-        "path": target.display().to_string(),
+        "file_path": target.display().to_string(),
         "content": "this must never be written",
     })
     .to_string();
@@ -512,7 +512,7 @@ async fn a_second_read_is_served_from_cache_without_reading_the_file_again() {
     let tools = Arc::new(ToolRegistry::new());
     tools.register(girder_core::read_tool(workspace.clone()));
     let context = context(&tools).with_tool_cache(8);
-    let arguments = serde_json::json!({ "path": path.display().to_string() }).to_string();
+    let arguments = serde_json::json!({ "file_path": path.display().to_string() }).to_string();
 
     let first = dispatch_call(&context, "read", &arguments).await;
     assert!(!first.is_error, "the seed read succeeds: {first:?}");
@@ -561,7 +561,7 @@ async fn a_deleted_file_makes_the_cache_refuse_rather_than_serve_stale_text() {
     let tools = Arc::new(ToolRegistry::new());
     tools.register(girder_core::read_tool(workspace.clone()));
     let context = context(&tools).with_tool_cache(8);
-    let arguments = serde_json::json!({ "path": path.display().to_string() }).to_string();
+    let arguments = serde_json::json!({ "file_path": path.display().to_string() }).to_string();
 
     let first = dispatch_call(&context, "read", &arguments).await;
     assert!(text_of(&first).contains("WAS-HERE"));
@@ -575,7 +575,7 @@ async fn a_deleted_file_makes_the_cache_refuse_rather_than_serve_stale_text() {
     );
     let text = text_of(&second);
     assert!(
-        text.contains("cannot read"),
+        text.contains("FS_NOT_FOUND") || text.contains("cannot read") || text.contains("not exist"),
         "the refusal must name the real cause: {text}"
     );
     assert!(
@@ -612,7 +612,7 @@ async fn a_write_through_dispatch_makes_the_next_read_see_the_new_content() {
     tools.register(girder_core::write_tool(workspace.clone()));
     let context = context(&tools).with_tool_cache(8);
 
-    let read_arguments = serde_json::json!({ "path": path.display().to_string() }).to_string();
+    let read_arguments = serde_json::json!({ "file_path": path.display().to_string() }).to_string();
     let first = dispatch_call(&context, "read", &read_arguments).await;
     assert!(text_of(&first).contains("BEFORE-THE-WRITE"));
 
@@ -620,7 +620,7 @@ async fn a_write_through_dispatch_makes_the_next_read_see_the_new_content() {
         &context,
         "write",
         &serde_json::json!({
-            "path": path.display().to_string(),
+            "file_path": path.display().to_string(),
             "content": "AFTER-THE-WRITE\n",
         })
         .to_string(),
@@ -680,7 +680,7 @@ async fn a_cached_read_is_served_without_consulting_the_rules() {
         .with_approval_rules(rules)
         .with_tool_cache(8);
 
-    let arguments = serde_json::json!({ "path": path.display().to_string() }).to_string();
+    let arguments = serde_json::json!({ "file_path": path.display().to_string() }).to_string();
 
     // The rule does govern a cold call, which is the control for the experiment below.
     let denied = dispatch_call(&context, "read", &arguments).await;

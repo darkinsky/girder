@@ -48,9 +48,8 @@ use std::path::{Path, PathBuf};
 
 use girder_core::{
     CheckpointKind, CheckpointStore, ContentBlock, DirectoryCatalog, SearchRecord, SessionCatalog,
-    SessionEvent, SessionLayout, SessionStore, StoredCheckpoint, TerminalPersistStore, ToolCallId,
-    TurnEndReason, load_search_index, read_session_file, save_search_index, search_index_path,
-    searchable_text,
+    SessionEvent, SessionLayout, SessionStore, StoredCheckpoint, ToolCallId, TurnEndReason,
+    load_search_index, read_session_file, save_search_index, search_index_path, searchable_text,
 };
 
 /// A phrase that exists only in the conversation written before the restart, so finding it after a
@@ -370,61 +369,6 @@ fn a_search_index_built_before_a_restart_still_finds_its_text_after_a_reload() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ---- 4. terminal output restart -------------------------------------------------------------
-
-#[test]
-fn terminal_output_written_before_a_restart_reads_back_byte_for_byte() {
-    let root = scratch("terminal").join("terminals");
-    // Escape sequences, a trailing blank line, and multi-byte characters: a transcript is bytes a
-    // user reads, so any normalisation (trimming, newline translation, lossy UTF-8) is a corruption
-    // that a "did it load?" assertion cannot see.
-    let transcript = "user@host:~$ ls\r\n\x1b[31mred\x1b[0m\nhéllo 世界 🌍\n\n";
-    let other = "a different terminal's output";
-
-    {
-        let store = TerminalPersistStore::new(&root);
-        let written = store
-            .save("term-1", transcript)
-            .expect("the transcript saved");
-        assert_eq!(
-            written,
-            u64::try_from(transcript.len()).expect("the length fits in u64"),
-            "`save` reports the bytes it wrote, which is the length a caller can verify"
-        );
-        store
-            .save("term-2", other)
-            .expect("the second transcript saved");
-        // Dropped so the read below cannot be served by anything the writer still holds.
-    }
-
-    let reopened = TerminalPersistStore::new(&root);
-
-    let loaded = reopened
-        .load("term-1")
-        .expect("the store reopened")
-        .expect("a saved transcript is still there");
-    assert_eq!(
-        loaded.as_bytes(),
-        transcript.as_bytes(),
-        "the transcript must be identical at the byte level, including escapes and multi-byte text"
-    );
-    assert_eq!(loaded, transcript, "and identical as text");
-    // Two transcripts in one directory, each read by id: a store that answered with "the file that is
-    // there" would pass a single-terminal test and fail this one.
-    assert_eq!(
-        reopened.load("term-2").expect("read").as_deref(),
-        Some(other),
-        "each id must read its own transcript"
-    );
-    assert_eq!(
-        reopened.list().expect("listed"),
-        vec!["term-1".to_owned(), "term-2".to_owned()],
-        "both terminals are listed after the restart, sorted"
-    );
-
-    let _ = std::fs::remove_dir_all(root.parent().expect("the scratch parent"));
 }
 
 // ---- 5. external modification invalidates the index ------------------------------------------

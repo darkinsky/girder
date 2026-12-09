@@ -23,36 +23,27 @@
 //! Consequence: this is **protocol connectivity**, not a GUI that works. A real DSH client calls
 //! generated methods this crate does not implement.
 
-pub mod bounded_transport;
 pub mod browser_auth;
 mod client_boot;
 mod mux;
+pub mod routes;
 pub mod server;
-mod stream;
 mod tls;
-mod web;
 
 pub use browser_auth::{BrowserAuth, ConnectAuth, IndexAuth};
+pub use routes::{
+    DEFAULT_MAX_FILE_BYTES, McpOAuthCallbackOutcome, McpOAuthCallbacks, PluginDetailFilesStore,
+    StoredChangesSummary, WorkspaceChangesStore,
+};
 pub use server::{
-    ClientAnswer, ClientHandle, FileUploadsContext, INVOKE_PATH, RpcServer, TransportError,
-    forward_events, serve, serve_on, serve_server, serve_with, serve_with_options,
+    FileUploadsContext, RpcServer, serve_on, serve_server, serve_with, serve_with_options,
     serve_with_options_and_uploads, serve_with_peers,
 };
-
-use std::collections::HashMap;
-use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The exact WebSocket route carrying every remote stream.
-pub use stream::{
-    DEFAULT_POLL_INTERVAL, DEFAULT_SUBSCRIPTION_LIMIT, EndReason, MAX_POLL_INTERVAL,
-    MIN_POLL_INTERVAL, SUBSCRIBABLE_METHODS, SubscribeError, SubscribeRequest, Subscription,
-    SubscriptionControl, SubscriptionFrame, SubscriptionHub, SubscriptionId, Subscriptions,
-    is_subscribable, is_terminal,
-};
-pub use web::{INDEX_HTML, WEB_INDEX_PATH};
 
 pub const REMOTE_STREAM_MUX_PATH: &str = "/api/remote.mux";
 
@@ -127,34 +118,6 @@ pub enum DownlinkFrame {
         event_id: RemoteEventId,
     },
 
-    /// One subscription frame: a value, or the end of the series.
-    ///
-    /// Nesting the frame rather than flattening it keeps [`SubscriptionFrame`] one type on both sides:
-    /// a client decodes `frame` with the same code that handles a frame relayed by another client,
-    /// and adding a frame kind does not change this envelope.
-    Subscription {
-        /// The frame.
-        frame: SubscriptionFrame,
-    },
-
-    /// The verdict on a `subscribe` request.
-    ///
-    /// Separate from [`DownlinkFrame::Subscription`] because a refusal has no series to end, and a
-    /// client that had to infer "refused" from an immediate `end` would also have to decide whether
-    /// the subscription had ever been live.
-    ///
-    /// Renamed explicitly: the enum's `lowercase` rule would spell this `subscriberesult`, which
-    /// reads as one word and does not match the camelCase the rest of this protocol uses.
-    #[serde(rename = "subscribeResult")]
-    SubscribeResult {
-        /// The id the client sent.
-        id: String,
-        /// Whether the subscription is now open.
-        ok: bool,
-        /// Why not, when `ok` is false.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
 }
 
 /// Why a client refused a waterfall.
@@ -297,22 +260,6 @@ pub fn schema() -> serde_json::Value {
             .expect("schema serializes"),
         &mut definitions,
     );
-    insert(
-        "SubscriptionFrame",
-        serde_json::to_value(
-            generator
-                .clone()
-                .into_root_schema_for::<SubscriptionFrame>(),
-        )
-        .expect("schema serializes"),
-        &mut definitions,
-    );
-    insert(
-        "SubscribeRequest",
-        serde_json::to_value(generator.into_root_schema_for::<SubscribeRequest>())
-            .expect("schema serializes"),
-        &mut definitions,
-    );
 
     root.insert("$defs".to_owned(), serde_json::Value::Object(definitions));
     serde_json::Value::Object(root)
@@ -339,26 +286,6 @@ impl std::fmt::Display for DownlinkFrame {
                 event, event_id, ..
             } => write!(f, "waterfall({event}, {event_id})"),
             Self::Cancel { event_id } => write!(f, "cancel({event_id})"),
-            Self::Subscription { frame } => write!(f, "subscription({frame})"),
-            Self::SubscribeResult { id, ok, .. } => {
-                write!(f, "subscribeResult({id}, ok={ok})")
-            }
-        }
-    }
-}
-
-impl std::fmt::Display for SubscriptionFrame {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Value {
-                subscription_id,
-                seq,
-                ..
-            } => write!(f, "{subscription_id}#{seq}"),
-            Self::End {
-                subscription_id,
-                reason,
-            } => write!(f, "{subscription_id} end({reason:?})"),
         }
     }
 }
@@ -382,114 +309,6 @@ pub fn encode_downlink(frame: &DownlinkFrame) -> Result<String, RpcError> {
     Ok(serde_json::to_string(frame)?)
 }
 
-/// Tracks pending waterfalls so a `cancel` frame can resolve them.
-///
-/// Upstream keeps this in `stream-server.ts` alongside the socket. Separating it makes the
-/// bookkeeping testable without a socket, which is where the interesting bugs are: an id delivered
-/// twice, a result arriving after cancellation, a disconnect leaking every pending entry.
-#[derive(Default)]
-pub struct PendingWaterfalls {
-    entries: HashMap<RemoteEventId, String>,
-}
-
-impl PendingWaterfalls {
-    /// Creates an empty registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Records a delivered waterfall, returning false when the id was already pending.
-    ///
-    /// A duplicate id is a bug in the sender, not something to overwrite: overwriting would make the
-    /// earlier request unanswerable while its caller still waits.
-    pub fn insert(&mut self, id: RemoteEventId, event: String) -> bool {
-        self.entries.insert(id, event).is_none()
-    }
-
-    /// Removes a pending waterfall, returning the event name it was for.
-    pub fn take(&mut self, id: &str) -> Option<String> {
-        self.entries.remove(id)
-    }
-
-    /// Number of waterfalls still awaiting a result.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether nothing is pending.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Drops every pending entry, returning how many were abandoned.
-    ///
-    /// Called on disconnect: nothing can answer them any more, and leaving them would leak.
-    pub fn drain(&mut self) -> usize {
-        let count = self.entries.len();
-        self.entries.clear();
-        count
-    }
-}
-
-impl std::fmt::Debug for PendingWaterfalls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingWaterfalls")
-            .field("pending", &self.entries.len())
-            .finish()
-    }
-}
-
-/// Shared state one connection generation uses.
-pub struct SessionState {
-    /// Identity of this generation.
-    pub client_id: RemoteEventClientId,
-    /// Waterfalls delivered and not yet answered.
-    ///
-    /// Behind an `Arc` so [`ClientHandle`](crate::ClientHandle) can consult and drain the same map
-    /// the connection owns. Two copies would let a disconnect drain one while the other still
-    /// believed waterfalls were pending.
-    pub pending: Arc<tokio::sync::Mutex<PendingWaterfalls>>,
-    /// Event bus to forward from.
-    pub bus: Arc<girder_core::EventBus>,
-    /// Monotonic counter for event ids.
-    next_event_id: std::sync::atomic::AtomicU64,
-}
-
-impl SessionState {
-    /// Creates the state for one connection.
-    #[must_use]
-    pub fn new(client_id: impl Into<String>, bus: Arc<girder_core::EventBus>) -> Self {
-        Self {
-            client_id: client_id.into(),
-            pending: Arc::new(tokio::sync::Mutex::new(PendingWaterfalls::new())),
-            bus,
-            next_event_id: std::sync::atomic::AtomicU64::new(1),
-        }
-    }
-
-    /// Mints an event id for a new waterfall.
-    pub fn next_event_id(&self) -> RemoteEventId {
-        let value = self
-            .next_event_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("{}-{value}", self.client_id)
-    }
-
-    /// Builds the `ready` frame for this generation.
-    #[must_use]
-    pub fn ready(&self) -> DownlinkFrame {
-        DownlinkFrame::Ready {
-            client_id: self.client_id.clone(),
-            host: RemoteEventHostInfo {
-                home: std::env::var("HOME").unwrap_or_default(),
-            },
-        }
-    }
-}
-
 /// Event names this build knows how to forward.
 ///
 /// An event's name is a `const` on its type, so a name supplied at runtime — a CLI flag, a config
@@ -498,23 +317,7 @@ impl SessionState {
 /// like "this event never fires".
 #[must_use]
 pub fn known_events() -> Vec<&'static str> {
-    vec![
-        <girder_core::ToolPreExecute as girder_core::Waterfall>::NAME,
-        <girder_core::ToolExecute as girder_core::Waterfall>::NAME,
-        <girder_core::ToolPostExecute as girder_core::Waterfall>::NAME,
-        <girder_core::AgentTurn as girder_core::Event>::NAME,
-        <girder_core::SessionActivity as girder_core::Event>::NAME,
-        <girder_core::SessionAgentError as girder_core::Event>::NAME,
-        <girder_core::SessionAdded as girder_core::Event>::NAME,
-        <girder_core::SessionRemoved as girder_core::Event>::NAME,
-        <girder_core::SessionStatus as girder_core::Event>::NAME,
-        <girder_core::session::SessionCreated as girder_core::Event>::NAME,
-        <girder_core::session::SessionDisposed as girder_core::Event>::NAME,
-        <girder_core::session::SessionEventNotice as girder_core::Event>::NAME,
-        <girder_core::core::fs_events::FsObserved as girder_core::Event>::NAME,
-        <girder_core::ApprovalRequestEvent as girder_core::Event>::NAME,
-        <girder_core::UserQuestionRequest as girder_core::Event>::NAME,
-    ]
+    girder_core::forwarded_event_names().to_vec()
 }
 
 #[cfg(test)]
@@ -590,39 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_waterfalls_reject_a_duplicate_id() {
-        let mut pending = PendingWaterfalls::new();
-        assert!(pending.insert("e1".to_owned(), "tools/execute".to_owned()));
-        assert!(
-            !pending.insert("e1".to_owned(), "tools/execute".to_owned()),
-            "a duplicate id must not overwrite the pending request"
-        );
-        assert_eq!(pending.len(), 1);
-    }
-
-    #[test]
-    fn pending_waterfalls_are_drained_on_disconnect() {
-        let mut pending = PendingWaterfalls::new();
-        pending.insert("e1".to_owned(), "a".to_owned());
-        pending.insert("e2".to_owned(), "b".to_owned());
-
-        assert_eq!(pending.drain(), 2);
-        assert!(
-            pending.is_empty(),
-            "a disconnect must not leak pending entries"
-        );
-    }
-
-    #[test]
-    fn taking_a_pending_waterfall_removes_it() {
-        let mut pending = PendingWaterfalls::new();
-        pending.insert("e1".to_owned(), "tools/execute".to_owned());
-
-        assert_eq!(pending.take("e1").as_deref(), Some("tools/execute"));
-        assert_eq!(pending.take("e1"), None);
-    }
-
-    #[test]
     fn the_schema_document_has_every_message_type() {
         let schema = schema();
         let defs = schema["$defs"].as_object().expect("$defs");
@@ -648,13 +418,22 @@ mod tests {
     }
 
     #[test]
-    fn known_events_include_real_session_and_filesystem_producers() {
+    fn known_events_match_the_upstream_forwarded_allowlist() {
         let events = known_events();
+        assert_eq!(events.len(), 31);
         for expected in [
-            "session/created",
-            "session/disposed",
-            "session/event",
-            "fs/observed",
+            "api-session/activity",
+            "api-session/added",
+            "api-session/error",
+            "api-session/removed",
+            "api-session/status",
+            "approval/request",
+            "user-questions/request",
+            "settings/document-updated",
+            "plugin-manager/changed",
+            "plugin-market/changed",
+            "cordis/request-run",
+            "web/providers-changed",
         ] {
             assert!(events.contains(&expected), "missing {expected}: {events:?}");
         }

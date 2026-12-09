@@ -29,30 +29,22 @@ pub mod backend;
 pub mod branch;
 pub mod change_feed;
 pub mod checkpoint_store;
-pub mod client;
 pub mod content_projection;
 pub mod controller;
 pub mod digest;
-pub mod engine;
-pub mod export_rpc;
 pub mod extra;
 pub mod filter;
 pub mod format_catalog;
-pub mod health;
 pub mod layout;
 pub mod lifecycle_rpc;
 pub mod link;
-pub mod log_compact;
 pub mod log_integrity;
 pub mod message;
-pub mod metrics;
 pub mod migration;
 pub mod migration_chain;
 pub mod migration_steps;
 pub mod model_tools;
 pub mod observe;
-pub mod persistence;
-pub mod portable;
 pub mod preview;
 pub mod proj_extra;
 pub mod projection;
@@ -65,32 +57,23 @@ pub mod query_plan;
 pub mod query_rpc;
 pub mod query_syntax;
 pub mod queue_rpc;
-pub mod recovery;
 pub mod reference;
-pub mod replay;
-pub mod resume_point;
-pub mod resume_rpc;
 pub mod retention;
 pub mod rewind;
 pub mod search_index;
 pub mod search_persist;
-pub mod search_tool;
 pub mod session_final;
-pub mod session_static;
-pub mod snapshot;
 pub mod sqlite_catalog;
 pub mod state_rpc;
 pub mod stats;
 pub mod stats_rollup;
 pub mod stream;
-pub mod tag;
 pub mod telemetry;
 pub mod timeline;
 pub mod title;
 pub mod title_dispatch;
 pub mod title_llm;
 pub mod top;
-pub mod transcript;
 pub mod wait;
 pub mod window;
 pub mod workspace;
@@ -164,15 +147,6 @@ impl crate::Event for SessionEventNotice {
 
 pub(crate) fn notify_session_created(bus: &crate::core::events::EventBus, session_id: &str) {
     bus.emit_scoped::<SessionCreated>(
-        crate::core::events::agent_scope(session_id),
-        SessionLifecycleArgs {
-            session_id: session_id.to_owned(),
-        },
-    );
-}
-
-pub(crate) fn notify_session_disposed(bus: &crate::core::events::EventBus, session_id: &str) {
-    bus.emit_scoped::<SessionDisposed>(
         crate::core::events::agent_scope(session_id),
         SessionLifecycleArgs {
             session_id: session_id.to_owned(),
@@ -685,6 +659,63 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+
+    /// A compaction pass started (v4 durable lifecycle event).
+    #[serde(rename = "compaction/start")]
+    CompactionStart {
+        #[serde(rename = "compactionId")]
+        compaction_id: String,
+        trigger: String,
+    },
+
+    /// A durable compaction checkpoint replacing shadowed history rows.
+    #[serde(rename = "compaction/checkpoint")]
+    CompactionCheckpoint {
+        id: String,
+        summary: String,
+        #[serde(default)]
+        shadowed: Vec<String>,
+        #[serde(default)]
+        trigger: String,
+    },
+
+    /// A compaction pass ended (v4 durable lifecycle event).
+    #[serde(rename = "compaction/end")]
+    CompactionEnd {
+        #[serde(rename = "compactionId")]
+        compaction_id: String,
+        outcome: String,
+    },
+
+    /// Workspace files announced to the user by the `present` tool.
+    #[serde(rename = "deliverables/presented")]
+    DeliverablesPresented {
+        turn: u64,
+        #[serde(rename = "callId")]
+        call_id: String,
+        files: Vec<serde_json::Value>,
+    },
+
+    /// Turn-level workspace file changes announced at turn end.
+    #[serde(rename = "workspace/changes")]
+    WorkspaceChanges {
+        turn: u64,
+    },
+
+    /// A previously submitted user message recalled by the user.
+    #[serde(rename = "user/recall")]
+    UserRecall {
+        #[serde(rename = "messageId")]
+        message_id: String,
+    },
+
+    /// A system-level notice attached to the session timeline.
+    #[serde(rename = "system/notice")]
+    SystemNotice {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+    },
 }
 
 /// Who started a native command.
@@ -748,6 +779,13 @@ impl SessionEvent {
             Self::TodoWrite { .. } => "todo/write",
             Self::CommandRun { .. } => "command/run",
             Self::CommandDone { .. } => "command/done",
+            Self::CompactionStart { .. } => "compaction/start",
+            Self::CompactionCheckpoint { .. } => "compaction/checkpoint",
+            Self::CompactionEnd { .. } => "compaction/end",
+            Self::DeliverablesPresented { .. } => "deliverables/presented",
+            Self::WorkspaceChanges { .. } => "workspace/changes",
+            Self::UserRecall { .. } => "user/recall",
+            Self::SystemNotice { .. } => "system/notice",
         }
     }
 
@@ -760,7 +798,9 @@ impl SessionEvent {
             | Self::StepStart { turn, .. }
             | Self::StepEnd { turn, .. }
             | Self::DeveloperMessage { turn, .. }
-            | Self::SystemMessage { turn, .. } => Some(*turn),
+            | Self::SystemMessage { turn, .. }
+            | Self::DeliverablesPresented { turn, .. }
+            | Self::WorkspaceChanges { turn } => Some(*turn),
             Self::UserMessage { .. }
             | Self::AssistantMessage { .. }
             | Self::ModelUsage { .. }
@@ -784,13 +824,18 @@ impl SessionEvent {
             | Self::MessageFeedbackDelete { .. }
             | Self::SessionFeedbackRecord { .. }
             | Self::CompactionSummary { .. }
+            | Self::CompactionStart { .. }
+            | Self::CompactionCheckpoint { .. }
+            | Self::CompactionEnd { .. }
             | Self::ImageOffload { .. }
             | Self::TeamMode { .. }
             | Self::TeamTask { .. }
             | Self::ActionCardsDecision { .. }
             | Self::TodoWrite { .. }
             | Self::CommandRun { .. }
-            | Self::CommandDone { .. } => None,
+            | Self::CommandDone { .. }
+            | Self::UserRecall { .. }
+            | Self::SystemNotice { .. } => None,
         }
     }
 }
@@ -1453,11 +1498,19 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
     let shadowed: std::collections::HashSet<&str> = events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::CompactionSummary { shadowed, .. } => Some(shadowed.as_slice()),
+            SessionEvent::CompactionSummary { shadowed, .. }
+            | SessionEvent::CompactionCheckpoint { shadowed, .. } => Some(shadowed.as_slice()),
             _ => None,
         })
         .flatten()
         .map(String::as_str)
+        .collect();
+    let recalled: std::collections::HashSet<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::UserRecall { message_id } => Some(message_id.as_str()),
+            _ => None,
+        })
         .collect();
     let mut summaries = Vec::new();
     let mut turns = Vec::new();
@@ -1466,6 +1519,7 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
             SessionEvent::UserMessage { message }
             | SessionEvent::DeveloperMessage { message, .. } => {
                 if shadowed.contains(message.id.as_str())
+                    || recalled.contains(message.id.as_str())
                     || harness_command(message)
                     || (message.content.is_empty()
                         && matches!(
@@ -1520,7 +1574,10 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                     ),
                 });
             }
-            SessionEvent::CompactionSummary { id, text, .. } => {
+            SessionEvent::CompactionSummary { id, text, .. }
+            | SessionEvent::CompactionCheckpoint {
+                id, summary: text, ..
+            } => {
                 if shadowed.contains(id.as_str()) {
                     continue;
                 }

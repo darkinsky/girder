@@ -325,8 +325,14 @@ pub struct Job {
     pub output: OutputRing,
     /// Its exit code, once settled.
     pub code: Option<i32>,
+    /// When it started, in milliseconds since the epoch.
+    pub started_at: u64,
     /// When it settled, in milliseconds since the epoch.
     pub settled_at: Option<u64>,
+    /// Optional detail string (e.g. exit code or cancellation reason).
+    pub detail: Option<String>,
+    /// Consuming read cursor offset for `job_output`.
+    pub read_cursor: u64,
     /// The session that started it. Absent for an unowned job, which every session can see.
     pub owner: Option<String>,
 }
@@ -445,6 +451,9 @@ impl JobRegistry {
                     status: existing.status.as_str(),
                 });
             }
+            let started_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let job = Job {
                 id: id.clone(),
                 kind: kind.into(),
@@ -452,7 +461,10 @@ impl JobRegistry {
                 status: Status::Running,
                 output: OutputRing::new(self.ring_bytes),
                 code: None,
+                started_at,
                 settled_at: None,
+                detail: None,
+                read_cursor: 0,
                 owner: owner.filter(|value| !value.is_empty()).map(str::to_owned),
             };
             jobs.insert(id.to_string(), job.clone());
@@ -502,6 +514,15 @@ impl JobRegistry {
     ///
     /// Returns [`JobError::AlreadySettled`] or [`JobError::WrongState`].
     pub fn request_stop(&self, id: &str) -> Result<Job, JobError> {
+        self.request_stop_with_reason(id, None)
+    }
+
+    /// Asks a running job to stop, optionally recording a reason in `detail`.
+    pub fn request_stop_with_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<Job, JobError> {
         let job = {
             let mut jobs = self.lock();
             let job = jobs
@@ -510,6 +531,9 @@ impl JobRegistry {
             match job.status {
                 Status::Running => {
                     job.status = Status::Stopping;
+                    if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+                        job.detail = Some(reason.to_owned());
+                    }
                     job.clone()
                 }
                 Status::Stopping => return Ok(job.clone()),
@@ -523,6 +547,45 @@ impl JobRegistry {
         };
         self.wake();
         Ok(job)
+    }
+
+    /// Consumes unread model-visible output (stdout/stderr) from the job's ring and advances its cursor.
+    pub fn consume_output(&self, id: &str, max_bytes: usize) -> Result<(Job, String, bool), JobError> {
+        let mut jobs = self.lock();
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobError::NotFound { id: id.to_owned() })?;
+        let head = job.output.head_offset();
+        let start = job.read_cursor.max(head);
+        let mut collected = String::new();
+        let mut new_cursor = start;
+        let mut truncated = false;
+        for chunk in job.output.read_from(start).0 {
+            if chunk.channel == Channel::Log {
+                new_cursor = new_cursor.max(chunk.at.saturating_add(chunk.text.len() as u64));
+                continue;
+            }
+            let chunk_start = chunk.at;
+            let skip = usize::try_from(start.saturating_sub(chunk_start)).unwrap_or(0);
+            if skip >= chunk.text.len() {
+                continue;
+            }
+            let slice = &chunk.text[skip..];
+            if collected.len().saturating_add(slice.len()) > max_bytes {
+                let mut take = max_bytes.saturating_sub(collected.len());
+                while take > 0 && !slice.is_char_boundary(take) {
+                    take -= 1;
+                }
+                collected.push_str(&slice[..take]);
+                new_cursor = chunk_start.saturating_add((skip + take) as u64);
+                truncated = true;
+                break;
+            }
+            collected.push_str(slice);
+            new_cursor = chunk_start.saturating_add(chunk.text.len() as u64);
+        }
+        job.read_cursor = new_cursor;
+        Ok((job.clone(), collected, truncated))
     }
 
     /// Records that a job finished on its own.

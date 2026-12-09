@@ -25,17 +25,13 @@
 //! first appears.
 
 pub mod diff_patch;
-pub mod file_lock;
 pub mod file_tools;
 pub mod file_watch;
 pub mod model_tools;
 pub mod patch;
-pub mod rpc;
 pub mod search_tools;
 pub mod search_view;
 pub mod str_replace_editor;
-pub mod tools;
-
 use std::hash::Hasher as _;
 use std::path::{Path, PathBuf};
 

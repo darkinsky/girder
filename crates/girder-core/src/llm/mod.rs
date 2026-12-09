@@ -21,7 +21,6 @@
 
 pub mod attempt;
 pub mod block_assembler;
-pub mod cost_estimate;
 pub mod deepseek;
 pub mod deepseek_files;
 pub mod deepseek_options;
@@ -41,11 +40,9 @@ pub mod provider_catalog;
 pub mod providers;
 pub mod remote;
 pub mod request_header;
-pub mod response_cache;
 pub mod retry;
 pub mod retry_event;
 pub mod retrying_provider;
-pub mod stats;
 pub mod stream;
 pub mod stream_blocks;
 pub mod stream_method;
@@ -53,7 +50,6 @@ pub mod stream_stall;
 pub mod token_measurement;
 pub mod token_meter;
 pub mod token_projection;
-pub mod usage_quota;
 
 use std::pin::Pin;
 

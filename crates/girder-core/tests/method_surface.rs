@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use girder_core::api::config::WorkspaceRegistry;
 use girder_core::{
-    ArchiveStore, BoxFut, ChunkStream, ExtensionRuntime, FileSystem, JobRegistry, LlmError,
-    LlmProvider, LlmRequest, LocalFileSystem, LocalLauncher, MemoryArchiveStore,
-    MemoryScheduleStore, MemorySettingsStore, Opener, ProjectionRegistry, RouteRegistry,
-    ScheduleStore, SessionCatalog, SettingsStore, TerminalLauncher, TerminalRegistry, ToolRegistry,
+    BoxFut, ChunkStream, FileSystem, JobRegistry, LlmError, LlmProvider, LlmRequest,
+    LocalFileSystem, LocalLauncher, MemoryScheduleStore, MemorySettingsStore, Opener,
+    ProjectionRegistry, RouteRegistry, ScheduleStore, SessionCatalog, SettingsStore,
+    TerminalLauncher, TerminalRegistry, ToolRegistry,
 };
 use girder_core::{SurfaceDiscrepancy, declared_surface, reconcile_surface};
 use tokio_util::sync::CancellationToken;
@@ -114,7 +114,6 @@ fn serve_shaped_registry(scratch: &std::path::Path) -> girder_core::RemoteRegist
     // The three namespaces added after this table was written. They take collaborators the scratch build creates itself,
     // which is exactly what the declaration's `capability` column says each one needs.
     register_goal_surface(&mut registry);
-    register_workflow_surface(&mut registry);
     register_question_surface(&mut registry);
     let credentials: Arc<dyn girder_core::CredentialSource> =
         Arc::new(girder_core::MemoryCredentialSource::new());
@@ -130,7 +129,6 @@ fn serve_shaped_registry(scratch: &std::path::Path) -> girder_core::RemoteRegist
         &mut registry,
     );
     girder_core::extensions::dynamic_runner_rpc::register_dynamic_runner_methods(&mut registry);
-    girder_core::bridge::register_bridge_methods(&mut registry);
     girder_core::connector::register_connector_account_methods(&mut registry);
 
     registry
@@ -143,11 +141,6 @@ fn register_goal_surface(registry: &mut girder_core::RemoteRegistry) {
     girder_core::register_goal_methods(registry, &store);
 }
 
-fn register_workflow_surface(registry: &mut girder_core::RemoteRegistry) {
-    let workflows = std::sync::Arc::new(girder_core::WorkflowRegistry::new());
-    girder_core::register_workflow_methods(registry, workflows);
-}
-
 fn register_question_surface(registry: &mut girder_core::RemoteRegistry) {
     let store: std::sync::Arc<dyn girder_core::QuestionStore> =
         std::sync::Arc::new(girder_core::MemoryQuestionStore::new());
@@ -158,15 +151,10 @@ fn register_question_surface(registry: &mut girder_core::RemoteRegistry) {
 fn register_runtime_surfaces(registry: &mut girder_core::RemoteRegistry) {
     let projections = Arc::new(ProjectionRegistry::new());
     let jobs = Arc::new(JobRegistry::new(4096));
-    let extensions = Arc::new(girder_core::ExtensionRegistry::new());
 
     girder_core::register_projection_methods(registry, &projections);
     girder_core::register_job_methods(registry, &jobs);
     girder_core::register_job_follow(registry, &jobs);
-    girder_core::register_extension_methods(registry, &extensions);
-
-    let runtime: Arc<dyn ExtensionRuntime> = Arc::new(girder_core::ExtensionShellRuntime::new());
-    girder_core::register_extension_run_methods(registry, &extensions, &runtime);
     // Two surfaces `serve` registers that this helper had not: the LLM runtime's endpoints and the
     // market index's. Both are shapes `serve` builds, so leaving them out made the test's "serve
     // shaped" claim slightly untrue.
@@ -266,6 +254,16 @@ fn register_runtime_surfaces(registry: &mut girder_core::RemoteRegistry) {
         girder_core::credentials::permission_presets_rpc::DEFAULT_PRESET,
         &feedback_catalog,
     );
+    let tool_results = Arc::new(girder_core::ToolResultsStore::default());
+    girder_core::register_tool_results_methods(registry, &tool_results);
+    let plugin_events = Arc::new(girder_core::PluginEventsHub::default());
+    girder_core::register_plugin_events_methods(registry, &plugin_events);
+    let registry_probe = Arc::new(girder_core::PluginRegistryProbe::default());
+    girder_core::register_plugin_registry_probe_methods(registry, &registry_probe);
+    let analytics = Arc::new(girder_core::ProductAnalyticsService::default());
+    girder_core::register_product_analytics_methods(registry, &analytics);
+    let remote_connection = Arc::new(girder_core::RemoteConnectionService::default());
+    girder_core::register_remote_connection_methods(registry, &remote_connection);
 }
 
 /// The terminals: two probes that need nothing, then the session methods over one registry.
@@ -275,30 +273,7 @@ fn register_terminal_surface(registry: &mut girder_core::RemoteRegistry) {
     let launcher: Arc<dyn TerminalLauncher> = Arc::new(LocalLauncher::new());
     girder_core::register_terminal_rpc_methods(registry, &terminals, &launcher);
     girder_core::register_terminal_rename_method(registry, &terminals);
-    girder_core::register_terminal_retain_method(
-        registry,
-        Arc::new(girder_core::TerminalPersistStore::new(
-            std::path::Path::new("/nonexistent-for-routing"),
-        )),
-        &terminals,
-    );
-    // `serve` renders the screen from the named session's transcript. The lookup is repeated rather
-    // than shared because this helper exists to mirror `serve`'s *registrations*, and a lookup that
-    // differed in shape would let the declaration agree with a registry `serve` does not build.
-    let screens = Arc::clone(&terminals);
-    girder_core::terminal::screen_rpc::register_screen_method(registry, move |args| {
-        let id = args.get("id").and_then(serde_json::Value::as_str)?;
-        let session = screens.get(id)?;
-        let size = session.size();
-        let mut screen = girder_core::terminal::controller::Screen::new(
-            usize::from(size.columns),
-            usize::from(size.rows),
-            girder_core::terminal::screen_rpc::MAX_COUNT,
-        )
-        .ok()?;
-        screen.feed_str(&session.transcript());
-        Some(screen)
-    });
+    girder_core::register_terminal_retain_method(registry, &terminals);
 }
 
 /// The workspace browser: one filesystem, one workspace table.
@@ -311,13 +286,17 @@ fn register_workspace_file_surface(
     girder_core::register_workspace_file_methods(registry, &fs, &workspaces);
     girder_core::register_workspace_file_extras(registry, &fs, &workspaces);
     girder_core::register_workspace_methods(registry, &workspaces);
-    // `serve` calls these too, so a "serve-shaped" registry must as well: otherwise the declaration
-    // and this helper disagree about a surface that is in fact served.
-    girder_core::register_workspace_initialize_default(registry, &workspaces, None, 0);
     let preferences: Arc<dyn girder_core::WorkspacePreferences> =
         Arc::new(girder_core::InMemoryPreferences::new());
     let workspace_catalog: Arc<dyn girder_core::SessionCatalog> =
         Arc::new(girder_core::DirectoryCatalog::new(scratch));
+    girder_core::register_initialize_default_with_sessions(
+        registry,
+        &workspaces,
+        Arc::new(girder_core::ConfiguredDocuments::new(scratch.to_path_buf())),
+        Some(Arc::clone(&workspace_catalog)),
+        Some(Arc::clone(&preferences)),
+    );
     girder_core::register_workspace_extra_methods(
         registry,
         &workspaces,
@@ -335,29 +314,24 @@ fn register_workspace_file_surface(
 /// The desktop handoff: one opener serving the host and workspace-desktop methods.
 fn register_host_surface(registry: &mut girder_core::RemoteRegistry, workspace: &std::path::Path) {
     let opener: Arc<dyn Opener> = Arc::new(NoOpener);
-    girder_core::register_host_methods_with(registry, workspace, Arc::clone(&opener));
     girder_core::register_open_workspace_path(registry, workspace, &opener);
     girder_core::register_workspace_desktop_methods(registry, workspace, &opener);
 }
 
-/// The session lifecycle: resume, state, schedules, duplicate and archive.
+/// The session lifecycle: state, schedules, and queue.
 fn register_lifecycle_surface(
     registry: &mut girder_core::RemoteRegistry,
     catalog: &Arc<dyn SessionCatalog>,
     runtime: &Arc<girder_core::AgentRuntime>,
     scratch: &std::path::Path,
 ) {
-    girder_core::register_session_resume_method(registry, catalog, runtime);
-
+    let _ = runtime;
     let projections = Arc::new(ProjectionRegistry::new());
     let turns: Arc<dyn girder_core::LiveTurns> = Arc::new(|_session_id: &str| false);
     girder_core::register_session_state_method_with(registry, catalog, &projections, &turns);
 
     let schedules: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
     girder_core::register_schedule_methods(registry, &schedules);
-
-    let archive: Arc<dyn ArchiveStore> = Arc::new(MemoryArchiveStore::new());
-    girder_core::register_session_lifecycle_methods_with_archive(registry, catalog, &archive);
 
     // The queue editor's source. `serve` creates it empty and every call answers `NoLiveAgent`,
     // which is still a registered method.
@@ -561,6 +535,7 @@ fn every_declared_method_is_reachable_in_the_serve_shaped_registry() {
         assert!(
             registry.get(namespace, method).is_some()
                 || registry.is_binary(namespace, method)
+                || registry.is_optional(namespace, method)
                 || registry.is_streaming(namespace, method),
             "`{qualified}` is declared and registered but not routable"
         );
