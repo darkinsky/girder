@@ -1,30 +1,20 @@
-# 事件清单（阶段 2 前置工作）
+# 上游事件清单
 
-迁移计划 §2.5 要求「不要盲目迁移 179 处 `declare module`，先做清单」。本文是那份清单。
+DeepSeek Harness 后端事件契约目录，供 Girder 事件总线与 RPC 转发表对照。
 
 ## 方法与实测数字
 
-扫描 `packages/*/*/src` 下全部 2,521 个 `.ts` 文件，定位 50 个 `interface Events` 声明块，
-按 `'事件名'(参数): 返回类型` 的方法签名语法提取，并从紧邻的 JSDoc 中读取 `@mode` 标注。
+扫描上游 `packages/*/*/src` 下 `.ts` 文件，定位 `interface Events` 声明块，
+按 `'事件名'(参数): 返回类型` 提取，并从紧邻 JSDoc 读取 `@mode`。
 
-**结果：97 个事件，分属 44 个领域前缀。**
+**全仓口径：97 个事件，44 个领域前缀**（含前端与 experimental）。
 
-计划里写的「179 处 `declare module`」是准确的，但那 179 处里大部分扩展的是 `Context`
-（服务挂载点），只有一部分扩展 `Events`。真正的**事件契约是 97 个**，不是 179 个。
-
-> **复测补充（后端口径）**
+> **后端口径（本仓范围）**
 >
-> 上面的 97 / 44 是**全仓口径**，含本文 §「明确不迁移」列出的前端契约
-> （`theme/change`、`locale/change`、`slots/changed` 等）以及 `packages/experimental`。
+> 排除 `packages/client`、`packages/experimental`、`packages/test-support` 与各包 `tests/`
+> 后为 **96 个事件、37 个领域**。对齐状态见 [dsh-girder-alignment.md](./dsh-girder-alignment.md)。
 >
-> 按本仓实际移植范围——排除 `packages/client`、`packages/experimental`、
-> `packages/test-support` 与各包 `tests/`——复测结果是 **96 个事件、37 个领域**。
-> 两者都对，差的是口径；`docs/parity-gap.md` 用的是后端口径的 96 / 37。
->
-> 复测方法：扫描 `packages/*/*/src/**/*.ts`，取 `interface Events { … }` 块内
-> `^\s*'([a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+)'\s*\(` 的成员。注意事件名**可以多于两段**
-> （`agent/inbox/inserted`、`agent/inbox/claimed`、`agent/inbox/discarded`），
-> 只匹配单个 `/` 的正则会把 `agent` 域少算 3 个。
+> 事件名可以多于两段（如 `agent/inbox/inserted`）；只匹配单个 `/` 的正则会少算。
 
 ### 分布
 
@@ -40,16 +30,13 @@
 
 ## Rust 侧的收敛
 
-计划预期「40-60 个事件 trait」。97 个事件按下列规则合并后落在区间内：
+97 个事件按下列规则合并：
 
-1. **同领域同模式同签名的多个事件合并为一个 trait + 变体**。`workflow/*` 的 6 个、`slash/input-*`
-   的 4 个、`agent/inbox/*` 的 3 个都属此类。
-2. **纯 UI 通知类不迁移进 `girder-core`**。`theme/change`、`locale/change`、`slots/changed` 这类
-   属于前端契约，阶段 6 走 RPC 时再定义，不属于事件总线核心。
-3. **一对一保留**：所有 `waterfall` 与 `bail` 事件，因为它们的**短路语义**是契约的一部分，
-   合并会丢失语义。
+1. **同领域同模式同签名的多个事件合并为一个 trait + 变体**（如 `workflow/*`、`slash/input-*`、`agent/inbox/*`）。
+2. **纯 UI 通知不进 `girder-core`**（`theme/change`、`locale/change`、`slots/changed` 等）。
+3. **一对一保留**所有 `waterfall` 与 `bail` 事件（短路语义是契约的一部分）。
 
-收敛后 **46 个 trait**（见下表「Rust trait」列），落在计划的 40-60 区间。
+收敛后约 **46 个 trait**（见下表「Rust trait」列）。
 
 ## 完整清单
 
@@ -83,7 +70,7 @@
 | E | `tools/change` | 工具集变化 | `ToolChange` |
 | E | `tools/result` | 最终结果观察 | `ToolResult` |
 
-**这是阶段 4 垂直切片的核心路径**：三个 waterfall 构成 pre/execute/post 管线。
+三个 waterfall 构成工具执行的 pre / execute / post 管线。
 
 ### session / api-session（9）
 
@@ -172,22 +159,20 @@
 | `web/*`,`webserver/*` | 2 | E | `WebServer` |
 | `workspace/*` | 1 | P | `Workspace` |
 
-### 明确不迁移（前端契约，阶段 6 再定）
+### 明确不迁移（前端契约）
 
 `theme/change`、`locale/change`、`slots/changed` —— 纯 UI 通知，不属于后端事件总线。
 
-## 对阶段 2 实现的输入
+## 实现备注
 
-1. **`waterfall` 是重点**：17 个，且 `tools/*` 三个直接决定阶段 4 能否跑通。
+1. **`waterfall` 是重点**：17 个，其中 `tools/*` 三个构成执行管线。
 2. **`bail`/`serial` 的返回值语义**：上游用 `null`/`false`/`undefined` 三态判断「未 bail」，
-   Rust 用 `Option<Out>` 表达，不会有第三种「假值」歧义。
-3. **作用域过滤**（`Scoped<T>`）：上游 20 个事件带 `this: Scoped<...>`，用 `dsh-scope` 按
-   agent 过滤。Rust 侧对应「监听器带 scope key，派发时匹配」。**这一层阶段 2 不做**，
-   等阶段 4 有了 agent 身份再补；现在只做无过滤的总线。
-4. **`emit` 占 70%**：实现重心应放在同步派发路径，`async` 只用于 `parallel`/`serial`/`waterfall`。
+   Rust 用 `Option<Out>` 表达。
+3. **作用域过滤**（`Scoped<T>`）：上游约 20 个事件带 `this: Scoped<...>`，按 agent 过滤；
+   Rust 侧为监听器带 scope key、派发时匹配。
+4. **`emit` 约占 70%**：同步派发是主路径；`async` 用于 `parallel` / `serial` / `waterfall`。
 
 ## 数据复现
 
-提取脚本未入库（一次性分析）。复现方式：扫描 `packages/*/*/src/**/*.ts`，匹配
-`interface Events\b` 起始块，块内用 `^\s*'([^']+)'\s*\(.*\)\s*:\s*(.+)$` 提取成员，
-并回溯 JSDoc 里的 `@mode`。
+扫描上游 `packages/*/*/src/**/*.ts`，匹配 `interface Events\b` 起始块，块内用
+`^\s*'([^']+)'\s*\(.*\)\s*:\s*(.+)$` 提取成员，并回溯 JSDoc 里的 `@mode`。

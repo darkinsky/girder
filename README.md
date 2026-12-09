@@ -53,13 +53,12 @@ server. No key is stored in this repository.
   a one-time browser URL and protects the index with an authority-bound signed cookie; assets and
   the `/api` routes remain on the same origin.
 
-The [event inventory](docs/event-inventory.md) records the events upstream actually dispatches:
-96 events across 37 domains on the backend scope this repository targets. The 97 across 44 the
-inventory leads with is the whole-repository count, which includes the front-end contracts that
-same document lists as out of scope.
+## Docs
 
-[Parity gaps](docs/parity-gap.md) is the standing list of what upstream does that this build does
-not yet, and the order the gaps are being closed in.
+- [Project goals and scope](docs/goals.md) — what this rewrite is for, and what stays out.
+- [DSH ↔ Girder alignment](docs/dsh-girder-alignment.md) — per-capability status with both code paths.
+- [Event inventory](docs/event-inventory.md) — upstream event contracts (96 / 37 domains on the
+  backend scope; 97 / 44 whole-repo including front-end).
 
 ## License
 

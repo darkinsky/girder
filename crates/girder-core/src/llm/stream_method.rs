@@ -32,12 +32,12 @@
 //! ceiling therefore has to sit next to the counter that the opens increment, which is exactly this
 //! table.
 //!
-//! The same failure mode is already recorded, at the transport layer, in
-//! `docs/rpc-limits-finding.md`: an unbounded outbound queue lets one client that writes without
-//! reading grow the server's memory until it dies. The finding is about *bytes* per connection; this
-//! is about *streams* per manager. Both are "no ceiling, no service", and both are fixed the same
-//! way — a number that is decided in advance rather than discovered by an `OOM` kill. The sibling
-//! primitive is [`Limiter`](crate::api::rpc_limits::Limiter), which caps requests; `max_open` caps streams.
+//! The same failure mode exists at the transport layer: an unbounded outbound queue lets one client
+//! that writes without reading grow the server's memory until it dies. That finding is about *bytes*
+//! per connection; this is about *streams* per manager. Both are "no ceiling, no service", and both
+//! are fixed the same way — a number that is decided in advance rather than discovered by an `OOM`
+//! kill. The sibling primitive is [`Limiter`](crate::api::rpc_limits::Limiter), which caps requests;
+//! `max_open` caps streams.
 //!
 //! `max_open` is immutable after construction. A limit a request could raise is not a limit.
 //!
@@ -64,7 +64,7 @@
 //!
 //! - It stores no frames and wakes no reader. A streaming method needs a bounded producer/consumer
 //!   pair as well; that is the other half, and it should be designed against a bounded channel, not
-//!   added on top of the unbounded one `docs/rpc-limits-finding.md` measures.
+//!   added on top of an unbounded outbound queue.
 //! - It is not wired into [`RemoteRegistry`](crate::api::remote::RemoteRegistry). Registering a method
 //!   that returns a handle is a change to `remote.rs`; exporting this module is a change to `lib.rs`.
 //!   Both are separate, reviewable steps — the same arrangement [`rpc_limits`](crate::api::rpc_limits)

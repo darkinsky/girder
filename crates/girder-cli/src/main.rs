@@ -854,7 +854,7 @@ async fn serve(
     // Terminals are listed and driven over RPC. The launcher is the same one the tools get, so a terminal a client
     // opens is one a model can see: two launchers would produce two sets of terminals.
     // Local process launcher: Unix PTY, non-Unix pipes (ConPTY intentionally out of tree; see
-    // `terminal/local.rs` and docs/parity-gap.md platform/media). Scripts and non-interactive
+    // `terminal/local.rs` and docs/dsh-girder-alignment.md). Scripts and non-interactive
     // commands work on every host; interactive TTY programs need Unix.
     register_terminal_surface(&mut remote, Arc::clone(&catalog), workspace.clone());
 
