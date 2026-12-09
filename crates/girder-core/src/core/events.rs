@@ -1012,8 +1012,8 @@ impl EventBus {
 
 /// A stable scope key for one agent id.
 ///
-/// The key is a root, not a child of another agent. A listener registered on it hears that agent.
-/// A listener registered on a different id does not. Global listeners hear every agent.
+/// The key occupies the low 40 bits so [`child_scope`] can shift up to three descendant levels
+/// (`<< 8`) without overflowing, staying compatible with `Ancestry::Encoded`.
 #[must_use]
 pub fn agent_scope(agent_id: &str) -> ScopeKey {
     let mut hash = 0xcbf29ce484222325_u64;
@@ -1021,7 +1021,7 @@ pub fn agent_scope(agent_id: &str) -> ScopeKey {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    hash.max(1)
+    (hash & 0x0000_00ff_ffff_ffff).max(1)
 }
 
 /// Mints a child scope key under `parent`.
