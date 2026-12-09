@@ -26,7 +26,6 @@
 //! stored so a refused batch leaves nothing behind.
 
 pub mod file;
-pub mod limits;
 pub mod rpc;
 
 pub use file::{

@@ -633,25 +633,6 @@ async fn a_symlinked_directory_is_recorded_as_the_path_a_later_read_will_see() {
     }
 }
 
-#[tokio::test]
-async fn the_tool_definition_runs_the_same_behaviour_through_the_registry_shape() {
-    let tree = Tree::new("tool");
-    let tool = working_dir_gap::working_directory_tool(shared(directory(&tree)));
-    assert_eq!(tool.name, "working_directory");
-    let schema = tool.schema();
-    assert_eq!(schema.name, "working_directory");
-    assert!(schema.parameters["properties"]["cd"].is_object());
-
-    // The body is callable, and reports a failure as `ToolError::Failed` rather than panicking.
-    let error = (tool.execute)(
-        json!({"cd": "file.txt"}),
-        girder_core::ToolRunContext::default(),
-    )
-    .await
-    .expect_err("a file is not a directory");
-    assert!(error.to_string().contains("working_directory"), "{error}");
-}
-
 #[test]
 fn tool_results_render_the_bare_path() {
     let result = working_dir_gap::tool_result("/work/a");

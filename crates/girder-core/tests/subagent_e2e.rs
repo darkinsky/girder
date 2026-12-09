@@ -44,7 +44,7 @@ use std::time::Duration;
 use girder_core::{
     AgentId, BoxFut, ChunkStream, ContentBlock, Depth, EventBus, FinishReason, Interrupter,
     LlmError, LlmProvider, LlmRequest, LoopContext, MemorySession, Session, StreamChunk,
-    SubagentPool, SubagentRegistry, SubagentStatus, ToolCallId, ToolDefinition, ToolExecution,
+    SubagentRegistry, SubagentStatus, ToolCallId, ToolDefinition, ToolExecution,
     ToolRegistry, ToolRegistryView, ToolResult, ToolRunContext, subagent_interrupt_tool,
     subagent_tool, traced_subagent_tool,
 };
@@ -267,30 +267,7 @@ async fn wait_for(predicate: impl Fn() -> bool, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
-// ---- 1. the pool bound, asserted at the primitive and at the tool -------------------------------
-
-#[test]
-fn a_pool_of_two_admits_exactly_two_of_three_requests() {
-    // The primitive is checked first, because "exactly the capacity, never one more" is the
-    // invariant every caller of `try_acquire` inherits; the tool-level case below then shows the
-    // same bound reaching the model as a refusal it can act on.
-    let pool = SubagentPool::new(2);
-    let first = pool.try_acquire().expect("a pool of two admits two");
-    let second = pool.try_acquire().expect("a pool of two admits two");
-
-    assert_eq!(pool.active(), 2, "both places are held");
-    assert!(!pool.has_room());
-    assert!(
-        pool.try_acquire().is_none(),
-        "the third request must be refused, not queued: the caller decides whether to wait"
-    );
-    assert_eq!(pool.active(), 2, "a refusal must not consume a place");
-
-    pool.release(first);
-    assert_eq!(pool.active(), 1);
-    pool.release(second);
-    assert_eq!(pool.active(), 0, "every place was handed back");
-}
+// ---- 1. the pool bound, asserted at the tool ----------------------------------------------------
 
 #[tokio::test]
 async fn three_concurrent_delegations_into_a_registry_of_two_admit_exactly_two() {
@@ -383,35 +360,6 @@ async fn three_concurrent_delegations_into_a_registry_of_two_admit_exactly_two()
 }
 
 // ---- 2. a released place is usable again --------------------------------------------------------
-
-#[test]
-fn releasing_a_place_makes_it_usable_again() {
-    // Splitting release from reuse is what catches a "pool" that only decrements a counter: the
-    // place must be *usable*, which means a later `try_acquire` succeeds and then the pool is full
-    // again, not merely that the count went down.
-    let pool = SubagentPool::new(2);
-    let first = pool.try_acquire().expect("a pool of two admits two");
-    let second = pool.try_acquire().expect("a pool of two admits two");
-    assert!(pool.try_acquire().is_none());
-
-    pool.release(first);
-    assert_eq!(pool.active(), 1, "exactly one place was handed back");
-    assert!(pool.has_room());
-
-    let reused = pool.try_acquire().expect("the released place is usable");
-    assert_eq!(pool.active(), 2, "reuse fills the pool again");
-    assert!(
-        pool.try_acquire().is_none(),
-        "reuse must not have created a third place"
-    );
-
-    // Dropping a slot returns its place too, which is what keeps an aborted task from leaking
-    // capacity forever.
-    drop(reused);
-    assert_eq!(pool.active(), 1, "a dropped slot hands its place back");
-    drop(second);
-    assert_eq!(pool.active(), 0);
-}
 
 #[tokio::test]
 async fn finishing_one_delegation_admits_the_next_one() {
@@ -746,93 +694,6 @@ async fn interrupting_a_running_child_is_recorded_and_the_result_says_it_was_int
         0,
         "an interrupted child must release its place"
     );
-}
-
-// ---- 5. concurrent acquire/release -------------------------------------------------------------
-
-#[test]
-fn concurrent_acquire_and_release_never_over_issues_or_leaks_a_place() {
-    // Real OS threads, released together through a barrier, so the acquire/release window is
-    // entered by several threads at the same instant. The in-flight count is sampled *after* each
-    // successful acquire and before each release: if the pool ever admitted one too many, the
-    // sample would read `capacity + 1`, which no amount of tidying up afterwards can hide.
-    const CAPACITY: usize = 3;
-    const THREADS: usize = 8;
-    const ROUNDS: usize = 250;
-
-    let pool = Arc::new(SubagentPool::new(CAPACITY));
-    let inflight = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let acquired = Arc::new(AtomicUsize::new(0));
-    let refused = Arc::new(AtomicUsize::new(0));
-    let barrier = Arc::new(Barrier::new(THREADS));
-
-    let mut handles = Vec::with_capacity(THREADS);
-    for _ in 0..THREADS {
-        let pool = Arc::clone(&pool);
-        let inflight = Arc::clone(&inflight);
-        let peak = Arc::clone(&peak);
-        let acquired = Arc::clone(&acquired);
-        let refused = Arc::clone(&refused);
-        let barrier = Arc::clone(&barrier);
-        handles.push(std::thread::spawn(move || {
-            barrier.wait();
-            for _ in 0..ROUNDS {
-                if let Some(slot) = pool.try_acquire() {
-                    acquired.fetch_add(1, Ordering::SeqCst);
-                    let holders = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(holders, Ordering::SeqCst);
-                    assert!(
-                        holders <= CAPACITY,
-                        "the pool admitted {holders} holders with a capacity of {CAPACITY}"
-                    );
-                    // Widen the window so other threads really do race the release path.
-                    std::hint::spin_loop();
-                    inflight.fetch_sub(1, Ordering::SeqCst);
-                    pool.release(slot);
-                } else {
-                    refused.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }));
-    }
-    for handle in handles {
-        handle.join().expect("a caller thread must not panic");
-    }
-
-    assert_eq!(
-        inflight.load(Ordering::SeqCst),
-        0,
-        "every holder released before its thread finished"
-    );
-    assert_eq!(
-        pool.active(),
-        0,
-        "no place leaked: the live count is back to zero"
-    );
-    assert!(pool.has_room());
-    assert!(
-        peak.load(Ordering::SeqCst) <= CAPACITY,
-        "the observed peak never exceeded the bound"
-    );
-    assert_eq!(
-        acquired.load(Ordering::SeqCst) + refused.load(Ordering::SeqCst),
-        THREADS * ROUNDS,
-        "every attempt was either admitted or refused, never lost"
-    );
-
-    // The pool is still exactly as large as it started: fill it again and check the bound.
-    let mut held = Vec::new();
-    for _ in 0..CAPACITY {
-        held.push(pool.try_acquire().expect("the pool is still intact"));
-    }
-    assert_eq!(pool.active(), CAPACITY);
-    assert!(
-        pool.try_acquire().is_none(),
-        "a leaked place would have left room for one more"
-    );
-    held.clear();
-    assert_eq!(pool.active(), 0, "dropping the slots returned every place");
 }
 
 // ---- 6. a child failure stays a child failure --------------------------------------------------

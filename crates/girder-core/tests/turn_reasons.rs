@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt as _;
 use girder_core::{
     AgentErrorNotice, AgentPreStep, AgentRequest, AgentRequestConfig, AgentRunStatus,
-    AgentStatusNotice, Ceiling, ContentBlock, EventBus, FinishReason, LlmError, LlmProvider,
+    AgentStatusNotice, ContentBlock, EventBus, FinishReason, LlmError, LlmProvider,
     LlmRequest, LoopContext, MemorySession, Order, PreStepDecision, Session, SessionEvent,
     StreamChunk, TokenUsage, ToolCallId, TurnEndReason,
 };
@@ -203,25 +203,6 @@ async fn a_rejected_pre_step_closes_the_turn_as_blocked() {
 }
 
 #[tokio::test]
-async fn a_spent_token_budget_closes_a_turn_before_the_model_is_called() {
-    // `AtMost(0)` refuses before the first call: `allows(0, 1)` is false.
-    let provider = Arc::new(Scripted::answer(FinishReason::Stop));
-    let session = Arc::new(MemorySession::new());
-    let mut ctx = LoopContext::new(
-        provider.clone(),
-        Arc::new(girder_core::ToolRegistry::new()) as Arc<dyn girder_core::ToolRegistryView>,
-        Arc::clone(&session) as Arc<dyn Session>,
-        Arc::new(EventBus::new()),
-        "test-model",
-        girder_core::AgentId::new("agent-1").expect("id"),
-    );
-    ctx.budget = Ceiling::AtMost(0);
-    drive(Arc::new(ctx)).await;
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(turn_ends(&session).await, vec![TurnEndReason::Budget]);
-}
-
-#[tokio::test]
 async fn the_loop_dispatches_pre_step_and_request_before_the_provider() {
     let bus = Arc::new(EventBus::new());
     let pre = Arc::new(AtomicU32::new(0));
@@ -295,7 +276,6 @@ async fn the_runtime_publishes_running_and_idle() {
         bus,
         model: "test-model".to_owned(),
         max_turns: 1,
-        token_budget: Ceiling::Unlimited,
     }));
     let session: Arc<dyn Session> = Arc::new(MemorySession::new());
     girder_core::AgentRuntime::prompt(&runtime, "session-1", "hello", session)

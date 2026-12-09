@@ -1,13 +1,11 @@
 //! Upstream `packages/api`.
 
 pub mod api_final;
-pub mod catalog;
 pub mod config;
 pub mod extra;
 pub mod gateway;
 pub mod inbox;
 pub mod job;
-pub mod key;
 pub mod method_surface;
 pub mod product_analytics_rpc;
 pub mod remote;
@@ -16,7 +14,6 @@ pub mod remote_connection_rpc;
 pub mod remote_follow;
 pub mod remote_service;
 pub mod remotes;
-pub mod rpc_limits;
 pub mod session;
 pub mod session_status_rpc;
 pub mod tool_results_rpc;

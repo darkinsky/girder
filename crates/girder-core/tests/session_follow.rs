@@ -34,7 +34,6 @@ fn registry(dir: &std::path::Path) -> girder_core::RemoteRegistry {
             bus: Arc::new(girder_core::EventBus::new()),
             model: "test".to_owned(),
             max_turns: 1,
-            token_budget: girder_core::Ceiling::Unlimited,
         }),
     )
 }
@@ -243,7 +242,6 @@ async fn live_text_is_followed_by_the_message_and_then_the_end() {
         bus: Arc::new(girder_core::EventBus::new()),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     }));
     let registry = girder_core::registry_with_runtime(catalog, Arc::clone(&runtime));
     let (cancel, mut frames, running) = opened(
@@ -303,7 +301,6 @@ async fn a_late_follower_folds_the_open_attempt_and_does_not_replay_its_start() 
         bus: Arc::new(girder_core::EventBus::new()),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     }));
     runtime.assistant().begin("s1", 1, 0, 0);
     runtime.assistant().push_chunk(
@@ -364,7 +361,6 @@ async fn prompt_runtime_reaches_follow_as_live_assistant_frames() {
         bus: Arc::new(girder_core::EventBus::new()),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     });
     let registry = girder_core::registry_with_runtime(Arc::clone(&catalog), runtime);
     let (cancel, mut frames, running) = opened(
@@ -442,7 +438,6 @@ async fn a_tool_call_delta_reaches_follow_with_the_browser_field_names() {
         bus: Arc::new(girder_core::EventBus::new()),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     });
     let registry = girder_core::registry_with_runtime(catalog, runtime);
     let (cancel, mut frames, running) = opened(
@@ -500,7 +495,6 @@ async fn consecutive_attempts_keep_each_end_before_the_next_start() {
         bus: Arc::new(girder_core::EventBus::new()),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     });
     let registry = girder_core::registry_with_runtime(Arc::clone(&catalog), Arc::clone(&runtime));
     let (cancel, mut frames, running) = opened(

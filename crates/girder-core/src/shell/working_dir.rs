@@ -82,7 +82,7 @@ use serde_json::{Value, json};
 
 use girder_core::{
     ChatMessage, ChatRole, ContentBlock, ContextForm, MessageId, MessageSource, Projection,
-    ProjectionSeq as Seq, SessionEvent, ToolDefinition, ToolError, ToolResult, ToolRunContext,
+    ProjectionSeq as Seq, SessionEvent, ToolResult,
     ToolValue,
 };
 
@@ -1062,44 +1062,7 @@ pub async fn change(
     Ok(canonical)
 }
 
-/// Builds the `working_directory` tool over one shared directory owner.
-///
-/// The owner is shared and locked rather than cloned per call: two concurrent `working_directory`
-/// calls in one step must not each read the old directory, resolve against it, and commit — one of
-/// them would lose. Upstream serialises per session with a promise chain for the same reason.
-#[must_use]
-pub fn working_directory_tool(state: Arc<tokio::sync::Mutex<WorkingDirectory>>) -> ToolDefinition {
-    ToolDefinition::new(
-        TOOL_NAME,
-        TOOL_DESCRIPTION,
-        tool_parameters(),
-        Arc::new(move |args: Value, ctx: ToolRunContext| {
-            #[cfg(test)]
-            let state = {
-                let _ = ctx;
-                Arc::clone(&state)
-            };
-            #[cfg(not(test))]
-            let state = ctx.working_directory.unwrap_or_else(|| Arc::clone(&state));
-            Box::pin(async move {
-                let value = execute(&args, &state)
-                    .await
-                    .map_err(|error| ToolError::Failed {
-                        tool: TOOL_NAME.to_owned(),
-                        message: error.to_string(),
-                    })?;
-                let cwd = value.get("cwd").and_then(Value::as_str).unwrap_or_default();
-                Ok(tool_result(cwd))
-            })
-        }),
-    )
-}
-
 /// Runs one `working_directory` call against an owned directory, without the tool registry.
-///
-/// Split from [`working_directory_tool`] so the behaviour is testable by awaiting it: a registry wraps
-/// the same function, and a test that had to build a registry to check that `cd ..` resolves would be
-/// testing the registry.
 ///
 /// # Errors
 ///

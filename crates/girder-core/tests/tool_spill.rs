@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use girder_core::{
-    AgentRuntime, Ceiling, ChunkStream, ContentBlock, EventBus, FinishReason, LlmError,
+    AgentRuntime, ChunkStream, ContentBlock, EventBus, FinishReason, LlmError,
     LlmProvider, LlmRequest, RuntimeConfig, SessionStore, StreamChunk, TokenUsage, ToolRegistry,
 };
 use tokio_util::sync::CancellationToken;
@@ -126,7 +126,6 @@ async fn run(
             bus: Arc::new(EventBus::new()),
             model: "test".to_owned(),
             max_turns: 2,
-            token_budget: Ceiling::Unlimited,
         },
         spill_store,
         limit,

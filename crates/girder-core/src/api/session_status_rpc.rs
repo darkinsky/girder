@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry, SessionCatalog};
-use crate::{AgentEvent, AgentTurn, EventBus, FinishReason, Order};
+use crate::session::{SessionEventArgs, SessionEventNotice};
+use crate::{EventBus, Order};
 
 const NAMESPACE: &str = "sessionStatus";
 
@@ -61,20 +62,14 @@ pub fn register_session_status_methods(
 ) {
     let store = Store::default();
     let listened = store.clone();
-    bus.on::<AgentTurn, _>("session-status", Order::Append, move |event| {
-        let AgentEvent::TurnEnded {
-            session_id,
-            turn,
-            reason,
-        } = event
-        else {
+    bus.on::<SessionEventNotice, _>("session-status", Order::Append, move |event: SessionEventArgs| {
+        if event.kind != "turn/end" {
+            return;
+        }
+        let Some(turn) = event.turn else {
             return;
         };
-        listened.complete(
-            &session_id,
-            turn,
-            matches!(reason, FinishReason::Error { .. }),
-        );
+        listened.complete(&event.session_id, turn, event.failed.unwrap_or(false));
     });
 
     let mark_store = store.clone();
@@ -235,7 +230,8 @@ mod tests {
     use super::register_session_status_methods;
     use crate::api::extra::UplinkInbox;
     use crate::api::remote::{DirectoryCatalog, RemoteCall, RemoteRegistry, StreamOpen};
-    use crate::{AgentEvent, AgentTurn, EventBus, FinishReason, SessionStore};
+    use crate::session::{SessionEventArgs, SessionEventNotice};
+    use crate::{EventBus, SessionStore};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -275,12 +271,11 @@ mod tests {
         let baseline = frames.recv().await.expect("baseline").expect("ok");
         assert_eq!(baseline["items"].as_array().map(Vec::len), Some(0));
 
-        bus.emit::<AgentTurn>(AgentEvent::TurnEnded {
+        bus.emit::<SessionEventNotice>(SessionEventArgs {
             session_id: "s1".to_owned(),
-            turn: 3,
-            reason: FinishReason::Error {
-                message: "boom".to_owned(),
-            },
+            kind: "turn/end".to_owned(),
+            turn: Some(3),
+            failed: Some(true),
         });
         let changed = frames.recv().await.expect("changed").expect("ok");
         assert_eq!(changed["type"], "changed");

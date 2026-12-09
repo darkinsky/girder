@@ -707,7 +707,14 @@ impl RunningSource for NoRunning {
 /// [`RunningSource`]. Splitting the two is what keeps this function pure.
 #[must_use]
 pub fn state_of(log: &Sequenced) -> StateSnapshot {
-    let open_turn = girder_core::open_turn(&log.events);
+    let mut open_turn: Option<u64> = None;
+    for event in &log.events {
+        match event {
+            SessionEvent::TurnStart { turn } => open_turn = Some(*turn),
+            SessionEvent::TurnEnd { turn, .. } if open_turn == Some(*turn) => open_turn = None,
+            _ => {}
+        }
+    }
     StateSnapshot {
         cursor: log.last_seq,
         running: false,

@@ -926,7 +926,6 @@ impl FixedLog {
             id: self.id.clone(),
             updated_at: 0,
             blank: self.events.is_empty(),
-            integrity: girder_core::LogIntegrity::default(),
             events: self.events.clone(),
         }
     }

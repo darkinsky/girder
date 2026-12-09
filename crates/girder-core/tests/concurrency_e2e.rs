@@ -46,12 +46,11 @@
 )]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Barrier};
 
 use girder_core::{
-    ApprovalAction, ApprovalRule, ApprovalRules, SessionEvent, SessionStore, SubagentPool,
-    ToolCache, ToolCacheEntry, ToolCacheKey, read_session_file,
+    ApprovalAction, ApprovalRule, ApprovalRules, SessionEvent, SessionStore, read_session_file,
 };
 
 /// An isolated scratch directory: `temp_dir()` plus pid plus a per-process counter.
@@ -268,97 +267,6 @@ fn assert_exactly_the_expected_events(events: Vec<SessionEvent>, count: usize) {
 
 // ---- 3. cache under concurrent access -----------------------------------------------------------
 
-#[test]
-fn concurrent_cache_gets_and_puts_never_return_another_keys_value() {
-    // The invariant: a cache is keyed on (tool, raw arguments) and a hit is served as if it came from
-    // the tool. Returning another key's text is therefore silent data corruption — the model reads
-    // file B's bytes believing they are file A's — which is strictly worse than the miss that would
-    // have cost one disk read. Capacity is deliberately smaller than the key count so eviction runs
-    // concurrently with lookup, the path where a second index could desynchronise from the map.
-    const KEYS: usize = 4;
-    const WORKERS: usize = 8;
-    const OPS: usize = 400;
-    const CAPACITY: usize = 2;
-    const MTIME: u64 = 7;
-
-    let keys: Vec<(ToolCacheKey, String)> = (0..KEYS)
-        .map(|index| {
-            (
-                ToolCacheKey::of("read", &format!("{{\"path\":\"/work/f{index}.txt\"}}")),
-                format!("contents of file {index}"),
-            )
-        })
-        .collect();
-    let keys = Arc::new(keys);
-    let cache = Arc::new(Mutex::new(ToolCache::new(CAPACITY)));
-    let barrier = Arc::new(Barrier::new(WORKERS));
-    let hits = Arc::new(AtomicUsize::new(0));
-
-    let mut handles = Vec::with_capacity(WORKERS);
-    for worker in 0..WORKERS {
-        let keys = Arc::clone(&keys);
-        let cache = Arc::clone(&cache);
-        let barrier = Arc::clone(&barrier);
-        let hits = Arc::clone(&hits);
-        handles.push(std::thread::spawn(move || {
-            barrier.wait();
-            for op in 0..OPS {
-                // A deterministic but interleaved walk over the key space, so different threads touch
-                // the same key at different moments instead of partitioning it.
-                let index = (worker * 3 + op * 5) % KEYS;
-                let (key, text) = &keys[index];
-                let mut cache = cache.lock().expect("cache is not poisoned");
-                if op % 3 == 0 {
-                    cache.put(
-                        key.clone(),
-                        ToolCacheEntry {
-                            text: text.clone(),
-                            is_error: false,
-                            source_mtime_ms: Some(MTIME),
-                        },
-                    );
-                } else if let Some(entry) = cache.get(key, Some(MTIME)) {
-                    // The one assertion that makes this a correctness test rather than a smoke test.
-                    assert_eq!(
-                        &entry.text, text,
-                        "the cache served another key's value for entry `{index}`"
-                    );
-                    assert_eq!(
-                        entry.source_mtime_ms,
-                        Some(MTIME),
-                        "a hit must carry the mtime it was stored under"
-                    );
-                    hits.fetch_add(1, Ordering::Relaxed);
-                }
-                assert!(
-                    cache.len() <= CAPACITY,
-                    "the cache grew past its capacity under concurrent puts"
-                );
-            }
-        }));
-    }
-    for handle in handles {
-        handle.join().expect("a cache worker must not panic");
-    }
-
-    let cache = cache.lock().expect("cache is not poisoned");
-    assert_eq!(
-        cache.stats().refused,
-        0,
-        "only cacheable keys were stored, so nothing may be refused"
-    );
-    assert!(
-        cache.len() <= CAPACITY,
-        "eviction must keep the cache within its bound"
-    );
-    // Eviction is aggressive at this ratio, but *some* lookups must land or the test proved nothing
-    // about the hit path.
-    assert!(
-        hits.load(Ordering::Relaxed) > 0,
-        "the workload never produced a cache hit, so the hit path was not exercised"
-    );
-}
-
 // ---- 4. approval rules are immutable, so decisions must agree -----------------------------------
 
 #[test]
@@ -443,75 +351,3 @@ fn every_thread_deciding_the_same_call_gets_a_byte_identical_answer() {
     }
 }
 
-// ---- 5. subagent pool admission -----------------------------------------------------------------
-
-#[test]
-fn a_full_subagent_pool_admits_exactly_capacity_callers_under_concurrent_demand() {
-    // The invariant: `capacity` is a hard admission bound, not a target. Two failures matter and they
-    // pull in opposite directions — admitting `capacity + 1` overruns the provider streams the bound
-    // exists to protect, and admitting `capacity - 1` leaks a place so the pool silently shrinks over
-    // the process's life. Counting the winners exactly pins both. `Slot` is not `Clone`, so the
-    // winners must each own a distinct permit; the uniqueness check on slot indices is the runtime
-    // evidence that no permit was handed out twice.
-    const CAPACITY: usize = 4;
-    const CALLERS: usize = 32;
-    const ROUNDS: usize = 50;
-
-    for round in 0..ROUNDS {
-        let pool = Arc::new(SubagentPool::new(CAPACITY));
-        let barrier = Arc::new(Barrier::new(CALLERS));
-        let mut handles = Vec::with_capacity(CALLERS);
-
-        for _caller in 0..CALLERS {
-            let pool = Arc::clone(&pool);
-            let barrier = Arc::clone(&barrier);
-            // No external lock: the pool is `Sync` and its semaphore is the synchronisation. Each
-            // thread keeps whatever slot it won, so the bound stays held until every thread has
-            // finished racing.
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                pool.try_acquire()
-            }));
-        }
-
-        let mut slots = Vec::new();
-        for handle in handles {
-            if let Some(slot) = handle.join().expect("a caller must not panic") {
-                slots.push(slot);
-            }
-        }
-
-        assert_eq!(
-            slots.len(),
-            CAPACITY,
-            "round {round}: exactly the capacity may be admitted, got {}",
-            slots.len()
-        );
-        assert_eq!(
-            pool.active(),
-            CAPACITY,
-            "round {round}: the live count must equal the permits handed out"
-        );
-
-        let mut indices: Vec<usize> = slots.iter().map(girder_core::SubagentSlot::index).collect();
-        indices.sort_unstable();
-        indices.dedup();
-        assert_eq!(
-            indices.len(),
-            CAPACITY,
-            "round {round}: two admitted callers shared one slot index"
-        );
-
-        // Returning every place must restore the pool exactly: a release that lost a permit would
-        // leave the pool permanently smaller than its documented capacity.
-        for slot in slots {
-            pool.release(slot);
-        }
-        assert_eq!(
-            pool.active(),
-            0,
-            "round {round}: the pool must be empty after every slot is released"
-        );
-        assert!(pool.has_room());
-    }
-}

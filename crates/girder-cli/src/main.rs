@@ -754,7 +754,6 @@ async fn serve(
             bus: Arc::clone(&bus),
             model: cli.model.clone(),
             max_turns: cli.max_turns,
-            token_budget: girder_core::Ceiling::Unlimited,
         },
         Some(Arc::clone(&goals)),
         Some(compaction_policy()),
@@ -809,7 +808,6 @@ async fn serve(
             girder_core::ScopedPromptRegistry::default(),
         )),
     );
-    girder_core::AgentRuntime::set_tool_settings(&mut runtime, Arc::clone(&settings_store));
     girder_core::AgentRuntime::set_request_retry(&mut runtime, call_retry_policy(&cli.model));
     girder_core::AgentRuntime::set_refine_titles(&mut runtime, true);
     girder_core::AgentRuntime::set_plan_sessions(&mut runtime, Arc::clone(&plans));
@@ -2500,18 +2498,6 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
         context.context_window = limits.window;
         context.max_output_tokens = limits.output;
     }
-    let mut context = context
-        .with_tool_cache(32)
-        .with_tool_timeout(
-            girder_core::core::tool_watchdog::Policy::default().with_override(
-                "ask_user_question",
-                u64::try_from(girder_core::DEFAULT_QUESTION_TIMEOUT.as_millis())
-                    .unwrap_or(u64::MAX),
-            ),
-        )
-        .with_tool_budget(std::sync::Arc::new(girder_core::FileSettingsStore::open(
-            sessions_root().join("settings.json"),
-        )));
     context.refine_titles = true;
     context.plan_sessions = Some(plans);
     context.team_sessions = Some(teams);
@@ -2622,15 +2608,7 @@ fn offline_arguments(tool: &str) -> String {
         "office_convert" | "office_recalculate" => r#"{"input":"report.docx","format":"pdf"}"#,
         "job_list" | "list_agents" | "get_goal" => "{}",
         "job_output" | "job_kill" => r#"{"job_id":"missing"}"#,
-        "terminal_read" => r#"{"id":"missing"}"#,
         "lsp" => r#"{"operation":"hover","file_path":"README.md","line":1,"character":1}"#,
-        "terminal_send" => {
-            r#"{"id":"missing","input":"ls
-"}"#
-        }
-        "workflow_run" => r#"{"script":"1","title":"offline"}"#,
-        "subagent_wait" => r#"{"id":"missing"}"#,
-        "subagent_send" => r#"{"id":"missing","message":"go"}"#,
         // The default keeps the original behaviour for `list` and anything this build does not know about, so an
         // unknown tool name reports its own argument error rather than being silently skipped.
         _ => r#"{"path":"."}"#,

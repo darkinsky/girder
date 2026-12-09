@@ -155,7 +155,6 @@ impl SessionCatalog for TitledCatalog {
                     id: id.to_owned(),
                     updated_at: 0,
                     blank: false,
-                    integrity: girder_core::LogIntegrity::default(),
                     events: Vec::new(),
                 });
             }
@@ -179,7 +178,6 @@ impl SessionCatalog for TitledCatalog {
                 id,
                 updated_at: 0,
                 blank,
-                integrity: girder_core::LogIntegrity::default(),
                 events,
             })
         })

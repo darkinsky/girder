@@ -344,14 +344,6 @@ pub fn register_market_methods(
             if let Some(description) = &document.description {
                 answer.insert("description".to_owned(), localized_json(description));
             }
-            // Upstream also returns the index's declaration tables (`metadata`) and the `fetchedAt`
-            // of the cached document. Both belong to the fetch layer this module deliberately does
-            // not have: nothing here reads a network, so there is no fetch time to report, and a
-            // client that renders categories reads them from the index it gave `setIndexes`.
-            //
-            // `positions` is this port's own addition and stays: it is the index position of each
-            // row, which is the id `readEntryDetail` and the search tests address a plugin by.
-            answer.insert("positions".to_owned(), json!(page.positions));
             answer.insert("entries".to_owned(), Value::Array(rows));
             answer.insert("total".to_owned(), json!(page.total));
             answer.insert("nextOffset".to_owned(), json!(page.next_offset));

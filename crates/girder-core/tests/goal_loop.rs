@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use girder_core::{
-    AgentRuntime, Ceiling, ChunkStream, ContentBlock, EventBus, FinishReason, GoalId, GoalState,
+    AgentRuntime, ChunkStream, ContentBlock, EventBus, FinishReason, GoalId, GoalState,
     LlmError, LlmProvider, LlmRequest, MemorySession, RuntimeConfig, Session, SessionEvent,
     StreamChunk, ToolRegistry, ToolRegistryView,
 };
@@ -82,7 +82,6 @@ async fn run_with_goal(goal: Option<Arc<std::sync::Mutex<GoalState>>>) -> (Vec<S
         bus: Arc::new(EventBus::new()),
         model: "test".to_owned(),
         max_turns: 8,
-        token_budget: Ceiling::Unlimited,
     };
     let runtime = match goal {
         Some(goal) => AgentRuntime::with_goal(config, goal),

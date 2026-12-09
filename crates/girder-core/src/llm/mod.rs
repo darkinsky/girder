@@ -32,7 +32,6 @@ pub mod image_tokens;
 pub mod listing_cache;
 pub mod listing_fetch;
 pub mod llm_final;
-pub mod model_catalog_extra;
 pub mod openai;
 pub mod pi_ai_apply;
 pub mod pi_ai_runtime;

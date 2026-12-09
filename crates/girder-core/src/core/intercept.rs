@@ -224,8 +224,6 @@ enum Link {
     Root,
     /// One config layer for one service name.
     Intercept { name: String, config: Config },
-    /// A shadow that hides every ancestor layer for one service name.
-    Isolated { name: String },
 }
 
 /// One context's contribution, plus the parent it inherits from.
@@ -301,25 +299,6 @@ impl Intercepts {
         }
     }
 
-    /// Derives a child in which `name`'s ancestor layers are invisible.
-    ///
-    /// This is the config-side analogue of `Registry::isolate`: an own entry shadows the inherited
-    /// one instead of layering over it, so a subtree can be configured from scratch without
-    /// inheriting an ancestor's mandate. It is **not** an upstream behaviour — see the module
-    /// documentation — and it is per name, so sibling services keep inheriting normally.
-    ///
-    /// Layers added below the returned child are still visible; only the ancestors' are hidden. A
-    /// second call to `isolate` for the same name below the first starts from nothing again.
-    #[must_use]
-    pub fn isolate(&self, name: impl Into<String>) -> Self {
-        Self {
-            node: Arc::new(Node {
-                parent: Some(Arc::clone(&self.node)),
-                link: Link::Isolated { name: name.into() },
-            }),
-        }
-    }
-
     /// The layers that apply to `name`, root-most first, with `base` prepended and `head`
     /// appended.
     ///
@@ -340,13 +319,9 @@ impl Intercepts {
                     name: own_name,
                     config,
                 } if own_name == name => layers.push(config),
-                // A shadow truncates everything gathered from further up. Walking root-first
-                // means a nearer shadow clears the ancestor layers but keeps any layer added
-                // between the shadow and the reader.
-                Link::Isolated { name: own_name } if own_name == name => layers.clear(),
                 // The root contributes nothing, and an entry for another service is not this
                 // service's business.
-                Link::Root | Link::Intercept { .. } | Link::Isolated { .. } => {}
+                Link::Root | Link::Intercept { .. } => {}
             }
         }
         if let Some(base) = base {

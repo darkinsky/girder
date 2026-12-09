@@ -22,8 +22,6 @@
 //! fill a context window with a scrollback nobody wrote for it, so the retained transcript is bounded and the
 //! bound is the caller's.
 
-pub mod attach;
-pub mod buffer;
 pub mod controller;
 pub mod env;
 pub mod local;

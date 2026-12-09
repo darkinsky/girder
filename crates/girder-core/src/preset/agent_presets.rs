@@ -598,7 +598,6 @@ mod tests {
             id: id.to_owned(),
             updated_at: 0,
             blank: events.is_empty(),
-            integrity: crate::session::log_integrity::Integrity::default(),
             events,
         }
     }

@@ -40,12 +40,10 @@
     reason = "a test asserts by panicking; a failed expectation is the result it is reporting"
 )]
 
-use std::fmt::Write as _;
-
 use girder_core::{
-    ChatMessage, ChatRole, ContentBlock, DEFAULT_CONTEXT, LineDiff, MessageId, MessageSource,
+    ChatMessage, ChatRole, ContentBlock, MessageId, MessageSource,
     ModelSelection, SessionEvent, ToolCallId, TurnEndReason,
-    apply_diff_patch, diff_text, digest_session, parse_diff_patch, };
+};
 use serde_json::{Value, json};
 
 // ---- fixtures ---------------------------------------------------------------------------------
@@ -353,109 +351,6 @@ fn compactable_log() -> Vec<SessionEvent> {
 
 
 
-
-// ---- 5. patch round trip ---------------------------------------------------------------------
-
-#[test]
-fn patch_round_trip_reproduces_the_edited_text() {
-    // A patch is only useful if applying it reproduces the text it was made against. The patch here is
-    // *rendered from* a real line diff rather than hand-written, so the test covers the two halves
-    // actually used together: the diff that says what changed, and the parser/applier that redoes it.
-    let before = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
-    let after = "alpha\nbeta\ngamma\nDELTA\nepsilon\nzeta\n";
-
-    let change = diff_text(before, after, DEFAULT_CONTEXT);
-    assert!(
-        change.added > 0 && change.removed > 0,
-        "the texts must differ"
-    );
-
-    // Render the single hunk this edit needs into unified-diff text.
-    let old_start = 1; // the context window reaches the start of the file
-    let (old_lines, new_lines) = (
-        count_side(&change.lines, DiffSide::Old),
-        count_side(&change.lines, DiffSide::New),
-    );
-    let mut patch = format!("@@ -{old_start},{old_lines} +{old_start},{new_lines} @@\n");
-    for line in &change.lines {
-        // `write!` rather than `push_str(&format!(..))`: the write target is already a `String`, so
-        // formatting into a temporary and copying it is a second allocation per line.
-        let _ = match line {
-            LineDiff::Context { line } => writeln!(patch, " {line}"),
-            LineDiff::Removed { line } => writeln!(patch, "-{line}"),
-            LineDiff::Added { line } => writeln!(patch, "+{line}"),
-        };
-    }
-
-    let parsed = parse_diff_patch(&patch).expect("a well-formed hunk parses");
-    assert_eq!(parsed.hunks.len(), 1, "one edit is one hunk");
-    assert_eq!(
-        parsed.hunks[0].old_lines,
-        u32::try_from(old_lines).expect("the fixture is far below u32::MAX lines"),
-        "the declared old-side count must be the one the renderer wrote"
-    );
-    assert_eq!(
-        parsed.hunks[0].new_lines,
-        u32::try_from(new_lines).expect("the fixture is far below u32::MAX lines"),
-        "the declared new-side count must be the one the renderer wrote"
-    );
-
-    let applied =
-        apply_diff_patch(before, &parsed).expect("the patch matches the text it was made from");
-    assert_eq!(
-        applied, after,
-        "applying the diff must reproduce the edited text exactly, line for line"
-    );
-
-    // Parsing is stable: the same patch parsed twice is the same patch. A parser that depended on
-    // traversal order would make a stored patch non-reproducible.
-    assert_eq!(
-        parse_diff_patch(&patch).expect("parsing is deterministic"),
-        parsed,
-        "parsing the same patch twice must yield the same value"
-    );
-}
-
-/// Which side of a diff a line counts toward.
-#[derive(Clone, Copy)]
-enum DiffSide {
-    /// Lines present before the edit.
-    Old,
-    /// Lines present after it.
-    New,
-}
-
-/// How many lines a rendered diff contributes to one side of its header.
-fn count_side(lines: &[LineDiff], side: DiffSide) -> usize {
-    lines
-        .iter()
-        .filter(|line| {
-            matches!(
-                (line, side),
-                (LineDiff::Context { .. }, _)
-                    | (LineDiff::Removed { .. }, DiffSide::Old)
-                    | (LineDiff::Added { .. }, DiffSide::New)
-            )
-        })
-        .count()
-}
-
-#[test]
-fn patch_application_is_refused_when_the_text_moved() {
-    // The safety property that makes a patch worth having instead of a full rewrite: if the text is not
-    // the one the patch was made against, applying it would edit lines the patch never saw. Silence
-    // here would be corruption, so the refusal is asserted.
-    let patch = "@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n";
-    let parsed = parse_diff_patch(patch).expect("the patch is well formed");
-
-    let applied = apply_diff_patch("alpha\nnot-beta\ngamma\n", &parsed);
-    assert!(
-        applied.is_err(),
-        "a patch whose context no longer matches must be refused, got: {applied:?}"
-    );
-}
-
-// ---- the lossy projection, measured -----------------------------------------------------------
 
 // ---- a small guard on the fixture itself ------------------------------------------------------
 

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use girder_core::{
-    AgentRuntime, Ceiling, ChunkStream, CompactionPolicy, EventBus, FinishReason, LlmError,
+    AgentRuntime, ChunkStream, CompactionPolicy, EventBus, FinishReason, LlmError,
     LlmProvider, LlmRequest, RuntimeConfig, SessionStore, StreamChunk, TokenUsage, ToolRegistry,
 };
 use tokio_util::sync::CancellationToken;
@@ -84,7 +84,6 @@ async fn run(policy: Option<CompactionPolicy>) -> Vec<usize> {
         bus: Arc::new(EventBus::new()),
         model: "test".to_owned(),
         max_turns: 4,
-        token_budget: Ceiling::Unlimited,
     });
     if let Some(policy) = policy {
         // Built before sharing, which is why the setter runs on the `Arc` while it is still unique.

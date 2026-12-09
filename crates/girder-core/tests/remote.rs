@@ -46,7 +46,6 @@ fn record(id: &str, updated_at: u64, has_message: bool) -> SessionRecord {
         id: id.to_owned(),
         updated_at,
         blank: !has_message,
-        integrity: girder_core::LogIntegrity::default(),
         events,
     }
 }
@@ -539,7 +538,6 @@ impl SessionCatalog for EmptyCatalog {
                 id,
                 updated_at: 1,
                 blank: true,
-                integrity: girder_core::LogIntegrity::default(),
                 events: vec![SessionEvent::TurnStart { turn: 1 }],
             })
         })
@@ -847,7 +845,6 @@ fn catalog_with_events(id: &str, count: usize) -> Arc<dyn SessionCatalog> {
         id: id.to_owned(),
         updated_at: 1,
         blank: false,
-        integrity: girder_core::LogIntegrity::default(),
         events,
     }]))
 }
@@ -1119,7 +1116,6 @@ async fn page_of_an_empty_log_is_empty() {
         id: "s".to_owned(),
         updated_at: 1,
         blank: false,
-        integrity: girder_core::LogIntegrity::default(),
         events: Vec::new(),
     }])));
 
@@ -1182,7 +1178,6 @@ fn runtime_with(provider: Arc<dyn LlmProvider>, bus: Arc<EventBus>) -> Arc<Agent
         bus,
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     })
 }
 
@@ -1385,7 +1380,6 @@ async fn prompt_while_a_turn_is_held(mode: &str, second: &str) -> usize {
         bus: Arc::new(EventBus::new()),
         model: "test".to_owned(),
         max_turns: 2,
-        token_budget: girder_core::Ceiling::Unlimited,
     });
     let registry = girder_core::registry_with_runtime(Arc::clone(&catalog), Arc::clone(&runtime));
 
@@ -1464,7 +1458,6 @@ async fn a_running_session_is_marked_on_the_list() {
         bus: Arc::new(EventBus::new()),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     });
     let registry = girder_core::registry_with_runtime(Arc::clone(&catalog), Arc::clone(&runtime));
     registry

@@ -21,7 +21,6 @@
 //! prefix and suffix each internally consistent, and the summary stands in for the middle.
 
 pub mod hook;
-pub mod pipeline;
 pub mod summary;
 
 use crate::session::{SessionEvent, TurnEndReason};

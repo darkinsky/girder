@@ -9,7 +9,6 @@ use tokio::sync::Notify;
 
 use crate::api::remote::{RemoteError, SessionCatalog, SessionHeaderMeta, SessionRecord};
 use crate::core::scope::BoxFut;
-use crate::session::log_integrity::Integrity;
 use crate::session::{Session, SessionEvent};
 
 /// One legacy session that could not be imported into SQLite.
@@ -119,13 +118,6 @@ impl SqliteSessionCatalog {
             id: id.to_owned(),
             updated_at,
             blank: events.is_empty(),
-            integrity: if events.is_empty() {
-                Integrity::Empty
-            } else {
-                Integrity::Readable {
-                    events: events.len(),
-                }
-            },
             events,
         })
     }
@@ -372,11 +364,6 @@ impl SessionCatalog for SqliteSessionCatalog {
                         id,
                         updated_at: sql_millis(updated_at),
                         blank: events == 0,
-                        integrity: if events == 0 {
-                            Integrity::Empty
-                        } else {
-                            Integrity::Readable { events }
-                        },
                         events: Vec::new(),
                     }
                 })

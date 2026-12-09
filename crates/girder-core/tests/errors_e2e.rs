@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use girder_core::{
     AtomicError, BudgetDecision, ContextBudget, ContextUsage, DirectoryCatalog, Mode,
     ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry, SessionCatalog,
-    SessionError, SessionEvent, SessionStore, check_context_budget, register_session_state_method, suggest_tool_name,
+    SessionError, SessionEvent, SessionStore, check_context_budget, register_session_state_method,
 };
 
 /// A fresh scratch tree, with its session directory created.
@@ -454,49 +454,6 @@ async fn an_atomic_write_into_a_read_only_directory_names_the_path_and_the_reaso
     );
     set_mode(&locked, 0o700);
     let _ = std::fs::remove_dir_all(&root);
-}
-
-// ---- 6. a tool name that does not exist ---------------------------------------------------------
-
-#[test]
-fn a_typo_gets_one_named_suggestion_because_a_dead_end_is_unusable() {
-    let available = ["read".to_owned()];
-    let suggestion = suggest_tool_name("reed", &available).expect("`reed` is one edit from `read`");
-
-    // The sentence has to repeat the failed name: the model may have forgotten which of several
-    // calls it just made, and a suggestion that only says "did you mean `read`?" reads as an
-    // instruction that appeared from nowhere.
-    assert!(
-        suggestion.contains("`reed`"),
-        "the answer echoes the name that failed: {suggestion}"
-    );
-    assert!(
-        suggestion.contains("did you mean `read`?"),
-        "and offers exactly one candidate: {suggestion}"
-    );
-    // One suggestion, not a list: trying candidates in turn costs a call each, and a wrong guess is
-    // worse than a refusal.
-    assert_eq!(
-        suggestion.matches("did you mean").count(),
-        1,
-        "exactly one suggestion: {suggestion}"
-    );
-}
-
-#[test]
-fn an_unrelated_name_gets_no_suggestion_rather_than_a_guess() {
-    // `zzz` is not a typo of anything in the list. A guess here would teach the model to follow a
-    // fabricated hint, so silence -- and the caller's own truthful sentence -- is the answer.
-    assert_eq!(
-        suggest_tool_name("zzz", &["read".to_owned()]),
-        None,
-        "a name beyond the tolerance produces no candidate"
-    );
-    assert_eq!(
-        suggest_tool_name("read", &["read".to_owned()]),
-        None,
-        "an exact match is not a typo, and suggesting it would be a loop"
-    );
 }
 
 // ---- 7. a request that does not fit the window --------------------------------------------------

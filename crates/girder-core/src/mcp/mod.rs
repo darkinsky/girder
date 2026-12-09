@@ -26,7 +26,6 @@ pub mod client;
 pub mod config;
 pub mod http;
 pub mod manager_rpc;
-pub mod process;
 pub mod stdio;
 pub mod subprocess;
 pub mod tools;

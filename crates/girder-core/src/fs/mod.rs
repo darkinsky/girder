@@ -24,7 +24,6 @@
 //! (`exec.rs` owns the path policy) and with M3's tool layer, which is where a model-supplied path
 //! first appears.
 
-pub mod diff_patch;
 pub mod file_tools;
 pub mod file_watch;
 pub mod model_tools;

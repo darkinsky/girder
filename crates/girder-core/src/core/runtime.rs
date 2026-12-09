@@ -21,7 +21,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::agent::{Agent, AgentOptions, AgentSpec};
@@ -32,77 +31,6 @@ use crate::llm::{ContentBlock, FinishReason, LlmProvider, StreamChunk};
 use crate::session::message::{Message, MessageSource, Role};
 use crate::session::{Session, SessionEvent};
 use crate::util::brand::{AgentId, MessageId, SessionId};
-
-/// A step the runtime publishes as it runs a turn.
-///
-/// Deliberately a small, flat vocabulary: a client renders these, and forwarding the loop's own
-/// `LoopStep` would couple the wire format to an internal enum that will grow.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
-pub enum AgentEvent {
-    /// A turn began.
-    TurnStarted {
-        /// Session it belongs to.
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        /// Turn number.
-        turn: u64,
-    },
-
-    /// Visible text arrived.
-    TextDelta {
-        /// Session it belongs to.
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        /// The increment.
-        text: String,
-    },
-
-    /// A tool is about to run.
-    ToolStarted {
-        /// Session it belongs to.
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        /// Tool name.
-        name: String,
-    },
-
-    /// A tool finished.
-    ToolFinished {
-        /// Session it belongs to.
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        /// Whether it failed.
-        #[serde(rename = "isError")]
-        is_error: bool,
-    },
-
-    /// The turn ended.
-    TurnEnded {
-        /// Session it belongs to.
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        /// Turn number.
-        turn: u64,
-        /// Why it stopped.
-        reason: FinishReason,
-    },
-}
-
-/// Emitted when a turn's text grows.
-///
-/// A separate event rather than a field on a generic "step" event, because a client subscribes to
-/// exactly this to paint streaming output.
-///
-/// The name stays `agent/turn`. Upstream's stop hook is `agent/turn-stopping`. This event is the
-/// step stream already published here; renaming it would silently drop every subscriber of
-/// `agent/turn`.
-pub struct AgentTurn;
-
-impl Event for AgentTurn {
-    const NAME: &'static str = "agent/turn";
-    type Args = AgentEvent;
-}
 
 /// The browser status bar's running flag.
 ///
@@ -179,12 +107,6 @@ pub struct RuntimeConfig {
     pub model: String,
     /// Maximum turns per prompt.
     pub max_turns: u32,
-    /// What this session may spend on tokens.
-    ///
-    /// Unlimited by default: a deployment that does not charge should not acquire a ceiling because a field was
-    /// omitted. A caller that does charge sets it, and the loop refuses a step that would exceed it rather than
-    /// discovering the overshoot afterwards — the spend cannot be undone.
-    pub token_budget: crate::util::limits::Ceiling,
 }
 
 fn user_prompt_blocks(
@@ -283,8 +205,6 @@ pub struct AgentRuntime {
     approval_rules: Option<Arc<crate::interaction::approval_rules::Rules>>,
     /// The session directory copied onto every tool call this runtime starts.
     working_directory: Option<Arc<tokio::sync::Mutex<crate::shell::working_dir::WorkingDirectory>>>,
-    /// Where `tools.maxCalls` is read, when this deployment stores settings.
-    tool_settings: Option<Arc<dyn crate::SettingsStore>>,
     /// Whether the opening message is sent to the model for a title.
     refine_titles: bool,
     /// Retries a failed model call from the agent loop.
@@ -317,13 +237,6 @@ pub struct AgentRuntime {
     /// Per-route `LlmProvider` map for routing mid-session provider switches.
     route_providers: BTreeMap<String, Arc<dyn LlmProvider>>,
 }
-
-/// How many read results one conversation remembers.
-///
-/// Small on purpose: the cache exists to stop a model re-reading the same file twice in a turn, not to be a store. Each
-/// entry holds a whole file's text, and the point at which remembering more costs more than the reads it saves is well
-/// below a hundred.
-const CACHE_CAPACITY: usize = 32;
 
 impl AgentRuntime {
     /// Builds a runtime.
@@ -413,7 +326,6 @@ impl AgentRuntime {
             permissions: None,
             approval_rules: None,
             working_directory: None,
-            tool_settings: None,
             refine_titles: false,
             request_retry: None,
             plan_sessions: None,
@@ -552,16 +464,6 @@ impl AgentRuntime {
     ) {
         if let Some(inner) = Arc::get_mut(this) {
             inner.working_directory = Some(directory);
-        }
-    }
-
-    /// Attaches the settings store the tool-call ceiling is read from.
-    ///
-    /// Called before the runtime is cloned, same as the directory. A missing `tools.maxCalls` leaves
-    /// the turn unlimited; a stored number is the ceiling.
-    pub fn set_tool_settings(this: &mut Arc<Self>, store: Arc<dyn crate::SettingsStore>) {
-        if let Some(inner) = Arc::get_mut(this) {
-            inner.tool_settings = Some(store);
         }
     }
 
@@ -989,21 +891,8 @@ impl AgentRuntime {
         context.route_providers = self.route_providers.clone();
         context.max_turns = self.config.max_turns;
         context.accepts_images = self.accepts_images;
-        context.budget = self.config.token_budget;
         context.spill = self.spill.clone();
         context.spill_limit = self.spill_limit;
-        // A deadline around every tool call. Without one, `tool.execute().await` is a future that never returns if the
-        // tool never does, and the cancellation token is only read between steps -- which is exactly what a hung tool
-        // prevents. The budget is per tool so a build can take minutes and a read cannot.
-        context =
-            context.with_tool_timeout(crate::core::tool_watchdog::Policy::default().with_override(
-                "ask_user_question",
-                u64::try_from(crate::DEFAULT_QUESTION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-            ));
-        // The read cache, on by default. Its whitelist is one tool -- `read` -- and it invalidates on a write through
-        // `cache_invalidate`, so the failure it can cause is a re-read rather than a stale answer. Before this line the
-        // cache was implemented, exported and entirely dead: a deployment could not get a hit.
-        context = context.with_tool_cache(CACHE_CAPACITY);
         // The loop's own goal, shared with the tool. Without this assignment the continuation logic below was dead
         // code: it read a field nothing ever set, so a created goal recorded an intent that never affected a turn.
         context.goal = self.goal.clone();
@@ -1022,9 +911,6 @@ impl AgentRuntime {
         context.pending_approvals = Some(Arc::clone(&self.pending_approvals));
         context.activity = Some(std::sync::Arc::clone(&self.activity));
         context.working_directory = working_directory;
-        if let Some(store) = self.tool_settings.clone() {
-            context = context.with_tool_budget(store);
-        }
         context.refine_titles = self.refine_titles;
         context.request_retry = self.request_retry.clone();
         context.plan_sessions = self.plan_sessions.clone();
@@ -1079,10 +965,6 @@ impl AgentRuntime {
                 Ok(LoopStep::TurnStarted { turn }) => {
                     assistant_turn = turn;
                     assistant_step = 0;
-                    self.publish(AgentEvent::TurnStarted {
-                        session_id: session_id.to_owned(),
-                        turn,
-                    });
                 }
                 Ok(LoopStep::Chunk(chunk)) => {
                     if let Some(visible) = visible_chunk(&chunk) {
@@ -1107,10 +989,6 @@ impl AgentRuntime {
                     }
                     if let StreamChunk::TextDelta { text, .. } = chunk {
                         self.publish_assistant_stream(session_id, assistant_turn, &text);
-                        self.publish(AgentEvent::TextDelta {
-                            session_id: session_id.to_owned(),
-                            text,
-                        });
                     }
                 }
                 Ok(LoopStep::AssistantMessage(_)) => {
@@ -1135,21 +1013,11 @@ impl AgentRuntime {
                         assistant_step = assistant_step.saturating_add(1);
                     }
                 }
-                Ok(LoopStep::ToolStarted { name, .. }) => {
-                    self.publish(AgentEvent::ToolStarted {
-                        session_id: session_id.to_owned(),
-                        name,
-                    });
-                }
                 Ok(LoopStep::ToolFinished {
                     id,
                     is_error,
                     content,
                 }) => {
-                    self.publish(AgentEvent::ToolFinished {
-                        session_id: session_id.to_owned(),
-                        is_error,
-                    });
                     crate::core::agent_loop::emit_agent::<crate::core::agent_loop::ToolResultNotice>(
                         &self.config.bus,
                         session_id,
@@ -1167,22 +1035,11 @@ impl AgentRuntime {
                     if let FinishReason::Error { message } = &reason {
                         self.publish_error(session_id, message);
                     }
-                    self.publish(AgentEvent::TurnEnded {
-                        session_id: session_id.to_owned(),
-                        turn,
-                        reason,
-                    });
                 }
                 // Every other chunk and the assembled message are internal bookkeeping; a client
                 // receives text deltas, tool transitions, and the turn boundary.
                 Ok(_) => {}
                 Err(error) => {
-                    // A failed turn still reports an end, or a client would wait forever for one.
-                    //
-                    // A cancellation is not a failure, and reporting it as one told a UI that turn 0 errored: turn zero
-                    // does not exist, so a client grouping deltas by turn had nothing to attach the failure to, and a
-                    // user pressing Ctrl-C was shown a provider error. `Aborted` is the variant for it and was only ever
-                    // produced by the `OpenAI` provider's own chunk mapping, never by this loop.
                     let reason = if matches!(error, crate::core::agent_loop::LoopError::Cancelled) {
                         FinishReason::Aborted
                     } else {
@@ -1197,11 +1054,6 @@ impl AgentRuntime {
                         self.publish_error(session_id, message);
                     }
                     self.publish_turn_stopping(session_id, first_turn).await;
-                    self.publish(AgentEvent::TurnEnded {
-                        session_id: session_id.to_owned(),
-                        turn: 0,
-                        reason,
-                    });
                     return;
                 }
             }
@@ -1262,11 +1114,6 @@ impl AgentRuntime {
                 },
             )
             .await;
-    }
-
-    /// Publishes one event on the bus.
-    fn publish(&self, event: AgentEvent) {
-        self.config.bus.emit::<AgentTurn>(event);
     }
 
     /// Tells session lists whether this session's agent is running.

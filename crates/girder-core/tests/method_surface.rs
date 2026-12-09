@@ -88,7 +88,6 @@ fn serve_shaped_registry(scratch: &std::path::Path) -> girder_core::RemoteRegist
         bus: Arc::clone(&bus),
         model: "test".to_owned(),
         max_turns: 1,
-        token_budget: girder_core::Ceiling::Unlimited,
     });
     let mut runtime = runtime;
     let attachments = Arc::new(

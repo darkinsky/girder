@@ -136,7 +136,6 @@ impl SessionCatalog for DirCatalog {
                 id,
                 updated_at: 0,
                 blank: events.is_empty(),
-                integrity: girder_core::LogIntegrity::default(),
                 events,
             })
         })
@@ -149,7 +148,6 @@ impl SessionCatalog for DirCatalog {
                 id,
                 updated_at: 0,
                 blank: true,
-                integrity: girder_core::LogIntegrity::default(),
                 events: Vec::new(),
             })
         })

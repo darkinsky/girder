@@ -24,28 +24,21 @@
 //! a real session is resumed, compacted, and branched. The slice needs append and replay only; the
 //! rest belongs with phase 5+ once there is a reason to resume.
 
-pub mod archive;
 pub mod backend;
-pub mod branch;
 pub mod change_feed;
-pub mod checkpoint_store;
 pub mod content_projection;
 pub mod controller;
-pub mod digest;
 pub mod extra;
 pub mod filter;
 pub mod format_catalog;
 pub mod layout;
 pub mod lifecycle_rpc;
-pub mod link;
-pub mod log_integrity;
 pub mod message;
 pub mod migration;
 pub mod migration_chain;
 pub mod migration_steps;
 pub mod model_tools;
 pub mod observe;
-pub mod preview;
 pub mod proj_extra;
 pub mod projection;
 pub mod projection_cache;
@@ -55,21 +48,15 @@ pub mod projection_setup;
 pub mod query;
 pub mod query_plan;
 pub mod query_rpc;
-pub mod query_syntax;
 pub mod queue_rpc;
 pub mod reference;
 pub mod retention;
-pub mod rewind;
-pub mod search_index;
-pub mod search_persist;
 pub mod session_final;
 pub mod sqlite_catalog;
 pub mod state_rpc;
-pub mod stats;
 pub mod stats_rollup;
 pub mod stream;
 pub mod telemetry;
-pub mod timeline;
 pub mod title;
 pub mod title_dispatch;
 pub mod title_llm;
@@ -135,6 +122,12 @@ pub struct SessionEventArgs {
     pub session_id: String,
     /// The event's `type` field.
     pub kind: String,
+    /// Turn number when `kind == "turn/end"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    /// Whether the turn ended in failure when `kind == "turn/end"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
 }
 
 /// Notified after a session event is appended.
@@ -167,11 +160,20 @@ pub(crate) fn notify_appended(session_id: &str, event: &SessionEvent) {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "event".to_owned());
+    let (turn, failed) = match event {
+        SessionEvent::TurnEnd { turn, reason } => (
+            Some(*turn),
+            Some(matches!(reason, TurnEndReason::Failed { .. })),
+        ),
+        _ => (None, None),
+    };
     bus.emit_scoped::<SessionEventNotice>(
         crate::core::events::agent_scope(session_id),
         SessionEventArgs {
             session_id: session_id.to_owned(),
             kind,
+            turn,
+            failed,
         },
     );
 }

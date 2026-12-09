@@ -138,59 +138,7 @@ pub struct SessionStateValue {
     /// always answers `false`; see [`register_session_state_method`].
     pub running: bool,
     /// Whether the log ends inside a turn.
-    ///
-    /// The writing process stopped between `turn/start` and `turn/end` — a crash, a kill, a power loss.
-    /// Reported rather than repaired, for the reason [`crate::session::resume_rpc`] gives: this build has
-    /// no event that can carry "outcome unknown", and appending a fabricated closer would hand the model
-    /// an observation that never happened.
     pub interrupted: bool,
-    /// The last assistant text in the log, when there is any.
-    ///
-    /// `None` covers two states a client renders differently: no assistant message at all, and a final message that
-    /// carried only tool calls. Distinguishing them needs the log, which is why this comes from
-    /// [`crate::final_text`] rather than from a live buffer that a cold read would not have.
-    pub last_text: Option<String>,
-    /// Which turn the last assistant message belonged to.
-    ///
-    /// A number rather than a re-derivation: a client showing "the answer to turn 3" needs the turn, and counting
-    /// boundaries itself is how two counts start disagreeing.
-    pub last_turn: Option<u64>,
-    /// What the conversation did, in counts.
-    ///
-    /// A client showing "12 turns, 40 steps, 3 failed tool calls" reads this instead of walking the log it already
-    /// asked for, which is the same numbers computed twice.
-    pub counts: girder_core::SessionStats,
-    /// What each turn did, one line each.
-    pub timeline: Vec<girder_core::TimelineSegment>,
-    /// Per-tool counts, heaviest first.
-    ///
-    /// Heaviest by calls rather than by bytes: a tool called once that returned a megabyte is an interesting outlier, but
-    /// a list sorted by a rare tool's result size would put it above the tool the model reaches for every turn.
-    pub tool_usage: Vec<girder_core::ToolStats>,
-    /// What the conversation came to, in one value.
-    ///
-    /// The counts say how much work happened, the timeline says what each turn did, and neither says what the last answer
-    /// was -- which is the question someone returning to a long conversation asks first.
-    pub digest: girder_core::Digest,
-    /// Where this session forked from, when its id records it.
-    ///
-    /// Reconstructed from the id rather than read from the log, because a fork writes no edge: it copies a prefix and
-    /// nothing else. `None` means this session was not forked, or was created by a build that named it differently.
-    pub forked_from: Option<ForkOrigin>,
-    /// The sessions that forked from this one.
-    ///
-    /// Children by id, which is what a client drawing a tree needs and what no field in this session's own log holds.
-    pub forks: Vec<String>,
-    /// Sessions this one references, was continued from, or discusses the same work as.
-    ///
-    /// Separate from `forks` because a fork is lineage and these are not: `session_branch` enforces one parent and no
-    /// cycles, which is right for ancestry and wrong for a graph of "this one came up before".
-    pub related: Vec<RelatedSession>,
-    /// The turn still running, when the log ends inside one.
-    ///
-    /// Separate from the segments rather than inferred from the last one: a turn can be unfinished and still have a
-    /// complete summary, and a client that treated "has a summary" as "is done" would hide the live row.
-    pub open_turn: Option<u64>,
 }
 
 /// Where "a turn is executing" is found.
@@ -380,7 +328,7 @@ pub fn register_session_state_method_with_attachments(
         let catalog = Arc::clone(&state_catalog);
         let projections = Arc::clone(&state_projections);
         let turns = Arc::clone(&state_turns);
-        Box::pin(async move { state(&call.args, &catalog, &projections, &turns, None).await })
+        Box::pin(async move { state(&call.args, &catalog, &projections, &turns).await })
     });
 
     // `session.wait` observes until the session is idle, needs input, or the deadline lands.
@@ -453,7 +401,7 @@ pub fn register_session_state_method_with_attachments(
         let projections = Arc::clone(&observe_state_projections);
         let turns = Arc::clone(&observe_state_turns);
         Box::pin(async move {
-            let state = state(&call.args, &catalog, &projections, &turns, None).await?;
+            let state = state(&call.args, &catalog, &projections, &turns).await?;
             Ok(girder_core::session::observe::observe_state(&state))
         })
     });
@@ -1507,7 +1455,6 @@ async fn state(
     catalog: &Arc<dyn SessionCatalog>,
     projections: &Arc<ProjectionRegistry>,
     turns: &Arc<dyn LiveTurns>,
-    links: Option<&girder_core::SessionLinkGraph>,
 ) -> Result<Value, RemoteError> {
     let request: StateRequest =
         serde_json::from_value(args.clone()).map_err(|error| invalid(error.to_string()))?;
@@ -1532,22 +1479,6 @@ async fn state(
     // inconsistency than the one this method exists to remove (several round trips, several moments),
     // and a title sidecar is not part of the log so there is no single read that covers both.
     let title = catalog.title(session_id).await;
-    // The links touching this session, read from the graph the registry holds. A registry with no graph answers empty
-    // rather than failing: a deployment that never recorded a link has none, which is not an error.
-    let links = links.map(|graph| {
-        graph
-            .related(session_id)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-    // The ids alone, not the records: `list` returns events and a session's own children need nothing but their names.
-    let directory_ids: Vec<String> = catalog
-        .list()
-        .await
-        .into_iter()
-        .map(|record| record.id)
-        .collect();
 
     // One count, used for both fields, so they cannot disagree. `try_from` rather than a cast: a log
     // longer than `u64::MAX` events cannot exist, and saturating is still the honest answer if the
@@ -1587,35 +1518,8 @@ async fn state(
         projections: folded,
         running: turns.is_running(session_id),
         interrupted: ends_mid_turn(&record.events),
-        // The last thing the model said, as text. Taken from the log rather than from a live buffer so a cold read
-        // answers it: a client opening a conversation shows the final answer whether or not the turn that produced it
-        // is still running, and a turn that only called tools has no text at all -- which is a different state from one
-        // that has not answered yet.
         request_header: girder_core::llm::request_header::request_header_of(&record.events)
             .and_then(|header| serde_json::to_value(&header).ok()),
-        last_text: girder_core::final_text(&record.events),
-        last_turn: girder_core::final_output(&record.events).map(|output| output.turn),
-        // Counts rather than durations: the log records no timestamps, so every duration a richer stats layer would
-        // report is not derivable from it. Reporting one as zero would say the model was instant rather than that
-        // nothing measured it.
-        counts: girder_core::SessionStats::of(&record.events),
-        // Per tool, because the totals say how much work happened and this says which tools did it. A deployment asking
-        // "is the shell slow or the build" needs the second, and `SessionStats` keeps only the first.
-        tool_usage: girder_core::tool_usage(&record.events),
-        digest: girder_core::digest_session(&record.events),
-        // The directory's own ids are the only record of the relationship, so it is read here rather than asked of the
-        // log. A missing parent directory leaves both fields empty rather than failing the call.
-        forked_from: origin_of(&record.id),
-        // Every id in the directory, listed on each call: the relationship is not stored, so it has to be derived, and
-        // the alternative is a second source of truth that could disagree with the fork's own naming. A deployment with
-        // thousands of sessions should record the edge instead -- `crate::session::branch::Forest` is what that would store.
-        forks: children_of(&record.id, &directory_ids),
-        related: related_of(&record.id, links.as_deref()),
-        // One line per turn, so a client rendering a sidebar does not fold the log a second time to find out what
-        // happened. The `open` marker is separate from the segments because a turn can be both unfinished and have a
-        // complete summary -- guessing from an empty one would report a live turn as a blank.
-        timeline: girder_core::session_outline(&record.events),
-        open_turn: girder_core::open_turn(&record.events),
     };
 
     serde_json::to_value(value).map_err(|error| RemoteError::Failed(error.to_string()))
@@ -1631,144 +1535,14 @@ fn invalid(message: String) -> RemoteError {
 }
 
 /// Whether the log's last turn boundary is a start with no matching end.
-///
-/// The test is "a `turn/start` came after the last `turn/end`", not "the final event is a
-/// `turn/start`": the loop writes a start per model round and other records in between, so the final
-/// record of a cut-off turn is usually a message or a tool call.
-///
-/// A log scan rather than a read of the `turnBoundary` projection, even though that projection holds
-/// this answer: the projection only knows about a log the host has folded, and a cold read — the case
-/// this method exists for — must answer without one. The same fold appears in
-/// [`crate::session::resume_rpc`]; sharing it would need a new public helper in a file this module may
-/// not edit, and ten lines that must agree are the smaller cost.
 fn ends_mid_turn(events: &[SessionEvent]) -> bool {
-    // Delegated, not reimplemented. This function and `crate::session::timeline::open_turn` answered the same question with two
-    // different rules -- this one ignored the turn number, the other compared it -- so a log whose `turn/end` named the
-    // wrong turn made `interrupted` and `openTurn` contradict each other. `turn_closure` is now the one implementation.
-    girder_core::turns_interrupted(events)
-}
-
-/// Where a session forked from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ForkOrigin {
-    /// The session it was forked from.
-    pub parent: String,
-    /// When, from the id's stamp.
-    pub at_ms: u64,
-}
-
-/// The parent recorded in an id, when the id is the shape a fork produces.
-///
-/// Delegates to `session_branch`, which owns the parsing: two implementations of "what a fork id looks like" would drift,
-/// and the one in this file would be the one nobody tested.
-fn origin_of(id: &str) -> Option<ForkOrigin> {
-    let link = girder_core::links_from_ids(std::slice::from_ref(&id.to_owned()))
-        .into_iter()
-        .next()?;
-    Some(ForkOrigin {
-        parent: link.parent,
-        at_ms: link.at_ms,
-    })
-}
-
-/// The sessions whose id names `id` as their parent.
-///
-/// Through the forest rather than by filtering links here: the forest is what drops a link whose parent is absent and
-/// what refuses one that would close a loop, and a caller doing its own filtering would reintroduce both problems.
-fn children_of(id: &str, ids: &[String]) -> Vec<String> {
-    girder_core::forest_from_ids(ids)
-        .children(id)
-        .into_iter()
-        .map(|link| link.child.clone())
-        .collect()
-}
-
-/// One session this one is linked to, from the viewer's side.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelatedSession {
-    /// The other session.
-    pub session: String,
-    /// Whether this session is the source or the target of the link.
-    pub direction: String,
-    /// What the link says.
-    pub kind: String,
-    /// An optional note.
-    pub note: Option<String>,
-}
-
-/// The links touching `session`, rendered from that session's point of view.
-///
-/// The direction is resolved here rather than in the client: a link stores one `from` and one `to`, and a client that had
-/// to work out which end it was holding would get it wrong for exactly one of the two.
-fn related_of(
-    session: &str,
-    links: Option<&[girder_core::CrossSessionLink]>,
-) -> Vec<RelatedSession> {
-    let Some(links) = links else {
-        return Vec::new();
-    };
-    links
-        .iter()
-        .filter_map(|link| {
-            let (other, direction) = if link.from == session {
-                (&link.to, "outgoing")
-            } else if link.to == session {
-                (&link.from, "incoming")
-            } else {
-                return None;
-            };
-            Some(RelatedSession {
-                session: other.clone(),
-                direction: direction.to_owned(),
-                kind: format!("{:?}", link.kind).to_lowercase(),
-                note: link.note.clone(),
-            })
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod related_tests {
-    use super::*;
-
-    fn link(from: &str, to: &str) -> girder_core::CrossSessionLink {
-        girder_core::CrossSessionLink {
-            from: from.to_owned(),
-            to: to.to_owned(),
-            kind: girder_core::SessionLinkKind::References,
-            at_ms: 1,
-            note: Some("note".to_owned()),
+    let mut open_turn: Option<u64> = None;
+    for event in events {
+        match event {
+            SessionEvent::TurnStart { turn } => open_turn = Some(*turn),
+            SessionEvent::TurnEnd { turn, .. } if open_turn == Some(*turn) => open_turn = None,
+            _ => {}
         }
     }
-
-    #[test]
-    fn a_link_is_outgoing_from_its_source_and_incoming_at_its_target() {
-        // The client should not have to work out which end it is holding: it gets one wrong of the two.
-        let links = vec![link("a", "b")];
-
-        let from_a = related_of("a", Some(&links));
-        let from_b = related_of("b", Some(&links));
-
-        assert_eq!(from_a[0].session, "b");
-        assert_eq!(from_a[0].direction, "outgoing");
-        assert_eq!(from_b[0].session, "a");
-        assert_eq!(from_b[0].direction, "incoming");
-    }
-
-    #[test]
-    fn a_session_not_in_the_link_gets_nothing() {
-        let links = vec![link("a", "b")];
-
-        assert!(related_of("c", Some(&links)).is_empty());
-        assert!(related_of("a", None).is_empty());
-    }
-
-    #[test]
-    fn the_kind_is_rendered_lowercase_for_a_client() {
-        let links = vec![link("a", "b")];
-
-        assert_eq!(related_of("a", Some(&links))[0].kind, "references");
-    }
+    open_turn.is_some()
 }

@@ -55,7 +55,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use girder_core::{
     ConfigSchema, ConfigValue, FieldRule, FieldSchema, MemorySettingsStore, Mode, RemoteCall,
-    RemoteError, RemoteRegistry, SettingsStore, ToolLimit, ToolTracker, ToolVerdict,
+    RemoteError, RemoteRegistry, SettingsStore,
     register_settings_methods, write_text_atomic,
 };
 use serde_json::{Value, json};
@@ -567,111 +567,6 @@ fn an_out_of_range_value_is_refused_with_a_message_naming_the_range() {
 
 
 // ---- 6. a changed setting takes effect on the next call ---------------------------------------
-
-/// The budget a call runs under, resolved from the store at call time.
-///
-/// Deliberately a free function rather than a cached value: whether a setting takes effect on the
-/// *next* call is entirely a question of when it is read, and a reader that resolves it once at
-/// construction is the exact shape that produces "I changed it and nothing happened".
-fn tool_budget(store: &dyn SettingsStore) -> ToolLimit {
-    let calls = store
-        .get("tools.maxCalls")
-        .and_then(|value| value.as_u64())
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(3);
-    ToolLimit::new(calls, calls)
-}
-
-#[test]
-fn a_tool_budget_setting_takes_effect_on_the_next_call() {
-    // The property: change a setting that governs tool behaviour, and the *next* call is judged by
-    // the new number. Asserted on the verdict, so the value does not merely reach a struct — it
-    // changes what happens.
-    let store = MemorySettingsStore::new();
-
-    // Nothing stored: the documented default of three calls applies.
-    let mut default_tracker = ToolTracker::new(tool_budget(&store));
-    assert_eq!(default_tracker.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(default_tracker.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(default_tracker.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(
-        default_tracker.record("bash", true),
-        ToolVerdict::TooManyCalls {
-            tool: "bash".to_owned(),
-            limit: 3,
-        },
-        "the default budget allows three calls and refuses the fourth"
-    );
-
-    // The change.
-    store.set("tools.maxCalls", json!(1)).expect("written");
-
-    // The next call, through a budget re-read from the store: one call is now the whole budget.
-    let mut tightened = ToolTracker::new(tool_budget(&store));
-    assert_eq!(tightened.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(
-        tightened.record("bash", true),
-        ToolVerdict::TooManyCalls {
-            tool: "bash".to_owned(),
-            limit: 1,
-        },
-        "the setting changed the next call's verdict, not a later one"
-    );
-
-    // Loosening works the same way, so the assertion is about reading the store rather than about
-    // moving in one direction.
-    store.set("tools.maxCalls", json!(5)).expect("written");
-    let mut relaxed = ToolTracker::new(tool_budget(&store));
-    for call in 1..=5 {
-        assert_eq!(
-            relaxed.record("bash", true),
-            ToolVerdict::Allow,
-            "call {call} is within the relaxed budget"
-        );
-    }
-    assert_eq!(
-        relaxed.record("bash", true),
-        ToolVerdict::TooManyCalls {
-            tool: "bash".to_owned(),
-            limit: 5,
-        }
-    );
-}
-
-#[test]
-fn a_stored_setting_does_not_reach_a_tracker_that_was_built_once() {
-    // FINDING, pinned. `ToolTracker` copies its `Limit` at construction, and nothing in this crate
-    // reads a setting in order to build one: `register_settings_methods` writes to a store, and no
-    // module consults that store for tool behaviour. A deployment that writes `tools.maxCalls`
-    // therefore gets a store entry and no behaviour change at all — the exact "written but not
-    // effective" failure, and the reason
-    // [`a_tool_budget_setting_takes_effect_on_the_next_call`] has to build its reader itself.
-    //
-    // Reported, not fixed: wiring a store into the tool loop is the integrator's call.
-    let store = MemorySettingsStore::new();
-    let mut tracker = ToolTracker::new(tool_budget(&store)); // resolves the default: 3
-
-    store
-        .set("tools.maxCalls", json!(1))
-        .expect("the write succeeds");
-
-    // The same tracker keeps its original ceiling, because it holds a copy rather than a reference.
-    assert_eq!(tracker.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(tracker.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(tracker.record("bash", true), ToolVerdict::Allow);
-    assert_eq!(
-        tracker.record("bash", true),
-        ToolVerdict::TooManyCalls {
-            tool: "bash".to_owned(),
-            limit: 3,
-        },
-        "the stored value of 1 changed nothing: the tracker was built before the write"
-    );
-
-    // The store really did keep the value, so the failure is the missing reader — not a lost write.
-    // That distinction is the whole reason this is reported as a separate test.
-    assert_eq!(store.get("tools.maxCalls"), Some(json!(1)));
-}
 
 // ---- 8. the surface is the seven methods, and describe is the declared gap --------------------
 

@@ -52,14 +52,6 @@ pub enum LoopStep {
 
     /// The assistant's message for this turn is complete.
     AssistantMessage(AssistantMessage),
-    /// The token budget ran out.
-    ///
-    /// A step rather than an error: running out of budget is an outcome a caller reports to a person, and an
-    /// error would make it look like the harness broke.
-    BudgetExhausted {
-        /// How many tokens were spent.
-        spent: u64,
-    },
 
     /// A tool is about to run.
     ToolStarted {
@@ -106,17 +98,6 @@ pub enum LoopError {
     /// reasonable next step, and a client should see a stall rather than a timeout it cannot interpret.
     #[error("the response stopped arriving")]
     Stalled,
-
-    /// The conversation has grown past what this model accepts.
-    ///
-    /// Reported before the request is sent, and with the number of tokens that have to go: a provider's own
-    /// over-window error names a limit without saying how far past it the request was, which leaves the caller to
-    /// guess whether to compact a little or a lot.
-    #[error("the conversation is {excess} token(s) past what this model accepts")]
-    OverBudget {
-        /// How many tokens have to be removed.
-        excess: u64,
-    },
 
     /// The stream could not be assembled.
     #[error(transparent)]
@@ -665,16 +646,6 @@ pub struct LoopContext {
     /// sentence saying it was omitted and why, which is the only honest option.
     pub accepts_images: bool,
 
-    /// What this turn may spend on tokens.
-    ///
-    /// Unlimited when the caller did not set one: a deployment that does not charge should not acquire a ceiling
-    /// because a field was omitted.
-    pub budget: crate::util::limits::Ceiling,
-    /// What it has spent so far in this turn.
-    ///
-    /// A counter rather than a `Budget`, because a turn is the unit a ceiling applies to: a budget that outlived
-    /// one turn would refuse a prompt because a previous prompt was expensive.
-    pub spent: std::sync::atomic::AtomicU64,
     /// Finish that decides this turn's durable `turn/end`.
     ///
     /// `Length` sticks: a later step that stops normally must not downgrade a turn that already
@@ -703,26 +674,6 @@ pub struct LoopContext {
     /// How many bytes a tool result may carry before it is spilled.
     pub spill_limit: usize,
 
-    /// How many bytes of tool output one turn may add before the rest is trimmed.
-    ///
-    /// `spill_limit` bounds one result; this bounds the round. A model calling five tools that each return 100 KB
-    /// produces 500 KB, which no per-result limit sees. `None` leaves the round unbounded, which is the behaviour
-    /// before this field existed.
-    pub round_output_limit: Option<usize>,
-
-    /// Bytes of tool output this turn has added so far. Reset at the start of each turn.
-    pub round_output_spent: std::sync::atomic::AtomicUsize,
-
-    /// How many times one tool may be called in a turn, and how often it may fail in a row.
-    ///
-    /// A turn budget bounds how many turns happen and nothing bounds how many calls one tool receives within them: forty
-    /// reads and forty shell invocations are the same shape to `max_turns` and a different situation to a person
-    /// watching. `None` leaves it unbounded, which is the behaviour before this field existed.
-    pub tool_limits: Option<crate::core::tool_limits::Limit>,
-
-    /// The counts `tool_limits` needs, shared because the dispatch path does not own the context.
-    pub tool_tracker: Option<std::sync::Mutex<crate::core::tool_limits::Tracker>>,
-
     /// Sessions `exit_plan_mode` can write, when this deployment registered the tool.
     pub plan_sessions: Option<std::sync::Arc<crate::core::plan_mode::PlanSessions>>,
 
@@ -749,32 +700,6 @@ pub struct LoopContext {
     /// Off unless a deployment asks: a test that records a prompt should not start a second model
     /// call, and a build with no provider still has the fallback title.
     pub refine_titles: bool,
-
-    /// The settings watcher those counts are rebuilt from, when a deployment stores a ceiling.
-    ///
-    /// `None` means this loop was not given a settings store. A store that omits `tools.maxCalls`
-    /// still installs a watcher, and the tracker stays unlimited until the key appears.
-    pub tool_budget: Option<std::sync::Mutex<crate::core::tool_budget_config::Watcher<'static>>>,
-
-    /// Remembers a read between calls, when the deployment enables it.
-    ///
-    /// `None` by default: a cache changes which syscall happens, and a deployment that did not ask for that should not
-    /// get it. The whitelist inside `tool_cache` is what keeps a write out of it, but the decision to have one at all
-    /// belongs here.
-    pub tool_cache: Option<std::sync::Mutex<crate::core::tool_cache::Cache>>,
-
-    /// How long one tool call may run before it is stopped.
-    ///
-    /// `None` leaves it unbounded, which is the behaviour before this field existed. A budget rather than a checked flag:
-    /// the process layer already has 120-second timeouts per command, and what was missing was the deadline around the
-    /// call itself.
-    pub tool_timeout: Option<Arc<crate::core::tool_watchdog::Policy>>,
-
-    /// Where a tool call's time is recorded, when a deployment collects traces.
-    ///
-    /// `None` costs one branch per phase: an observe-only instrument should not be on by default, and a deployment that
-    /// wants it knows it does.
-    pub tool_trace: Option<std::sync::Mutex<crate::core::tool_trace::Trace>>,
 
     /// The rules that turn a call into allow, deny or ask.
     ///
@@ -959,25 +884,17 @@ impl LoopContext {
             message_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             record_prompt: true,
             first_turn: 1,
-            budget: crate::util::limits::Ceiling::Unlimited,
-            spent: std::sync::atomic::AtomicU64::new(0),
             turn_finish: std::sync::Mutex::new(None),
             current_step: std::sync::atomic::AtomicU64::new(0),
             spill: None,
             max_parallel_tool_calls: crate::core::ask::DEFAULT_MAX_PARALLEL,
             spill_limit: crate::spill::DEFAULT_SPILL_LIMIT,
-            round_output_limit: None,
-            round_output_spent: std::sync::atomic::AtomicUsize::new(0),
-            tool_limits: None,
-            tool_tracker: None,
-            tool_budget: None,
             plan_sessions: None,
             team_sessions: None,
             prior_messages: Vec::new(),
             live_parents: None,
             repeat_chain: std::sync::Mutex::new(crate::core::repeat_reminder::Chain::new()),
             refine_titles: false,
-            tool_cache: None,
             approver: None,
             pending_approvals: None,
             activity: None,
@@ -985,8 +902,6 @@ impl LoopContext {
             session_sandbox: None,
             working_directory: None,
             approval_rules: None,
-            tool_trace: None,
-            tool_timeout: None,
             compaction: None,
             context_window: None,
             max_output_tokens: None,
@@ -999,20 +914,6 @@ impl LoopContext {
             routes: None,
             route_providers: std::collections::BTreeMap::new(),
         }
-    }
-
-    /// Collects where each tool call's time went.
-    #[must_use]
-    pub fn with_tool_trace(mut self, trace: crate::core::tool_trace::Trace) -> Self {
-        self.tool_trace = Some(std::sync::Mutex::new(trace));
-        self
-    }
-
-    /// Bounds how long one tool call may run.
-    #[must_use]
-    pub fn with_tool_timeout(mut self, policy: crate::core::tool_watchdog::Policy) -> Self {
-        self.tool_timeout = Some(Arc::new(policy));
-        self
     }
 
     /// Applies a policy to every call before it runs.
@@ -1033,44 +934,6 @@ impl LoopContext {
     ) -> Self {
         self.approver = Some(approver);
         self
-    }
-
-    /// Enables remembering a read between calls.
-    #[must_use]
-    pub fn with_tool_cache(mut self, capacity: usize) -> Self {
-        self.tool_cache = Some(std::sync::Mutex::new(crate::core::tool_cache::Cache::new(
-            capacity,
-        )));
-        self
-    }
-
-    /// Bounds how many times one tool may be called in a turn.
-    ///
-    /// Built from the limits so the two cannot disagree: a tracker with its own ceiling and a field with another would
-    /// be two answers to one question.
-    #[must_use]
-    pub fn with_tool_limits(mut self, limits: crate::core::tool_limits::Limit) -> Self {
-        self.tool_tracker = Some(std::sync::Mutex::new(
-            crate::core::tool_limits::Tracker::new(limits),
-        ));
-        self.tool_limits = Some(limits);
-        self
-    }
-
-    /// Reads `tools.maxCalls` from `store` and keeps a watcher so a later write is seen.
-    ///
-    /// A missing key does not invent a ceiling: the tracker is unlimited until the key is present.
-    /// An explicit value, including the stored default of three, is enforced.
-    #[must_use]
-    pub fn with_tool_budget(mut self, store: std::sync::Arc<dyn crate::SettingsStore>) -> Self {
-        let watcher = crate::core::tool_budget_config::Watcher::from_arc(store);
-        let limits = if watcher.configured() {
-            watcher.limit()
-        } else {
-            crate::core::tool_limits::Limit::unlimited()
-        };
-        self.tool_budget = Some(std::sync::Mutex::new(watcher));
-        self.with_tool_limits(limits)
     }
 
     /// Tells the loop what the model accepts, so an over-window request is refused before it is sent.
@@ -1125,37 +988,6 @@ impl LoopContext {
 /// went with a hint about how to read it. Replacing without saving would lose the output; saving without replacing
 /// would put the output in the context window anyway.
 async fn spill_if_needed(context: &LoopContext, blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
-    // Sanitised before anything else looks at the text, because everything downstream treats it as text: the budget
-    // counts it, the spill store writes it, and the model reads it. An ANSI sequence is a terminal instruction rather
-    // than content, and a bidi override is a disguise, so both are removed or marked before either can take effect.
-    let blocks = sanitize_blocks(blocks);
-    // The round is checked before the result, because the two answer different questions: `spill_limit` asks whether
-    // one result is too large to keep, and this asks whether the turn has room for it. A turn that has already spent
-    // its budget trims what follows even when each result is small, which no per-result limit can see.
-    let blocks = match context.round_output_limit {
-        Some(limit) => {
-            let text: String = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let remaining = limit.saturating_sub(
-                context
-                    .round_output_spent
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
-            // Counted whether or not it is kept: the point of a round budget is that a result which was trimmed still
-            // consumed the room it was trimmed for, and forgetting it would let a loop of trimmed results run forever.
-            let _ = context
-                .round_output_spent
-                .fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
-            trim_to(blocks, remaining)
-        }
-        None => blocks,
-    };
-
     let Some(store) = &context.spill else {
         return blocks;
     };
@@ -1225,29 +1057,6 @@ fn note_repeat(context: &LoopContext, name: &str, arguments: &str) -> Option<Str
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .observe(name, arguments)
-}
-
-fn refresh_tool_budget(context: &LoopContext) {
-    let Some(slot) = &context.tool_budget else {
-        return;
-    };
-    let mut watcher = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !watcher.refresh() {
-        return;
-    }
-    let limits = if watcher.configured() {
-        watcher.limit()
-    } else {
-        crate::core::tool_limits::Limit::unlimited()
-    };
-    if let Some(tracker) = &context.tool_tracker {
-        *tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::core::tool_limits::Tracker::new(limits);
-    }
 }
 
 async fn compact_history(
@@ -1619,33 +1428,6 @@ pub fn run_blocks(
                 .is_some_and(|agent| agent.cancel_token().is_cancelled());
             if cancel.is_cancelled() || agent_cancelled {
                 yield Err(LoopError::Cancelled);
-                return;
-            }
-
-            // The budget gates the next turn, not the one that already ran: a spend cannot be undone, so the
-            // useful moment to refuse is before more is spent. The refusal is its own closed turn. Leaving
-            // it unwritten made "the budget ran out" indistinguishable from a crash that stopped between
-            // `turn/start` and `turn/end`.
-            if !context.has_budget() {
-                let _ = context.session.append(SessionEvent::TurnStart { turn }).await;
-                if prompt_pending {
-                    if let Err(error) = admit_opening_prompt(&context, &messages).await {
-                        yield Err(error);
-                        return;
-                    }
-                }
-                let _ = context
-                    .session
-                    .append(SessionEvent::TurnEnd {
-                        turn,
-                        reason: crate::session::TurnEndReason::Budget,
-                    })
-                    .await;
-                yield Ok(LoopStep::BudgetExhausted {
-                    spent: context
-                        .spent
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                });
                 return;
             }
             context.clear_turn_finish();
@@ -2125,151 +1907,6 @@ async fn run_steps(
 /// Yields steps and appends to `messages` so the caller can decide whether to continue. Split out
 /// of [`run`] because the streaming and tool dispatch are two concerns and joining them made one
 /// function unreadable.
-/// The modification time of the file a `read` call names, when it names one.
-///
-/// Read from the arguments rather than from the tool's own report: the result carries no version, so the cache would
-/// otherwise have no way to notice an edit between two reads. An absent or unparseable path yields `None`, which the
-/// cache treats as "cannot verify" and therefore as a miss.
-fn read_mtime(execution: &ToolExecution) -> Option<u64> {
-    let arguments: serde_json::Value = serde_json::from_str(&execution.arguments).ok()?;
-    let path = arguments
-        .get("file_path")
-        .or_else(|| arguments.get("path"))?
-        .as_str()?;
-    let metadata = std::fs::metadata(path).ok()?;
-    metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// Appends what the error suggests trying, when the module recognises it.
-///
-/// Nothing is added for an unrecognised error: a guess that is usually right teaches a model to follow it when it is
-/// wrong, which is worse than the model reading the message itself.
-fn with_recovery_hint(tool: &str, blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
-    let text: String = blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let suggestion = girder_core::suggest_recovery(tool, &text);
-    if suggestion.actions.is_empty() {
-        return blocks;
-    }
-    let mut hint = String::from("\n\nWhat to try:");
-    for action in &suggestion.actions {
-        hint.push_str("\n- ");
-        hint.push_str(&action.describe);
-    }
-    let mut out = blocks;
-    out.push(ContentBlock::Text { text: hint });
-    out
-}
-
-/// Removes or marks the characters in a result that are instructions rather than text.
-///
-/// Only text blocks: an image or file block carries an attachment id, which is a name this layer chose and not content a
-/// tool produced.
-fn sanitize_blocks(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
-    blocks
-        .into_iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => ContentBlock::Text {
-                text: crate::guard::text_safety::sanitize(&text),
-            },
-            other => other,
-        })
-        .collect()
-}
-
-/// Keeps at most `limit` bytes of a result, on a character boundary.
-///
-/// Truncation rather than removal: a result the model cannot see is a tool call that appears to have returned nothing,
-/// which is a different claim from one whose output was cut. The marker says which happened.
-fn trim_to(blocks: Vec<ContentBlock>, limit: usize) -> Vec<ContentBlock> {
-    let mut spent: usize = 0;
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let ContentBlock::Text { text } = block else {
-            // A non-text block is not free, and treating it as free is how a turn fills up with attachments and then
-            // overflows: an image is tokens at the provider even when this layer sees only a reference. It costs a fixed
-            // estimate -- the real size lives in the attachment service and never reaches here -- and it is kept whole,
-            // because half a reference is an unreachable attachment rather than a smaller one.
-            spent = spent.saturating_add(crate::core::tool_output_view::block_cost(&block));
-            out.push(block);
-            continue;
-        };
-        let room = limit.saturating_sub(spent);
-        if text.len() <= room {
-            spent += text.len();
-            out.push(ContentBlock::Text { text });
-            continue;
-        }
-        // A boundary, so a multi-byte character is never split into a replacement character.
-        let mut cut = room;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.push(ContentBlock::Text {
-            text: format!(
-                "{}\n\n[output trimmed: this turn had {limit} bytes of tool output left]",
-                &text[..cut]
-            ),
-        });
-        spent = limit;
-    }
-    out
-}
-
-/// How far past the model's input allowance a request is, if it is past at all.
-///
-/// A free function rather than a block inside `turn_stream`, which was already at the length the linter enforces and
-/// whose job is streaming rather than arithmetic.
-fn over_budget(
-    window: Option<u64>,
-    max_output_tokens: Option<u32>,
-    messages: &[crate::llm::Message],
-    tools: &[crate::llm::ToolSchema],
-) -> Option<u64> {
-    // A provider whose window nobody stated cannot be checked, so it is not: refusing on a guess would make an
-    // unconfigured model unusable.
-    let window = window?;
-    let usage = crate::context::budget::Usage {
-        // No system prompt is assembled at this layer, so there is nothing to measure here. A caller that grows one
-        // passes it through `LoopContext`.
-        system: 0,
-        messages: messages
-            .iter()
-            // `estimate_blocks` rather than `estimate_message`, because the request carries `crate::llm::Message` and the
-            // estimator is written against the session's own message type. The difference is the role overhead, which
-            // the budget's margin absorbs.
-            .map(|message| crate::llm::token_meter::estimate_blocks(&message.content))
-            .sum(),
-        // Through `token_projection_gap`, which prices the catalogue **as a catalogue**. Summing the
-        // three fields per tool undercounts by the JSON structure a request actually carries: the
-        // keys, the braces, the commas, and one block of framing for the array itself. Measured on a
-        // two-tool catalogue, the per-field sum was 40 and the catalogue 65 -- a 62% underestimate,
-        // which is the difference between "this request fits" and "the provider refuses it".
-        tools: crate::llm::token_projection::estimate_tools(tools),
-    };
-    let budget = crate::context::budget::Budget {
-        window,
-        reserve_output: u64::from(max_output_tokens.unwrap_or(4096)),
-        // A margin rather than the exact allowance: the estimate is a character heuristic, and a check that refused at
-        // the exact number would reject requests the model would have accepted.
-        margin: window / 20,
-    };
-    match crate::context::budget::check(&budget, &usage) {
-        crate::context::budget::Decision::Fits => None,
-        crate::context::budget::Decision::Over { excess } => Some(excess),
-    }
-}
-
 // Seven lines over the limit, and the part that pushed it over cannot be moved: the stall check yields into the
 // `async_stream` body, and a `yield` cannot cross a function boundary. Splitting the surrounding code further would move
 // the model call away from the chunk loop it belongs to.
@@ -2636,16 +2273,6 @@ fn turn_stream<'a>(
             .unwrap_or_else(|| Arc::clone(&context.provider));
 
         let tool_schemas = context.tools.schemas();
-        // Checked before the request exists, because the alternative is learning from the provider.
-        if let Some(excess) = over_budget(
-            active_window,
-            active_max_output,
-            messages.as_slice(),
-            &tool_schemas,
-        ) {
-            yield Err(LoopError::OverBudget { excess });
-            return;
-        }
 
         // A recorded offload stays in force for every later request. A provider that answers
         // `IMAGE_OFFLOAD_REQUIRED` drops the oldest remaining images once and is asked again.
@@ -3060,10 +2687,6 @@ fn turn_stream<'a>(
                     output_tokens: output,
                 })
                 .await;
-
-            // Checked after recording, so a session that overspent says what it spent rather than only that it
-            // stopped. The spend cannot be undone, which is why the next step is the one refused.
-            context.record_spend(input.saturating_add(output));
         }
         yield Ok(LoopStep::AssistantMessage(assistant.clone()));
         context.note_turn_finish(assistant.finish.clone().unwrap_or(FinishReason::Stop));
@@ -3148,14 +2771,6 @@ async fn settle_one(
         Vec::new()
     };
     let blocks = spill_if_needed(context, rendered).await;
-    // A failed tool is where a model most often repeats itself: the error names what went wrong and not what to
-    // do instead, so "change what the call depends on" was advice without a next move. Appended rather than
-    // substituted, because the tool's own words are the evidence and the suggestion is a reading of them.
-    let blocks = if is_error {
-        with_recovery_hint(name, blocks)
-    } else {
-        blocks
-    };
     // The log and the person keep the full result. The model sees the same head-and-tail
     // cut a replay applies, so a later step and a later turn agree.
     let shown = crate::core::tool_result_pruning::prune_blocks(&blocks);
@@ -3164,26 +2779,6 @@ async fn settle_one(
         shown,
         is_error,
     })
-}
-
-/// What the tool-call budget says about one call, before it is recorded as having happened.
-///
-/// `Some` is the refusal text the model reads instead of a result.
-fn admit_call(context: &Arc<LoopContext>, name: &str) -> Option<String> {
-    // Checked before the call is recorded, so a refused call does not appear in the log as one that happened.
-    // The count still rises: a model that asked fifty times should be visible as having asked fifty times, not
-    // as having asked five and been silently ignored.
-    refresh_tool_budget(context);
-    let tracker = context.tool_tracker.as_ref()?;
-    let verdict = tracker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .record(name, true);
-    match verdict {
-        // Admitted; the failure count is corrected below if the call fails.
-        crate::core::tool_limits::Verdict::Allow => None,
-        refused => Some(refused.explain()),
-    }
 }
 
 /// How each call of one step is scheduled, in model order.
@@ -3286,26 +2881,6 @@ fn tool_calls<'a>(
                     })
                     .await;
 
-                if let Some(text) = admit_call(context, name) {
-                    let _ = context
-                        .session
-                        .append(SessionEvent::ToolResult {
-                            id: id.clone(),
-                            content: vec![ContentBlock::Text { text: text.clone() }],
-                            is_error: true,
-                        })
-                        .await;
-                    yield Ok(LoopStep::ToolFinished {
-                        id: id.to_string(),
-                        content: vec![ContentBlock::Text { text }],
-                        is_error: true,
-                    });
-                    if let Some(reminder) = note_repeat(context, name, arguments) {
-                        reminders.push(reminder);
-                    }
-                    continue;
-                }
-
                 let directory_before = recorded_directory(context).await;
                 let settled = match settle_one(context, id, name, arguments, cancel).await {
                     Ok(settled) => settled,
@@ -3355,8 +2930,6 @@ fn tool_calls<'a>(
             let mut pool = futures::stream::FuturesUnordered::new();
             let mut settled: std::collections::BTreeMap<usize, SettledCall> =
                 std::collections::BTreeMap::new();
-            let mut refused: std::collections::BTreeMap<usize, String> =
-                std::collections::BTreeMap::new();
             let mut failure: Option<LoopError> = None;
             let mut next_to_start = 0;
             let mut committed = 0;
@@ -3388,12 +2961,6 @@ fn tool_calls<'a>(
                         })
                         .await;
 
-                    if let Some(text) = admit_call(context, name) {
-                        refused.insert(next_to_start, text);
-                        next_to_start += 1;
-                        continue;
-                    }
-
                     // Owned clones rather than borrows: the future outlives this iteration, and a
                     // borrow of `calls` held across the pool would pin the whole slice for as long
                     // as any member was in flight.
@@ -3422,10 +2989,7 @@ fn tool_calls<'a>(
                 // Nothing in flight and nothing to commit at `committed` means the pool stopped
                 // short -- a reclassification barrier, or a failure that halted refills. Either way
                 // the rest of this group belongs to the next pass of the outer loop.
-                if pool.is_empty()
-                    && !settled.contains_key(&committed)
-                    && !refused.contains_key(&committed)
-                {
+                if pool.is_empty() && !settled.contains_key(&committed) {
                     break;
                 }
 
@@ -3448,26 +3012,6 @@ fn tool_calls<'a>(
                 while committed < len {
                     let index = start + committed;
                     let (id, name, arguments) = &calls[index];
-                    if let Some(text) = refused.remove(&committed) {
-                        let _ = context
-                            .session
-                            .append(SessionEvent::ToolResult {
-                                id: id.clone(),
-                                content: vec![ContentBlock::Text { text: text.clone() }],
-                                is_error: true,
-                            })
-                            .await;
-                        yield Ok(LoopStep::ToolFinished {
-                            id: id.to_string(),
-                            content: vec![ContentBlock::Text { text }],
-                            is_error: true,
-                        });
-                        if let Some(reminder) = note_repeat(context, name, arguments) {
-                            reminders.push(reminder);
-                        }
-                        committed += 1;
-                        continue;
-                    }
                     let Some(call) = settled.remove(&committed) else {
                         break;
                     };
@@ -3517,25 +3061,6 @@ fn tool_calls<'a>(
                             arguments: (*arguments).to_owned(),
                         })
                         .await;
-                    if let Some(text) = admit_call(context, name) {
-                        let _ = context
-                            .session
-                            .append(SessionEvent::ToolResult {
-                                id: id.clone(),
-                                content: vec![ContentBlock::Text { text: text.clone() }],
-                                is_error: true,
-                            })
-                            .await;
-                        yield Ok(LoopStep::ToolFinished {
-                            id: id.to_string(),
-                            content: vec![ContentBlock::Text { text }],
-                            is_error: true,
-                        });
-                        if let Some(reminder) = note_repeat(context, name, arguments) {
-                            reminders.push(reminder);
-                        }
-                        continue;
-                    }
                     let before = recorded_directory(context).await;
                     let call = match settle_one(context, id, name, arguments, cancel).await {
                         Ok(call) => call,
@@ -3764,7 +3289,7 @@ async fn run_with_deadline(
     tool: Arc<crate::core::tools::ToolDefinition>,
     cancel: CancellationToken,
     outside_granted: bool,
-) -> Option<ToolResult> {
+) -> ToolResult {
     let call = execution.clone();
     let permissions = context.permissions.clone();
     let session_sandbox = context.session_sandbox;
@@ -3821,117 +3346,7 @@ async fn run_with_deadline(
             )
             .await
     };
-    // Around the call rather than checked after it: a future that never completes never returns control, and the
-    // cancellation token is only read between steps -- which is exactly what a hung tool prevents.
-    let Some(policy) = context.tool_timeout.as_ref() else {
-        return Some(body.await);
-    };
-    let budget = std::time::Duration::from_millis(policy.timeout_for(&execution.name));
-    tokio::time::timeout(budget, body).await.ok()
-}
-
-/// Records one phase's duration, when a trace collector is present.
-///
-/// A function rather than inline code because the three call sites would otherwise each spell the "is there a collector"
-/// check, and because the elapsed time is computed from a monotonic clock rather than the wall clock -- a phase duration
-/// should not change because the system time did.
-fn note_phase(context: &LoopContext, phase: crate::core::tool_trace::Phase, started_ms: u64) {
-    let Some(trace) = &context.tool_trace else {
-        return;
-    };
-    let elapsed = girder_core::now_millis().saturating_sub(started_ms);
-    if let Ok(mut trace) = trace.lock() {
-        trace.record(phase, elapsed);
-    }
-}
-
-/// Invalidates whatever the cache may now be wrong about.
-///
-/// A free function because `dispatch` is at the length the linter enforces, and because the "after the body, whatever
-/// happened" part is the whole reason this is safe.
-fn invalidate_after(context: &LoopContext, execution: &ToolExecution) {
-    let Some(cache) = &context.tool_cache else {
-        return;
-    };
-    let effect = girder_core::cache_effect(&execution.name, &execution.arguments);
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    girder_core::apply_cache_effect(&effect, &mut cache);
-}
-
-/// What to tell a model whose tool ran out of time.
-///
-/// The plan decides the wording, because the three answers are genuinely different instructions: retry the call, stop and
-/// tell the user, or stop and ask whether to try again. A single "it timed out" makes the model choose, and it chooses
-/// retry.
-fn stopped_message(tool: &str) -> String {
-    // A timeout is the one failure that carries real uncertainty: the tool may have run halfway.
-    // What to do about it depends on whether repeating it is safe, which is a question the tool's
-    // name answers and this line does not guess.
-    let idempotent = matches!(
-        girder_core::tool_idempotency(tool),
-        girder_core::Idempotency::Safe
-    );
-    let failure = girder_core::RetryFailure {
-        tool: tool.to_owned(),
-        attempt: 1,
-        kind: girder_core::RetryKind::Timeout,
-    };
-    let plan = girder_core::plan_tool_retry(&failure, idempotent, 1);
-    timeout_message(tool, &plan)
-}
-
-fn timeout_message(tool: &str, plan: &girder_core::RetryPlan) -> String {
-    match plan {
-        girder_core::RetryPlan::Retry { after_ms, .. } => format!(
-            "`{tool}` did not finish within its budget and was stopped. Calling it again is safe; wait about {after_ms} ms."
-        ),
-        girder_core::RetryPlan::Ask { why } => format!(
-            "`{tool}` did not finish within its budget and was stopped partway through, so whether it changed anything is \
-             unknown. {why} Ask the user before calling it again."
-        ),
-        girder_core::RetryPlan::GiveUp { why } => {
-            format!("`{tool}` did not finish within its budget and was stopped. {why}")
-        }
-    }
-}
-
-/// What to tell a model that named a tool this build does not have.
-///
-/// The name is echoed and a near miss is suggested. Nothing is suggested when no candidate is close: a plausible guess
-/// teaches a model to follow it when it is wrong, and `name_suggest` bounds the distance so a name that is really a
-/// parameter value does not make the search expensive.
-fn unknown_tool_message(context: &LoopContext, name: &str) -> String {
-    let available: Vec<String> = context
-        .tools
-        .schemas()
-        .into_iter()
-        .map(|schema| schema.name)
-        .collect();
-    girder_core::suggest_tool_name(name, &available)
-        .unwrap_or_else(|| format!("no tool named `{name}`"))
-}
-
-/// A cached answer for this call, when one is fresh.
-///
-/// A function rather than a block, because `dispatch` is at the length the linter enforces and because the ordering reason
-/// -- the lookup runs before the waterfall, so a hit never reaches a permission hook -- deserves its own comment.
-fn cached_result(context: &LoopContext, execution: &ToolExecution) -> Option<ToolResult> {
-    let key = crate::core::tool_cache::is_cacheable(&execution.name)
-        .then(|| crate::core::tool_cache::Key::of(&execution.name, &execution.arguments))?;
-    let cache = context.tool_cache.as_ref()?;
-    let mtime = read_mtime(execution);
-    let hit = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key, mtime)
-        .map(|entry| (entry.text.clone(), entry.is_error))?;
-    Some(if hit.1 {
-        ToolResult::error(hit.0)
-    } else {
-        ToolResult::text(hit.0)
-    })
+    body.await
 }
 
 pub async fn dispatch(
@@ -3940,23 +3355,12 @@ pub async fn dispatch(
     cancel: CancellationToken,
 ) -> Result<ToolResult, LoopError> {
     let Some(tool) = context.tools.get(&execution.name) else {
-        // The name is echoed today and nothing else: no candidate, no direction. A model that typed a plausible variant
-        // of a real tool gets told only that it was wrong, which is how the same mistake repeats with a different
-        // spelling.
-        return Ok(ToolResult::error(unknown_tool_message(
-            context,
-            &execution.name,
+        return Ok(ToolResult::error(format!(
+            "no tool named `{}`",
+            execution.name
         )));
     };
 
-    if let Some(hit) = cached_result(context, &execution) {
-        return Ok(hit);
-    }
-
-    // Timed around the waterfall, because a five-second approval and a five-second tool are the same number in a total and
-    // opposite conclusions about what to change. Recorded on the context so a caller that collects traces can see where
-    // the time went; nothing here decides anything based on it.
-    let deciding_started = girder_core::now_millis();
     // The rules are the terminal, not a hook, because the terminal is what runs when no plugin has an opinion.
     let call = execution.clone();
     let rules = context.approval_rules.clone();
@@ -4028,11 +3432,6 @@ pub async fn dispatch(
         }
     };
 
-    note_phase(
-        context,
-        crate::core::tool_trace::Phase::Deciding,
-        deciding_started,
-    );
     // The recorded call is durable before the body runs. A failed flush does not start the tool.
     if let Err(error) = context.session.flush().await {
         return Err(LoopError::Session(error));
@@ -4043,36 +3442,15 @@ pub async fn dispatch(
             "Error: tool call aborted before dispatch",
         ));
     }
-    let executing_started = girder_core::now_millis();
-    // The execute waterfall wraps the body, and the deadline wraps that.
-    let Some(result) = run_with_deadline(
+    let result = run_with_deadline(
         context,
         &execution,
         Arc::clone(&tool),
         cancel.clone(),
         outside_granted,
     )
-    .await
-    else {
-        // The deadline fired after the body had started, so the tool may have changed something.
-        // `stopped_message` derives whether a retry is safe from the tool's idempotency and says so;
-        // `tools_final_gap` supplies the outcome kind and the abort identity. Neither alone is
-        // enough: the kind without the advice lets a model duplicate a side effect, and the advice
-        // without the identity is a sentence no client can branch on.
-        return Ok(crate::core::ask::to_tool_result(
-            crate::core::ask::aborted_outcome_advising(None, &stopped_message(&execution.name)),
-        ));
-    };
+    .await;
 
-    note_phase(
-        context,
-        crate::core::tool_trace::Phase::Executing,
-        executing_started,
-    );
-    // After the body, and regardless of whether it succeeded: a shell command that exited non-zero may still have written
-    // files, and a timeout may have written half of one. Invalidating only on success would leave a cache answering with
-    // the pre-write content of a file that a failed command already changed.
-    invalidate_after(context, &execution);
     let args = PostExecuteArgs {
         execution: execution.clone(),
         result: result.clone(),
@@ -4085,32 +3463,6 @@ pub async fn dispatch(
             accept_terminal,
         )
         .await;
-
-    // Stored after the post-execute waterfall rather than before it, so what the model will actually see is what gets
-    // remembered: a hook that rewrote the result would otherwise be undone by a later hit.
-    // Recomputed rather than carried from the lookup above: this runs after the body, and holding a key across the await
-    // would mean borrowing the call for the whole duration of the tool.
-    let cache_key = crate::core::tool_cache::is_cacheable(&execution.name)
-        .then(|| crate::core::tool_cache::Key::of(&execution.name, &execution.arguments));
-    if let (Some(cache), Some(key)) = (&context.tool_cache, cache_key.clone()) {
-        let text: String = result
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let entry = crate::core::tool_cache::Entry {
-            text,
-            is_error: result.is_error,
-            source_mtime_ms: read_mtime(&execution),
-        };
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(key, entry);
-    }
 
     Ok(match decision {
         PostToolDecision::Accept => result,
@@ -4144,29 +3496,13 @@ async fn run_body(
         return ToolResult::error("cancelled before the tool started");
     }
 
-    // Checked before parsing, not after: a hundred-megabyte argument string is the attack, and parsing it to discover
-    // that is doing the work the check exists to avoid. The total is bounded first because it is the only check that
-    // can be made without allocating, and every check after it then runs on bounded input.
-    if let Some(violation) = crate::core::argument_limits::check(
-        &crate::core::argument_limits::defaults(),
-        &execution.arguments,
-    ) {
-        return ToolResult::error(violation.explain());
-    }
-
     let arguments: serde_json::Value = match serde_json::from_str(&execution.arguments) {
         Ok(value) => value,
         Err(error) => {
-            // The parser's message names a line and column, and a model given only that has to scan the whole argument
-            // string to find them. The corrective text points at the position and lists the four shapes that produce
-            // one, which is the difference between a model that can fix this and one that retries the same mistake.
-            let failure = crate::core::tool_retry::Failure {
-                tool: execution.name.clone(),
-                reason: crate::core::tool_retry::FailureReason::MalformedJson {
-                    detail: error.to_string(),
-                },
-            };
-            return ToolResult::error(crate::core::tool_retry::corrective_message(&failure));
+            return ToolResult::error(format!(
+                "invalid arguments for `{}`: {error}",
+                execution.name
+            ));
         }
     };
 
@@ -4193,24 +3529,6 @@ fn accept_terminal(_args: PostExecuteArgs) -> BoxFut<PostToolDecision> {
 }
 
 impl LoopContext {
-    /// Records a spend and reports whether the budget still allows another step.
-    ///
-    /// Called after a step rather than before: the step already happened, and a check that ran first could only
-    /// refuse work the caller had not yet paid for. The refusal this enables is of the *next* step.
-    pub fn record_spend(&self, tokens: u64) -> bool {
-        let total = self
-            .spent
-            .fetch_add(tokens, std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(tokens);
-        self.budget.allows(total, 1)
-    }
-
-    /// Whether the budget allows one more step.
-    pub fn has_budget(&self) -> bool {
-        let spent = self.spent.load(std::sync::atomic::Ordering::Relaxed);
-        self.budget.allows(spent, 1)
-    }
-
     fn clear_turn_finish(&self) {
         *self
             .turn_finish
