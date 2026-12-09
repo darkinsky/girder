@@ -1234,6 +1234,7 @@ fn register_tools_with_bus(
     ));
     // Fail-closed Cordis probe on every tool table (serve also mounts the full plugin surface).
     girder_core::boot::stable_tools::register_cordis_inspect_tool(tools);
+    girder_core::boot::extra_tools::register_extra_tools(tools);
     tools.register(girder_core::read_tool(workspace.to_path_buf()));
     tools.register(girder_core::write_tool(workspace.to_path_buf()));
     tools.register(girder_core::edit_tool(workspace.to_path_buf()));
@@ -1694,10 +1695,14 @@ fn register_workspace_file_surface(
         platform_transport,
     );
     // `connectorAccounts.*`: the Plugins page can list Feishu, DingTalk, WeCom, Tencent Meeting,
-    // Linear, Notion, and Tencent Docs. An operation refuses with `connector/not-configured` until
-    // its CLI path or MCP URL is set, and with `connector/not-authorized` after that, because this
-    // process does not launch the vendor CLI or open the vendor authorization page.
+    // Linear, Notion, and Tencent Docs. Unconfigured accounts refuse with `connector/not-configured`.
+    // Configured CLI connectors spawn the vendor binary; MCP connectors probe the URL for check/
+    // connect and still refuse vendor authorization pages with `connector/not-authorized`.
     girder_core::connector::register_connector_account_methods(remote);
+    // `storageDomain.*`: schema-checked domains already open in this process. An empty catalog still
+    // registers the methods and answers `domain-not-open` rather than inventing records.
+    let storage_domains = Arc::new(girder_core::DomainCatalog::new());
+    girder_core::register_storage_domain_methods(remote, &storage_domains);
     // `agentTeams.setEnabled`: whether a session's tree runs as a team. The root is the caller's
     // assertion, checked rather than trusted, because this build holds no subagent tree to derive it.
     girder_core::team::agent_teams::register_agent_team_methods(remote, &session_catalog());

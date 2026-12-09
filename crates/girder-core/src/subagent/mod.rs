@@ -332,6 +332,7 @@ pub fn subagent_tool(context: Arc<LoopContext>, max_depth: u32) -> ToolDefinitio
             },
         ),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 /// A tool registry view that hides `subagent` once the depth ceiling is reached.

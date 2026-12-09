@@ -3,12 +3,14 @@
 //! Upstream registers Feishu, `DingTalk`, `WeCom`, and Tencent Meeting through a local CLI, and Linear,
 //! Notion, and Tencent Docs through a hosted MCP server. This build serves the same
 //! `connectorAccounts` methods. A connector whose CLI path or MCP URL was not supplied answers
-//! `connector/not-configured`. A supplied location is recorded, and the account command itself is
-//! refused with `connector/not-authorized`: this deployment does not launch the vendor CLI or open
-//! the vendor authorization page.
+//! `connector/not-configured`. A configured CLI is spawned for the page operation. A configured MCP
+//! URL is probed for local operations such as `check` / `connect` / `retry`; vendor authorization
+//! pages (`sign-in` and similar) still answer `connector/not-authorized`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -155,7 +157,7 @@ pub fn register_connector_account_methods_with(
     let started = config.clone();
     registry.register(NAMESPACE, "start", move |call: RemoteCall| {
         let config = started.clone();
-        Box::pin(async move { start(&config, &call.args) })
+        Box::pin(async move { start(&config, &call.args).await })
     });
 
     registry.register(NAMESPACE, "cancel", move |call: RemoteCall| {
@@ -163,7 +165,7 @@ pub fn register_connector_account_methods_with(
     });
 }
 
-fn start(config: &ConnectorConfig, args: &Value) -> Result<Value, RemoteError> {
+async fn start(config: &ConnectorConfig, args: &Value) -> Result<Value, RemoteError> {
     let key = required(args, "start", "key")?;
     let operation = required(args, "start", "operation")?;
     let Some(entry) = find(&key) else {
@@ -176,7 +178,7 @@ fn start(config: &ConnectorConfig, args: &Value) -> Result<Value, RemoteError> {
             "connector/unknown-operation: connectorAccounts: {key} has no page operation {operation}"
         )));
     }
-    if !config.bindings.contains_key(entry.key) {
+    let Some(location) = config.bindings.get(entry.key) else {
         let expected = match entry.kind {
             Kind::Cli => format!("the absolute path of the `{}` executable", entry.program),
             Kind::Mcp => "an absolute http(s) MCP URL".to_owned(),
@@ -185,11 +187,88 @@ fn start(config: &ConnectorConfig, args: &Value) -> Result<Value, RemoteError> {
             "connector/not-configured: {} is not configured; set {} to {expected}",
             entry.product, entry.env
         )));
+    };
+    match entry.kind {
+        Kind::Cli => run_cli(entry, location, &operation),
+        Kind::Mcp => run_mcp(entry, location, &operation).await,
     }
-    Err(failed(format!(
-        "connector/not-authorized: {} is configured, but this deployment does not run its account command",
-        entry.product
-    )))
+}
+
+fn run_cli(entry: &Entry, binary: &str, operation: &str) -> Result<Value, RemoteError> {
+    let output = Command::new(binary)
+        .arg(operation)
+        .output()
+        .map_err(|error| {
+            failed(format!(
+                "connector/failed: {} could not spawn `{}` for `{operation}`: {error}",
+                entry.product, entry.program
+            ))
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let code = output.status.code();
+    if !output.status.success() {
+        return Err(failed(format!(
+            "connector/failed: {} `{operation}` exited with {:?}; stderr={}",
+            entry.product,
+            code,
+            truncate(&stderr)
+        )));
+    }
+    Ok(json!({
+        "key": entry.key,
+        "operation": operation,
+        "kind": "cli",
+        "exitCode": code.unwrap_or(0),
+        "stdout": stdout,
+        "stderr": stderr,
+    }))
+}
+
+async fn run_mcp(entry: &Entry, url: &str, operation: &str) -> Result<Value, RemoteError> {
+    match operation {
+        "check" | "connect" | "retry" => probe_mcp(entry, url, operation).await,
+        _ => Err(failed(format!(
+            "connector/not-authorized: {} is configured, but this deployment does not open its vendor authorization page for `{operation}`",
+            entry.product
+        ))),
+    }
+}
+
+async fn probe_mcp(entry: &Entry, url: &str, operation: &str) -> Result<Value, RemoteError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|error| {
+            failed(format!(
+                "connector/failed: {} could not build an HTTP client: {error}",
+                entry.product
+            ))
+        })?;
+    let response = client.get(url).send().await.map_err(|error| {
+        failed(format!(
+            "connector/failed: {} MCP probe for `{operation}` could not reach `{url}`: {error}",
+            entry.product
+        ))
+    })?;
+    let status = response.status().as_u16();
+    Ok(json!({
+        "key": entry.key,
+        "operation": operation,
+        "kind": "mcp",
+        "url": url,
+        "statusCode": status,
+        "ok": response.status().is_success() || response.status().is_client_error(),
+    }))
+}
+
+fn truncate(text: &str) -> String {
+    const MAX: usize = 400;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let clipped: String = text.chars().take(MAX).collect();
+    format!("{clipped}…")
 }
 
 fn cancel(args: &Value) -> Result<Value, RemoteError> {
@@ -212,13 +291,17 @@ fn view(config: &ConnectorConfig) -> Value {
 fn account(entry: &Entry, config: &ConnectorConfig) -> Value {
     let configured = config.bindings.contains_key(entry.key);
     let (phase, status) = if configured {
-        (
-            "disconnected",
-            format!(
-                "{} is configured, but this deployment does not run its account command",
+        let status = match entry.kind {
+            Kind::Cli => format!(
+                "{} is configured; page operations spawn `{}`",
+                entry.product, entry.program
+            ),
+            Kind::Mcp => format!(
+                "{} is configured; check/connect probe the MCP URL (authorization pages stay closed)",
                 entry.product
             ),
-        )
+        };
+        ("disconnected", status)
     } else {
         (
             "unavailable",
@@ -403,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_configured_connector_still_refuses_to_run_the_vendor_command() {
+    async fn a_configured_mcp_connector_refuses_authorization_but_lists_as_configured() {
         let mut registry = RemoteRegistry::new();
         let config = ConnectorConfig::default()
             .bind("@deepseek-ai/dsh-linear", "https://mcp.linear.app/mcp");
@@ -414,7 +497,7 @@ mod tests {
                 "start",
                 call(json!({
                     "key": "@deepseek-ai/dsh-linear",
-                    "operation": "connect",
+                    "operation": "sign-out",
                 })),
             )
             .await
@@ -451,6 +534,49 @@ mod tests {
         assert_eq!(feishu["display"]["phase"], "unavailable");
         cancel.cancel();
         let _ = running.await;
+    }
+
+    #[tokio::test]
+    async fn a_configured_cli_connector_spawns_the_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "girder-connector-spawn-{}-{}",
+            std::process::id(),
+            crate::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let binary = dir.join("lark-cli");
+        std::fs::write(
+            &binary,
+            b"#!/bin/sh\necho \"op:$1\"\nexit 0\n",
+        )
+        .expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        let mut registry = RemoteRegistry::new();
+        let config = ConnectorConfig::default().bind(
+            "@deepseek-ai/dsh-feishu",
+            binary.to_str().expect("utf8"),
+        );
+        register_connector_account_methods_with(&mut registry, &config);
+        let value = registry
+            .dispatch(
+                NAMESPACE,
+                "start",
+                call(json!({
+                    "key": "@deepseek-ai/dsh-feishu",
+                    "operation": "check",
+                })),
+            )
+            .await
+            .expect("spawned");
+        assert_eq!(value["kind"], "cli");
+        assert_eq!(value["operation"], "check");
+        assert!(value["stdout"].as_str().unwrap_or_default().contains("op:check"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

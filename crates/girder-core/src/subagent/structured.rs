@@ -121,5 +121,6 @@ pub fn structured_output_tool(
                 ))
             })
         }),
-    ))
+    )
+    .with_call_kind(crate::core::presentation::CallKind::Other))
 }

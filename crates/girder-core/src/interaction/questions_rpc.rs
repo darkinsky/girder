@@ -1472,6 +1472,7 @@ pub fn ask_user_question_tool_with_bus(
             })
         }),
     )
+    .with_call_kind(girder_core::core::presentation::CallKind::Other)
 }
 
 /// Registers `userQuestions.*`, including late replies for a continued question.

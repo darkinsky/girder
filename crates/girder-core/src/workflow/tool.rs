@@ -72,6 +72,7 @@ pub fn workflow_tool(registry: Arc<WorkflowRegistry>) -> ToolDefinition {
             Box::pin(async move { Ok(run(&args, &registry, &ctx).await) })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Execute)
 }
 
 /// Compatibility alias for callers constructing the workflow tool.
@@ -132,22 +133,28 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
         .unwrap_or(false);
     let key = id.to_string();
 
+    let child_id = format!("{key}:orchestrator");
+    let seq = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     if run_in_background {
         if let Some(bus) = crate::session::event_bus() {
             bus.emit::<crate::workflow::WorkflowRunStart>(json!({
                 "runId": key,
                 "name": name,
             }));
+            emit_agent_start(bus, &key, seq, name, &child_id);
         }
         let reg = Arc::clone(registry);
         let bg_id = id.clone();
         let bg_key = key.clone();
+        let bg_child = child_id.clone();
+        let bg_seq = seq;
         tokio::spawn(async move {
             let stop = match reg.start(bg_id, request, now_millis()).await {
                 Ok(_) => "completed",
                 Err(_) => "failed",
             };
             if let Some(bus) = crate::session::event_bus() {
+                emit_agent_end(bus, &bg_key, bg_seq, &bg_child, stop);
                 bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
                     "runId": bg_key,
                     "stopReason": stop,
@@ -170,6 +177,7 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
             "runId": key,
             "name": name,
         }));
+        emit_agent_start(bus, &key, seq, name, &child_id);
     }
     let started = registry.start(id, request, now_millis());
     tokio::pin!(started);
@@ -177,6 +185,7 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
         outcome = &mut started => match outcome {
             Ok(record) => {
                 if let Some(bus) = crate::session::event_bus() {
+                    emit_agent_end(bus, &record.id.to_string(), seq, &child_id, "completed");
                     bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
                         "runId": record.id.to_string(),
                         "stopReason": "completed",
@@ -194,6 +203,7 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
             }
             Err(error) => {
                 if let Some(bus) = crate::session::event_bus() {
+                    emit_agent_end(bus, &key, seq, &child_id, "failed");
                     bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
                         "runId": key,
                         "stopReason": "failed",
@@ -207,6 +217,7 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
         },
         () = ctx.cancel.cancelled() => {
             if let Some(bus) = crate::session::event_bus() {
+                emit_agent_end(bus, &key, seq, &child_id, "cancelled");
                 bus.emit::<crate::workflow::WorkflowRunEnd>(json!({
                     "runId": key,
                     "stopReason": "cancelled",
@@ -215,6 +226,36 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
             record_cancellation(registry, &key)
         },
     }
+}
+
+fn emit_agent_start(
+    bus: &crate::EventBus,
+    run_id: &str,
+    seq: u64,
+    label: &str,
+    child_id: &str,
+) {
+    bus.emit::<crate::workflow::WorkflowAgentStart>(json!({
+        "runId": run_id,
+        "seq": seq,
+        "label": label,
+        "childId": child_id,
+    }));
+}
+
+fn emit_agent_end(
+    bus: &crate::EventBus,
+    run_id: &str,
+    seq: u64,
+    child_id: &str,
+    outcome: &str,
+) {
+    bus.emit::<crate::workflow::WorkflowAgentEnd>(json!({
+        "runId": run_id,
+        "seq": seq,
+        "childId": child_id,
+        "outcome": outcome,
+    }));
 }
 
 fn record_cancellation(registry: &Arc<WorkflowRegistry>, key: &str) -> ToolResult {

@@ -218,6 +218,15 @@ async fn oauth_callback_stays_anonymous_when_a_directory_is_mounted() {
 }
 
 #[tokio::test]
+async fn the_production_deny_route_answers_forbidden_without_a_handler() {
+    let (directory, _credential) = directory_with_operator();
+    let server = start(|server| server.with_peer_directory(directory)).await;
+
+    let response = get(&server, "/denied").await;
+    assert_eq!(response.status, 403, "{}", response.body);
+}
+
+#[tokio::test]
 async fn webserver_authorize_refuses_rpc_before_the_handler() {
     let bus = Arc::new(EventBus::new());
     bus.on_bail::<girder_core::host::authorize::WebserverAuthorize, _>(

@@ -60,6 +60,7 @@ pub fn present_tool(
             Box::pin(async move { Ok(present(&args, &workspace, &set, &turns)) })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 fn present(

@@ -875,12 +875,15 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
             })
         },
     );
-    tools.register(crate::core::tools::ToolDefinition::new(
-        "pwsh",
-        "Run a PowerShell command under the session sandbox. Refuses when pwsh or the sandbox runner is unavailable.",
-        shell_tool_parameters(),
-        execute,
-    ));
+    tools.register(
+        crate::core::tools::ToolDefinition::new(
+            "pwsh",
+            "Run a PowerShell command under the session sandbox. Refuses when pwsh or the sandbox runner is unavailable.",
+            shell_tool_parameters(),
+            execute,
+        )
+        .with_call_kind(crate::core::presentation::CallKind::Execute),
+    );
 }
 
 fn shell_quote(value: &str) -> String {

@@ -357,7 +357,8 @@ fn schedule_tool(
             Ok(handler(&args, &store, &session_id))
         })
     });
-    let tool = ToolDefinition::new(name, description, parameters, execute);
+    let tool = ToolDefinition::new(name, description, parameters, execute)
+        .with_call_kind(crate::core::presentation::CallKind::Execute);
     if concurrency_safe {
         tool.concurrency_safe()
     } else {

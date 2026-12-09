@@ -532,6 +532,7 @@ pub fn exit_plan_mode_tool_with_bus_and_questions(
             },
         ),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 #[cfg(test)]

@@ -379,6 +379,7 @@ impl RpcServer {
     /// The route table that admits production HTTP and upgrade paths.
     ///
     /// Axum still owns the handlers. This table owns the policy: `/oauth/callback` is anonymous,
+    /// `/denied` is always refuse,
     /// and every other mounted API path is required. A required route stays open when no peer
     /// directory is mounted, which is the legacy mode existing clients speak. When a directory is
     /// mounted, invoke and open-in-app are refused before their handlers read a body. The mux
@@ -405,6 +406,15 @@ impl RpcServer {
                 anonymous.clone(),
             )
             .expect("mcp oauth callback is registered once");
+        // Production deny sample: always 403 before any handler body runs.
+        routes
+            .register_with_auth(
+                RouteKind::Exact,
+                "/denied",
+                Responder::Handler,
+                WebAuthRule::Fixed(WebAuthPolicy::Deny),
+            )
+            .expect("deny route is registered once");
         for pairing_path in [
             "/pairing/client.js",
             "/pairing/request",
@@ -480,6 +490,11 @@ impl RpcServer {
         let mut router = Router::new()
             .route(REMOTE_STREAM_MUX_PATH, get(upgrade))
             .route("/oauth/callback", get(oauth_callback))
+            // Policy table marks `/denied` as Deny; admit_http returns 403 before this body runs.
+            .route(
+                "/denied",
+                axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+            )
             .route(
                 "/mcp/oauth/callback/{key}",
                 axum::routing::any(crate::routes::mcp_oauth_callback),

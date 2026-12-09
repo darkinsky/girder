@@ -128,7 +128,8 @@ pub fn register_mcp_load_tools(tools: &Arc<crate::core::tools::ToolRegistry>, mc
                     Ok(ToolResult::json(serde_json::json!({ "loaded": loaded })))
                 })
             }),
-        ));
+        )
+        .with_call_kind(crate::core::presentation::CallKind::Other));
     }
 }
 
@@ -201,6 +202,7 @@ fn resource_tool(
     )
     // Upstream `mcp/mcp-resources/src/tools.ts:39,49` -- both listings opt in.
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 fn read_resource_tool(mcp: &Arc<Registry>) -> ToolDefinition {
@@ -242,6 +244,7 @@ fn read_resource_tool(mcp: &Arc<Registry>) -> ToolDefinition {
     // their bodies live on the other side of the protocol, so this side cannot know whether two of
     // them overlapping is safe -- which is exactly the case the fail-closed default is for.
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 fn required_string(args: &serde_json::Value, key: &str) -> Option<String> {
@@ -329,6 +332,7 @@ fn bridge(mcp: &Arc<Registry>, qualified: String, tool: crate::mcp::Tool) -> Too
             })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 /// Turns an MCP content list into a tool result.

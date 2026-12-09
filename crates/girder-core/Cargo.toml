@@ -30,5 +30,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 nix = { version = "0.31.3", features = ["signal", "process"] }
 tokio = { workspace = true }
 
+[features]
+default = []
+# Registers girder-invented model tools (`ask_user`, `instructions`, `job_start`, path helpers).
+# Off by default so the stable tool table matches the DeepSeek Harness stable zone.
+extras = []
+
 [lints]
 workspace = true

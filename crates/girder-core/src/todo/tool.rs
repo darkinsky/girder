@@ -129,6 +129,7 @@ pub fn todo_tool_with_options(path: PathBuf, allow_parallel_in_progress: bool) -
             })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 fn record(

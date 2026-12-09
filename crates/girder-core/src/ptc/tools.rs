@@ -95,5 +95,6 @@ pub fn register_run_code_tool(tools: &Arc<ToolRegistry>) {
             }
         }),
         execute,
-    ));
+    )
+    .with_call_kind(crate::core::presentation::CallKind::Execute));
 }

@@ -32,6 +32,7 @@
 //! Adding a lock here would hide that requirement rather than satisfy it.
 
 pub mod domain;
+pub mod domain_rpc;
 pub mod per_record;
 pub mod persistence_lease;
 pub mod persistence_win32;

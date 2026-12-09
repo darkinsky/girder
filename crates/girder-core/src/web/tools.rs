@@ -40,6 +40,18 @@ pub fn fetch_tool(web: Arc<Web>) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Fetch)
+    .with_output_schema(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "url": { "type": "string" },
+            "statusCode": { "type": "integer" },
+            "truncated": { "type": "boolean" },
+            "content": { "type": "string" }
+        },
+        "required": ["url", "statusCode", "truncated", "content"]
+    }))
 }
 
 async fn fetch(args: &Value, web: &Web) -> Result<ToolResult, crate::core::tools::ToolError> {
@@ -110,6 +122,7 @@ pub fn search_tool(web: Arc<Web>) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Fetch)
 }
 
 async fn search(args: &Value, web: &Web) -> Result<ToolResult, crate::core::tools::ToolError> {

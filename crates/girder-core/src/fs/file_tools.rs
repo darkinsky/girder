@@ -57,6 +57,7 @@ pub fn read_tool(workspace: PathBuf) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 fn parse_positive_int(args: &Value, key: &str, default: usize, max: Option<usize>) -> Result<usize, String> {
@@ -250,6 +251,7 @@ pub fn write_tool(workspace: PathBuf) -> ToolDefinition {
             Box::pin(async move { write(&args, &workspace, &ctx).await })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Edit)
 }
 
 async fn write(
@@ -388,6 +390,7 @@ pub fn edit_tool(workspace: PathBuf) -> ToolDefinition {
             Box::pin(async move { edit(&args, &workspace, &ctx).await })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Edit)
 }
 
 async fn edit(
@@ -549,6 +552,7 @@ pub fn patch_tool(workspace: PathBuf) -> ToolDefinition {
             Box::pin(async move { apply(&args, &workspace, &ctx).await })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Edit)
 }
 
 struct PlannedOp {

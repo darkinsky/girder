@@ -25,5 +25,9 @@ tokio-util = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal"] }
 
+[features]
+default = []
+extras = ["girder-core/extras"]
+
 [lints]
 workspace = true

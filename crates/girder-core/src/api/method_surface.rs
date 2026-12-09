@@ -15,14 +15,13 @@
 //! # Where the table comes from
 //!
 //! Every entry names the `register_*` function that adds it, and the table was read off those
-//! functions rather than copied from a running server. `serve` mounts the 213 methods in
-//! [`DECLARED`] across the 71 distinct `register_*` functions they name; each entry's
-//! `registration` field says which one.
+//! functions rather than copied from a running server. `serve` mounts the methods in [`DECLARED`]
+//! across the distinct `register_*` functions they name; each entry's `registration` field says
+//! which one.
 //!
 //! Both counts are mechanical rather than remembered — `DECLARED.len()`, and the number of distinct
-//! `registration` values — which matters because the sentence they replaced said "69 methods" while
-//! the table held 189. That reading had confused the two counts: 69 was the function tally, not the
-//! method tally.
+//! `registration` values. Do not hard-code either number in prose; they drift whenever a surface
+//! is added.
 //!
 //! # What is deliberately absent
 //!
@@ -614,6 +613,36 @@ const DECLARED: &[Declared] = &[
         method: "web.listProviders",
         registration: "register_web_methods",
         capability: Some("WebProviders"),
+    },
+    Declared {
+        method: "storageDomain.listDomains",
+        registration: "register_storage_domain_methods",
+        capability: Some("DomainCatalog"),
+    },
+    Declared {
+        method: "storageDomain.list",
+        registration: "register_storage_domain_methods",
+        capability: Some("DomainCatalog"),
+    },
+    Declared {
+        method: "storageDomain.get",
+        registration: "register_storage_domain_methods",
+        capability: Some("DomainCatalog"),
+    },
+    Declared {
+        method: "storageDomain.set",
+        registration: "register_storage_domain_methods",
+        capability: Some("DomainCatalog"),
+    },
+    Declared {
+        method: "storageDomain.update",
+        registration: "register_storage_domain_methods",
+        capability: Some("DomainCatalog"),
+    },
+    Declared {
+        method: "storageDomain.delete",
+        registration: "register_storage_domain_methods",
+        capability: Some("DomainCatalog"),
     },
     Declared {
         // Every selectable preset, in contribution order. Three lists because a selector needs to

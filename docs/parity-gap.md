@@ -52,23 +52,25 @@
 | 4 | 上游工具定义有 `readOnly` 字段，应与 `isConcurrencySafe` 一并移植 | 上游并发元数据**只有 `isConcurrencySafe`**（`core/tools/src/contracts.ts:84`），`readOnly`/`destructive` 在上游工具契约里**不存在** | 全仓交叉搜过 `readOnly`/`read_only`/`READ_ONLY`/`isReadOnly`/`destructive`/`mutating`/`sideEffect` 等；命中的只有 sandbox 的 `mode: 'read-only'`（文件系统档位）、`SessionReadOnlyError`（持久化层）、UI 表单属性。P0-d 据此**不移植** `read_only` |
 | 5 | 上游有 `resolveMaxParallel` 函数 | 不存在。上游是 `batch.ts:56-58` 的正值校验 + `:83` 的 `maxParallelToolCalls ?? maxParallel()` 选择；默认值 10 来自 `agent-loop/src/constants.ts:6` `DEFAULT_MAX_PARALLEL_TOOL_CALLS`，经 `agent.ts:578-583` **每步读一次**传入 | `resolve_max_parallel` 是 girder 移植侧的命名，不是上游符号 |
 
-## 整类缺失（13 类，无任何 Rust 对应物）
+## 整类缺失 / 刻意终态（更新于 2026-12-09）
 
-| 上游包 | 规模 | 证据 |
-|---|---|---|
-| `acp/acp` | 1,786 | 仅 `boot/app.rs:916` 作 bundle 模板字符串；`girder-cli/src/main.rs:2433` 自述 "this build has no capability for at all" |
-| `connector/*`（飞书/钉钉/企微/Notion/Linear/腾讯文档/腾讯会议/cli-account） | 9 包 5,149 | 已有 `connectorAccounts` 目录、配置探测和明确 `not-configured`/`not-authorized` 拒绝；未伪造厂商调用 |
-| `extensions/cordis-host-runner` + `tool-cordis` 非生成部分 | ~3,885 | 61 个文件提到 cordis，全为注释 |
-| `sdk/{client,protocol,server}` | 3,289 | 同在 CLI 自述缺口列表 |
-| `session-query/*`（含 SQLite 引擎） | 6,303 | 仅 `session/query_plan.rs` 的纯查询计划；模块头自述 "`SQLite` engine, schema, cursor codec → **nothing**" |
-| `storage/storage-sqlite`、`session/session-persistence-sqlite` | ~2,000 | 全工作区 `*.toml` 中 `sqlite\|rusqlite\|sqlx\|sled\|redb` **0 命中**；`session/backend.rs:5-11` 自述数据库后端「可能，但不存在」 |
-| `storage/storage-domain` | 910 | 已有 schema 校验、持久化写入、变更通知和失败隔离；尚未挂入独立 Remote surface |
-| `typert/generator` | 7,598 | 无代码生成器；`typert/registry.rs:30-33` 自述 proc macro 只能看 token |
-| `typert/loader` | 507 | 已支持 JSON artifact 校验、目录发现、确定性排序和冲突回滚 |
-| `lsp/lsp-stdio` | 1,757 | `lsp_stdio` 命中 0 |
-| `sandbox/sandbox-windows-acl` | 2,194 | 已有 Windows 条件实现；Linux 仅验收 fail-closed 的 127 拒绝路径，未冒充 Windows 实机验收 |
-| `host/{authentication-token,directory-picker-native,frontend-static}` | ~1,900 | `authentication_token`/`frontend_static` 命中 0 |
-| `ptc-runtime/ptc-runtime-node` | 4,129 | 见「PTC」节 |
+下列曾记为「整类缺失」的条目，多数已落地或裁定为终态。保留本表只作审计索引：
+
+| 上游包 | 现状 |
+|---|---|
+| `acp/acp` | **已有** `bridge/acp.rs` + stdio serve；非零实现 |
+| `connector/*` | **已有** `connectorAccounts`；配置后 CLI **真实 spawn**，MCP **URL 探测**；厂商 OAuth 页仍 `not-authorized`（刻意） |
+| `extensions/cordis-host-runner` + `tool-cordis` | **不移植**；`cordis_inspect` fail-closed |
+| `sdk/{client,protocol,server}` | **已有** `bridge/sdk.rs` 生产路径 |
+| `session-query/*` | **已有** query 计划 + SQLite 引擎接入；非「nothing」 |
+| `storage/storage-sqlite`、`session/session-persistence-sqlite` | **已接入** rusqlite 生产路径 |
+| `storage/storage-domain` | **已有** Domain + **`storageDomain.*` Remote** |
+| `typert/generator` | **刻意不做**全量生成器 |
+| `typert/loader` | 库内加载已验收 |
+| `lsp/lsp-stdio` | **已接入** stdio 连接池 |
+| `sandbox/sandbox-windows-acl` | Windows 条件实现；Linux fail-closed 验收 |
+| `host/frontend-static` 等 | 静态面在 `host/webserver.rs`；`authentication-token` 仍无独立包 |
+| `ptc-runtime/ptc-runtime-node` | PTC / `run_code` 已接入 |
 
 ## 工具层：上游 54，girder 55（当前 schema 实测 37）
 
@@ -77,18 +79,10 @@
 已按口径排除：`ralph`、`session_search`、`session_trace`、`session_event_{read,search,trace}`、
 `terminal_{open,close,list,read,send,signal}`、`user_terminal_{list,read}`。
 
-### 真实缺口（10）
+### 真实缺口（已收口）
 
-```
-pwsh  run_code
-plugin_manager  plugin_market  cordis_inspect
-list_session  list_workspace  session_send_message
-list_subagent_models  load_workspace_dependencies
-```
-
-`schedule`×4 与 `office`×3 的底层模块 girder 已有（`schedule/` 2,530 行、`document/` 467 行），
-现在已经挂到模型工具表。schedule 仍只有内存存储和 RPC 适配，没有真正定时投递；office 工具会在
-缺少 Office Kit 转换引擎时明确返回 `no_renderer`，不会伪造空文件或图片。
+上列十个名字均已挂入稳定区生产工具表（含 fail-closed 的 `cordis_inspect` / `load_workspace_dependencies`）。
+`schedule` 经 `LiveScheduleStore::run` **真实定时投递**；office 在缺少 Office Kit 时返回 `no_renderer`。
 
 ### 重命名（非缺口）
 
@@ -112,9 +106,10 @@ list_subagent_models  load_workspace_dependencies
 `terminal/{terminal,terminal-bash}` + `api/terminal-controller`，**在范围内**；
 范围外的只是它暴露给模型的那几个 tool。
 
-### 真实自创（7）
+### 真实自创（7）→ `extras` feature
 
-`ask_user`、`instructions`、`job_start`、`move_path`、`copy_path`、`delete_path`、`make_dir`。
+`ask_user`、`instructions`、`job_start`、`move_path`、`copy_path`、`delete_path`、`make_dir`
+默认**不**在模型工具表；仅 `--features extras` 时由 `boot/extra_tools.rs` 注册占位 stub。
 
 ## 事件层：96 / 37 → 核心生产者已接线，仍非完整覆盖
 
@@ -259,7 +254,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 | 事件生产者 workflow / plugin-manager | **已接线**：`tool-workflow/run-start|run-end` 经 EventBus；`plugin-manager/install-state|install-log|update-state` 在 profile 变更时发出。`slash/input-*` 属客户端 UI（范围外）；`system-prompt/assemble` waterfall 已在 agent loop |
 | mux `StreamYield` | **已改为有界 channel + async push**（容量 32），mux 未 drain 时 producer await，对齐上游拉取式背压 |
 | 取消写 `turn/end` | **已对齐上游**：`LoopError::Cancelled` 写入 `TurnEndReason::Aborted { cause: user }`；crash 无 closer 仍为 interrupted 恢复标记 |
-| presentation / output.schema | **已接线**：`ToolDefinition::{output_schema,call_kind}`；`register` 经 `assert_object_schema` 门禁拒绝非法 output schema |
+| presentation / output.schema | **已广挂载**：稳定区工具均声明 `call_kind`；部分工具带 `output_schema`；`register` 经 `assert_object_schema` 门禁 |
 | Cordis 运行时工具 | **已 fail-closed 挂表**：`cordis_inspect` 在 serve 与默认 tool 表均注册，返回 `code=no_cordis_host`（host/runner 不移植） |
 
 ### 会话持久化
@@ -274,7 +269,7 @@ stream stall 检测(120s/30s)、round output budget、spill store、per-tool 限
 
 真实：绑定分类、端口 0、TLS 加载、gzip 协商、静态资源 ETag/304/穿越栅栏、index 注入。
 
-生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。`webserver/authorize` 在非 deny 路由上先派发，第一个监听器的决定生效；`webserver/request` 和 `webserver/upgrade` 也已包在真实 handler 与 mux 之前，监听器可以短路请求；`webserver/index-inject` 会在真实 index 渲染前后接入 host 行。没有监听器时仍走目录准入或旧的开放路径。mux 的连接准入仍在升级处理函数里完成一次，避免同一个 Peer 被认领两次。`deny` 策略仍没有生产路由，`webserver/entry-url` 未接线。`storage-domain` 和 `typert/loader` 已完成库内真实读写/加载验收，但尚未挂入独立 Remote surface。
+生产 HTTP 已用 `WebRouter` 记录已挂载路径的策略：`/oauth/callback` 为 `anonymous`，`/denied` 为 **`deny`（403）**，其余 API 为 `required`。挂载 peer directory 后，invoke 和 open-in-app 在 handler 读 body 之前按该表拒绝。`webserver/authorize` 在非 deny 路由上先派发；`webserver/request` / `upgrade` / `index-inject` 已接线。`webserver/entry-url` **已在 CLI** 经 `collect_entry_urls` 接线。`storageDomain.*` Remote 已挂；`typert/loader` 库内验收保留。
 
 ## 未接线的已有代码
 
@@ -783,30 +778,30 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 
 | # | 任务 |
 |---|---|
-| a | 事件层补齐：仍待 `agent/*` 其余钩子、`fs/*` intent waterfalls、LLM 远程 EventBus 面、workflow/subagent/Cordis/plugin-manager/slash/system-prompt 的真实生产者 |
-| b | ~~`ProjectionHost` 接线 → 解锁 `window` + `projection_cache`~~ **已接入**（2026-12-02）：host 折叠 + 一致才写回的缓存 + 历史页窗口。线值不变 |
-| c | ~~19 个缺失工具~~ **已接入稳定区生产工具表**：包括 schedule、office、PTC、插件和会话工具；仍缺 Cordis 运行时工具 |
-| d | ~~SQLite 全栈 + 迁移链 v1→v2 / v2→v3，并接入生产读路径~~ **已完成** |
-| e | ~~`uplinkWindow` / `$events` cancel / mux 网关错误码 / `MethodAccessResolver`~~ **已接入**（2026-12-02）。资源解析默认不改变现有准入结果 |
-| f | ~~`turn/end` 写入 `Aborted`/`Blocked`/`Budget`；max-tokens 黏性~~ **已写入**（2026-12-02）。取消仍无 `turn/end`。输出上限记为 `Failed/MAX_TOKENS` 并在回合内粘滞 |
+| a | 事件层：核心生产者已接线（含 workflow run/agent、plugin-manager、fs intent、system-prompt assemble）；slash client-only 与 Cordis 宿主事件仍范围外 |
+| b | ~~`ProjectionHost` 接线 → 解锁 `window` + `projection_cache`~~ **已接入**（2026-12-02） |
+| c | ~~19 个缺失工具~~ **已接入**；`cordis_inspect` fail-closed |
+| d | ~~SQLite 全栈~~ **已完成** |
+| e | ~~`uplinkWindow` / mux / `MethodAccessResolver`~~ **已接入** |
+| f | ~~`turn/end` Aborted/Blocked/Budget~~ **已写入**（含取消路径） |
 
 ### P2
 
 | # | 任务 |
 |---|---|
-| a | ~~PTC 执行座：`run_code` + Node worker + 隔离运行时 + 嵌套工具调用 + 子调用配额~~ **已接入**。当前主机没有 bubblewrap 和 Landlock 时，由用户命名空间挂载后端执行 `workspace-write` |
-| b | T3 宿主建设（插件 loader / hmr / hook bridge / intercept stack） |
-| c | `storage-domain` 层、`typert/loader`、webserver 路由表与路由级鉴权 |
-| d | `acp`、`sdk`、`session-query` 完整包 |
-| e | `connector/*`、`lsp-stdio`、`sandbox-windows-acl`、`host/*` 剩余包 |
-| f | ~~`cordis-host-runner` + `tool-cordis`~~ **不移植**。动态插件运行时和生成 catalog 保持范围外 |
+| a | ~~PTC 执行座~~ **已接入** |
+| b | T3 宿主（loader / hmr / intercept）：**不移植** |
+| c | ~~`storage-domain` Remote / webserver deny+entry-url~~ **已接入**；`typert/loader` 库内保留 |
+| d | `acp` / `sdk` / `session-query`：**已有生产路径**（非重写整包） |
+| e | `connector` CLI spawn + MCP 探测：**已接入**；厂商 OAuth / ConPTY / Office Kit：**刻意终态** |
+| f | ~~`cordis-host-runner`~~ **不移植** |
 
 ### P3
 
 | # | 任务 |
 |---|---|
-| a | 下线 5 个范围外工具（`session_search`、`terminal_{read,send,start}`、`working_directory`） |
-| b | 决定 girder 自创加固是否保留或移到可选 feature |
+| a | ~~下线 5 个范围外工具~~ **已移出默认表** |
+| b | ~~自创加固~~ **迁入 `extras` Cargo feature（默认 off）** |
 
 ### 工作量粗估
 
@@ -822,10 +817,10 @@ P0-d 那一行与前三行**口径不同**，必须折算后再比：它用 `--t
 
 | 位置 | 现状 | 应为 |
 |---|---|---|
-| `README.md` | "97 events across 44 domains" | 96 events / 37 domains（本文口径） |
-| `boot/check.rs:80-103` `unmounted_gaps()` | 已重写为 Blocked / Absent 两组共 12 项（Reachable 组已清空），并在文档注释中说明它只覆盖**模块级**缺口 | 仍需：符号级 stub 另有清单（即本文上方「已移植但未挂载的符号」表），两处口径需交叉引用 |
-| `docs/backend-inventory.json` | scope 未排除 `extensions/cordis-client-runner`；250 包 / 259,693 行未区分生成物 | 排除浏览器侧包，生成物单独标注 |
-| `api/method_surface.rs` 模块头 | 称 "`serve` mounts 69 methods"，而 `DECLARED` 表有 189 条 | 两数字需一致 |
+| `README.md` | 已写 96 / 37 | 保持与本文一致 |
+| `boot/check.rs` | 若仍存在则只覆盖模块级缺口 | 与符号级 stub 表交叉引用 |
+| `docs/backend-inventory.json` | scope 未排除浏览器侧包时需标注生成物 | 排除 `cordis-client-runner`，生成物单独标 |
+| `api/method_surface.rs` | `DECLARED` 与 `registration` 计数以源码为准（当前约 180 methods / 66 register_*） | 模块头已说明机械计数，勿再写死 69 |
 
 ## 测试卫生：工作树污染（2026-12-02 已定位）
 

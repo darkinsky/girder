@@ -31,6 +31,7 @@ pub fn skill_tool(registry: Arc<Registry>) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 async fn run(args: &Value, registry: &Registry, workspace: Option<&std::path::Path>) -> ToolResult {

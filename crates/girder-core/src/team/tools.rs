@@ -150,6 +150,7 @@ fn create_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
             })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 fn list_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
@@ -222,6 +223,7 @@ fn list_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
     )
     // Upstream `team/tool-agent-team/src/index.ts:161`.
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 fn get_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
@@ -255,6 +257,7 @@ fn get_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
     )
     // Upstream `team/tool-agent-team/src/index.ts:193`.
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 fn update_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
@@ -339,6 +342,7 @@ fn update_tool(gate: &Arc<TeamSessions>) -> ToolDefinition {
             })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 async fn answer(

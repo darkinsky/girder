@@ -24,6 +24,7 @@
 //! work" a single line in the log rather than an investigation.
 
 pub mod app;
+pub mod extra_tools;
 pub mod hmr;
 pub mod install;
 pub mod loader;

@@ -47,7 +47,8 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
             }
         }),
         execute,
-    ));
+    )
+    .with_call_kind(crate::core::presentation::CallKind::Other));
 }
 
 /// Registers `plugin_market` against the in-process index catalogue.
@@ -78,7 +79,8 @@ pub fn register_plugin_market_tool(
             }
         }),
         execute,
-    ));
+    )
+    .with_call_kind(crate::core::presentation::CallKind::Other));
 }
 
 /// Registers `load_workspace_dependencies`.
@@ -95,7 +97,8 @@ pub fn register_load_workspace_dependencies_tool(tools: &ToolRegistry) {
         "Return absolute paths to the bundled Python, Node.js, and pnpm runtimes. This build reports that the payload is not installed.",
         json!({ "type": "object", "additionalProperties": false, "properties": {} }),
         execute,
-    ));
+    )
+    .with_call_kind(crate::core::presentation::CallKind::Other));
 }
 
 /// Registers `cordis_inspect`.
@@ -130,7 +133,8 @@ pub fn register_cordis_inspect_tool(tools: &ToolRegistry) {
             }),
             execute,
         )
-        .concurrency_safe(),
+        .concurrency_safe()
+        .with_call_kind(crate::core::presentation::CallKind::Other),
     );
 }
 

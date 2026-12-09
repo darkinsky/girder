@@ -41,6 +41,7 @@ fn read_image_tool(workspace: PathBuf, images: Arc<FileStore>) -> ToolDefinition
         execute,
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 async fn read_image(
@@ -180,6 +181,7 @@ fn str_replace_editor_tool(workspace: PathBuf) -> ToolDefinition {
         }),
         execute,
     )
+    .with_call_kind(crate::core::presentation::CallKind::Edit)
 }
 
 async fn str_replace_editor(

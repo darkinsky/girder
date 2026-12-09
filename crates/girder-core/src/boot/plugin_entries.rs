@@ -1148,15 +1148,18 @@ impl Registry {
             } else {
                 format!("{} (plugin `{}`).", tool.description, tool.plugin)
             };
-            registry.register(crate::core::tools::ToolDefinition::new(
-                wire.clone(),
-                description,
-                serde_json::json!({
-                    "type": "object",
-                    "additionalProperties": true
-                }),
-                execute,
-            ));
+            registry.register(
+                crate::core::tools::ToolDefinition::new(
+                    wire.clone(),
+                    description,
+                    serde_json::json!({
+                        "type": "object",
+                        "additionalProperties": true
+                    }),
+                    execute,
+                )
+                .with_call_kind(crate::core::presentation::CallKind::Other),
+            );
             published.push(wire);
         }
     }

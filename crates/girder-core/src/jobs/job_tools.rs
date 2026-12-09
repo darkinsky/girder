@@ -101,6 +101,7 @@ pub fn job_list_tool(jobs: Arc<JobRegistry>) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 /// Builds the `job_output` tool.
@@ -129,6 +130,7 @@ pub fn job_output_tool(jobs: Arc<JobRegistry>) -> ToolDefinition {
             Box::pin(async move { output(&args, &jobs, &ctx).await })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
 /// Builds the `job_kill` tool.
@@ -150,6 +152,7 @@ pub fn job_kill_tool(jobs: Arc<JobRegistry>) -> ToolDefinition {
             Box::pin(async move { Ok(kill(&args, &jobs, &ctx)) })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Execute)
 }
 
 fn list(registry: &JobRegistry, ctx: &ToolRunContext) -> ToolResult {

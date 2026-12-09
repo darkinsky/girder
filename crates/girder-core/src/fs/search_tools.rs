@@ -100,6 +100,7 @@ pub fn glob_tool(workspace: PathBuf) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Search)
 }
 
 fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
@@ -376,6 +377,7 @@ pub fn grep_tool(workspace: PathBuf) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Search)
 }
 
 struct GrepMatch {

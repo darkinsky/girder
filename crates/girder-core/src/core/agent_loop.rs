@@ -3489,15 +3489,7 @@ async fn dispatch_with_contexts(
                 p.knobs().approval == crate::credentials::permissions::Approval::Always
             }) && matches!(
                 execution.name.as_str(),
-                "bash"
-                    | "write"
-                    | "edit"
-                    | "apply_patch"
-                    | "patch"
-                    | "move_path"
-                    | "copy_path"
-                    | "delete_path"
-                    | "make_dir"
+                "bash" | "write" | "edit" | "apply_patch" | "patch"
             ) =>
         {
             PreToolDecision::Ask {

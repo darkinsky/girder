@@ -611,6 +611,9 @@ pub use storage::domain::{
     Change as DomainChange, Domain, DomainFailure, DomainSpec, Facility as DomainFacility,
     Global as DomainGlobal, RecordSchema, Table as DomainTable, define_domain,
 };
+pub use storage::domain_rpc::{
+    DomainCatalog, NAMESPACE as STORAGE_DOMAIN_NAMESPACE, register_storage_domain_methods,
+};
 pub use storage::per_record::{
     Descriptor as RecordDescriptor, GLOBAL_DOCUMENT, Loaded as LoadedRecords, PerRecordUnit,
     RECORD_SUFFIX, RecordError, STAGED_SUFFIX, format_backup_stamp, global_path,

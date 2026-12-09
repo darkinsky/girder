@@ -2929,6 +2929,7 @@ fn wrap_durable_goal_tool(
             })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 fn goal_mutation_operation(

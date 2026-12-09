@@ -140,6 +140,7 @@ pub fn subagent_interrupt_tool(
             })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 /// The result for a subagent that had already ended.

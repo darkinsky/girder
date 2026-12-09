@@ -101,6 +101,7 @@ pub fn register_list_workspace_tool(tools: &ToolRegistry, workspaces: Arc<Worksp
             }),
             execute,
         )
-        .concurrency_safe(),
+        .concurrency_safe()
+        .with_call_kind(crate::core::presentation::CallKind::Read),
     );
 }

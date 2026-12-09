@@ -156,7 +156,8 @@ pub fn register_list_subagent_models_tool(tools: &ToolRegistry, routes: Arc<Rout
             }),
             execute,
         )
-        .concurrency_safe(),
+        .concurrency_safe()
+        .with_call_kind(crate::core::presentation::CallKind::Read),
     );
 }
 

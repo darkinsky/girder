@@ -136,7 +136,8 @@ fn office_tool(
             })
         })
     });
-    let tool = ToolDefinition::new(name, description, parameters, execute);
+    let tool = ToolDefinition::new(name, description, parameters, execute)
+        .with_call_kind(crate::core::presentation::CallKind::Edit);
     if concurrency_safe {
         tool.concurrency_safe()
     } else {

@@ -45,6 +45,7 @@ pub fn get_goal_tool(state: Arc<Mutex<GoalState>>) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 /// Builds the `create_goal` tool.
@@ -73,6 +74,7 @@ pub fn create_goal_tool(state: Arc<Mutex<GoalState>>) -> ToolDefinition {
             Box::pin(async move { Ok(create_goal(&args, &state)) })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 /// Builds the `update_goal` tool.
@@ -118,6 +120,7 @@ pub fn update_goal_tool(state: Arc<Mutex<GoalState>>) -> ToolDefinition {
             Box::pin(async move { Ok(update_goal(&args, &state)) })
         }),
     )
+    .with_call_kind(crate::core::presentation::CallKind::Other)
 }
 
 fn parse_positive_rounds(value: Option<&Value>) -> Result<Option<u32>, String> {

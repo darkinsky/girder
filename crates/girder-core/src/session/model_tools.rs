@@ -122,7 +122,8 @@ pub fn register_list_session_tool(tools: &ToolRegistry, catalog: Arc<dyn Session
             }),
             execute,
         )
-        .concurrency_safe(),
+        .concurrency_safe()
+        .with_call_kind(crate::core::presentation::CallKind::Read),
     );
 }
 
@@ -200,5 +201,6 @@ pub fn register_session_send_message_tool(
             }
         }),
         execute,
-    ));
+    )
+    .with_call_kind(crate::core::presentation::CallKind::Other));
 }
