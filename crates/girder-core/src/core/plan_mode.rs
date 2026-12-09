@@ -161,6 +161,8 @@ pub fn has_plan_heading(plan: &str) -> bool {
 #[derive(Default)]
 pub struct PlanSessions {
     sessions: Mutex<HashMap<String, Arc<dyn Session>>>,
+    /// Deferred mode switches (`enter`/`exit`) recorded during a step and applied before the next step.
+    pending_intents: Mutex<HashMap<String, bool>>,
 }
 
 impl PlanSessions {
@@ -184,6 +186,46 @@ impl PlanSessions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent);
+        self.pending_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent);
+    }
+
+    /// Queues a deferred plan-mode transition for `agent` to take effect at the next step boundary.
+    pub fn queue_intent(&self, agent: &str, active: bool) {
+        self.pending_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent.to_owned(), active);
+    }
+
+    /// Inspects any queued plan-mode intent for `agent` without consuming it.
+    #[must_use]
+    pub fn pending_intent(&self, agent: &str) -> Option<bool> {
+        self.pending_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent)
+            .copied()
+    }
+
+    /// Consumes any queued plan-mode intent for `agent`.
+    pub fn take_pending_intent(&self, agent: &str) -> Option<bool> {
+        self.pending_intents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent)
+    }
+
+    /// Applies and persists a queued plan-mode intent for `agent` if one is pending.
+    pub async fn apply_pending_intent(&self, agent: &str) -> Option<bool> {
+        let active = self.take_pending_intent(agent)?;
+        if let Some(session) = self.get(agent) {
+            let _ = session.append(SessionEvent::PlanMode { active }).await;
+            let _ = session.flush().await;
+        }
+        Some(active)
     }
 
     fn get(&self, agent: &str) -> Option<Arc<dyn Session>> {

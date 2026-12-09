@@ -1073,7 +1073,19 @@ async fn compact_history(
     messages: &mut Vec<Message>,
     cancel: CancellationToken,
 ) {
-    let Some(policy) = &context.compaction else {
+    let derived_policy = context.context_window.and_then(|window| {
+        // Approximate 4 bytes/token at 85% window pressure.
+        let trigger_bytes = usize::try_from(window.saturating_mul(85) / 100)
+            .ok()?
+            .saturating_mul(4);
+        (trigger_bytes > 0).then_some(crate::compaction::hook::CompactionPolicy {
+            trigger_messages: usize::MAX,
+            trigger_bytes: Some(trigger_bytes),
+            keep_recent: 8,
+            require_pairing: true,
+        })
+    });
+    let Some(policy) = context.compaction.as_ref().or(derived_policy.as_ref()) else {
         return;
     };
     // Collect durable message IDs from the session log so `CompactionCheckpoint.shadowed`
@@ -2347,6 +2359,11 @@ fn turn_stream<'a>(
             }
             if let Some(effort) = &selection.reasoning_effort {
                 request = request.with_reasoning_effort(effort.clone());
+            }
+            if let Some(plan_sessions) = &context.plan_sessions {
+                let _ = plan_sessions
+                    .apply_pending_intent(context.agent_id.as_str())
+                    .await;
             }
             let session_events = context.session.replay().await.unwrap_or_default();
             let planning =

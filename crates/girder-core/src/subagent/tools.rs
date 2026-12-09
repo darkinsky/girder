@@ -997,28 +997,37 @@ pub fn subagent_send_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
                     ));
                 };
 
-                let Some(entry) = registry.get(id) else {
+                let entry = registry.get(id);
+                if let Some(agent) = registry.agent(id) {
+                    let is_running = entry.as_ref().is_some_and(SubagentEntry::is_running)
+                        || agent.phase() == girder_core::AgentPhase::Running;
+                    let raw_id = format!("msg-{id}-{}", girder_core::now_millis());
+                    let message_id = girder_core::MessageId::new(raw_id.clone())
+                        .unwrap_or_else(|_| {
+                            girder_core::MessageId::new("msg").expect("constant is valid")
+                        });
+                    let message = girder_core::session::message::Message::user(message_id, text);
+                    if is_running {
+                        agent.steer(message);
+                        let val = serde_json::json!({ "messageId": raw_id });
+                        return Ok(ToolResult::with_value(
+                            format!("delivered to `{id}`; the agent reads it before its next step"),
+                            val,
+                        ));
+                    }
+                    agent.followup(message);
+                    agent.request_wake();
+                    let val = serde_json::json!({ "messageId": raw_id, "waking": true });
+                    return Ok(ToolResult::with_value(
+                        format!("queued for idle agent `{id}` and requested wake"),
+                        val,
+                    ));
+                }
+                let Some(entry) = entry else {
                     return Ok(ToolResult::error(format!(
                         "no subagent named `{id}`; call `list_agents` to see active agents"
                     )));
                 };
-                if entry.is_running() {
-                    if let Some(agent) = registry.agent(id) {
-                        let raw_id = format!("steer-{id}-{}", girder_core::now_millis());
-                        let message_id = girder_core::MessageId::new(raw_id.clone())
-                            .unwrap_or_else(|_| {
-                                girder_core::MessageId::new("steer").expect("constant is valid")
-                            });
-                        agent.steer(girder_core::session::message::Message::user(
-                            message_id, text,
-                        ));
-                        let val = serde_json::json!({ "messageId": raw_id });
-                        return Ok(ToolResult::with_value(
-                            format!("delivered to `{id}`; the child reads it before its next step"),
-                            val,
-                        ));
-                    }
-                }
                 Ok(ToolResult::error(steering_unavailable(&entry)))
             })
         }),
