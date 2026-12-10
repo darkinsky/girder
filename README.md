@@ -60,6 +60,12 @@ server. No key is stored in this repository.
 - [Event inventory](docs/event-inventory.md) — upstream event contracts (96 / 37 domains on the
   backend scope; 97 / 44 whole-repo including front-end).
 
+Web UI host smoke (upstream dist + cookie + session create):
+
+```sh
+scripts/webui-smoke.sh /path/to/deepseek-harness/apps/web/dist/index.html
+```
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

@@ -849,7 +849,7 @@ fn tracked_child_tool(
     // a model can make, and the child owns its own session, so overlap is where the time is won.
     // The pool bound (`subagent::pool`) is what keeps "may overlap" from meaning "unbounded".
     .concurrency_safe()
-    .with_call_kind(crate::core::presentation::CallKind::Other)
+    .with_call_kind(girder_core::CallKind::Other)
 }
 
 /// Builds the `list_agents` tool (upstream `tool-subagent-control/src/list-agents.ts`).
@@ -892,7 +892,7 @@ pub fn subagent_list_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
         }),
     )
     .concurrency_safe()
-    .with_call_kind(crate::core::presentation::CallKind::Read)
+    .with_call_kind(girder_core::CallKind::Read)
 }
 
 /// Builds the `wait_agent` tool (upstream `tool-subagent-control/src/wait-agent.ts`).
@@ -966,7 +966,7 @@ pub fn subagent_wait_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
             })
         }),
     )
-    .with_call_kind(crate::core::presentation::CallKind::Other)
+    .with_call_kind(girder_core::CallKind::Other)
 }
 
 /// Builds the `send_message` tool (upstream `tool-subagent-control/src/send-message.ts`).
@@ -1035,7 +1035,7 @@ pub fn subagent_send_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
             })
         }),
     )
-    .with_call_kind(crate::core::presentation::CallKind::Other)
+    .with_call_kind(girder_core::CallKind::Other)
 }
 
 /// Registers the subagent tools on `tools`, including `subagent_fork`.

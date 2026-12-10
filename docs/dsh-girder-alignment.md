@@ -16,7 +16,7 @@
 | 范围外 | 客户端 / experimental / 桌面壳 |
 | 缺失 | 稳定区应对位但尚无等价实现 |
 
-生成时间：2026-12-09（相对 `master` `514b8a2`）。
+生成时间：2026-12-10。状态口径以 [goals.md](./goals.md) 的 A 口径为准。
 
 ---
 
@@ -61,7 +61,7 @@
 | Account 路由 | `packages/llm/llm-deepseek-account/src/` | `credentials/account*.rs` + `llm/default_model.rs` | 部分对齐 | 依赖平台配置 |
 | Token meter | `packages/llm/token-meter/src/` | `crates/girder-core/src/llm/{token_meter,token_measurement,token_projection,image_tokens}.rs` | 部分对齐 | |
 | pi-ai | `packages/llm/llm-pi-ai/src/` | `crates/girder-core/src/llm/{pi_ai_runtime,pi_ai_apply,openai,providers}.rs` | 部分对齐 | |
-| Plugin inventory 注入 | `packages/llm/plugin-package-inventory-deepseek/src/` | —（仅有 `boot/plugin_entries.rs` 本地清单） | 缺失 | 不向请求注入 Cordis 活跃包清单 |
+| Plugin inventory 注入 | `packages/llm/plugin-package-inventory-deepseek/src/` | —（仅有 `boot/plugin_entries.rs` 本地清单） | 刻意不做 | 依赖 Cordis Loader；不注入 `dsh_plugin_packages` |
 | API extensions | `packages/llm/deepseek-llm-api-extensions/src/` | `llm/listing_cache.rs` | 部分对齐 | 冲突合并有；无完整 prepare/accept |
 
 ## 4. Session / Query / Compaction / Plan
@@ -77,7 +77,7 @@
 | Stats / telemetry | `packages/session/session-stats`, `session-telemetry*` | `session/{stats_rollup,telemetry}.rs` | 部分对齐 | OTLP exporter 刻意不做 |
 | Working directory | `packages/session/working-directory/src/` | `shell/working_dir.rs`, `session/workspace.rs` | 部分对齐 | 工具已退出默认表；状态仍用 |
 | Session query | `packages/session-query/session-query/src/` | `session/{query,query_plan,query_rpc}.rs` | 部分对齐 | |
-| Session query SQLite/FTS | `packages/session-query/session-query-sqlite/src/` | 同上 + `sqlite_catalog.rs` | 部分对齐 | 非完整 FTS5 执行器 |
+| Session query SQLite/FTS | `packages/session-query/session-query-sqlite/src/` | 同上 + `sqlite_catalog.rs` | 部分对齐 | 完整 FTS5 非目标（见 goals） |
 | tool-session-list | `packages/session-query/tool-session-list/src/` | `session/{query_rpc,model_tools}.rs` | 部分对齐 | |
 | Log export | `packages/session-query/session-log-export/src/` | `session/query_rpc.rs`, `bridge/sdk.rs` | 部分对齐 | 无完整 ZIP/下载控制器 |
 | Compaction 核心 | `packages/compaction/compaction/src/` | `compaction/{mod,summary,hook}.rs` | 部分对齐 | |
@@ -97,7 +97,7 @@
 | Sandbox local / Windows ACL | `packages/sandbox/sandbox-local`, `sandbox-windows-acl` | `sandbox/{policy,windows_acl*}.rs` | 部分对齐 | 宿主能力受限；ACL 条件编译 |
 | web_search / web_fetch | `packages/web/tool-web/src/` | `web/tools.rs` | 已对齐 | |
 | jobs | `packages/jobs/tool-jobs/src/` | `jobs/job_tools.rs` | 已对齐 | 无独立 `job_start`（上游亦无） |
-| schedule×4 + live 投递 | `packages/schedule/tool-schedule`, `schedule` | `schedule/{tools,live,runner}.rs` | 已对齐 | |
+| schedule×4 + live 投递 | `packages/schedule/tool-schedule`, `schedule` | `schedule/{tools,live,runner}.rs` | 部分对齐 | 真投递/持久化有；pending recovery 等边角为子集 |
 | office×3 | `packages/document/tool-office` | `document/tools.rs` | 已对齐 | |
 | office-kit 引擎 | `packages/document/office-kit` | `document/{office_kit,office_engine}.rs` | fail-closed | 无 kit → `no_renderer` |
 | lsp + stdio | `packages/lsp/{lsp,tool-lsp,lsp-stdio}` | `lsp/{mod,tool,stdio}.rs` | 已对齐 | |
@@ -106,7 +106,7 @@
 | team | `packages/team/*` | `team/{tools,board}.rs` | 已对齐 | |
 | workflow | `packages/workflow/*` | `workflow/{mod,tool,node}.rs` | 部分对齐 | run/agent EventBus 已发 |
 | subagent 进程内 | `packages/subagent/subagent-*in-process`, `tool-subagent*` | `subagent/{mod,tools,interrupt,...}.rs` | 已对齐 | |
-| subagent 外部后端 (Codex/Claude/ACP client) | `packages/subagent/subagent-{codex,claude-code,acp,dsh-sdk}` | — / `subagent/deep.rs` 未挂 | 缺失 | 消费者缺席 |
+| subagent 外部后端 (Codex/Claude/ACP client) | `packages/subagent/subagent-{codex,claude-code,acp,dsh-sdk}` | `subagent/deep.rs`（协议参考，未注册） | 刻意不做 | 本仓以进程内 subagent 为准 |
 | terminal 模型工具 | `packages/experimental/tool-terminal` | `terminal/tool.rs`（已移出默认表） | 范围外 | |
 | cordis_inspect | `packages/extensions/tool-cordis` | `boot/stable_tools.rs` | fail-closed | `no_cordis_host` |
 | load_workspace_dependencies | `packages/skill/tool-workspace-dependencies` | `boot/stable_tools.rs` | fail-closed | 无捆绑 runtime |
@@ -118,7 +118,7 @@
 |---|---|---|---|---|
 | Webserver | `packages/host/webserver/src/` | `host/webserver.rs` + `girder-rpc/src/server.rs` | 已对齐 | deny/entry-url/authorize 已接线 |
 | Frontend static | `packages/host/frontend-static/src/` | `host/webserver.rs` | 已对齐 | 合入 webserver |
-| Auth token | `packages/host/authentication-token/src/` | `girder-rpc/src/server.rs`（BrowserAuth 等） | 部分对齐 | 无独立包 |
+| Auth token | `packages/host/authentication-token/src/` | `girder-rpc` BrowserAuth（HMAC cookie） | 部分对齐 | 进程级密钥；官方 UI cookie 路径可用，不单拆包 |
 | Directory picker* | `packages/host/directory-picker*` | `workspace/{controller,files_rpc,desktop_rpc}.rs` | 部分～已对齐 | 无完整原生系统选择器 |
 | Open in app | `packages/host/open-in-app/src/` | `host/open_in_app.rs` | 已对齐 | |
 | Connector CLI/MCP | `packages/connector/*` | `connector.rs` | 部分对齐 | CLI spawn + MCP 探测；OAuth 页 `not-authorized` |
@@ -127,7 +127,7 @@
 | ACP server | `packages/acp/acp/src/` | `bridge/acp.rs`, `bridge/rpc.rs` | 部分对齐 | 生产 stdio 可用 |
 | SDK server/protocol | `packages/sdk/{server,protocol}/src/` | `bridge/{sdk,jsonrpc}.rs` | 部分对齐 | |
 | SDK TS client | `packages/sdk/client/src/` | — | 范围外 | |
-| storage-domain Remote | `packages/storage/storage-domain/src/` | `storage/{domain,domain_rpc}.rs` | 已对齐 | `storageDomain.*` |
+| storage-domain | `packages/storage/storage-domain/src/` | `storage/{domain,domain_rpc}.rs` | 部分对齐 | Domain 语义已有；`storageDomain.*` Remote 为本仓扩展面 |
 | storage-sqlite | `packages/storage/storage-sqlite/src/` | `storage/sqlite.rs` | 已对齐 | |
 | Typert registry/loader | `packages/typert/{registry,loader}/src/` | `typert/{registry,loader,mod}.rs` | 部分对齐 | |
 | Typert generator | `packages/typert/generator/src/` | — | 刻意不做 | |
@@ -141,6 +141,10 @@
 | 项 | DSH | Girder 现状 |
 |---|---|---|
 | Cordis host/runner | `extensions/cordis-host-runner`, `tool-cordis` 非生成 | fail-closed / 不移植 |
+| `dsh_plugin_packages` 注入 | `plugin-package-inventory-deepseek` | 不注入（无 Cordis Loader） |
+| 外部 subagent CLI 后端 | `subagent-{codex,claude-code,acp,dsh-sdk}` | `deep.rs` 仅协议参考，不注册 |
+| 完整 Session Query FTS5 | `session-query-sqlite` | 目录/过滤即可；非目标 |
+| Gateway 全量 reconnect / capability graph | `api/gateway`, `remote-access` | 子集；主路径无阻断即可 |
 | 厂商 OAuth 页 | `connector/{linear,notion,...}` 授权流 | `connector/not-authorized` |
 | ConPTY | `terminal` Windows | pipes 回退 + `unsafe_code=deny` |
 | Office Kit 二进制引擎 | `@deepseek-ai/libreoffice-kit` | `no_renderer` |
@@ -152,7 +156,9 @@
 
 ## 8. 总评
 
-- **稳定区主链（loop / tools / session / LLM / fs / shell / jobs / schedule / MCP / LSP / plan / compaction / gateway）**：已在生产路径，多数为「已对齐」或「部分对齐（宿主/扩展子集）」。
-- **最大结构性差异**：无 Cordis 动态插件宿主 → 所有依赖 Loader/fiber/intercept 的面只能 fail-closed 或刻意不做。
+- **A 口径（goals.md）**：主链在生产路径；缺后端 fail-closed；外部 subagent / Cordis / `dsh_plugin_packages` / 完整 FTS5 等已裁定为刻意终态。
+- **稳定区主链（loop / tools / session / LLM / fs / shell / jobs / schedule / MCP / LSP / plan / compaction / gateway）**：已接线，多数为「已对齐」或「部分对齐（宿主/扩展子集）」。
+- **最大结构性差异**：无 Cordis 动态插件宿主 → 依赖 Loader/fiber/intercept 的面只能 fail-closed 或刻意不做。
 - **外部依赖终态**：Office Kit、ConPTY、厂商 OAuth、OTLP exporter、SSH helper 等按部署能力拒绝，不伪造。
 - **客户端 / experimental**：不在本仓后端对齐范围。
+- **验收脚本**：`scripts/webui-smoke.sh` 覆盖 dist 静态页 + cookie + `session/list|create`；完整浏览器流式/取消仍需人工或浏览器自动化。

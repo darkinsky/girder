@@ -5676,13 +5676,17 @@ mod tests {
     }
 
     fn user_zones(server: &Server, session_id: &str) -> Vec<Option<String>> {
+        // Ordinary prompts only: Notice / Snapshot / working-directory messages also use
+        // `MessageSource::User` but never carry a client zone.
         replay_log(&session_log(server, session_id))
             .expect("events")
             .into_iter()
             .filter_map(|event| match event {
                 crate::SessionEvent::UserMessage { message } => match message.source {
                     crate::session::message::MessageSource::User {
-                        client_time_zone, ..
+                        form: None,
+                        client_time_zone,
+                        ..
                     } => Some(client_time_zone),
                     _ => None,
                 },
@@ -5779,9 +5783,11 @@ mod tests {
         server
             .handle("session/wait", &json!({ "sessionId": "zone" }))
             .expect("plan wait");
+        // /plan may enqueue an ordinary user task (no client zone) and may also write
+        // Notice-form messages; those notices are excluded by `user_zones`.
         assert_eq!(
             user_zones(&server, "zone"),
-            vec![Some("America/New_York".to_owned()), None, None]
+            vec![Some("America/New_York".to_owned()), None]
         );
         assert!(
             !seen

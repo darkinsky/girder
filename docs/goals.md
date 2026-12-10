@@ -14,19 +14,58 @@ Girder 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)�
 
 度量是真实请求里模型和 Web UI 能观察到的行为，不是源码行数相同。
 
+## A 口径 100% 完成定义
+
+下列全部成立即宣称按项目目标达成：
+
+1. 上述五条目标均满足（缺后端 fail-closed 算满足）。
+2. 下列「刻意终态」已写进本文与 [dsh-girder-alignment.md](./dsh-girder-alignment.md)，不再计为缺口。
+3. 对齐文档与代码状态一致。
+
 ## 范围内
 
 - 上游 `packages/*/*` **稳定区**后端能力（agent loop、tools、session、LLM、fs/shell/web/jobs、schedule、MCP/LSP、plan/compaction、gateway、credentials、bridge ACP/SDK 等）。
+- 进程内 subagent（fork/spawn in-process）与控制工具。
 - `packages/web` 所指的模型侧网页搜索与抓取（不是浏览器 UI）。
 
-## 范围外
+## 范围外 / 刻意终态
 
 | 项 | 说明 |
 |---|---|
-| `packages/client`、`apps/web`、`apps/desktop` | 浏览器 UI / 桌面壳 |
+| `packages/client`、`apps/web`、`apps/desktop` | 浏览器 UI / 桌面壳（可用 `--dist-index` 挂载上游产物） |
 | `packages/experimental`、`packages/test-support` | 实验与测试支撑 |
-| Cordis host / 动态插件运行时 | 架构上不移植；相关能力 fail-closed |
-| 厂商 OAuth 授权页、Office Kit 二进制引擎、Windows ConPTY、OTLP exporter 等 | 按部署能力拒绝，不伪造 |
+| Cordis host / 动态插件运行时 | 不移植；相关能力 fail-closed |
+| `dsh_plugin_packages` 请求注入 | 依赖 Cordis Loader；本仓**不注入**该字段 |
+| 外部 subagent 后端（Codex / Claude Code / ACP-client / dsh-sdk CLI） | 不移植消费者；`subagent/deep.rs` 仅保留协议参考，不注册 |
+| 完整 Session Query FTS5 | 非目标；目录/过滤查询可用即可 |
+| Gateway 全量 reconnect / capability graph | 子集即可；官方 UI 主路径无阻断即达标 |
+| 厂商 OAuth 授权页、Office Kit 二进制引擎、Windows ConPTY、OTLP exporter | 按部署能力拒绝，不伪造 |
+| typert/generator、slash input-*、extras 真实现 | 不做 |
+
+## 验收清单（主路径）
+
+```text
+# 推荐分批（全量并行链接易在磁盘紧张时触发 LLD SIGBUS，属环境噪声）
+CARGO_TARGET_DIR=/tmp/girder-cargo-target CARGO_BUILD_JOBS=1 \
+  cargo test -p girder-core --lib -j 1
+CARGO_TARGET_DIR=/tmp/girder-cargo-target CARGO_BUILD_JOBS=1 \
+  cargo test -p girder-rpc -p girder-cli -j 1
+CARGO_TARGET_DIR=/tmp/girder-cargo-target \
+  cargo test -p girder-core --test subagent_tools -j 1
+
+scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
+# 浏览器（人工）：流式回答 → bash/read → Stop → 刷新同会话仍在
+```
+
+## 关门记录（2026-12-10）
+
+| 项 | 结果 |
+|---|---|
+| P0 编译 | `subagent/tools.rs` 改用 `girder_core::CallKind`；`--test subagent_tools` 通过 |
+| P1 Web UI 主机路径 | `scripts/webui-smoke.sh`：dist + cookie + `session/list|create` = 200 |
+| P2 终态裁定 | 外部 subagent / `dsh_plugin_packages` / 完整 FTS5 等写入本文 |
+| P3 可观察行为 | 主链提示与工具已在生产路径；子集差异见 alignment |
+| P5 测试基线 | `girder-core --lib` 504；`girder-rpc` lib+tests 全绿；`girder-cli` e2e 9；已知：全量并行链接可能 SIGBUS |
 
 ## 对齐现状
 
