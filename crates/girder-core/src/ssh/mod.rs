@@ -2,7 +2,9 @@
 //!
 //! The transport is OpenSSH, which is a protocol with its own authentication, forwarding, and multiplexing. This
 //! module owns the *vocabulary* — what a host is, how a remote path is addressed, and how a failure is reported —
-//! and leaves the protocol to whoever implements it.
+//! and ships an [`openssh`] transport plus [`fs`] / [`subprocess`] / [`sandbox`] / [`helper`] adapters that match
+//! DSH's `fs-ssh` / `subprocess-ssh` / `sandbox-ssh` seams. Full helper RPC multiplex (PTY streams, lease heartbeats)
+//! still requires a deployed helper; without one those paths fail closed.
 //!
 //! # Why a host is not a URL
 //!
@@ -20,6 +22,18 @@
 //!
 //! A remote command that failed still produced output, and a caller that only saw an error would lose the
 //! diagnostic the command printed before failing. The status is data, not the transport's condition.
+
+pub mod fs;
+pub mod helper;
+pub mod openssh;
+pub mod sandbox;
+pub mod subprocess;
+
+pub use fs::SshFileSystem;
+pub use helper::{HelperConfig, HelperHello, HelperProbe};
+pub use openssh::OpenSshTransport;
+pub use sandbox::{SshSandbox, SshSandboxVerdict};
+pub use subprocess::SshSubprocess;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -268,6 +282,15 @@ impl Client {
         Self {
             transport: std::sync::Mutex::new(Some(transport)),
         }
+    }
+
+    /// Creates a client over the system OpenSSH binary (`ssh` on PATH).
+    ///
+    /// If `ssh` is missing, the client still mounts the transport; the first
+    /// [`Self::run`] surfaces [`SshError::Unreachable`] with a clear reason.
+    #[must_use]
+    pub fn openssh() -> Self {
+        Self::with_transport(std::sync::Arc::new(OpenSshTransport::new()))
     }
 
     /// Whether a transport is mounted.

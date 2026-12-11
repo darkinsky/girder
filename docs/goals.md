@@ -39,6 +39,7 @@ Girder 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)�
 | Cordis JS 内核 / HMR 原语 | **不移植**；用 Girder 原生动态插件宿主等价覆盖（T6） |
 | slash input-*（客户端 UI） | 范围外 |
 | 无凭证 / 无二进制 / 非 Windows 宿主时伪造成功 | 禁止；一律 fail-closed |
+| Node `ssh-helper-runtime` 本体 | 不移植；Girder 用 OpenSSH + digest probe；E2B 用 REST/envd（见 package-scope） |
 
 ## 验收清单（主路径）
 
@@ -83,6 +84,14 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 | 文档改口 | 原「刻意终态」中可落地项改为 T1–T7；Cordis JS / 官方壳仍不移植 |
 | T1–T7 | FTS5 / takeover / ZIP 导出 / capability / PTC 池 / OTLP feature / ConPTY / OS picker / OAuth / plugin_hot / typert generate / external-subagent |
 | 关门表 | package-scope **P4** 全完成 |
+
+### 2026-12-11（SSH / E2B 对齐）
+
+| 项 | 结果 |
+|---|---|
+| SSH | `OpenSshTransport` + fs/subprocess/sandbox/helper probe；无 helper / 无 `ssh` 二进制 fail-closed |
+| E2B | `e2b::Runtime` 控制面 + envd files/process；无 `E2B_API_KEY` fail-closed；PTY 不做 |
+| 文档 | package-scope / goals / alignment 从「刻意不做」改口为部分对齐 |
 
 ## 对齐现状
 

@@ -9,18 +9,18 @@
 | 类别 | 数量 | 说明 |
 |---|---|---|
 | 稳定区包（排除 client/experimental/test-support） | 282 | DSH packages 目录盘点 |
-| 可不做 / 范围外 / fail-closed | 44 | 不计入完成缺口 |
-| 未完全对齐（部分） | 136 | 有实现但非同构，或边角子集 |
+| 可不做 / 范围外 / fail-closed | 37 | 不计入完成缺口 |
+| 未完全对齐（部分） | 143 | 有实现但非同构，或边角子集 |
 | 已基本对齐 | 102 | 生产路径可用、语义基本对位 |
 
-> 严格「逐包已对齐」完成度 = 已对齐 / (已对齐+部分) ≈ `42.9%`（不算可不做）。
+> 严格「逐包已对齐」完成度 = 已对齐 / (已对齐+部分) ≈ `41.6%`（不算可不做）。
 > 若分母含全部稳定区 282：`36.2%`。
 
 ## 1. 可以不做的包（明确排除）
 
 下列包**不作为对齐缺口**。缺能力时保持 fail-closed / 不注册，不伪造成功。
 
-### 刻意不做（26）
+### 刻意不做（23）
 
 | DSH 包 | 原因 |
 |---|---|
@@ -28,9 +28,6 @@
 | browser-use/browser-use | 浏览器操控扩展 |
 | computer-use/computer-use | 计算机操控扩展 |
 | connector/upstream-skills | 连接器技能注入依赖完整 OAuth |
-| e2b/e2b | E2B 云沙箱外部依赖 |
-| e2b/fs-e2b | E2B 云沙箱外部依赖 |
-| e2b/subprocess-e2b | E2B 云沙箱外部依赖 |
 | extensions/cordis-host-runner | Cordis 宿主不移植 |
 | extensions/creation-recommendations | extensions/Cordis 相关默认不做 |
 | extensions/plugin-recommendations | extensions/Cordis 相关默认不做 |
@@ -42,7 +39,7 @@
 | session/session-cos-sync | COS 云同步非本地主路径 |
 | session/session-telemetry-otel | OTLP |
 | session/tool-working-directory | 已移出默认模型工具表；状态层保留 |
-| ssh/ssh-helper-runtime | SSH helper 运行时 |
+| ssh/ssh-helper-runtime | Node POSIX helper 运行时本身不移植；Girder 用 OpenSSH + digest probe |
 | subagent/subagent-acp | 外部 CLI 后端 |
 | subagent/subagent-claude-code | 外部 CLI 后端 |
 | subagent/subagent-codex | 外部 CLI 后端；本仓进程内 subagent |
@@ -51,7 +48,7 @@
 | telemetry/otel | OTLP exporter |
 | typert/generator | 类型生成器不做 |
 
-### fail-closed（13）
+### fail-closed（9）
 
 | DSH 包 | 原因 |
 |---|---|
@@ -64,10 +61,6 @@
 | connector/wecom | OAuth 页不实现；CLI/MCP 子集 |
 | document/office-kit | 无 libreoffice-kit 二进制时 no_renderer |
 | skill/tool-workspace-dependencies | 无捆绑 runtime |
-| ssh/fs-ssh | 依赖 SSH |
-| ssh/sandbox-ssh | 依赖 SSH |
-| ssh/ssh | 无 SSH helper 时拒绝 |
-| ssh/subprocess-ssh | 依赖 SSH helper |
 
 ### 范围外（5）
 
@@ -185,6 +178,14 @@
 | DSH 包 | 缺口摘要 |
 |---|---|
 | credentials/credentials | 凭证面基本有 |
+
+### `e2b/`（3）
+
+| DSH 包 | 缺口摘要 |
+|---|---|
+| e2b/e2b | `girder_core::e2b::Runtime`：控制面 create/delete + 无密钥 fail-closed；非 Cordis Service |
+| e2b/fs-e2b | envd `/files` + Connect ListDir/Stat；无完整原子 staging / FsVersion 同构 |
+| e2b/subprocess-e2b | Connect `process.Process/Start` 一次性；PTY/终端 fail-closed |
 
 ### `deliverables/`（3）
 
@@ -340,6 +341,15 @@
 | shell/pwsh-sandbox | pwsh 沙箱子集 |
 | shell/tool-pwsh | Windows/pwsh 子集 |
 | shell/tool-pwsh-persistent | 子集/平台 |
+
+### `ssh/`（4）
+
+| DSH 包 | 缺口摘要 |
+|---|---|
+| ssh/ssh | OpenSSH `Transport` + `Client::openssh`；helper digest probe；无完整 RPC multiplex / Master |
+| ssh/fs-ssh | 远程 cat/heredoc/ls；无 helper 锁与 stream path |
+| ssh/subprocess-ssh | 一次性 `run` / `resolve_executable`；终端 fail-closed |
+| ssh/sandbox-ssh | helper 校验后 Allowed；无 helper 时 Denied（不伪造成功） |
 
 ### `spill/`（3）
 
@@ -759,7 +769,7 @@
 
 ### 明确不做（再强调）
 
-Cordis **JS 内核** / HMR 原语、`apps/web|desktop` 产品壳重写、experimental 整域、E2B、SSH helper 全家桶 —— 见第 1 节与 goals「仍不移植」。B 口径其余项见 **P4**。
+Cordis **JS 内核** / HMR 原语、`apps/web|desktop` 产品壳重写、experimental 整域、Node `ssh-helper-runtime` 本体 —— 见第 1 节与 goals「仍不移植」。SSH OpenSSH / E2B REST+envd 已按 B 口径部分对齐（无密钥/无二进制 fail-closed）。
 
 ## 5. 相关文档
 

@@ -60,6 +60,7 @@ pub mod core;
 pub mod credentials;
 pub mod deliverables;
 pub mod document;
+pub mod e2b;
 pub mod extensions;
 pub mod feedback;
 pub mod fs;
