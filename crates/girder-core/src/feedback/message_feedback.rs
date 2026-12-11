@@ -582,7 +582,10 @@ pub fn register_session_feedback_methods(
                     })
                     .await
                     .map_err(|error| RemoteError::Failed(error.to_string()))?;
-                Ok(success(json!({ "recorded": true })))
+                Ok(success(json!({
+                    "recorded": true,
+                    "anonymousUserId": crate::identity::get_or_create_from_environment(),
+                })))
             })
         },
     );

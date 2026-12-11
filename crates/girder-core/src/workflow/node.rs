@@ -33,9 +33,13 @@ impl Engine for NodeScriptEngine {
         &self,
         request: StartRequest,
         report: Arc<dyn Fn(Event) + Send + Sync>,
+        cancel: CancellationToken,
     ) -> BoxFut<Result<serde_json::Value, String>> {
         let workspace = self.workspace.clone();
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err("cancelled before the script started".to_owned());
+            }
             report(Event::PhaseStarted {
                 name: "script".to_owned(),
                 at: crate::now_millis(),
@@ -52,10 +56,13 @@ impl Engine for NodeScriptEngine {
                 "node",
                 &["-e".to_owned(), request.script.clone()],
                 &options,
-                &CancellationToken::new(),
+                &cancel,
             )
             .await
             .map_err(|error| error.to_string())?;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
             report(Event::PhaseEnded {
                 name: "script".to_owned(),
                 at: crate::now_millis(),

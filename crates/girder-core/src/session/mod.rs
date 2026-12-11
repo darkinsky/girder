@@ -28,6 +28,7 @@ pub mod backend;
 pub mod change_feed;
 pub mod content_projection;
 pub mod controller;
+pub mod export;
 pub mod extra;
 pub mod filter;
 pub mod format_catalog;
@@ -506,6 +507,10 @@ pub enum SessionEvent {
         reason: Option<String>,
     },
 
+    /// The official DeepSeek endpoint accepted the log prefix named by this marker.
+    #[serde(rename = "session-log-deepseek/delivery-accepted")]
+    DeliveryAccepted(session_final::AcceptanceEvent),
+
     /// A message's feedback was recorded or replaced.
     ///
     /// Upstream's `feedback/message-put`, from `packages/feedback/message-feedback`. Feedback is a
@@ -770,6 +775,7 @@ impl SessionEvent {
             Self::RequestHeader { .. } => "request/header",
             Self::SessionTitle { .. } => "session/title",
             Self::LlmRetry { .. } => "llm/retry",
+            Self::DeliveryAccepted(_) => session_final::ACCEPTANCE_EVENT_TYPE,
             Self::MessageFeedbackPut { .. } => "feedback/message-put",
             Self::MessageFeedbackDelete { .. } => "feedback/message-delete",
             Self::SessionFeedbackRecord { .. } => "feedback/record",
@@ -819,6 +825,7 @@ impl SessionEvent {
             | Self::RequestHeader { .. }
             | Self::SessionTitle { .. }
             | Self::LlmRetry { .. }
+            | Self::DeliveryAccepted(_)
             // Feedback answers about a message, not about a turn: it may be recorded long after the
             // turn that produced the message, so attributing it to one would be a claim the event
             // does not make.
@@ -1309,6 +1316,11 @@ impl SessionStore {
 /// so phase 5's remote or forked session is a different implementation rather than a different type
 /// at every call site.
 pub trait Session: Send + Sync {
+    /// Prepares a bounded log contribution for an ordinary DeepSeek turn, if supported.
+    fn prepare_session_log(&self, _id: &str) -> Option<session_final::PreparedUpload> {
+        None
+    }
+
     /// Appends one event.
     fn append(&self, event: SessionEvent) -> BoxFut<Result<(), SessionError>>;
 
@@ -1337,6 +1349,15 @@ pub trait Session: Send + Sync {
 }
 
 impl Session for SessionStore {
+    fn prepare_session_log(&self, _id: &str) -> Option<session_final::PreparedUpload> {
+        let restored = migration_chain::native_upload_snapshot(&self.path)?;
+        session_final::prepare_turn(
+            &session_id_of(&self.path),
+            restored.header,
+            &restored.events,
+        )
+    }
+
     fn append(&self, event: SessionEvent) -> BoxFut<Result<(), SessionError>> {
         let path = self.path.clone();
         let level = self.level;
@@ -1434,6 +1455,23 @@ impl MemorySession {
 }
 
 impl Session for MemorySession {
+    fn prepare_session_log(&self, id: &str) -> Option<session_final::PreparedUpload> {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let meta = crate::api::remote::SessionHeaderMeta {
+            created_at: events.first()?.1,
+            ..Default::default()
+        };
+        let timed = events
+            .iter()
+            .map(|(event, time)| (event.clone(), Some(*time)))
+            .collect::<Vec<_>>();
+        drop(events);
+        session_final::prepare_turn(id, meta, &timed)
+    }
+
     fn append(&self, event: SessionEvent) -> BoxFut<Result<(), SessionError>> {
         self.events
             .lock()

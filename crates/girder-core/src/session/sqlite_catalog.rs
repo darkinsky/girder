@@ -135,13 +135,22 @@ impl SqliteSessionCatalog {
         else {
             return Ok(None);
         };
+        let rows = Self::timed_rows(&connection, id)?;
+        self.record_from_rows(id, sql_millis(updated_at), rows)
+            .map(Some)
+    }
+
+    fn timed_rows(
+        connection: &Connection,
+        id: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, RemoteError> {
         let mut statement = connection
             .prepare(
                 "SELECT event, event_time FROM session_events
                  WHERE session_id = ?1 ORDER BY seq",
             )
             .map_err(|error| RemoteError::Failed(error.to_string()))?;
-        let rows = statement
+        statement
             .query_map(params![id], |row| {
                 let time = row.get::<_, Option<i64>>(1)?;
                 Ok((
@@ -151,9 +160,7 @@ impl SqliteSessionCatalog {
             })
             .map_err(|error| RemoteError::Failed(error.to_string()))?
             .map(|row| row.map_err(|error| RemoteError::Failed(error.to_string())))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.record_from_rows(id, sql_millis(updated_at), rows)
-            .map(Some)
+            .collect()
     }
 
     fn header_sync(&self, id: &str) -> Result<Option<SessionHeaderMeta>, RemoteError> {
@@ -638,8 +645,7 @@ impl SessionCatalog for SqliteSessionCatalog {
             .is_some();
         exists.then(|| {
             Arc::new(SqliteSession {
-                connection: Arc::clone(&self.connection),
-                changed: Arc::clone(&self.changed),
+                catalog: self.clone(),
                 id: id.to_owned(),
             }) as Arc<dyn Session>
         })
@@ -647,15 +653,24 @@ impl SessionCatalog for SqliteSessionCatalog {
 }
 
 struct SqliteSession {
-    connection: Arc<Mutex<Connection>>,
-    changed: Arc<Notify>,
+    catalog: SqliteSessionCatalog,
     id: String,
 }
 
 impl Session for SqliteSession {
+    fn prepare_session_log(&self, _id: &str) -> Option<super::session_final::PreparedUpload> {
+        let header = self.catalog.header_sync(&self.id).ok()??;
+        let rows = SqliteSessionCatalog::timed_rows(&*self.catalog.lock().ok()?, &self.id).ok()?;
+        let events = rows
+            .into_iter()
+            .map(|(raw, time)| Some((serde_json::from_str(&raw).ok()?, time)))
+            .collect::<Option<Vec<_>>>()?;
+        super::session_final::prepare_turn(&self.id, header, &events)
+    }
+
     fn append(&self, event: SessionEvent) -> BoxFut<Result<(), crate::session::SessionError>> {
-        let connection = Arc::clone(&self.connection);
-        let changed = Arc::clone(&self.changed);
+        let connection = Arc::clone(&self.catalog.connection);
+        let changed = Arc::clone(&self.catalog.changed);
         let id = self.id.clone();
         Box::pin(async move {
             let raw = serde_json::to_string(&event).map_err(|error| {
@@ -695,7 +710,7 @@ impl Session for SqliteSession {
     }
 
     fn replay(&self) -> BoxFut<Result<Vec<SessionEvent>, crate::session::SessionError>> {
-        let connection = Arc::clone(&self.connection);
+        let connection = Arc::clone(&self.catalog.connection);
         let id = self.id.clone();
         Box::pin(async move {
             let connection = connection.lock().map_err(|_| {

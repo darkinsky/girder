@@ -21,9 +21,6 @@
 //! - **a block is reported once.** A session stuck behind one oversized event must not warn on
 //!   every request for the rest of its life.
 //!
-//! The module is included by path rather than through the crate's re-exports, so it compiles against
-//! this file as written even though the crate root does not declare it yet. Every path into the crate
-//! goes through `girder_core::…` for that reason.
 
 #![allow(
     clippy::unwrap_used,
@@ -33,8 +30,7 @@
     clippy::panic
 )]
 
-#[path = "../src/session/session_final.rs"]
-pub mod session_final_gap;
+use girder_core::session::session_final as session_final_gap;
 
 use girder_core::{SessionEvent, SurfaceOp};
 
@@ -333,9 +329,7 @@ fn an_opaque_record_that_is_not_ignorable_is_refused() {
 
 #[test]
 fn a_known_type_outside_the_surface_is_uploadable_as_log_only() {
-    // Includes the acceptance marker itself, whose type this crate models as a wire string rather
-    // than as a `SessionEvent` variant: a transport layer that refused it could never forward the
-    // evidence its own watermark fold depends on.
+    // The marker is part of the log but never part of the model-visible surface.
     for type_name in [
         "turn/start",
         "model/usage",
@@ -952,17 +946,16 @@ fn a_session_with_pending_events_prepares_a_field() {
 }
 
 #[test]
-fn a_fully_acknowledged_log_contributes_nothing() {
+fn an_empty_log_contributes_nothing() {
     let uploader = Uploader::new(Config::default());
     let mut cursor = SessionLogCursor::new();
     let request = UploadRequest {
         session_id: "s1",
         purpose: None,
     };
-    let events = vec![turn_start(1), user(2), acceptance(3, "s1", 4, 2)];
     assert_eq!(
         uploader
-            .prepare(&mut cursor, &header("s1"), &events, &request)
+            .prepare(&mut cursor, &header("s1"), &[], &request)
             .expect("a clean log prepares"),
         Preparation::Absent
     );
@@ -990,14 +983,48 @@ fn only_the_unacknowledged_tail_is_uploaded() {
     );
     assert_eq!(upload.value.after_seq, 2);
     assert_eq!(upload.through_seq(), 5);
-    assert_eq!(upload.value.events.len(), 2);
+    assert_eq!(upload.value.events.len(), 3);
     let seqs: Vec<_> = upload
         .value
         .events
         .iter()
         .map(|event| event["seq"].clone())
         .collect();
-    assert_eq!(seqs, vec![serde_json::json!(4), serde_json::json!(5)]);
+    assert_eq!(
+        seqs,
+        vec![
+            serde_json::json!(3),
+            serde_json::json!(4),
+            serde_json::json!(5)
+        ]
+    );
+}
+
+#[test]
+fn a_partial_acceptance_does_not_skip_the_next_pending_event() {
+    for first in [0, 1] {
+        let events = vec![
+            turn_start(first),
+            user(first + 1),
+            user(first + 2),
+            acceptance(first + 3, "s1", 4, first),
+        ];
+        let upload = ready(
+            Uploader::new(Config::default())
+                .prepare(
+                    &mut SessionLogCursor::new(),
+                    &header("s1"),
+                    &events,
+                    &UploadRequest {
+                        session_id: "s1",
+                        purpose: None,
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(upload.value.events[0]["seq"], first + 1);
+        assert_eq!(upload.value.events.len(), 3);
+    }
 }
 
 #[test]
@@ -1049,12 +1076,13 @@ fn an_accepted_field_is_not_resent() {
         9,
         upload.acceptance().data(),
     ));
-    assert_eq!(
+    let tail = ready(
         uploader
             .prepare(&mut cursor, &header("s1"), &events, &request)
             .expect("the acknowledged log prepares"),
-        Preparation::Absent
     );
+    assert_eq!(tail.value.events.len(), 1);
+    assert_eq!(tail.value.events[0]["type"], ACCEPTANCE_EVENT_TYPE);
 }
 
 #[test]
@@ -1192,10 +1220,4 @@ fn the_extension_version_is_the_only_one_written() {
     );
     assert_eq!(upload.value.version, EXTENSION_VERSION);
     assert_eq!(EXTENSION_VERSION, 1);
-}
-
-
-// Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
-mod session {
-    pub use super::session_final_gap as session_final;
 }

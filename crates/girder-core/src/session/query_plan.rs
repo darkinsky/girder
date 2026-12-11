@@ -14,7 +14,7 @@
 //! | `SQLite` engine, schema, cursor codec | `index.ts` (1,131), `schema.ts` (173) | **nothing** |
 //! | corpus resolution, observations, cold reads | `corpus.ts` (323), `observation.ts` (395), `cold-read.ts` (57), `sources.ts` (25) | `session.rs` reads a whole log; no live/persisted precedence |
 //! | event and lineage tracing | `tracing.ts` (254) | `fold_surface` is the substrate; no trace |
-//! | log export, Markdown, browser download controllers | `session-log-export` (1,828) | `session_export_rpc.rs` renders Markdown; no zip stream |
+//! | log export, Markdown, browser download controllers | `session-log-export` (1,828) | `session::export` packs JSONL into ZIP; HTTP download controllers stay host-side |
 //! | query grammar (implicit AND, `-`, `OR`, phrases, parentheses) | **not upstream** | `query_syntax.rs` (442) |
 //! | search over a catalogue | — | `session_query.rs` (416) |
 //!

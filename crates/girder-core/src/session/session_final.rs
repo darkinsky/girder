@@ -1,10 +1,7 @@
 //! The incremental session-log contribution for official `DeepSeek` requests.
 //!
-//! Corresponds to upstream `packages/session/session-log-deepseek` (396 source lines: `index.ts`
-//! 291, `types.ts` 105). This was the largest *completely* unported package in `packages/session`
-//! after [`crate::session::migration`], [`crate::session::telemetry`], and [`crate::session::extra`]:
-//! `grep` over `crates/` found no `dsh_session_log`, no `delivery-accepted` producer (only the
-//! migration tables *name* the event type), and no acceptance watermark anywhere.
+//! Corresponds to upstream `packages/session/session-log-deepseek`. The agent passes a [`TurnLog`]
+//! for ordinary turns; the DeepSeek transport prepares the field and appends its acceptance on 2xx.
 //!
 //! # What the package does
 //!
@@ -63,15 +60,6 @@
 //! accept  {"type":"session-log-deepseek/delivery-accepted",
 //!          "data":{"sessionId":"s1","sessionFormatVersion":4,"throughSeq":43}}
 //! ```
-//!
-//! This file is also compiled by `tests/session_final_gap.rs` through `#[path]`, so every import
-//! below goes through the crate root's public re-exports: in that build `crate::` names the test
-//! crate, and a `crate::…` path would fail to resolve.
-
-// The crate root has not been wired to this module yet, so in a library build nothing here has a
-// caller and `dead_code` would report a whole public surface as waste. The allow says that plainly
-// rather than leaving a reader to guess; the test target exercises every item below.
-#![allow(dead_code)]
 
 use std::fmt;
 
@@ -356,7 +344,7 @@ pub enum Placement {
 pub struct PendingEvent {
     /// The event's `type` tag.
     pub type_name: String,
-    /// One-based position in the log.
+    /// Position in the log (zero-based on the DSH wire).
     pub seq: u64,
     /// Wall-clock time in milliseconds since the Unix epoch.
     pub time: u64,
@@ -604,11 +592,6 @@ pub fn wire_event(event: &PendingEvent) -> Result<Value, EmitError> {
                     seq: event.seq,
                 });
             }
-            // An unknown *required* type is deliberately still uploaded. Refusing it here would
-            // make the acceptance marker (`session-log-deepseek/delivery-accepted`, which this
-            // crate has no `SessionEvent` variant for) impossible to forward, and this layer's job
-            // is faithful transport, not vocabulary policing: `validate_stored_records` is what
-            // refuses a required event the reader cannot fold, *before* it is loaded.
         }
         Placement::Opaque {
             surface_op,
@@ -1000,24 +983,25 @@ pub fn accepted_through(
         });
     }
     let mut through = fold.through_seq;
-    // The position the walk expects next. On a rescan this is the last already-folded event, so the
-    // seam between the cached prefix and the new tail is checked too; on a fresh scan it is `0`,
-    // which is what makes the crate's one-based sequence the only accepted start.
-    let mut previous = fold
+    // DSH starts at zero; older callers of this API use one-based positions.
+    let mut expected = fold
         .scanned_events
         .checked_sub(1)
         .and_then(|index| events.get(index))
-        .map_or(0, |event| event.seq);
+        .map_or_else(
+            || events.first().map_or(0, |event| event.seq.min(1)),
+            |event| event.seq.saturating_add(1),
+        );
     for event in &events[fold.scanned_events..] {
         // A pending tail is a contiguous run of positions: `afterSeq + 1..=throughSeq` is what a
         // receiver folds, so a hole would make the field describe one event it does not carry.
-        if event.seq != previous.saturating_add(1) {
+        if event.seq != expected {
             return Err(WatermarkError::NonContiguous {
-                expected: previous.saturating_add(1),
+                expected,
                 actual: event.seq,
             });
         }
-        previous = event.seq;
+        expected = event.seq.saturating_add(1);
         if event.type_name != ACCEPTANCE_EVENT_TYPE {
             continue;
         }
@@ -1033,11 +1017,13 @@ pub fn accepted_through(
 /// Kept as a value rather than appended directly for the same reason the field is returned rather
 /// than sent: this module has no session writer. The caller appends [`Self::data`] under
 /// [`ACCEPTANCE_EVENT_TYPE`] once the endpoint has answered.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AcceptanceEvent {
     /// The session the accepted delivery carried.
     pub session_id: String,
     /// The generation it was made in.
+    #[serde(default)]
     pub session_format_version: u64,
     /// The last event the accepted request included.
     pub through_seq: u64,
@@ -1290,6 +1276,57 @@ impl PreparedUpload {
     }
 }
 
+/// A session-bound ordinary turn. Direct and auxiliary provider calls carry no such handle.
+#[derive(Clone)]
+pub struct TurnLog {
+    /// Session identity used by the agent.
+    pub id: String,
+    /// The very same log used to prepare and record acceptance.
+    pub session: std::sync::Arc<dyn girder_core::Session>,
+}
+
+/// Prepare the native session's pending prefix, using durable positions and timestamps.
+pub(super) fn prepare_turn(
+    id: &str,
+    meta: girder_core::api::remote::SessionHeaderMeta,
+    events: &[(SessionEvent, Option<u64>)],
+) -> Option<PreparedUpload> {
+    // The native catalog has no inherited cut; do not claim a seeded log inherited zero rows.
+    if id.is_empty() || meta.is_seeded {
+        return None;
+    }
+    let mut header = HeaderFacts::new(
+        girder_core::FormatVersion::CURRENT.as_number(),
+        id,
+        meta.created_at,
+    );
+    header.cwd = meta.cwd;
+    header.parent_session = meta.parent_session;
+    header.origin = meta.origin;
+    header.agent_preset = meta.agent_preset;
+    header.delegation_depth = meta.delegation_depth;
+    let events = events
+        .iter()
+        .enumerate()
+        .map(|(index, (event, time))| {
+            PendingEvent::append(event, index as u64, time.unwrap_or(header.created_at)).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let request = UploadRequest {
+        session_id: id,
+        purpose: None,
+    };
+    match Uploader::new(Config::default()).prepare(
+        &mut SessionLogCursor::new(),
+        &header,
+        &events,
+        &request,
+    ) {
+        Ok(Preparation::Ready(upload)) => Some(upload),
+        _ => None,
+    }
+}
+
 /// What one prepare attempt produced.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Preparation {
@@ -1426,9 +1463,10 @@ impl Uploader {
             return Ok(Preparation::Excluded);
         }
         let after_seq = accepted_through(events, header, &mut cursor.fold)?;
-        // `after_seq` is at least `-1`, so the first pending index is at most `0`.
-        let start = usize::try_from(after_seq.saturating_add(1)).unwrap_or(usize::MAX);
-        let pending = events.get(start..).unwrap_or(&[]);
+        let start = u64::try_from(after_seq).map_or(0, |through| {
+            events.partition_point(|event| event.seq <= through)
+        });
+        let pending = &events[start..];
         if pending.is_empty() {
             return Ok(Preparation::Absent);
         }

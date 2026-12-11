@@ -419,47 +419,6 @@ pub async fn run_bash(
     run_shell_program(program, script, options, cancel).await
 }
 
-/// Runs `program` with `args` under the same policy and confinement as [`run_bash`].
-pub(crate) async fn run_program(
-    program: &str,
-    args: &[String],
-    options: &ExecOptions,
-    cancel: &CancellationToken,
-) -> Result<ExecOutput, ExecError> {
-    if let Some(policy) = &options.policy {
-        for path in &options.declared_writes {
-            policy.check_write(path)?;
-        }
-    }
-    let (program, args) = launch_argv(program, args, options)?;
-    let mut spawn =
-        crate::shell::subprocess::SpawnOptions::new(program, args).with_timeout(options.timeout);
-    if let Some(cwd) = &options.cwd {
-        spawn = spawn.with_cwd(cwd.clone());
-    }
-    if options.clear_environment {
-        spawn = spawn.with_cleared_environment();
-    }
-    for (name, value) in &options.environment {
-        spawn = spawn.with_env(name.clone(), value.clone());
-    }
-    match crate::shell::subprocess::run(spawn, cancel.clone()).await {
-        Ok(outcome) => Ok(ExecOutput {
-            stdout: outcome.stdout,
-            stderr: outcome.stderr,
-            code: outcome.code,
-        }),
-        Err(crate::shell::subprocess::ProcessError::Timeout { seconds }) => {
-            Err(ExecError::Timeout { seconds })
-        }
-        Err(crate::shell::subprocess::ProcessError::Cancelled) => Err(ExecError::Cancelled),
-        Err(crate::shell::subprocess::ProcessError::Spawn { program, source }) => {
-            Err(ExecError::Spawn { program, source })
-        }
-        Err(crate::shell::subprocess::ProcessError::Io(error)) => Err(ExecError::Io(error)),
-    }
-}
-
 /// The platform name `platform_chain` expects.
 fn host_os() -> &'static str {
     if cfg!(target_os = "linux") {
@@ -473,24 +432,25 @@ fn host_os() -> &'static str {
     }
 }
 
-/// Wraps a shell argv in the host's confining runner, or refuses.
-///
-/// `None` and `danger-full-access` return the original argv. Every other mode goes through
-/// [`crate::sandbox::policy::confine`]. A host with no usable runner gets
-/// [`ExecError::SandboxUnavailable`] and the command is not started.
-fn confined_argv(
+async fn run_shell_program(
     program: &str,
     script: &str,
     options: &ExecOptions,
-) -> Result<(String, Vec<String>), ExecError> {
-    launch_argv(program, &["-c".to_owned(), script.to_owned()], options)
+    cancel: &CancellationToken,
+) -> Result<ExecOutput, ExecError> {
+    run_program(
+        program,
+        &["-c".to_owned(), script.to_owned()],
+        options,
+        cancel,
+    )
+    .await
 }
 
 /// The argv that starts `program` under the same confinement as a shell command.
 ///
 /// `None` and `danger-full-access` return the program unchanged. Every other mode is wrapped by
-/// bubblewrap, the Landlock launcher, or the user-namespace launcher, in that order. A host with
-/// no usable backend refuses.
+/// the host's sandbox runner. A host with no usable backend refuses.
 pub(crate) fn launch_argv(
     program: &str,
     args: &[String],
@@ -543,17 +503,12 @@ pub(crate) fn launch_argv(
     Ok((wrapped, parts.collect()))
 }
 
-/// The shared implementation both entry points call.
-///
-/// One body rather than two near-identical ones: the two differed only in the program name, while
-/// duplicating the pipe draining, the process-group kill, and the timeout race. A fix to any of
-/// those had to be made twice, and the second copy was the one likely to be forgotten.
-async fn run_shell_program(
+/// Prepares the same policy, working directory and environment for a foreground run or a job.
+pub(crate) fn prepare_spawn(
     program: &str,
-    script: &str,
+    args: &[String],
     options: &ExecOptions,
-    cancel: &CancellationToken,
-) -> Result<ExecOutput, ExecError> {
+) -> Result<crate::shell::subprocess::SpawnOptions, ExecError> {
     // The policy check runs before anything is spawned: refusing after the fact is not refusing.
     if let Some(policy) = &options.policy {
         for path in &options.declared_writes {
@@ -561,11 +516,8 @@ async fn run_shell_program(
         }
     }
 
-    let (program, args) = confined_argv(program, script, options)?;
+    let (program, args) = launch_argv(program, args, options)?;
 
-    // Process mechanics live in `subprocess`; this function's job is to turn a script and a policy
-    // into a spawn request and translate the outcome. Duplicating the pipe drain and the group kill
-    // here is what made the earlier version need every fix twice.
     let mut spawn =
         crate::shell::subprocess::SpawnOptions::new(program, args).with_timeout(options.timeout);
     if let Some(cwd) = &options.cwd {
@@ -596,6 +548,17 @@ async fn run_shell_program(
         spawn = spawn.with_env(name.clone(), value.clone());
     }
 
+    Ok(spawn)
+}
+
+/// Runs `program` with `args` under the same policy and confinement as [`run_bash`].
+pub(crate) async fn run_program(
+    program: &str,
+    args: &[String],
+    options: &ExecOptions,
+    cancel: &CancellationToken,
+) -> Result<ExecOutput, ExecError> {
+    let spawn = prepare_spawn(program, args, options)?;
     match crate::shell::subprocess::run(spawn, cancel.clone()).await {
         Ok(outcome) => Ok(ExecOutput {
             stdout: outcome.stdout,
@@ -615,8 +578,7 @@ async fn run_shell_program(
 
 #[must_use]
 pub fn has_program(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+    crate::terminal::env::resolve(program).is_some()
 }
 
 /// Performs a functional bwrap probe instead of treating a binary on `PATH` as enforcement.
@@ -626,20 +588,18 @@ pub fn has_program(program: &str) -> bool {
 /// with a misleading shell error.
 #[must_use]
 pub fn bwrap_usable() -> bool {
-    has_program("bwrap")
-        && std::process::Command::new("bwrap")
-            .args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "/bin/true",
-            ])
-            .status()
-            .is_ok_and(|status| status.success())
+    let policy = crate::sandbox::policy::ExecutionPolicy::read_only("/");
+    let Ok(args) = crate::sandbox::policy::bwrap_profile_args(&policy) else {
+        return false;
+    };
+    std::process::Command::new("bwrap")
+        .args(args)
+        .args(["--", "/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn shell_tool_parameters() -> serde_json::Value {
@@ -743,7 +703,9 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     .and_then(serde_json::Value::as_str)
                     .filter(|command| !command.trim().is_empty())
                 else {
-                    return Ok(crate::core::tools::ToolResult::error("`command` is required"));
+                    return Ok(crate::core::tools::ToolResult::error(
+                        "`command` is required",
+                    ));
                 };
                 if args
                     .get("description")
@@ -780,7 +742,7 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                 let effective = ctx
                     .session_sandbox
                     .or(Some(crate::shell::SandboxMode::WorkspaceWrite));
-                let escalated = match escalate_bash(&args, effective, &ctx).await {
+                let escalated = match escalate_shell("pwsh", &args, effective, &ctx).await {
                     Ok(mode) => mode,
                     Err(message) => return Ok(crate::core::tools::ToolResult::error(message)),
                 };
@@ -810,6 +772,19 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     .or(base_dir)
                     .unwrap_or_else(|| workspace.clone());
 
+                let argv = [
+                    "-NoProfile".to_owned(),
+                    "-NoLogo".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    command.to_owned(),
+                ];
+                let mut options = ExecOptions::default()
+                    .with_cwd(&effective_cwd)
+                    .with_workspace(&workspace)
+                    .with_policy(PathPolicy::new(&workspace).confined(mode))
+                    .with_confine(mode)
+                    .with_baseline_environment();
                 if run_in_background {
                     let Some(jobs) = ctx.jobs.as_ref() else {
                         return Ok(crate::core::tools::ToolResult::error(
@@ -823,14 +798,9 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     match crate::jobs::job_tools::spawn_background_shell_job(
                         jobs,
                         "pwsh",
-                        vec![
-                            "-NoLogo".to_owned(),
-                            "-NonInteractive".to_owned(),
-                            "-Command".to_owned(),
-                            command.to_owned(),
-                        ],
+                        &argv,
                         label,
-                        Some(&effective_cwd),
+                        &options,
                         Some(ctx.execution.agent_id.as_str()),
                     ) {
                         Ok(job_id) => {
@@ -848,23 +818,15 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     }
                 }
 
-                let script = format!(
-                    "pwsh -NoLogo -NonInteractive -Command {}",
-                    shell_quote(command)
-                );
-                let mut options = ExecOptions::default().with_baseline_environment();
                 if let Some(ms) = timeout_override {
                     options.timeout = Duration::from_millis(ms);
                 }
                 let timeout_ms = u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX);
-                options.cwd = Some(effective_cwd.clone());
-                options.workspace = Some(workspace.clone());
-                options.policy = Some(PathPolicy::new(&workspace).confined(mode));
-                options.confine = Some(mode);
-                match run_bash(&script, &options, &ctx.cancel).await {
+                match run_program("pwsh", &argv, &options, &ctx.cancel).await {
                     Ok(output) => {
                         let _ = ctx.forget_all();
-                        let value = foreground_value(&effective_cwd, &output, timeout_ms, Some(mode));
+                        let value =
+                            foreground_value(&effective_cwd, &output, timeout_ms, Some(mode));
                         Ok(crate::core::tools::ToolResult::with_value(
                             output.to_model_text(),
                             value,
@@ -886,13 +848,23 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
     );
 }
 
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// One startup line describing whether `workspace-write` can be enforced on this host.
 #[must_use]
 pub fn sandbox_host_line() -> String {
+    match host_os() {
+        "linux" => {}
+        "darwin" if has_program("sandbox-exec") => {
+            return "sandbox: workspace-write uses macOS sandbox-exec (Seatbelt)".to_owned();
+        }
+        "darwin" => {
+            return "sandbox: workspace-write is unavailable (sandbox-exec is not installed)"
+                .to_owned();
+        }
+        "win32" => {
+            return "sandbox: workspace-write uses the Windows ACL restricted-token runner (partial enforcement)".to_owned();
+        }
+        _ => return "sandbox: workspace-write has no runner on this platform".to_owned(),
+    }
     if bwrap_usable() {
         return "sandbox: workspace-write is enforced with bubblewrap".to_owned();
     }
@@ -925,7 +897,8 @@ pub fn sandbox_host_line() -> String {
 ///
 /// `Ok(None)` means the call did not ask to widen. `Ok(Some)` is the mode the person approved.
 /// `Err` is the sentence the model should read: a malformed pair, a refusal, or no one to ask.
-async fn escalate_bash(
+async fn escalate_shell(
+    tool_name: &str,
     args: &serde_json::Value,
     effective: Option<crate::shell::SandboxMode>,
     ctx: &crate::core::tools::ToolRunContext,
@@ -959,7 +932,7 @@ async fn escalate_bash(
         approver,
         agent: Some(agent),
         call_id,
-        tool_name: "bash",
+        tool_name,
         signal: Some(&ctx.cancel),
     };
     let request = crate::sandbox::policy::EscalationRequest {
@@ -1055,7 +1028,7 @@ pub fn bash_tool_with_persistent_shell(
                     };
 
                     let effective = ctx.session_sandbox.or(policy.confine);
-                    let escalated = match escalate_bash(&args, effective, &ctx).await {
+                    let escalated = match escalate_shell("bash", &args, effective, &ctx).await {
                         Ok(mode) => mode,
                         Err(message) => {
                             return Ok(crate::core::tools::ToolResult::error(message));
@@ -1158,9 +1131,9 @@ pub fn bash_tool_with_persistent_shell(
                         match crate::jobs::job_tools::spawn_background_shell_job(
                             jobs,
                             shell,
-                            vec!["-c".to_owned(), command.clone()],
+                            &["-c".to_owned(), command.clone()],
                             &description,
-                            Some(&effective_cwd),
+                            &options,
                             Some(ctx.execution.agent_id.as_str()),
                         ) {
                             Ok(job_id) => {
@@ -1252,9 +1225,9 @@ pub async fn read_file(path: &Path, policy: &PathPolicy) -> Result<String, ExecE
 // ---- what this module does not do ----------------------------------------------------------------
 //
 // Declared-path checks are not kernel confinement. Linux confinement is the bwrap or landlock
-// wrap in `confined_argv`; a host with neither refuses the command. What remains advisory:
+// wrap in `launch_argv`; a host with neither refuses the command. What remains advisory:
 //
-// - A path policy checks *declared* writes before the process exists. `confined_argv` additionally
+// - A path policy checks *declared* writes before the process exists. `launch_argv` additionally
 //   wraps the process in bubblewrap or Landlock when this host can enforce one, and refuses the
 //   spawn when it cannot.
 

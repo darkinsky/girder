@@ -27,6 +27,7 @@ impl WorkflowEngine for Scripted {
         &self,
         _request: WorkflowStartRequest,
         report: Arc<dyn Fn(WorkflowEvent) + Send + Sync>,
+        _cancel: tokio_util::sync::CancellationToken,
     ) -> girder_core::BoxFut<Result<serde_json::Value, String>> {
         let phases: Vec<String> = self.phases.iter().map(|name| (*name).to_owned()).collect();
         let agents: Vec<String> = self.agents.iter().map(|name| (*name).to_owned()).collect();

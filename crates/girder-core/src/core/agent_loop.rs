@@ -2605,7 +2605,13 @@ fn turn_stream<'a>(
                 yield Err(LoopError::Cancelled);
                 return;
             }
-            match active_provider.stream(request, cancel.clone()).await {
+            let log = crate::session::session_final::TurnLog {
+                id: context.agent.as_ref()
+                    .map_or(context.agent_id.as_str(), |agent| agent.session_id().as_str())
+                    .to_owned(),
+                session: Arc::clone(&context.session),
+            };
+            match active_provider.stream_with_session(request, cancel.clone(), Some(log)).await {
                 Ok(stream) => {
                     // A provider may return successfully after cancellation when its own future
                     // cannot observe the token while waiting for a response. Do not turn that

@@ -22,10 +22,21 @@ fn a_kernel_without_landlock_refuses_the_probe() {
     let code = girder_core::sandbox::landlock::landlock_run(&[OsString::from("--probe")]);
     assert_eq!(code, 125);
     assert!(girder_core::sandbox::landlock::probe().is_none());
+}
+
+#[test]
+fn host_diagnostic_names_the_platform_backend() {
     let line = girder_core::sandbox_host_line();
-    assert!(
-        line.contains("this kernel has no Landlock"),
-        "{line}"
-    );
-    assert!(line.contains("bubblewrap is not installed") || line.contains("bubblewrap is installed"));
+    match std::env::consts::OS {
+        "linux" if girder_core::bwrap_usable() => {
+            assert!(line.contains("enforced with bubblewrap"))
+        }
+        "linux" if girder_core::landlock_abi().is_none() => {
+            assert!(line.contains("this kernel has no Landlock"), "{line}");
+        }
+        "linux" => assert!(line.to_ascii_lowercase().contains("landlock"), "{line}"),
+        "macos" => assert!(line.contains("sandbox-exec"), "{line}"),
+        "windows" => assert!(line.contains("Windows ACL"), "{line}"),
+        _ => assert!(line.contains("no runner"), "{line}"),
+    }
 }

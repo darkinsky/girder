@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::core::scope::BoxFut;
 
@@ -273,12 +274,17 @@ pub enum WorkflowError {
 pub trait Engine: Send + Sync {
     /// Runs the script, reporting phases and agents as they happen.
     ///
+    /// `cancel` is the run's interrupt: when the registry cancels the run (or the tool call that
+    /// started it is cancelled), the token fires so an engine that spawned a child can kill it
+    /// instead of leaving orphan work after the status already says Cancelled.
+    ///
     /// The callback shape rather than a stream: a run produces a handful of events over its life, and a stream
     /// would make the caller own backpressure for a volume that does not exist.
     fn run(
         &self,
         request: StartRequest,
         report: Arc<dyn Fn(Event) + Send + Sync>,
+        cancel: CancellationToken,
     ) -> BoxFut<Result<serde_json::Value, String>>;
 }
 
@@ -327,6 +333,8 @@ pub struct Registry {
     /// Held weakly by the callback: a strong reference would keep the table alive for the process's life, and
     /// a registry that outlived its owner would accumulate runs nobody reads.
     shared: Arc<std::sync::Mutex<BTreeMap<String, Run>>>,
+    /// Per-run cancel tokens so [`Self::cancel`] reaches the engine's child process.
+    cancels: Arc<std::sync::Mutex<BTreeMap<String, CancellationToken>>>,
     engine: Option<Arc<dyn Engine>>,
 }
 
@@ -362,6 +370,7 @@ impl Registry {
     pub fn with_engine(engine: Arc<dyn Engine>) -> Self {
         Self {
             shared: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            cancels: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             engine: Some(engine),
         }
     }
@@ -424,6 +433,12 @@ impl Registry {
             },
         );
 
+        let cancel = CancellationToken::new();
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_string(), cancel.clone());
+
         // The callback keys on an owned copy: the borrow of `id` cannot outlive this function, and the report
         // fires while the engine runs.
         let key = id.to_string();
@@ -437,9 +452,17 @@ impl Registry {
             }
         });
 
-        let outcome = engine.run(request, report).await;
+        let outcome = engine.run(request, report, cancel).await;
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id.as_str());
         let mut runs = self.lock();
         let run = runs.get_mut(id.as_str()).expect("inserted above");
+        // A cancel that raced the engine finishing wins: status already says Cancelled.
+        if matches!(run.status, Status::Cancelled) {
+            return Ok(run.clone());
+        }
         match outcome {
             Ok(value) => {
                 run.status = Status::Completed;
@@ -458,7 +481,7 @@ impl Registry {
         Ok(run.clone())
     }
 
-    /// Cancels a run.
+    /// Cancels a run and signals its engine so child work can stop.
     ///
     /// # Errors
     ///
@@ -475,6 +498,15 @@ impl Registry {
             });
         }
         run.status = Status::Cancelled;
+        drop(runs);
+        if let Some(token) = self
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
+        {
+            token.cancel();
+        }
         Ok(Status::Cancelled)
     }
 

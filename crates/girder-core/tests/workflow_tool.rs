@@ -40,6 +40,7 @@ impl WorkflowEngine for Scripted {
         &self,
         request: WorkflowStartRequest,
         report: Arc<dyn Fn(WorkflowEvent) + Send + Sync>,
+        _cancel: tokio_util::sync::CancellationToken,
     ) -> girder_core::BoxFut<Result<serde_json::Value, String>> {
         let phases: Vec<String> = self.phases.iter().map(|name| (*name).to_owned()).collect();
         let agents: Vec<String> = self.agents.iter().map(|name| (*name).to_owned()).collect();
@@ -83,10 +84,11 @@ impl WorkflowEngine for Blocking {
         &self,
         _request: WorkflowStartRequest,
         _report: Arc<dyn Fn(WorkflowEvent) + Send + Sync>,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> girder_core::BoxFut<Result<serde_json::Value, String>> {
-        Box::pin(async {
-            std::future::pending::<()>().await;
-            Ok(serde_json::Value::Null)
+        Box::pin(async move {
+            cancel.cancelled().await;
+            Err("cancelled".to_owned())
         })
     }
 }

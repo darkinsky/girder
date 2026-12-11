@@ -114,19 +114,28 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Mode) -> Result<(), Atom
         std::fs::create_dir_all(parent).map_err(|error| write_error(parent, error))?;
     }
 
-    // A random sibling name, so two concurrent writers do not collide on one staging file. The pid and a
-    // counter rather than a cryptographic random: a collision needs two writers in one process within
-    // one nanosecond, and this crate should not gain a randomness dependency for a name.
-    let sibling = sibling_path(path);
+    // A crashed writer can leave a sibling behind and its pid can later be reused.
+    // Only clean up a sibling that this attempt actually created.
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(mode.0);
+    }
+    let (sibling, file) = loop {
+        let sibling = sibling_path(path);
+        match open.open(&sibling) {
+            Ok(file) => break (sibling, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(write_error(&sibling, error)),
+        }
+    };
 
     let result = (|| {
         {
             use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&sibling)
-                .map_err(|error| write_error(&sibling, error))?;
+            let mut file = file;
             file.write_all(contents)
                 .map_err(|error| write_error(&sibling, error))?;
             // Fsync before the rename: without it a crash can leave the *new* name pointing at

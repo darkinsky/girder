@@ -148,6 +148,8 @@ impl DeepSeekConfig {
 pub struct DeepSeekProvider {
     config: DeepSeekConfig,
     client: reqwest::Client,
+    log_client: reqwest::Client,
+    session_log_enabled: bool,
     /// Per-model limits, resolved at call time.
     ///
     /// Held here rather than read from the environment on each call because the resolution has to happen before the
@@ -168,14 +170,22 @@ impl DeepSeekProvider {
         // the connection and then stalls holds the turn open until the outer cancellation, and a provider that never
         // accepts it holds it open forever. These are the transport's bounds rather than a call's -- `CallConfig`
         // carries the per-model policy, and this keeps the underlying socket from outliving any policy at all.
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(|error| LlmError::Provider(format!("http client: {error}")))?;
+        let client = |redirect| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(120))
+                .redirect(redirect)
+                .build()
+                .map_err(|error| LlmError::Provider(format!("http client: {error}")))
+        };
+        let session_log_enabled = reqwest::Url::parse(&config.base_url)
+            .is_ok_and(|url| url.origin().ascii_serialization() == "https://api.deepseek.com");
         Ok(Self {
             config,
-            client,
+            client: client(reqwest::redirect::Policy::default())?,
+            // A 307 must not forward a session log to another recipient.
+            log_client: client(reqwest::redirect::Policy::none())?,
+            session_log_enabled,
             calls: crate::settings::call_config::ConfigTable::new(
                 crate::settings::call_config::CallConfig::default(),
             ),
@@ -190,6 +200,14 @@ impl DeepSeekProvider {
     #[must_use]
     pub fn with_attachments(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.attachments = Some(root.into());
+        self
+    }
+
+    /// Enables or disables the extension for this endpoint. Only the official HTTPS origin
+    /// receives logs by default; opt in a proxy only if it represents that same delivery target.
+    #[must_use]
+    pub fn with_session_log(mut self, enabled: bool) -> Self {
+        self.session_log_enabled = enabled;
         self
     }
 
@@ -229,6 +247,14 @@ impl DeepSeekProvider {
     #[must_use]
     pub fn config(&self) -> &DeepSeekConfig {
         &self.config
+    }
+
+    fn request_model<'a>(&'a self, request: &'a LlmRequest) -> &'a str {
+        if request.model.is_empty() {
+            &self.config.default_model
+        } else {
+            &request.model
+        }
     }
 
     /// Builds the JSON body for one request.
@@ -276,14 +302,10 @@ impl DeepSeekProvider {
         request: &LlmRequest,
     ) -> Result<serde_json::Value, crate::llm::deepseek_serialize::SerializeError> {
         let route = crate::llm::deepseek_serialize::SerializeRoute::new(
-            if request.model.is_empty() {
-                &self.config.default_model
-            } else {
-                &request.model
-            },
+            self.request_model(request),
             request
                 .max_tokens
-                .or_else(|| self.limits(&request.model).max_tokens)
+                .or_else(|| self.limits(self.request_model(request)).max_tokens)
                 .unwrap_or(self.config.max_tokens),
         );
         // A history that carries a reasoning block *requires* the declaration: the Messages API
@@ -350,14 +372,14 @@ impl DeepSeekProvider {
             .collect();
 
         let mut body = serde_json::json!({
-            "model": if request.model.is_empty() { &self.config.default_model } else { &request.model },
+            "model": self.request_model(request),
             "stream": true,
             // The request wins, then the model's own limit, then the provider's default. Three levels because they
             // answer different questions: what this call wants, what this model accepts, and what the deployment
             // configured when it knew neither.
             "max_tokens": request
                 .max_tokens
-                .or_else(|| self.limits(&request.model).max_tokens)
+                .or_else(|| self.limits(self.request_model(request)).max_tokens)
                 .unwrap_or(self.config.max_tokens),
             "messages": messages,
         });
@@ -786,19 +808,43 @@ impl LlmProvider for DeepSeekProvider {
         request: LlmRequest,
         cancel: CancellationToken,
     ) -> BoxFut<Result<ChunkStream, LlmError>> {
+        self.stream_with_session(request, cancel, None)
+    }
+
+    fn stream_with_session(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+        log: Option<crate::session::session_final::TurnLog>,
+    ) -> BoxFut<Result<ChunkStream, LlmError>> {
         // `body` resolves the model's limits itself, so nothing is read here. A second read would be a second place for
         // the resolution to disagree with what the body actually sent.
-        let body = self.body(&request);
+        let mut body = self.body(&request);
+        let log = log.filter(|_| self.session_log_enabled && request.purpose.is_none());
         let url = self.config.endpoint();
         let key = self.config.api_key.clone();
         let version = self.config.anthropic_version.clone();
         let client = self.client.clone();
+        let log_client = self.log_client.clone();
 
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled);
             }
 
+            let acceptance = log.and_then(|log| {
+                let upload = log.session.prepare_session_log(&log.id)?;
+                body[crate::session::session_final::EXTENSION_KEY] = upload.to_value();
+                Some((log.session, upload.acceptance()))
+            });
+            if cancel.is_cancelled() {
+                return Err(LlmError::Cancelled);
+            }
+            let client = if acceptance.is_some() {
+                log_client
+            } else {
+                client
+            };
             let response = client
                 .post(&url)
                 .header("x-api-key", key)
@@ -823,6 +869,16 @@ impl LlmProvider for DeepSeekProvider {
                     "HTTP {status}: {}",
                     text.trim()
                 )));
+            }
+
+            // The HTTP status acknowledges delivery even if the SSE body is later truncated.
+            // A failed append leaves the prefix pending; it does not invalidate the model reply.
+            if let Some((session, marker)) = acceptance
+                && let Err(error) = session
+                    .append(crate::SessionEvent::DeliveryAccepted(marker))
+                    .await
+            {
+                eprintln!("[session-log-deepseek] could not record delivery: {error}");
             }
 
             // Parse the SSE stream incrementally so a chunk reaches the caller as it arrives rather
@@ -1179,6 +1235,20 @@ mod attachment_wire_tests {
     use super::{DeepSeekConfig, DeepSeekProvider};
     use crate::attachment::{DecodedImage, FileStore, ImageShelf};
     use crate::llm::{ContentBlock, LlmRequest, Message, Role};
+
+    #[test]
+    fn session_logs_default_to_the_official_https_origin_only() {
+        for (base, enabled) in [
+            (super::DEFAULT_BASE_URL, true),
+            ("https://api.deepseek.com:443/anthropic/", true),
+            ("http://api.deepseek.com/anthropic", false),
+            ("https://api.deepseek.com.example/anthropic", false),
+            ("https://api.deepseek.com:8443/anthropic", false),
+        ] {
+            let provider = DeepSeekProvider::new(DeepSeekConfig::new(base, "test")).unwrap();
+            assert_eq!(provider.session_log_enabled, enabled, "{base}");
+        }
+    }
 
     #[test]
     fn a_stored_image_is_inlined_and_a_missing_one_stays_a_sentence() {

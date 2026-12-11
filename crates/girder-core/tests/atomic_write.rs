@@ -107,6 +107,40 @@ fn a_failed_write_leaves_no_staging_file() {
 }
 
 #[test]
+fn a_leftover_staging_name_is_not_reused_or_removed() {
+    // A fresh process starts its sibling sequence at zero, even when the suite runs in parallel.
+    const CHILD: &str = "GIRDER_TEST_STAGING_COLLISION";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_leftover_staging_name_is_not_reused_or_removed",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let dir = scratch("collision");
+    let leftover = dir.join(format!(".spill.txt.tmp-{}-0", std::process::id()));
+    std::fs::write(&leftover, "previous attempt").unwrap();
+    let target = dir.join("spill.txt");
+    write_text_atomic(&target, "new spill", Mode::PRIVATE).unwrap();
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "new spill");
+    assert_eq!(
+        std::fs::read_to_string(leftover).unwrap(),
+        "previous attempt"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_reader_never_sees_a_partial_write() {
     // The property the rename exists for: a concurrent reader sees one whole value or the other.
     let dir = scratch("concurrent-read");

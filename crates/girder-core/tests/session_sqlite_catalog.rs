@@ -21,7 +21,26 @@ async fn sqlite_catalog_persists_sessions_and_events() {
     assert_eq!(record.events, vec![SessionEvent::TurnStart { turn: 1 }]);
     assert_eq!(catalog.list().await.len(), 1);
 
+    let upload = session.prepare_session_log("agent").unwrap();
+    assert_eq!(upload.value.session.id, "session-1");
+    assert_eq!(upload.through_seq(), 0);
+    session
+        .append(SessionEvent::DeliveryAccepted(upload.acceptance()))
+        .await
+        .unwrap();
     drop(session);
+    drop(catalog);
+    let catalog = SqliteSessionCatalog::open(&path).unwrap();
+    let next = catalog
+        .open("session-1")
+        .unwrap()
+        .prepare_session_log("agent")
+        .unwrap();
+    assert_eq!(next.value.after_seq, 0);
+    assert_eq!(
+        next.value.events[0]["type"],
+        "session-log-deepseek/delivery-accepted"
+    );
     drop(catalog);
     let _ = std::fs::remove_file(path);
 }

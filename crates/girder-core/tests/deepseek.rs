@@ -423,7 +423,7 @@ async fn mock_server(
     Arc<Mutex<Vec<serde_json::Value>>>,
     Arc<Mutex<Vec<String>>>,
 ) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -436,24 +436,31 @@ async fn mock_server(
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
         };
-        let mut buffer = vec![0u8; 65536];
-        let Ok(read) = socket.read(&mut buffer).await else {
-            return;
-        };
-        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-
-        // Record the path and JSON body.
-        if let Some(first_line) = request.lines().next() {
-            if let Some(path) = first_line.split_whitespace().nth(1) {
-                recorded_paths.lock().unwrap().push(path.to_owned());
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        recorded_paths
+            .lock()
+            .unwrap()
+            .push(line.split_whitespace().nth(1).unwrap().to_owned());
+        let mut length = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
             }
         }
-        if let Some(index) = request.find("\r\n\r\n") {
-            let body = &request[index + 4..];
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-                recorded_bodies.lock().unwrap().push(value);
-            }
-        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        recorded_bodies
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&body).unwrap());
 
         let headers = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -545,6 +552,94 @@ async fn the_provider_posts_to_messages_and_streams_chunks() {
 }
 
 #[tokio::test]
+async fn an_agent_turn_sends_and_checkpoints_exactly_its_log_prefix() {
+    use girder_core::session::session_final::EXTENSION_KEY;
+    use girder_core::{
+        AgentId, EventBus, LoopContext, RetryingProvider, Session, SessionEvent, SessionStore,
+        ToolRegistry,
+    };
+    let (base, bodies, _) = mock_server(recorded_sse()).await;
+    let deepseek = DeepSeekProvider::new(DeepSeekConfig::new(base, "test-key"))
+        .unwrap()
+        .with_session_log(true);
+    let provider = RetryingProvider::new(Arc::new(deepseek), Default::default());
+    let root = std::env::temp_dir().join(format!(
+        "girder-turn-log-{}-{}",
+        std::process::id(),
+        girder_core::now_millis()
+    ));
+    let path = root.join("session-1.jsonl.zst");
+    let store = SessionStore::new(&path);
+    store
+        .touch_with_header(
+            &serde_json::json!({"type":"session","version":4,"createdAt":123,"cwd":"/work"}),
+        )
+        .unwrap();
+    let context = LoopContext::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::default()),
+        Arc::new(store),
+        Arc::new(EventBus::new()),
+        "deepseek-chat",
+        AgentId::new("agent-1").unwrap(),
+    );
+    let results: Vec<_> = girder_core::run(Arc::new(context), "hello", CancellationToken::new())
+        .collect()
+        .await;
+    assert!(results.iter().all(Result::is_ok));
+    let field = &bodies.lock().unwrap()[0][EXTENSION_KEY];
+    assert_eq!(field["session"]["id"], "session-1");
+    assert_eq!(field["session"]["createdAt"], 123);
+    assert_eq!(field["session"]["cwd"], "/work");
+    assert_eq!(field["afterSeq"], -1);
+    assert_eq!(field["events"][0]["seq"], 0);
+    let through = field["throughSeq"].as_u64().unwrap();
+    assert_eq!(
+        field["events"].as_array().unwrap().len() as u64,
+        through + 1
+    );
+    let reopened = SessionStore::new(&path);
+    let events = reopened.read_all().unwrap();
+    assert!(
+        matches!(&events[(through + 1) as usize], SessionEvent::DeliveryAccepted(ack) if ack.through_seq == through)
+    );
+    let next = reopened.prepare_session_log("agent-1").unwrap().to_value();
+    assert_eq!(next["afterSeq"], through);
+    assert_eq!(next["events"][0]["seq"], through + 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_compatible_gateway_and_an_auxiliary_call_do_not_upload_or_acknowledge() {
+    use girder_core::session::session_final::{EXTENSION_KEY, TurnLog};
+    use girder_core::{MemorySession, Session, SessionEvent};
+    let session = Arc::new(MemorySession::new());
+    session
+        .append(SessionEvent::TurnStart { turn: 1 })
+        .await
+        .unwrap();
+    for purpose in [None, Some("compaction")] {
+        let (base, bodies, _) = mock_server(recorded_sse()).await;
+        let mut provider = DeepSeekProvider::new(DeepSeekConfig::new(base, "test-key")).unwrap();
+        let mut request = LlmRequest::new("m", vec![]);
+        if let Some(purpose) = purpose {
+            provider = provider.with_session_log(true);
+            request = request.with_purpose(purpose);
+        }
+        let log = TurnLog {
+            id: "s1".into(),
+            session: session.clone(),
+        };
+        let _stream = provider
+            .stream_with_session(request, CancellationToken::new(), Some(log))
+            .await
+            .unwrap();
+        assert!(bodies.lock().unwrap()[0].get(EXTENSION_KEY).is_none());
+        assert_eq!(session.events().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_truncated_stream_is_reported_as_an_error_finish() {
     // A stream that ends without `message_stop` is incomplete; silently accepting it would make a
     // network cut look like a complete answer.
@@ -593,10 +688,25 @@ async fn an_http_error_becomes_a_provider_error() {
         let _ = socket.write_all(response.as_bytes()).await;
     });
 
-    let provider =
-        DeepSeekProvider::new(DeepSeekConfig::new(format!("http://{addr}"), "bad")).unwrap();
+    let provider = DeepSeekProvider::new(DeepSeekConfig::new(format!("http://{addr}"), "bad"))
+        .unwrap()
+        .with_session_log(true);
+    use girder_core::{MemorySession, Session, SessionEvent};
+    let session = Arc::new(MemorySession::new());
+    session
+        .append(SessionEvent::TurnStart { turn: 1 })
+        .await
+        .unwrap();
+    let log = girder_core::session::session_final::TurnLog {
+        id: "s1".into(),
+        session: session.clone(),
+    };
     let Err(error) = provider
-        .stream(LlmRequest::new("m", vec![]), CancellationToken::new())
+        .stream_with_session(
+            LlmRequest::new("m", vec![]),
+            CancellationToken::new(),
+            Some(log),
+        )
         .await
     else {
         panic!("a 401 must surface");
@@ -605,6 +715,11 @@ async fn an_http_error_becomes_a_provider_error() {
     let message = error.to_string();
     assert!(message.contains("401"), "{message}");
     assert!(message.contains("invalid api key"), "{message}");
+    assert_eq!(session.events().len(), 1);
+    assert_eq!(
+        session.prepare_session_log("s1").unwrap().value.after_seq,
+        -1
+    );
 }
 
 #[tokio::test]

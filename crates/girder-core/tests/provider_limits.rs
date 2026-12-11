@@ -49,6 +49,10 @@ fn a_model_limit_beats_the_provider_default() {
     let body = provider.body(&request("deepseek-chat"));
 
     assert_eq!(body["max_tokens"], 4096);
+    // Both the serializer and the fallback body send the configured default model.
+    let implicit = request("");
+    assert_eq!(provider.body_result(&implicit).unwrap()["max_tokens"], 4096);
+    assert_eq!(provider.body(&implicit)["max_tokens"], 4096);
 }
 
 #[test]

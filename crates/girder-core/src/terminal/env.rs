@@ -316,7 +316,7 @@ fn process_shell() -> Option<String> {
 /// and is used as written, so the path a client is offered is the one the host's file lists.
 /// Anything else is looked up on `PATH`, which is what the process layer will do when it spawns the
 /// program, so a shell that is not on `PATH` is not offered under a name that would fail to spawn.
-fn resolve(program: &str) -> Option<PathBuf> {
+pub(crate) fn resolve(program: &str) -> Option<PathBuf> {
     if program.contains('/') || program.contains('\\') {
         return spellings(program)
             .into_iter()

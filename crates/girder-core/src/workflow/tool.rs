@@ -261,8 +261,8 @@ fn emit_agent_end(
 fn record_cancellation(registry: &Arc<WorkflowRegistry>, key: &str) -> ToolResult {
     match registry.cancel(key) {
         Ok(status) => ToolResult::error(format!(
-            "cancelled workflow run `{key}` ({}); the script is not interruptible mid-step, so an engine that \
-             spawned its own work may still be running it",
+            "cancelled workflow run `{key}` ({}); the engine's cancel token was signalled so a \
+             child process that observes it can stop",
             status.as_str()
         )),
         Err(error) => match registry.get(key) {

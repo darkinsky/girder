@@ -63,6 +63,15 @@ impl LlmProvider for RetryingProvider {
         request: LlmRequest,
         cancel: CancellationToken,
     ) -> BoxFut<Result<ChunkStream, LlmError>> {
+        self.stream_with_session(request, cancel, None)
+    }
+
+    fn stream_with_session(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+        log: Option<crate::session::session_final::TurnLog>,
+    ) -> BoxFut<Result<ChunkStream, LlmError>> {
         let inner = Arc::clone(&self.inner);
         let policy = self.policy.clone();
         Box::pin(async move {
@@ -82,7 +91,7 @@ impl LlmProvider for RetryingProvider {
                     let inner = Arc::clone(&inner);
                     let request = request.clone();
                     let cancel = cancel.clone();
-                    Box::pin(async move { inner.stream(request, cancel).await })
+                    inner.stream_with_session(request, cancel, log.clone())
                 },
                 classify,
                 move || {

@@ -569,6 +569,16 @@ pub trait LlmProvider: Send + Sync {
         request: LlmRequest,
         cancel: CancellationToken,
     ) -> BoxFut<Result<ChunkStream, LlmError>>;
+
+    /// An agent turn may carry a session log. Providers that do not support it ignore it.
+    fn stream_with_session(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+        _log: Option<crate::session::session_final::TurnLog>,
+    ) -> BoxFut<Result<ChunkStream, LlmError>> {
+        self.stream(request, cancel)
+    }
 }
 
 /// The registry key for the active provider.

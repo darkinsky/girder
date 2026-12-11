@@ -65,6 +65,7 @@ pub mod fs;
 pub mod goal;
 pub mod guard;
 pub mod host;
+pub mod identity;
 pub mod interaction;
 pub mod jobs;
 pub mod llm;
@@ -513,6 +514,12 @@ pub use session::query::{
     Kind as SearchKind, Query as SearchQuery, Results as SearchResults, excerpt as session_excerpt,
     matches as search_matches, query as search_sessions, run as run_query, search_files,
     searchable_text,
+};
+pub use session::export::{
+    SESSION_LOG_FILENAME, serialize_session_log_jsonl, session_log_zip, session_log_zip_filename,
+};
+pub use identity::{
+    ANONYMOUS_USER_ID_FILE_NAME, get_or_create_anonymous_user_id, get_or_create_from_environment,
 };
 pub use session::query_rpc::{
     DEFAULT_LIMIT as SESSION_SEARCH_DEFAULT_LIMIT, MAX_TEXT_CHARS as SESSION_SEARCH_MAX_TEXT_CHARS,

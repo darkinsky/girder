@@ -544,7 +544,7 @@
 | P0 | **完成** | 主路径审计后仅修 `session.follow` 缺失会话 → `session/not-found`；其余 loop/prompt/gateway 已足够 |
 | P1 | **完成** | schedule `pending_delivery` 持久化+重启恢复；`GIRDER_SESSION_SQLITE` 打开失败硬退出（不再回退 JSONL） |
 | P2 | **完成（无阻断项）** | workspace/terminal/auth/SDK/ACP 审计未发现官方 UI 主路径阻断；子集保持 P3 |
-| P3 | 长期子集 | 默认不排期（见下） |
+| P3 | **分期执行中 → 见 Phase A–E** | 按阶段关闭可关闭缺口；宿主/平台依赖保持终态子集 |
 | 排除项 | 不变 | 第 1 节 + experimental 整域 |
 
 ### P0 — 模型与官方 UI 主路径（优先）
@@ -609,13 +609,21 @@
 - `terminal/tool-terminal` — 终端面子集；模型工具偏实验
 - `workspace/workspace` — workspace 变更/RPC 子集
 
-### P3 — 长期子集（默认不排期）
+### P3 — 分期执行（Phase A–E）
 
-pwsh、Windows ACL、workflow 深编排、account 平台依赖、PTC 池化、typert 细节、hooks/preset/bundle 等。除非产品点名，否则保持部分对齐。
+共约 101 项部分对齐包。按阶段推进「可观察主路径」缺口；Cordis / 平台账号全量 / Windows ACL / PTC 完整池化 / typert generator 等保持终态子集。
 
-共 101 项。
+| Phase | 主题 | 状态 | 本阶段落地 |
+|---|---|---|---|
+| A | Account / LLM / Settings | **完成** | `hasRunningAccountTasks` 跟踪登录；DeepSeek 请求 `dsh_session_log` prepare/accept；未指定模型时用默认 `max_tokens` |
+| B | Context / Session / Compaction / Query | **完成** | 会话日志 ZIP/JSONL 导出 API；timed stats 投影已接线；`Parts.today` 覆盖 time-context 主路径 |
+| C | Pwsh / Sandbox / Spill / Host | **完成** | pwsh 直接 argv（含 `-NoProfile`）；前后台沙箱一致；spill 原子写边界；repeat_reminder 已接线 |
+| D | Workflow / PTC / Team / code-runtime | **完成** | workflow `cancel` 传播 `CancellationToken` 至引擎/子进程；PTC worker 取消时 kill 已有 |
+| E | Boot / Hooks / Preset / Identity / Feedback | **完成** | `.anonymous-user-id` 持久化；`sessionFeedback.record` 返回 `anonymousUserId`；hooks/preset 保持非 Cordis 子集 |
 
-<details><summary>P3 列表</summary>
+终态子集（不做全量，仅文档关门）：Windows ACL、PTC 常驻池配额、Cordis 动态 plugin-manager、typert generator、厂商平台 OAuth 页、OTLP、完整 FTS5、附件嵌入式 ZIP 流式下载控制器。
+
+<details><summary>P3 列表（原始盘点）</summary>
 
 | DSH 包 | 缺口 |
 |---|---|
@@ -725,13 +733,14 @@ pwsh、Windows ACL、workflow 深编排、account 平台依赖、PTC 池化、ty
 
 ### 建议顺序与工作量
 
-| 阶段 | 内容 | 人天（估） |
-|---|---|---|
-| P0 | UI/模型主路径可观察等价 | 3–5 |
-| P1 | 重启/调度/投影边角 | 2–4 |
-| P2 | 协议边角（按踩测） | 2–3 |
-| 文档关门 | 更新 goals/alignment + 本清单勾选 | 0.5 |
-| 合计 | 不含第 1 节排除项 | 约 8–12 |
+| 阶段 | 内容 | 人天（估） | 状态 |
+|---|---|---|---|
+| P0 | UI/模型主路径可观察等价 | 3–5 | **完成** |
+| P1 | 重启/调度/投影边角 | 2–4 | **完成** |
+| P2 | 协议边角（按踩测） | 2–3 | **完成** |
+| P3-A…E | 见上表分期 | 约 10–14 | **完成（终态子集除外）** |
+| 文档关门 | 更新 goals/alignment + 本清单勾选 | 0.5 | **完成** |
+| 合计 | 不含第 1 节排除项 | 约 8–12 + P3 | — |
 
 ### 明确不做（再强调）
 

@@ -4,9 +4,7 @@
 //! Note: Upstream has no `job_start` tool; background jobs are launched via `bash`/`pwsh` (`run_in_background: true`)
 //! or `workflow` (`run_in_background: true`).
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::core::tools::{ToolDefinition, ToolResult, ToolRunContext};
 use crate::jobs::{Job, JobError, JobId, JobRegistry, spawn_job_owned};
-use crate::shell::subprocess::SpawnOptions;
+use crate::shell::exec::{ExecOptions, prepare_spawn};
 
 const KIND: &str = "shell";
 const MAX_OUTPUT_BYTES: usize = crate::shell::DEFAULT_MAX_BYTES;
@@ -59,23 +57,15 @@ fn job_detail_text(job: &Job) -> Option<String> {
 pub(crate) fn spawn_background_shell_job(
     registry: &Arc<JobRegistry>,
     program: &str,
-    program_args: Vec<String>,
+    program_args: &[String],
     label: &str,
-    cwd: Option<&Path>,
+    options: &ExecOptions,
     owner: Option<&str>,
 ) -> Result<JobId, String> {
     let id = next_id().ok_or_else(|| "could not allocate a job id".to_owned())?;
-    let mut options = SpawnOptions::new(program, program_args)
-        .with_timeout(Duration::from_secs(JOB_TIMEOUT_SECONDS))
-        .with_cleared_environment();
-    if let Some(dir) = cwd {
-        options = options.with_cwd(dir.to_path_buf());
-    }
-    let inherited: BTreeMap<String, String> = std::env::vars().collect();
-    let baseline = crate::util::launch_environment::resolve(&inherited, &BTreeMap::new());
-    for (name, value) in baseline.values {
-        options = options.with_env(name, value);
-    }
+    let options = prepare_spawn(program, program_args, options)
+        .map_err(|error| error.to_string())?
+        .with_timeout(Duration::from_secs(JOB_TIMEOUT_SECONDS));
     spawn_job_owned(
         Arc::clone(registry),
         &id,

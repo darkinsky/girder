@@ -29,6 +29,97 @@ fn scratch(name: &str) -> PathBuf {
 
 // ---- 1. a command with pipes runs ---------------------------------------------------------------
 
+#[cfg(unix)]
+#[tokio::test]
+async fn pwsh_uses_direct_argv_in_foreground_and_background() {
+    use girder_core::{JobRegistry, SandboxMode, ToolRegistry, ToolRunContext, ToolValue};
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Isolate PATH in a child test process: neither shell lookup nor other tests are affected.
+    let Some(root) = std::env::var_os("GIRDER_TEST_PWSH_ROOT").map(PathBuf::from) else {
+        let root = scratch("pwsh-argv").canonicalize().unwrap();
+        let probe = root.join("pwsh");
+        std::fs::write(&probe, "#!/bin/sh\npwd\nprintf '<%s>\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pwsh_uses_direct_argv_in_foreground_and_background",
+            ])
+            .env("GIRDER_TEST_PWSH_ROOT", &root)
+            .env("PATH", &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        return;
+    };
+
+    let tools = ToolRegistry::new();
+    girder_core::register_pwsh_tool(&tools);
+    let tool = tools.get("pwsh").unwrap();
+    let jobs = Arc::new(JobRegistry::new(4096));
+    let ctx = ToolRunContext {
+        workspace: Some(root.clone()),
+        session_sandbox: Some(SandboxMode::Full),
+        jobs: Some(Arc::clone(&jobs)),
+        ..Default::default()
+    };
+    let command = "Write-Output 'a b';\nWrite-Output \"$env:HOME | `literal`\"";
+    let args = json!({"command": command, "description": "capture argv", "workdir": "sub"});
+    let expected = format!(
+        "{}\n<-NoProfile>\n<-NoLogo>\n<-NonInteractive>\n<-Command>\n<{command}>\n",
+        root.join("sub").display()
+    );
+    let result = (tool.execute)(args.clone(), ctx.clone()).await.unwrap();
+    let Some(ToolValue::Json(value)) = result.value else {
+        panic!("{:?}", result.content)
+    };
+    assert_eq!(value["stdout"]["text"], expected);
+    assert_eq!(value["exitCode"], 0);
+
+    let mut args = args;
+    args["run_in_background"] = json!(true);
+    let result = (tool.execute)(args.clone(), ctx.clone()).await.unwrap();
+    let Some(ToolValue::Json(value)) = result.value else {
+        panic!("{:?}", result.content)
+    };
+    let id = value["jobId"].as_str().unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let job = jobs.get(id).unwrap();
+            if job.is_settled() {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job.code, Some(0));
+    assert_eq!(job.output.text(), expected);
+
+    // Neither form may start a confined command when the Linux test process has no runner.
+    if cfg!(target_os = "linux") {
+        let confined = ToolRunContext {
+            session_sandbox: Some(SandboxMode::WorkspaceWrite),
+            ..ctx
+        };
+        for background in [false, true] {
+            args["run_in_background"] = json!(background);
+            let result = (tool.execute)(args.clone(), confined.clone()).await.unwrap();
+            assert!(result.is_error && result.to_text().contains("refusing to run"));
+        }
+        assert_eq!(jobs.ids().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn a_command_with_a_pipe_runs() {
     let cancel = CancellationToken::new();

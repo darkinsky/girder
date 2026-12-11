@@ -52,6 +52,12 @@ struct Attempt {
     client_headers: super::account_platform::HeaderPairs,
 }
 
+impl Attempt {
+    fn is_running(&self) -> bool {
+        matches!(self.phase, "waiting-browser" | "exchanging")
+    }
+}
+
 /// The process's Platform origin and the latest sign-in attempt.
 pub struct Hub {
     origin: Option<String>,
@@ -115,7 +121,7 @@ impl Hub {
         })
     }
 
-    /// Starts a browser login, or joins the one already waiting.
+    /// Starts a browser login, or joins one already waiting for or exchanging the callback.
     ///
     /// # Errors
     ///
@@ -137,7 +143,7 @@ impl Hub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|attempt| attempt.phase == "waiting-browser")
+            .is_some_and(Attempt::is_running)
         {
             return Ok(self.state(store));
         }
@@ -497,13 +503,17 @@ impl Hub {
         }
     }
 
-    /// Whether any registered report says account work is running. This build registers none.
+    /// Whether a browser sign-in is waiting for its callback or exchanging the code.
     #[must_use]
     pub fn running_tasks(&self) -> Value {
         if self.origin.is_none() {
             return super::account_rpc::no_platform("hasRunningAccountTasks");
         }
-        json!(false)
+        let attempt = self
+            .attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        json!(attempt.as_ref().is_some_and(Attempt::is_running))
     }
 
     /// Exchanges a browser callback for a stored grant.
@@ -1070,7 +1080,10 @@ mod tests {
         let captured = Arc::new(Mutex::new(String::new()));
         let recorded = Arc::clone(&captured);
         let advertised = origin.clone();
+        let (exchange_started, exchanging) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let mut exchange_started = Some(exchange_started);
             for _ in 0..2 {
                 let (mut socket, _) = listener.accept().expect("accept");
                 socket
@@ -1112,6 +1125,8 @@ mod tests {
                                             body.clone();
                                     }
                                     let payload = if path_is_exchange {
+                                        exchange_started.take().unwrap().send(()).unwrap();
+                                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
                                         format!(
                                             r#"{{"code":0,"data":{{"biz_code":0,"biz_data":{{"token":"tok_visible","authorized_url":"{advertised}/dsh/authorized"}}}}}}"#
                                         )
@@ -1138,6 +1153,11 @@ mod tests {
             Some(origin),
             Arc::clone(&store) as Arc<dyn CredentialSource>,
         );
+        assert_eq!(hub.running_tasks(), false);
+        assert_eq!(
+            Hub::new(None, store.clone()).running_tasks()["code"],
+            "no_platform"
+        );
         let started = hub
             .start(
                 store.as_ref(),
@@ -1146,6 +1166,7 @@ mod tests {
             .await
             .expect("init");
         assert_eq!(started["attempt"]["phase"], "waiting-browser");
+        assert_eq!(hub.running_tasks(), true);
         let body = captured
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1155,7 +1176,13 @@ mod tests {
         let rejected = hub.complete("one-code", "not-the-state").await;
         assert_eq!(rejected.status, 400);
         assert!(!store.describe(CREDENTIAL_KEY).configured);
-        let accepted = hub.complete("one-code", &oauth_state).await;
+        let (accepted, ()) = tokio::join!(hub.complete("one-code", &oauth_state), async {
+            exchanging.await.expect("exchange reached the platform");
+            assert_eq!(hub.running_tasks(), true);
+            let joined = hub.start(store.as_ref(), &json!({})).await.expect("join");
+            assert_eq!(joined["attempt"]["id"], started["attempt"]["id"]);
+            resume.send(()).expect("resume exchange");
+        });
         assert_eq!(accepted.status, 302);
         let location = accepted
             .headers
@@ -1166,6 +1193,7 @@ mod tests {
         assert!(location.contains("/dsh/authorized"));
         assert!(location.contains("login_source=web"));
         assert!(store.describe(CREDENTIAL_KEY).configured);
+        assert_eq!(hub.running_tasks(), false);
         let grant = store.reveal(CREDENTIAL_KEY).expect("grant");
         assert!(grant.contains("\"version\":1"));
         assert!(grant.contains("tok_visible"));

@@ -44,6 +44,24 @@ pub fn read_session_artifact(path: &Path) -> Result<RestoredSession, SessionErro
     restore_text(&text, Some(path))
 }
 
+/// Only native rows can be acknowledged by a native append. Released envelopes can expand
+/// or disappear during projection, so projected positions are not their durable watermarks.
+pub(super) fn native_upload_snapshot(path: &Path) -> Option<RestoredSession> {
+    let rows = numbered_rows(&read_log_text(path).ok()?).ok()?;
+    let (_, first) = rows.first()?;
+    if header_version(first)
+        .is_some_and(|version| version != crate::FormatVersion::CURRENT.as_number())
+        || rows.iter().any(|(_, row)| is_envelope(row))
+    {
+        return None;
+    }
+    let mut snapshot = decode_native(&rows).ok()?;
+    if header_version(first).is_none() {
+        snapshot.header.created_at = snapshot.events.first()?.1?;
+    }
+    Some(snapshot)
+}
+
 pub(crate) fn restore_text(
     text: &str,
     path: Option<&Path>,
