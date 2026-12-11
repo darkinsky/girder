@@ -131,6 +131,23 @@ enum Command {
         /// The spec to explain, for example `@scope/name@^1.2` or `git+https://host/repo#sha`.
         spec: String,
     },
+
+    /// Generate a Typert TypeScript artifact from the built-in Remote catalogue.
+    Typert {
+        #[command(subcommand)]
+        command: TypertCommand,
+    },
+}
+
+/// Typert generator subcommands.
+#[derive(clap::Subcommand)]
+enum TypertCommand {
+    /// Emit Zod/TypeScript bindings for registered Remote signatures to stdout or a file.
+    Generate {
+        /// Write to this path instead of stdout.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
 }
 
 /// A prompt, or a subcommand.
@@ -146,6 +163,8 @@ enum Mode {
     },
     /// Explain one installation spec.
     Plugin(String),
+    /// Generate Typert bindings.
+    TypertGenerate { out: Option<std::path::PathBuf> },
     /// ACP on stdio, before boot.
     Acp,
     /// SDK JSON-RPC on stdio, before boot.
@@ -186,6 +205,9 @@ async fn main() -> Result<()> {
         (Some(Command::Acp), _) => Mode::Acp,
         (Some(Command::Sdk), _) => Mode::Sdk,
         (Some(Command::Plugin { spec }), _) => Mode::Plugin(spec),
+        (Some(Command::Typert { command }), _) => match command {
+            TypertCommand::Generate { out } => Mode::TypertGenerate { out },
+        },
         (None, Some(prompt)) => Mode::Prompt(prompt),
         (None, None) => {
             use clap::CommandFactory as _;
@@ -245,7 +267,7 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Mode::Prompt(_) | Mode::Serve { .. } | Mode::Plugin(_) => {}
+        Mode::Prompt(_) | Mode::Serve { .. } | Mode::Plugin(_) | Mode::TypertGenerate { .. } => {}
     }
 
     // Every mode starts from the same assembled system, so a component that failed is reported once
@@ -255,6 +277,10 @@ async fn main() -> Result<()> {
     match mode {
         Mode::Plugin(spec) => {
             explain_spec(&spec)?;
+            return Ok(());
+        }
+        Mode::TypertGenerate { out } => {
+            generate_typert(out.as_deref())?;
             return Ok(());
         }
         Mode::Serve {
@@ -335,6 +361,34 @@ fn print_banner(address: std::net::SocketAddr, selected: &[&str], tls: bool) {
 /// distinguishing cases applied. A person checking a `plugins` entry needs to know whether the
 /// string they wrote is a range or an exact version, and whether the origin is pinned, before an
 /// install goes to the network.
+fn generate_typert(out: Option<&std::path::Path>) -> Result<()> {
+    // Built-in Remote surface catalogue: enough for clients to generate Zod bindings without the
+    // upstream Cordis typert generator. Expand as methods are registered in method_surface.
+    let mut catalogue = girder_core::Catalogue::new(1);
+    catalogue.add(
+        girder_core::Method::new("session", "list")
+            .with_docs("List sessions")
+            .returning(girder_core::Schema::Any),
+    );
+    catalogue.add(
+        girder_core::Method::new("session", "search")
+            .with_docs("Search session history")
+            .returning(girder_core::Schema::Any),
+    );
+    let typescript = girder_core::to_typescript(&catalogue);
+    match out {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, typescript.as_bytes())?;
+            eprintln!("wrote {}", path.display());
+        }
+        None => print!("{typescript}"),
+    }
+    Ok(())
+}
+
 fn explain_spec(spec: &str) -> Result<()> {
     let parsed = girder_core::parse_install_spec(spec)
         .map_err(|error| anyhow::anyhow!("`{spec}` is not an installation spec: {error}"))?;

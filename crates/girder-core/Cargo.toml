@@ -35,6 +35,10 @@ default = []
 # Registers girder-invented model tools (`ask_user`, `instructions`, `job_start`, path helpers).
 # Off by default so the stable tool table matches the DeepSeek Harness stable zone.
 extras = []
+# OTLP/HTTP export for session telemetry (`session::otel`).
+otel = []
+# External subagent CLI adapters (Codex / Claude Code / ACP / dsh-sdk).
+external-subagent = []
 
 [lints]
 workspace = true

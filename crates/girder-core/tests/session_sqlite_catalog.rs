@@ -185,3 +185,30 @@ async fn sqlite_imports_current_and_migrated_logs_and_refuses_newer_ones() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn sqlite_fts_indexes_searchable_message_text() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("girder-sessions-fts-{stamp}.db"));
+    let catalog = SqliteSessionCatalog::open(&path).expect("catalog");
+    catalog.create("s-fts").await.expect("create");
+    let session = catalog.open("s-fts").expect("open");
+    session
+        .append(SessionEvent::user_text(
+            "msg-fts-1",
+            "unique-fts-needle-42 in the haystack",
+        ))
+        .await
+        .expect("append");
+    drop(session);
+    let hits = catalog
+        .search_fts("unique-fts-needle-42", Some("s-fts"), 10)
+        .expect("fts");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "s-fts");
+    assert!(hits[0].snippet.contains("unique-fts-needle-42") || !hits[0].snippet.is_empty());
+    let _ = std::fs::remove_file(path);
+}

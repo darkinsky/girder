@@ -79,7 +79,13 @@ impl SqliteSessionCatalog {
                     FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
                  );
                  CREATE INDEX IF NOT EXISTS session_events_by_session
-                    ON session_events(session_id, seq);",
+                    ON session_events(session_id, seq);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
+                    session_id UNINDEXED,
+                    seq UNINDEXED,
+                    body,
+                    tokenize = 'unicode61'
+                 );",
             )
             .map_err(|error| RemoteError::Failed(error.to_string()))?;
         ensure_column(&connection, "title", "TEXT")?;
@@ -89,6 +95,65 @@ impl SqliteSessionCatalog {
             connection: Arc::new(Mutex::new(connection)),
             changed: Arc::new(Notify::new()),
         })
+    }
+
+    /// Full-text search over indexed session events (`MATCH`).
+    ///
+    /// An empty query returns nothing rather than every row: FTS5 treats blank `MATCH` as a syntax
+    /// error, and a caller that meant "list everything" should use the catalogue, not search.
+    pub fn search_fts(
+        &self,
+        text: &str,
+        session: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FtsHit>, RemoteError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let phrase = trimmed.replace('"', "\"\"");
+        let match_expr = format!("\"{phrase}\"");
+        let start = crate::session::query_plan::FTS_HIGHLIGHT_START.to_string();
+        let end = crate::session::query_plan::FTS_HIGHLIGHT_END.to_string();
+        let connection = self.lock()?;
+        let mut hits = Vec::new();
+        if let Some(session_id) = session {
+            let mut statement = connection
+                .prepare(
+                    "SELECT session_id, seq, snippet(session_events_fts, 2, ?1, ?2, '…', 24)
+                     FROM session_events_fts
+                     WHERE session_events_fts MATCH ?3 AND session_id = ?4
+                     ORDER BY rank
+                     LIMIT ?5",
+                )
+                .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            let rows = statement
+                .query_map(
+                    params![start, end, match_expr, session_id, limit as i64],
+                    map_fts_hit,
+                )
+                .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            for row in rows {
+                hits.push(row.map_err(|error| RemoteError::Failed(error.to_string()))?);
+            }
+        } else {
+            let mut statement = connection
+                .prepare(
+                    "SELECT session_id, seq, snippet(session_events_fts, 2, ?1, ?2, '…', 24)
+                     FROM session_events_fts
+                     WHERE session_events_fts MATCH ?3
+                     ORDER BY rank
+                     LIMIT ?4",
+                )
+                .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            let rows = statement
+                .query_map(params![start, end, match_expr, limit as i64], map_fts_hit)
+                .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            for row in rows {
+                hits.push(row.map_err(|error| RemoteError::Failed(error.to_string()))?);
+            }
+        }
+        Ok(hits)
     }
 
     fn poke(&self) {
@@ -253,6 +318,10 @@ impl SqliteSessionCatalog {
                 params![id, raw, millis_sql(event_time.unwrap_or(updated_at))],
             )
             .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            let seq: i64 = tx
+                .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+                .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            index_fts(&tx, id, seq, event)?;
         }
         tx.commit()
             .map_err(|error| RemoteError::Failed(error.to_string()))?;
@@ -609,6 +678,10 @@ impl SessionCatalog for SqliteSessionCatalog {
                     params![forked_id, raw, millis_sql(now)],
                 )
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
+                let seq: i64 = tx
+                    .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+                    .map_err(|error| RemoteError::Failed(error.to_string()))?;
+                index_fts(&tx, &forked_id, seq, &event)?;
             }
             tx.commit()
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
@@ -626,6 +699,12 @@ impl SessionCatalog for SqliteSessionCatalog {
             let removed = connection
                 .execute("DELETE FROM sessions WHERE id = ?1", params![id])
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
+            if removed > 0 {
+                let _ = connection.execute(
+                    "DELETE FROM session_events_fts WHERE session_id = ?1",
+                    params![id],
+                );
+            }
             drop(connection);
             if removed > 0 {
                 catalog.poke();
@@ -691,6 +770,14 @@ impl Session for SqliteSession {
                 params![id, raw, millis_sql(now)],
             )
             .map_err(|error| {
+                crate::session::SessionError::Io(std::io::Error::other(error.to_string()))
+            })?;
+            let seq: i64 = tx
+                .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+                .map_err(|error| {
+                    crate::session::SessionError::Io(std::io::Error::other(error.to_string()))
+                })?;
+            index_fts(&tx, &id, seq, &event).map_err(|error| {
                 crate::session::SessionError::Io(std::io::Error::other(error.to_string()))
             })?;
             tx.execute(
@@ -775,4 +862,41 @@ fn millis_sql(value: u64) -> i64 {
 
 fn sql_millis(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
+}
+
+/// One FTS5 hit from [`SqliteSessionCatalog::search_fts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtsHit {
+    /// Session that matched.
+    pub session_id: String,
+    /// Event sequence (rowid of `session_events`).
+    pub seq: u64,
+    /// Highlighted snippet using [`crate::session::query_plan::FTS_HIGHLIGHT_*`].
+    pub snippet: String,
+}
+
+fn map_fts_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<FtsHit> {
+    Ok(FtsHit {
+        session_id: row.get(0)?,
+        seq: row.get::<_, i64>(1)? as u64,
+        snippet: row.get(2)?,
+    })
+}
+
+fn index_fts(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    seq: i64,
+    event: &SessionEvent,
+) -> Result<(), RemoteError> {
+    let body = crate::session::query::searchable_text(event);
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO session_events_fts(session_id, seq, body) VALUES (?1, ?2, ?3)",
+        params![session_id, seq, body],
+    )
+    .map_err(|error| RemoteError::Failed(error.to_string()))?;
+    Ok(())
 }

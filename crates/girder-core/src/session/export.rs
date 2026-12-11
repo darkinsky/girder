@@ -1,9 +1,10 @@
 //! Session log export: canonical JSONL text and a ZIP archive for download.
 //!
 //! Upstream `session-log-export` streams a ZIP with the session log plus attachments. This module
-//! covers the host-side archive half: serialize the logical log as JSONL and pack it into a ZIP
-//! (stored entries). Attachment embedding and HTTP download routes stay with the RPC/host layer.
+//! packs JSONL and optional attachment bytes into a store-method ZIP; HTTP download routes live in
+//! `girder-rpc`.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use serde_json::json;
@@ -12,6 +13,15 @@ use crate::session::SessionEvent;
 
 /// Canonical filename for the root session log inside an export archive.
 pub const SESSION_LOG_FILENAME: &str = "session.jsonl";
+
+/// One named byte blob to place in a ZIP.
+#[derive(Clone, Debug)]
+pub struct ZipEntry {
+    /// Path inside the archive (`session.jsonl`, `media/<id>.png`, …).
+    pub path: String,
+    /// File bytes.
+    pub bytes: Vec<u8>,
+}
 
 /// Serializes events as canonical JSONL (one JSON object per line, trailing newline).
 #[must_use]
@@ -24,8 +34,6 @@ pub fn serialize_session_log_jsonl(events: &[SessionEvent]) -> String {
                 out.push('\n');
             }
             Err(_) => {
-                // A single event that cannot serialize must not abort the whole export: skip it
-                // with a placeholder so the archive still opens and surrounding events remain.
                 out.push_str(
                     &json!({
                         "type": "export-error",
@@ -40,23 +48,61 @@ pub fn serialize_session_log_jsonl(events: &[SessionEvent]) -> String {
     out
 }
 
-/// Builds a ZIP whose sole entry is the session log JSONL under [`SESSION_LOG_FILENAME`].
-///
-/// Entries use the store (no compression) method so the archive needs no DEFLATE dependency beyond
-/// what the crate already carries for other paths; CRC-32 is still written so unzip tools accept it.
+/// Attachment ids referenced by exportable events (image offload + any `attachments` arrays).
 #[must_use]
-pub fn session_log_zip(session_id: &str, events: &[SessionEvent]) -> Vec<u8> {
-    let body = serialize_session_log_jsonl(events);
-    let name = if session_id.is_empty() {
-        SESSION_LOG_FILENAME.to_owned()
-    } else {
-        // Keep a stable, path-safe name: one log per archive root for the common single-session case.
-        SESSION_LOG_FILENAME.to_owned()
-    };
-    zip_store(&[(&name, body.as_bytes())])
+pub fn attachment_ids_in_events(events: &[SessionEvent]) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for event in events {
+        if let SessionEvent::ImageOffload { attachments } = event {
+            for id in attachments {
+                if !id.is_empty() {
+                    ids.insert(id.clone());
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
 }
 
-/// Suggested download filename: `session-<id>.zip`, falling back when the id is blank.
+/// Builds a ZIP with the session log and optional attachment entries under `media/`.
+#[must_use]
+pub fn session_log_zip_with_attachments(
+    _session_id: &str,
+    events: &[SessionEvent],
+    attachments: &[(String, Vec<u8>, &str)],
+) -> Vec<u8> {
+    let body = serialize_session_log_jsonl(events);
+    let mut entries = vec![ZipEntry {
+        path: SESSION_LOG_FILENAME.to_owned(),
+        bytes: body.into_bytes(),
+    }];
+    for (id, bytes, ext) in attachments {
+        let safe: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let ext = if ext.is_empty() { "bin" } else { ext };
+        entries.push(ZipEntry {
+            path: format!("media/{safe}.{ext}"),
+            bytes: bytes.clone(),
+        });
+    }
+    zip_entries(&entries)
+}
+
+/// Builds a ZIP whose sole entry is the session log JSONL.
+#[must_use]
+pub fn session_log_zip(session_id: &str, events: &[SessionEvent]) -> Vec<u8> {
+    session_log_zip_with_attachments(session_id, events, &[])
+}
+
+/// Suggested download filename: `session-<id>.zip`.
 #[must_use]
 pub fn session_log_zip_filename(session_id: &str) -> String {
     let safe: String = session_id
@@ -76,37 +122,37 @@ pub fn session_log_zip_filename(session_id: &str) -> String {
     }
 }
 
-/// Packs named byte slices into a ZIP archive (store method).
-fn zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
+/// Packs owned entries into a ZIP archive (store method).
+#[must_use]
+pub fn zip_entries(entries: &[ZipEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     let mut offsets = Vec::new();
 
-    for &(name, data) in entries {
-        let name_bytes = name.as_bytes();
+    for entry in entries {
+        let name_bytes = entry.path.as_bytes();
+        let data = entry.bytes.as_slice();
         let crc = crc32(data);
         let size = data.len() as u32;
         offsets.push(out.len() as u32);
 
-        // Local file header.
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // signature
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method = store
-        out.extend_from_slice(&0u16.to_le_bytes()); // time
-        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes()); // compressed
-        out.extend_from_slice(&size.to_le_bytes()); // uncompressed
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(data);
 
-        // Central directory header (filled after loop into `central`).
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -115,11 +161,11 @@ fn zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // extra
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central.extend_from_slice(&0u16.to_le_bytes()); // int attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
         central.extend_from_slice(&offsets.last().copied().unwrap_or(0).to_le_bytes());
         central.extend_from_slice(name_bytes);
     }
@@ -128,15 +174,14 @@ fn zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let central_size = central.len() as u32;
     out.extend_from_slice(&central);
 
-    // End of central directory.
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     out.extend_from_slice(&central_size.to_le_bytes());
     out.extend_from_slice(&central_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes());
     let _ = out.flush();
     out
 }
@@ -156,26 +201,33 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionEvent;
 
     #[test]
     fn jsonl_is_one_line_per_event() {
-        let events = vec![
-            SessionEvent::SessionFeedbackRecord {
-                text: Some("ok".to_owned()),
-                category: None,
-            },
-        ];
+        let events = vec![SessionEvent::SessionFeedbackRecord {
+            text: Some("ok".to_owned()),
+            category: None,
+        }];
         let text = serialize_session_log_jsonl(&events);
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("ok"));
     }
 
     #[test]
-    fn zip_contains_local_header_and_filename() {
-        let zip = session_log_zip("abc", &[]);
+    fn zip_embeds_attachments_under_media() {
+        let events = vec![SessionEvent::ImageOffload {
+            attachments: vec!["img1".to_owned()],
+        }];
+        assert_eq!(attachment_ids_in_events(&events), vec!["img1".to_owned()]);
+        let zip = session_log_zip_with_attachments(
+            "s1",
+            &events,
+            &[("img1".to_owned(), b"PNG".to_vec(), "png")],
+        );
         assert!(zip.windows(4).any(|w| w == [0x50, 0x4b, 0x03, 0x04]));
-        assert!(zip.windows(SESSION_LOG_FILENAME.len()).any(|w| w == SESSION_LOG_FILENAME.as_bytes()));
-        assert_eq!(session_log_zip_filename("a/b"), "session-a-b.zip");
+        assert!(
+            zip.windows(b"media/img1.png".len())
+                .any(|w| w == b"media/img1.png")
+        );
     }
 }

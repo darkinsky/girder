@@ -544,6 +544,10 @@ impl RpcServer {
             .route(
                 "/api/plugin-manager/detail-file",
                 axum::routing::any(crate::routes::api_plugin_manager_detail_file),
+            )
+            .route(
+                "/api/session/export",
+                axum::routing::any(crate::routes::api_session_export),
             );
         if self.file_uploads.is_some() {
             router = router.route(

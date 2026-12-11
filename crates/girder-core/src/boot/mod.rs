@@ -31,6 +31,7 @@ pub mod loader;
 pub mod market_compat;
 pub mod plugin_entries;
 pub mod plugin_fetch;
+pub mod plugin_hot;
 pub mod plugin_manager_rpc;
 pub mod plugin_market;
 pub mod plugin_market_rpc;

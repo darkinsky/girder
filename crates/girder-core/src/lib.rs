@@ -54,6 +54,7 @@ pub mod boot;
 pub mod bridge;
 pub mod compaction;
 pub mod connector;
+pub mod connector_oauth;
 pub mod context;
 pub mod core;
 pub mod credentials;
@@ -516,8 +517,19 @@ pub use session::query::{
     searchable_text,
 };
 pub use session::export::{
-    SESSION_LOG_FILENAME, serialize_session_log_jsonl, session_log_zip, session_log_zip_filename,
+    SESSION_LOG_FILENAME, ZipEntry, attachment_ids_in_events, serialize_session_log_jsonl,
+    session_log_zip, session_log_zip_filename, session_log_zip_with_attachments, zip_entries,
 };
+pub use api::access_follow::{
+    AccessSnapshot, Capability, CapabilityGraph, WhenAllowedHandle, when_allowed,
+};
+pub use ptc::pool::{PoolConfig, PoolError, PooledWorker, WorkerPool};
+pub use connector_oauth::{OAUTH_CONNECTORS, OAuthClientConfig, OAuthRegistry};
+pub use boot::plugin_hot::{HotPlugin, PluginHotRegistry};
+pub use workspace::native_picker::{NativePickerError, pick_directory};
+pub use terminal::conpty::{ConptyError, ConptySession};
+pub use subagent::external::{ExternalBackend, ExternalError, available_backends, run_external};
+pub use session::otel::{OtelError, export_records as export_otel_records};
 pub use identity::{
     ANONYMOUS_USER_ID_FILE_NAME, get_or_create_anonymous_user_id, get_or_create_from_environment,
 };
@@ -533,7 +545,7 @@ pub use session::retention::{
     ItemRetainer, ItemStrategy, Omitted, RetainedItems, RetainedText, TextRetainer, TextStrategy,
 };
 pub use session::sqlite_catalog::{
-    SessionImportFailure, SessionImportReport, SqliteSessionCatalog,
+    FtsHit, SessionImportFailure, SessionImportReport, SqliteSessionCatalog,
 };
 pub use session::state_rpc::{
     LiveTurns, NoLiveTurns, NoPendingInputs, PendingInputs, register_session_state_method,

@@ -1,5 +1,6 @@
 //! Upstream `packages/api`.
 
+pub mod access_follow;
 pub mod api_final;
 pub mod config;
 pub mod extra;

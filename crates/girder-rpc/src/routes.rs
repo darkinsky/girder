@@ -1303,3 +1303,56 @@ fn mime_for_path(path: &Path) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+// ---------------------------------------------------------------------------
+// Session log ZIP export: GET /api/session/export?sessionId=
+// ---------------------------------------------------------------------------
+
+/// Serves a ZIP archive of one session's JSONL log (attachments when the catalog exposes them).
+pub(crate) async fn api_session_export(
+    State(server): State<RpcServer>,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return plain_file_error(method, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let params = parse_query_pairs(uri.query().unwrap_or(""));
+    let Some(session_id) = params
+        .get("sessionId")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return plain_file_error(method, StatusCode::BAD_REQUEST, "missing sessionId");
+    };
+    let Some(catalog) = server.session_catalog().cloned() else {
+        return plain_file_error(method, StatusCode::SERVICE_UNAVAILABLE, "no session catalog");
+    };
+    let Some(record) = catalog.read(session_id).await else {
+        return plain_file_error(method, StatusCode::NOT_FOUND, "session not found");
+    };
+    let zip = girder_core::session_log_zip(session_id, &record.events);
+    let filename = girder_core::session_log_zip_filename(session_id);
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            )
+            .header(header::CONTENT_LENGTH, zip.len())
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(zip))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}

@@ -23,6 +23,7 @@
 //! bound is the caller's.
 
 pub mod controller;
+pub mod conpty;
 pub mod env;
 pub mod local;
 #[cfg(unix)]

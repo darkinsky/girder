@@ -288,6 +288,7 @@ impl SessionWriteLease {
                 source,
             })?;
             if let Decision::Accept = verify_locked(found) {
+                write_holder_pid(&file)?;
                 return Ok(Self {
                     id,
                     path,
@@ -310,6 +311,48 @@ impl SessionWriteLease {
     #[cfg(not(unix))]
     pub fn acquire(dir: &Path, id: impl Into<String>) -> Result<Self, LeaseError> {
         let _ = (dir, id.into());
+        Err(LeaseError::Unsupported)
+    }
+
+    /// Take over a session whose holder is gone, or force-steal when `force` is set.
+    ///
+    /// Stale takeover: if the lock file names a PID that is no longer alive, the lock file is
+    /// removed and a fresh acquire runs. Force takeover on a live holder returns
+    /// [`LeaseError::AlreadyOwned`] — killing another process is the caller's decision, not the
+    /// lease layer's; the caller may signal the holder then retry.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::acquire`], plus [`LeaseError::AlreadyOwned`] when the holder is still alive
+    /// and `force` is false (or when force cannot clear a live holder).
+    #[cfg(unix)]
+    pub fn takeover(dir: &Path, id: impl Into<String>, force: bool) -> Result<Self, LeaseError> {
+        let id = id.into();
+        match Self::acquire(dir, id.clone()) {
+            Ok(lease) => return Ok(lease),
+            Err(LeaseError::AlreadyOwned { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        let path = lease_path(dir);
+        let stale = read_holder_pid(&path)
+            .map(|pid| !process_alive(pid))
+            .unwrap_or(true);
+        if stale || force {
+            // Best-effort remove: a live force still races the holder; the subsequent acquire
+            // reports AlreadyOwned if the race was lost.
+            let _ = std::fs::remove_file(&path);
+        }
+        Self::acquire(dir, id)
+    }
+
+    /// Take over a session write lease.
+    ///
+    /// # Errors
+    ///
+    /// Always [`LeaseError::Unsupported`] off Unix.
+    #[cfg(not(unix))]
+    pub fn takeover(dir: &Path, id: impl Into<String>, force: bool) -> Result<Self, LeaseError> {
+        let _ = (dir, id.into(), force);
         Err(LeaseError::Unsupported)
     }
 
@@ -495,6 +538,38 @@ pub const fn classify(held: LockIdentity, device: u64, inode: u64) -> LockPathSt
     } else {
         LockPathState::Different
     }
+}
+
+/// Writes this process's pid into the lock file so a later takeover can detect a dead holder.
+#[cfg(unix)]
+fn write_holder_pid(file: &File) -> Result<(), LeaseError> {
+    use std::io::Write as _;
+    let mut file = file;
+    let pid = std::process::id();
+    writeln!(file, "{pid}").map_err(|source| LeaseError::Io {
+        path: PathBuf::from("<lease>"),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Reads the holder pid from a lock file, when present.
+#[cfg(unix)]
+fn read_holder_pid(path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.trim().parse().ok()
+}
+
+/// Whether a process id still exists (`kill(pid, 0)`).
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    #[allow(
+        unsafe_code,
+        reason = "`kill(pid, 0)` is the portable existence probe; no memory is involved"
+    )]
+    // SAFETY: signal 0 performs no delivery; only errno distinguishes ESRCH.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 // ---------------------------------------------------------------------------------------------

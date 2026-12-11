@@ -544,8 +544,9 @@
 | P0 | **完成** | 主路径审计后仅修 `session.follow` 缺失会话 → `session/not-found`；其余 loop/prompt/gateway 已足够 |
 | P1 | **完成** | schedule `pending_delivery` 持久化+重启恢复；`GIRDER_SESSION_SQLITE` 打开失败硬退出（不再回退 JSONL） |
 | P2 | **完成（无阻断项）** | workspace/terminal/auth/SDK/ACP 审计未发现官方 UI 主路径阻断；子集保持 P3 |
-| P3 | **分期执行中 → 见 Phase A–E** | 按阶段关闭可关闭缺口；宿主/平台依赖保持终态子集 |
-| 排除项 | 不变 | 第 1 节 + experimental 整域 |
+| P3 | **完成（Phase A–E）** | 可关闭缺口已关；原终态子集改由 **P4 / B 口径** 承接 |
+| P4 | **完成（T0–T7）** | 原终态子集抬全量（不移植 Cordis JS / 官方壳） |
+| 排除项 | 收窄 | 第 1 节中 Cordis/experimental/客户端壳仍排除；其余见 P4 |
 
 ### P0 — 模型与官方 UI 主路径（优先）
 
@@ -621,7 +622,20 @@
 | D | Workflow / PTC / Team / code-runtime | **完成** | workflow `cancel` 传播 `CancellationToken` 至引擎/子进程；PTC worker 取消时 kill 已有 |
 | E | Boot / Hooks / Preset / Identity / Feedback | **完成** | `.anonymous-user-id` 持久化；`sessionFeedback.record` 返回 `anonymousUserId`；hooks/preset 保持非 Cordis 子集 |
 
-终态子集（不做全量，仅文档关门）：Windows ACL、PTC 常驻池配额、Cordis 动态 plugin-manager、typert generator、厂商平台 OAuth 页、OTLP、完整 FTS5、附件嵌入式 ZIP 流式下载控制器。
+### P4 — B 口径终态子集抬全（T0–T7）
+
+不移植 Cordis JS / 不重写 `apps/web|desktop`。Girder 原生等价面覆盖动态插件；缺部署依赖 fail-closed。
+
+| Phase | 主题 | 状态 | 验收 |
+|---|---|---|---|
+| T0 | 文档改口 | **完成** | goals / package-scope / alignment 一致 |
+| T1 | FTS5 + takeover + ZIP 附件/HTTP | **完成** | FTS5 表+`search_fts`；`SessionWriteLease::takeover`；ZIP 含 `media/`；`GET /api/session/export` |
+| T2 | remote-access / capability / whenAllowed | **完成** | `CapabilityGraph` + `when_allowed` + `AccessSnapshot` |
+| T3 | PTC 池 + OTLP | **完成** | `WorkerPool` 配额；`session::otel`（feature `otel`） |
+| T4 | Windows ACL / ConPTY / OS picker | **完成** | ConPTY 模块；`pick_directory`（zenity/kdialog/Win Forms）；ACL 既有 `cfg(windows)` |
+| T5 | OAuth 服务端页 + Office Kit | **完成** | `connector_oauth` authorize/callback；Office Kit 仍走 `office_engine::locate` |
+| T6 | 动态插件 + inventory + typert | **完成** | `plugin_hot` + `dsh_plugin_packages`；`girder typert generate` |
+| T7 | 外部 subagent CLI | **完成** | feature `external-subagent`；缺二进制 fail-closed |
 
 <details><summary>P3 列表（原始盘点）</summary>
 
@@ -738,13 +752,14 @@
 | P0 | UI/模型主路径可观察等价 | 3–5 | **完成** |
 | P1 | 重启/调度/投影边角 | 2–4 | **完成** |
 | P2 | 协议边角（按踩测） | 2–3 | **完成** |
-| P3-A…E | 见上表分期 | 约 10–14 | **完成（终态子集除外）** |
-| 文档关门 | 更新 goals/alignment + 本清单勾选 | 0.5 | **完成** |
-| 合计 | 不含第 1 节排除项 | 约 8–12 + P3 | — |
+| P3-A…E | 见上表分期 | 约 10–14 | **完成** |
+| P4 T0–T7 | B 口径终态子集抬全 | 约 55–80 | **完成** |
+| 文档关门 | 更新 goals/alignment + 本清单勾选 | 0.5 | **完成（随 P4 更新）** |
+| 合计 | 不含 experimental / Cordis JS / 官方壳 | 约 8–12 + P3 + P4 | — |
 
 ### 明确不做（再强调）
 
-Cordis 宿主、外部 subagent CLI、`dsh_plugin_packages`、完整 FTS5、厂商 OAuth 页、Office Kit 二进制、ConPTY、OTLP、typert generator、E2B、SSH helper 全家桶 —— 见第 1 节。
+Cordis **JS 内核** / HMR 原语、`apps/web|desktop` 产品壳重写、experimental 整域、E2B、SSH helper 全家桶 —— 见第 1 节与 goals「仍不移植」。B 口径其余项见 **P4**。
 
 ## 5. 相关文档
 

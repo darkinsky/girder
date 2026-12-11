@@ -40,6 +40,7 @@ pub mod migration_chain;
 pub mod migration_steps;
 pub mod model_tools;
 pub mod observe;
+pub mod otel;
 pub mod proj_extra;
 pub mod projection;
 pub mod projection_cache;
@@ -1109,6 +1110,27 @@ impl SessionStore {
             lease: None,
             cached: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Opens a store after taking over a stale (or forced) cross-process write lease.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`crate::storage::persistence_lease::SessionWriteLease::takeover`].
+    pub fn with_takeover(
+        path: impl Into<PathBuf>,
+        dir: &Path,
+        id: impl Into<String>,
+        force: bool,
+    ) -> Result<Self, crate::storage::persistence_lease::LeaseError> {
+        let path = path.into();
+        let lease = crate::storage::persistence_lease::SessionWriteLease::takeover(dir, id, force)?;
+        Ok(Self {
+            path,
+            level: 3,
+            lease: Some(std::sync::Arc::new(lease)),
+            cached: Arc::new(std::sync::RwLock::new(None)),
+        })
     }
 
     /// Opens a store that holds the cross-process write lease.

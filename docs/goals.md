@@ -19,28 +19,26 @@ Girder 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)�
 下列全部成立即宣称按项目目标达成：
 
 1. 上述五条目标均满足（缺后端 fail-closed 算满足）。
-2. 下列「刻意终态」已写进本文与 [dsh-girder-alignment.md](./dsh-girder-alignment.md)，不再计为缺口。
-3. 对齐文档与代码状态一致。
+2. 下列「仍不移植」已写进本文与 [dsh-girder-alignment.md](./dsh-girder-alignment.md)。
+3. **B 口径分期目标（P4 / T1–T7）** 按 [package-scope-and-plan.md](./package-scope-and-plan.md) 关门；缺部署依赖时 fail-closed 算满足。
+4. 对齐文档与代码状态一致。
 
 ## 范围内
 
 - 上游 `packages/*/*` **稳定区**后端能力（agent loop、tools、session、LLM、fs/shell/web/jobs、schedule、MCP/LSP、plan/compaction、gateway、credentials、bridge ACP/SDK 等）。
-- 进程内 subagent（fork/spawn in-process）与控制工具。
+- 进程内 subagent（fork/spawn in-process）与控制工具；外部 CLI 适配器（feature-gated）。
 - `packages/web` 所指的模型侧网页搜索与抓取（不是浏览器 UI）。
+- **B 口径分期**：完整 FTS5、capability graph / reconnect、OTLP、厂商 OAuth 服务端页、Windows ACL/ConPTY、OS directory picker、PTC 常驻池、Girder 原生动态插件宿主、`dsh_plugin_packages` 注入、typert generator、会话 ZIP 附件导出。
 
-## 范围外 / 刻意终态
+## 仍不移植 / 范围外
 
 | 项 | 说明 |
 |---|---|
-| `packages/client`、`apps/web`、`apps/desktop` | 浏览器 UI / 桌面壳（可用 `--dist-index` 挂载上游产物） |
+| `packages/client`、`apps/web`、`apps/desktop` | 浏览器 UI / 桌面壳（可用 `--dist-index` 挂载上游产物；不重写壳） |
 | `packages/experimental`、`packages/test-support` | 实验与测试支撑 |
-| Cordis host / 动态插件运行时 | 不移植；相关能力 fail-closed |
-| `dsh_plugin_packages` 请求注入 | 依赖 Cordis Loader；本仓**不注入**该字段 |
-| 外部 subagent 后端（Codex / Claude Code / ACP-client / dsh-sdk CLI） | 不移植消费者；`subagent/deep.rs` 仅保留协议参考，不注册 |
-| 完整 Session Query FTS5 | 非目标；目录/过滤查询可用即可 |
-| Gateway 全量 reconnect / capability graph | 子集即可；官方 UI 主路径无阻断即达标 |
-| 厂商 OAuth 授权页、Office Kit 二进制引擎、Windows ConPTY、OTLP exporter | 按部署能力拒绝，不伪造 |
-| typert/generator、slash input-*、extras 真实现 | 不做 |
+| Cordis JS 内核 / HMR 原语 | **不移植**；用 Girder 原生动态插件宿主等价覆盖（T6） |
+| slash input-*（客户端 UI） | 范围外 |
+| 无凭证 / 无二进制 / 非 Windows 宿主时伪造成功 | 禁止；一律 fail-closed |
 
 ## 验收清单（主路径）
 
@@ -77,6 +75,14 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 | schedule pending recovery | `pending_delivery` 落盘；重启可恢复；ack 后清除 |
 | 显式 SQLite | `GIRDER_SESSION_SQLITE` 打开失败硬退出，禁止回退目录后端 |
 | webui-smoke | 仍通过 |
+
+### 2026-12-11（B 口径 P4 / T0–T7）
+
+| 项 | 结果 |
+|---|---|
+| 文档改口 | 原「刻意终态」中可落地项改为 T1–T7；Cordis JS / 官方壳仍不移植 |
+| T1–T7 | FTS5 / takeover / ZIP 导出 / capability / PTC 池 / OTLP feature / ConPTY / OS picker / OAuth / plugin_hot / typert generate / external-subagent |
+| 关门表 | package-scope **P4** 全完成 |
 
 ## 对齐现状
 

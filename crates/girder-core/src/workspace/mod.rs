@@ -5,6 +5,7 @@ pub mod desktop_rpc;
 pub mod files_extra;
 pub mod files_rpc;
 pub mod model_tools;
+pub mod native_picker;
 pub mod native_watch;
 pub mod open_rpc;
 pub mod path;
