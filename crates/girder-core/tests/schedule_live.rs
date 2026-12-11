@@ -241,3 +241,65 @@ fn sqlite_schedule_store_restores_delivery_history() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_pending_delivery_survives_restart_and_clears_after_receipt() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("girder-schedules-pending-{stamp}.json"));
+    let now = girder_core::now_millis();
+    let store = LiveScheduleStore::open(&path).expect("open");
+    let schedule = create_schedule(
+        ScheduleId::new("recover").expect("id"),
+        "recover",
+        "finish me",
+        Rule::every(Duration::from_secs(60), now).expect("rule"),
+    )
+    .expect("schedule")
+    .targeting("session-1");
+    ScheduleStore::insert(&store, schedule).expect("insert");
+    let due = store
+        .clock()
+        .lock()
+        .expect("clock")
+        .next_due("recover")
+        .expect("armed");
+
+    // Simulate crash after arming, before acknowledgement.
+    let mut armed = ScheduleStore::get(&store, "recover").expect("task");
+    armed.begin_pending(due);
+    ScheduleStore::insert(&store, armed).expect("persist pending");
+    drop(store);
+
+    let restored = LiveScheduleStore::open(&path).expect("restore");
+    let pending = restored.pending_firings();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id.as_str(), "recover");
+    assert_eq!(pending[0].due, due);
+    assert_eq!(pending[0].prompt, "finish me");
+
+    ScheduleStore::record_delivery(
+        &restored,
+        "recover",
+        girder_core::DeliveryRecord {
+            due,
+            recorded_at: girder_core::now_millis(),
+            delivered: true,
+            error: None,
+        },
+    )
+    .expect("ack");
+    assert!(
+        ScheduleStore::get(&restored, "recover")
+            .expect("task")
+            .pending_delivery
+            .is_none()
+    );
+    drop(restored);
+
+    let settled = LiveScheduleStore::open(&path).expect("reopen");
+    assert!(settled.pending_firings().is_empty());
+    let _ = std::fs::remove_file(path);
+}

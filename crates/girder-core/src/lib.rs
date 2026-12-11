@@ -470,6 +470,7 @@ pub use schedule::runner::{
 };
 pub use schedule::{
     CreateError, CronExpression, DeliveryRecord, Firing, Instant as ScheduleInstant,
+    PendingDelivery,
     MAX_TITLE_CHARS, MIN_INTERVAL, Offset, Rule, Schedule, ScheduleError, ScheduleId,
     ScheduleTarget, Scheduler, Tick, TimeOfDay, create as create_schedule, next_fire, now_millis,
     pause as pause_schedule, resume as resume_schedule, run_scheduler,

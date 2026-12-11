@@ -2633,30 +2633,15 @@ fn register_follow_with_attachments(
                         }
                     }
                 } else if !opened {
-                    let mut snapshot = serde_json::json!({
-                        "type": "snapshot",
-                        "header": {
-                            "version": 4,
-                            "id": session_id,
-                            "createdAt": 0,
-                            "isSeeded": false,
-                            "delegationDepth": 0,
-                        },
-                        "cursor": -1,
-                        "records": [],
-                        "hasMore": false,
-                        "projections": {},
-                    });
-                    sent_revision = attach_assistant_baseline(
-                        &mut snapshot,
-                        &args,
-                        assistant.as_ref(),
-                        &session_id,
-                    );
-                    if !open.push(snapshot).await {
-                        return;
-                    }
-                    opened = true;
+                    // Upstream session.follow fails the stream for a missing session
+                    // (`session/not-found`) instead of inventing an empty snapshot that a
+                    // stale browser link would render as a brand-new conversation.
+                    let _ = open
+                        .fail(RemoteError::Failed(format!(
+                            "session/not-found: no session named `{session_id}`"
+                        )))
+                        .await;
+                    return;
                 } else if !forward_follow_progress(
                     &open,
                     assistant.as_ref(),

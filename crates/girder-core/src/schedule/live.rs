@@ -153,27 +153,9 @@ impl LiveScheduleStore {
         };
         let mut result = Pass::default();
         for firing in firings {
-            let id = firing.id.clone();
-            let due = firing.due;
-            let (delivered, error) = match deliver(firing) {
-                Delivery::Delivered => {
-                    result.delivered += 1;
-                    (true, None)
-                }
-                Delivery::Failed { reason } => {
-                    result.failures.push(reason.clone());
-                    (false, Some(reason))
-                }
-            };
-            let _ = self.record_delivery(
-                id.as_str(),
-                DeliveryRecord {
-                    due,
-                    recorded_at: now_millis(),
-                    delivered,
-                    error,
-                },
-            );
+            if let Err(error) = self.deliver_one(firing, |firing| deliver(firing), &mut result) {
+                result.failures.push(error.to_string());
+            }
         }
         self.note_clock();
         result
@@ -184,6 +166,18 @@ impl LiveScheduleStore {
     /// A new or edited task wakes the loop, so a long wait for an older task does not hide one that
     /// is due sooner.
     pub async fn run(self: Arc<Self>, deliver: AsyncDeliverer, cancel: CancellationToken) {
+        // Crash recovery: re-deliver occurrences that were armed but never acknowledged.
+        for firing in self.pending_firings() {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let id = firing.id.clone();
+            let due = firing.due;
+            let result = deliver(firing).await;
+            if let Err(error) = self.finish_delivery(id.as_str(), due, result) {
+                eprintln!("[schedule] pending recovery receipt failed: {error}");
+            }
+        }
         loop {
             if cancel.is_cancelled() {
                 return;
@@ -196,20 +190,14 @@ impl LiveScheduleStore {
             for firing in firings {
                 let id = firing.id.clone();
                 let due = firing.due;
+                if let Err(error) = self.begin_pending(id.as_str(), due) {
+                    eprintln!("[schedule] could not arm pending delivery `{id}`: {error}");
+                    continue;
+                }
                 let result = deliver(firing).await;
-                let (delivered, error) = match result {
-                    Delivery::Delivered => (true, None),
-                    Delivery::Failed { reason } => (false, Some(reason)),
-                };
-                let _ = self.record_delivery(
-                    id.as_str(),
-                    DeliveryRecord {
-                        due,
-                        recorded_at: now_millis(),
-                        delivered,
-                        error,
-                    },
-                );
+                if let Err(error) = self.finish_delivery(id.as_str(), due, result) {
+                    eprintln!("[schedule] delivery receipt failed for `{id}`: {error}");
+                }
             }
             self.note_clock();
             let wait = wait_for(wake, now_millis());
@@ -221,6 +209,72 @@ impl LiveScheduleStore {
                 () = &mut changed => {}
             }
         }
+    }
+
+    /// Occurrences left in `pending_delivery` after a previous process exit.
+    #[must_use]
+    pub fn pending_firings(&self) -> Vec<Firing> {
+        lock_tasks(&self.tasks)
+            .values()
+            .filter_map(|schedule| {
+                let pending = schedule.pending_delivery.as_ref()?;
+                Some(Firing {
+                    id: schedule.id.clone(),
+                    title: schedule.title.clone(),
+                    due: pending.due,
+                    prompt: schedule.prompt.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn begin_pending(&self, id: &str, due: Instant) -> Result<(), ScheduleStoreError> {
+        let mut schedule = self.get(id).ok_or_else(|| {
+            ScheduleStoreError::Backend(format!("schedule `{id}` disappeared before arming"))
+        })?;
+        schedule.begin_pending(due);
+        lock_tasks(&self.tasks).insert(id.to_owned(), schedule);
+        self.persist()?;
+        Ok(())
+    }
+
+    fn finish_delivery(
+        &self,
+        id: &str,
+        due: Instant,
+        result: Delivery,
+    ) -> Result<(), ScheduleStoreError> {
+        let (delivered, error) = match result {
+            Delivery::Delivered => (true, None),
+            Delivery::Failed { reason } => (false, Some(reason)),
+        };
+        self.record_delivery(
+            id,
+            DeliveryRecord {
+                due,
+                recorded_at: now_millis(),
+                delivered,
+                error,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn deliver_one(
+        &self,
+        firing: Firing,
+        deliver: impl FnOnce(Firing) -> Delivery,
+        result: &mut Pass,
+    ) -> Result<(), ScheduleStoreError> {
+        let id = firing.id.clone();
+        let due = firing.due;
+        self.begin_pending(id.as_str(), due)?;
+        let outcome = deliver(firing);
+        match &outcome {
+            Delivery::Delivered => result.delivered += 1,
+            Delivery::Failed { reason } => result.failures.push(reason.clone()),
+        }
+        self.finish_delivery(id.as_str(), due, outcome)
     }
 
     fn note_clock(&self) {
@@ -438,6 +492,9 @@ struct StoredSchedule {
     rule: StoredRule,
     #[serde(default)]
     target: StoredTarget,
+    /// Due time of an in-flight occurrence, when the previous process exited mid-delivery.
+    #[serde(default)]
+    pending_due: Option<u64>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -538,6 +595,10 @@ impl StoredSchedule {
                 .collect(),
             rule: StoredRule::from_rule(&schedule.rule),
             target: StoredTarget::from_target(&schedule.target),
+            pending_due: schedule
+                .pending_delivery
+                .as_ref()
+                .map(|pending| pending.due),
         }
     }
 
@@ -566,6 +627,9 @@ impl StoredSchedule {
                 error: record.error,
             })
             .collect();
+        schedule.pending_delivery = self
+            .pending_due
+            .map(|due| crate::schedule::PendingDelivery { due });
         Ok(schedule)
     }
 }

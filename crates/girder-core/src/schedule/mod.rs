@@ -706,6 +706,18 @@ pub struct Schedule {
     pub updated_at: Instant,
     /// Delivery receipts, newest first and bounded by the store.
     pub delivery_history: Vec<DeliveryRecord>,
+    /// Occurrence the host has armed but not yet acknowledged.
+    ///
+    /// Persisted before delivery starts so a crash between fire and receipt can be
+    /// recovered with the same due time instead of silently skipping the occurrence.
+    pub pending_delivery: Option<PendingDelivery>,
+}
+
+/// One occurrence waiting for durable acknowledgement after a crash or mid-delivery pause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDelivery {
+    /// When the occurrence was due.
+    pub due: Instant,
 }
 
 /// One durable acknowledgement of a scheduled delivery attempt.
@@ -771,6 +783,7 @@ pub fn create(
         target: ScheduleTarget::Unbound,
         updated_at: now_millis(),
         delivery_history: Vec::new(),
+        pending_delivery: None,
     })
 }
 
@@ -861,8 +874,15 @@ impl Schedule {
 
     /// Records a delivery attempt and keeps the newest 100 receipts.
     pub fn record_delivery(&mut self, record: DeliveryRecord) {
+        self.pending_delivery = None;
         self.delivery_history.insert(0, record);
         self.delivery_history.truncate(100);
+        self.updated_at = now_millis().max(self.updated_at.saturating_add(1));
+    }
+
+    /// Marks an occurrence as in-flight before the host enqueues the prompt.
+    pub fn begin_pending(&mut self, due: Instant) {
+        self.pending_delivery = Some(PendingDelivery { due });
         self.updated_at = now_millis().max(self.updated_at.saturating_add(1));
     }
 }

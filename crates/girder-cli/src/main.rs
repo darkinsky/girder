@@ -1131,9 +1131,10 @@ fn attachments_root() -> std::path::PathBuf {
 
 /// The catalog `girder sdk` resumes. Stdout stays reserved for protocol frames, so this stays quiet.
 fn sdk_session_catalog() -> std::sync::Arc<dyn girder_core::SessionCatalog> {
-    if let Ok(path) = std::env::var("GIRDER_SESSION_SQLITE")
-        && let Ok(catalog) = girder_core::SqliteSessionCatalog::open(&path)
-    {
+    if let Ok(path) = std::env::var("GIRDER_SESSION_SQLITE") {
+        let catalog = girder_core::SqliteSessionCatalog::open(&path).unwrap_or_else(|error| {
+            panic!("[session] sqlite backend unavailable at `{path}`: {error}");
+        });
         return std::sync::Arc::new(catalog);
     }
     std::sync::Arc::new(girder_core::DirectoryCatalog::new(sessions_root()))
@@ -2380,38 +2381,35 @@ fn session_catalog() -> Arc<dyn girder_core::SessionCatalog> {
 
 fn open_session_catalog() -> Arc<dyn girder_core::SessionCatalog> {
     if let Ok(path) = std::env::var("GIRDER_SESSION_SQLITE") {
-        match girder_core::SqliteSessionCatalog::open(&path) {
-            Ok(catalog) => {
-                match catalog.import_directory(sessions_root()) {
-                    Ok(report) => {
-                        if report.imported > 0 {
-                            eprintln!(
-                                "[session] sqlite: imported {} directory log(s)",
-                                report.imported
-                            );
-                        }
-                        for refusal in report.refused {
-                            eprintln!(
-                                "[session] sqlite: refused legacy log `{}`: {}",
-                                refusal.id, refusal.reason
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("[session] sqlite directory import unavailable: {error}");
-                    }
+        // An explicit SQLite path is a deployment contract: falling back to the directory
+        // backend would make a restart look like every session vanished while still accepting
+        // writes to a different store. Fail hard so the operator fixes the database.
+        let catalog = girder_core::SqliteSessionCatalog::open(&path).unwrap_or_else(|error| {
+            panic!("[session] sqlite backend unavailable at `{path}`: {error}");
+        });
+        match catalog.import_directory(sessions_root()) {
+            Ok(report) => {
+                if report.imported > 0 {
+                    eprintln!(
+                        "[session] sqlite: imported {} directory log(s)",
+                        report.imported
+                    );
                 }
-                if std::env::var("GIRDER_BACKEND_REPORT").is_ok() {
-                    eprintln!("[session] sqlite: sessions persisted in {path}");
+                for refusal in report.refused {
+                    eprintln!(
+                        "[session] sqlite: refused legacy log `{}`: {}",
+                        refusal.id, refusal.reason
+                    );
                 }
-                return Arc::new(catalog);
             }
             Err(error) => {
-                eprintln!(
-                    "[session] sqlite backend unavailable ({error}); using directory backend"
-                );
+                eprintln!("[session] sqlite directory import unavailable: {error}");
             }
         }
+        if std::env::var("GIRDER_BACKEND_REPORT").is_ok() {
+            eprintln!("[session] sqlite: sessions persisted in {path}");
+        }
+        return Arc::new(catalog);
     }
     // Through `choose_session_backend`, not straight to a directory: the module exists so the choice is stated with a
     // reason, and so a test run cannot write into a real sessions directory. A missing directory lists as empty rather

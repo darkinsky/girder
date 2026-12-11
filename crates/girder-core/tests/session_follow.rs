@@ -606,18 +606,24 @@ async fn the_opening_snapshot_uses_the_persisted_creation_time() {
 }
 
 #[tokio::test]
-async fn an_unknown_session_opens_with_an_empty_snapshot() {
+async fn an_unknown_session_fails_with_not_found() {
     let dir = scratch("unknown");
     let registry = registry(&dir);
-    let (cancel, mut frames, running) = opened(&registry, json!({"sessionId": "absent"})).await;
+    let (_cancel, mut frames, running) = opened(&registry, json!({"sessionId": "absent"})).await;
 
-    let snapshot = next_frame(&mut frames).await;
-    assert_eq!(snapshot["type"], "snapshot");
-    assert_eq!(snapshot["header"]["version"], 4);
-    assert_eq!(snapshot["header"]["delegationDepth"], 0);
-    assert_eq!(snapshot["records"].as_array().map(Vec::len), Some(0));
-    assert_eq!(snapshot["cursor"], -1);
-    cancel.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
+        .await
+        .expect("refusal arrived")
+        .expect("stream open")
+        .expect_err("missing session");
+    assert_eq!(error.wire_code(), "session/not-found");
+    match &error {
+        girder_core::RemoteError::Failed(message) => {
+            assert!(message.starts_with("session/not-found:"), "{message}");
+            assert!(message.contains("absent"), "{message}");
+        }
+        other => panic!("expected Failed(session/not-found), got {other:?}"),
+    }
     let _ = running.await;
     let _ = std::fs::remove_dir_all(&dir);
 }

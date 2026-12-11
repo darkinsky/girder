@@ -57,7 +57,9 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 # 浏览器（人工）：流式回答 → bash/read → Stop → 刷新同会话仍在
 ```
 
-## 关门记录（2026-12-10）
+## 关门记录
+
+### 2026-12-10（A 口径主路径）
 
 | 项 | 结果 |
 |---|---|
@@ -67,8 +69,17 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 | P3 可观察行为 | 主链提示与工具已在生产路径；子集差异见 alignment |
 | P5 测试基线 | `girder-core --lib` 504；`girder-rpc` lib+tests 全绿；`girder-cli` e2e 9；已知：全量并行链接可能 SIGBUS |
 
+### 2026-12-11（package-scope P0–P2）
+
+| 项 | 结果 |
+|---|---|
+| `session.follow` 缺失会话 | 返回 `session/not-found`（不再空 snapshot） |
+| schedule pending recovery | `pending_delivery` 落盘；重启可恢复；ack 后清除 |
+| 显式 SQLite | `GIRDER_SESSION_SQLITE` 打开失败硬退出，禁止回退目录后端 |
+| webui-smoke | 仍通过 |
+
 ## 对齐现状
 
-按功能点对照双方源码路径与状态，见 [dsh-girder-alignment.md](./dsh-girder-alignment.md)。
-
-上游事件契约清单见 [event-inventory.md](./event-inventory.md)。
+- 包级「可不做 / 未完全对齐 / 完成计划」：[package-scope-and-plan.md](./package-scope-and-plan.md)
+- 功能点路径对照：[dsh-girder-alignment.md](./dsh-girder-alignment.md)
+- 上游事件契约：[event-inventory.md](./event-inventory.md)
