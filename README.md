@@ -55,9 +55,8 @@ server. No key is stored in this repository.
 
 ## Docs
 
+- [Project status](docs/PROJECT_STATUS.md) — DSH alignment overview, source verification, milestones (single entry).
 - [Project goals and scope](docs/goals.md) — what this rewrite is for, and what stays out.
-- [Package skip / partial list and completion plan](docs/package-scope-and-plan.md) — which DSH packages are out of scope, which are partial, and how to finish.
-- [DSH ↔ Girder alignment](docs/dsh-girder-alignment.md) — per-capability status with both code paths.
 - [Event inventory](docs/event-inventory.md) — upstream event contracts (96 / 37 domains on the
   backend scope; 97 / 44 whole-repo including front-end).
 

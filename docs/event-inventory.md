@@ -12,7 +12,7 @@ DeepSeek Harness 后端事件契约目录，供 Girder 事件总线与 RPC 转�
 > **后端口径（本仓范围）**
 >
 > 排除 `packages/client`、`packages/experimental`、`packages/test-support` 与各包 `tests/`
-> 后为 **96 个事件、37 个领域**。对齐状态见 [dsh-girder-alignment.md](./dsh-girder-alignment.md)。
+> 后为 **96 个事件、37 个领域**。对齐状态见 [PROJECT_STATUS.md](./PROJECT_STATUS.md)。
 >
 > 事件名可以多于两段（如 `agent/inbox/inserted`）；只匹配单个 `/` 的正则会少算。
 

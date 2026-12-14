@@ -1,0 +1,156 @@
+# Girder 项目状态（DSH 对齐总览）
+
+> 生成日期：2026-12-14。口径见 [goals.md](./goals.md)。  
+> 本文是**唯一**的对齐现状与验收结论入口；已取代过程性的 package-scope / 功能点对照中间稿。
+
+## 1. 一句话结论
+
+Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 Web UI；缺依赖一律 **fail-closed**（不伪造成功）。计划内里程碑（P0–P4、SSH/E2B 深对齐）已关门。剩余差异是**长期子集**或**明确不做**，不是未完成的必做任务。
+
+## 2. 仓库与口径
+
+| 项 | 说明 |
+|---|---|
+| 上游基线 | DeepSeek Harness（`dsh`），约 `0.2.3-alpha.2` |
+| Girder | `girder-core` / `girder-rpc` / `girder-cli` / `girder-macros` |
+| A 口径 | 官方 UI 可联、模型可见行为、重启恢复、网关词表、测试基线 |
+| B 口径 | 在 A 之上抬终态子集（FTS5、capability、OTLP feature、OAuth 页、ConPTY、OS picker、PTC 池、plugin_hot、外部 subagent、ZIP 导出、SSH/E2B 等） |
+| 度量 | 真实请求可观察行为，不是源码行数同构 |
+
+## 3. 里程碑关门
+
+| 阶段 | 状态 | 要点 |
+|---|---|---|
+| P0 主路径 | **完成** | agent loop / prompt / tools / gateway；`session.follow` 缺失 → `session/not-found` |
+| P1 重启 | **完成** | schedule `pending_delivery`；`GIRDER_SESSION_SQLITE` 打开失败硬退出 |
+| P2 协议边角 | **完成** | 无官方 UI 主路径阻断项 |
+| P3 A–E | **完成** | 可关闭缺口已关 |
+| P4 T0–T7 | **完成** | FTS5 / takeover / ZIP / capability / PTC 池 / OTLP / ConPTY / OS picker / OAuth / plugin_hot / typert generate / external-subagent |
+| SSH/E2B | **完成（深对齐）** | OpenSSH + helper RPC/lease/PTY；E2B staging/PTY/mount；无密钥/无二进制 fail-closed |
+
+提交锚点（master）：`2ecf7d1`（P4）→ `f721f68`（SSH/E2B）→ `c1b58f5`（SSH/E2B 深对齐）。
+
+## 4. 源码对照核验（2026-12-14）
+
+对照仓库：`/data/workspace/github/deepseek-harness/packages/*` ↔ `crates/girder-core/src`（及 rpc/cli）。  
+方式：子 agent 源码巡检 + 关键不变量抽查。
+
+### 4.1 判定图例
+
+| 标记 | 含义 |
+|---|---|
+| **correct** | 关键不变量与错误语义对位 |
+| **partial** | 主路径可用，扩展/宿主/协议边角仍是子集 |
+| **out** | 明确不做 / 范围外 |
+| **stale-doc** | 旧文档曾写错过（已随本文纠正） |
+
+### 4.2 主链
+
+| 域 | DSH | Girder | 判定 | 备注 |
+|---|---|---|---|---|
+| Agent loop | `core/agent-loop` | `core/agent_loop.rs` | partial | 循环/工具/恢复/压缩已接线；无 Cordis hook 同构 |
+| Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | partial | `ABORTED_BEFORE_DISPATCH` 库侧有；生产取消靠 closer/`TOOL_NOT_STARTED`，非 DSH live abort 码 |
+| System prompt | `core/system-prompt` | `core/system_prompt.rs` | partial | 身份+工具段+运行时上下文；非全文机械复制 |
+| Session follow | `api/session-controller` | `api/remote.rs` + session controller | **correct** | 缺失会话返回 `session/not-found`，不空 snapshot |
+| JSONL / SQLite | `session-persistence-*` | `session/*`, `storage/*` | partial | JSONL 权威；SQLite 目录+FTS5；`with_takeover` 有 |
+| FTS5 | `session-query-sqlite` | `sqlite_catalog::search_fts` | partial | 虚表+API 有；**未**完全接到 `query`/`query_rpc` 生产查询面 |
+| ZIP 导出 | `session-log-export` | `session/export.rs` + HTTP | partial | ZIP 构建有；HTTP 路径附件/media 树仍子集 |
+| Schedule recovery | `schedule` | `schedule/live.rs` `pending_delivery` | **correct** | 落盘/恢复/ack |
+| SQLite 显式打开 | — | `girder-cli` `GIRDER_SESSION_SQLITE` | **correct** | 失败硬退出，不回退 JSONL |
+| Gateway / remotes | `api/gateway`, `remotes` | `girder-rpc` + `api/remote*.rs` | partial | peer/mux/deny 有；部分错误码词表外；reconnect 子集 |
+| Capability | `api/remote-access` | `access_follow` / `guard/access` | partial | `CapabilityGraph`/`when_allowed` 库类型有；**未**完全接入 `authorise` |
+
+### 4.3 Shell / FS / Web / Sandbox / Subagent
+
+| 域 | 判定 | 备注 |
+|---|---|---|
+| fs / shell 工具 | partial | 生产路径可用；沙箱非内核强制（README Limits 仍成立） |
+| web search/fetch | partial | 无密钥 fail-closed |
+| sandbox local | partial | PathPolicy；Windows ACL `cfg(windows)` |
+| ConPTY | partial | `terminal/conpty.rs` 有模块；非 Windows → `Unsupported`（旧稿写「无 ConPTY」为 **stale-doc**） |
+| OS directory picker | partial | `workspace/native_picker.rs` |
+| Subagent 进程内 | partial | fork/spawn in-process |
+| 外部 subagent | partial | feature `external-subagent`；默认不启用 |
+
+### 4.4 SSH
+
+| 不变量（DSH） | Girder | 判定 |
+|---|---|---|
+| `SSH_PROTOCOL_VERSION = 3` | `ssh/rpc.rs` 同值 | **correct** |
+| 帧：`u32 BE` + JSON `request/result/error/cancel` | `ssh/rpc.rs` | **correct** |
+| hello + helper SHA-256 不符拒绝 | `HelperConnection` / `HelperProbe` | **correct**（`bootstrapHash` 未校验 → partial 边角） |
+| lease heartbeat | `HelperConnection::start_heartbeat` | partial | 间隔对齐；timeout 用 `request_timeout` 而非 `lease/2` |
+| `process.prepare` 终端 | `prepare_terminal` / `-tt` | partial | 字节流需 stream forward；Helper `write`/`read` 显式拒绝 |
+| StrictHostKeyChecking | DSH=`yes` | Girder=`accept-new` | **wrong**（放宽；应随部署收紧） |
+| sandbox-ssh confine | helper `sandbox` RPC | `SshSandbox` digests only | partial | 无真实远程 confine，仅 gate |
+| 无 `ssh` / 无 helper | `Unreachable`，不伪造成功 | **correct** |
+| Node `ssh-helper-runtime` 本体 | **out** | 不移植 |
+
+### 4.5 E2B
+
+| 不变量（DSH） | Girder | 判定 |
+|---|---|---|
+| 无密钥错误文案 `dsh-e2b: configure apiKey or set E2B_API_KEY` | `E2BError::MissingApiKey` | **correct** |
+| 共享 sandbox + cwd | `Runtime` + `ensure_cwd` | **correct** |
+| 原子 staging 写 | `E2BFileSystem::write_atomic` | partial | staging+rename 有；前缀/chmod/版本守卫相对 DSH 子集 |
+| 命令 / PTY | `subprocess` + `pty.PTY/*` | partial | Start/SendInput/Resize 有；完整 terminal ladder 子集 |
+| 工具链挂载 | `try_mount` → `None` 若无密钥 | **correct** |
+| Cordis Service 同构 | **out** / partial | Girder 原生模块，非 Cordis |
+
+### 4.6 文档谎言（已清理）
+
+| 旧说法 | 事实 |
+|---|---|
+| package-scope：`api/terminal-controller`「无 ConPTY」 | 已有 `terminal/conpty.rs`（T4） |
+| package-scope P2 文案仍写「不追求 ConPTY / picker」 | 已被 P4 关门覆盖；过程稿已删除 |
+| 「E2B / SSH 刻意不做」 | 已改为深对齐（仍保留 helper-runtime / Cordis 不做） |
+
+## 5. 明确不做（不是缺口）
+
+- `packages/client`、`apps/web`、`apps/desktop`（可用 `--dist-index` 挂载上游产物）
+- `packages/experimental`、`packages/test-support`
+- Cordis JS 内核 / HMR；Node `ssh-helper-runtime` 本体
+- slash input-*（客户端 UI）
+- 无凭证 / 无二进制时伪造成功（禁止）
+
+## 6. 长期子集与核验指出的真实缺口（可留，非 B 口径必做）
+
+主路径可用，相对 DSH 非同构。核验后仍值得单独记账的项：
+
+| 优先级提示 | 项 |
+|---|---|
+| 高（语义） | SSH `StrictHostKeyChecking=accept-new` 相对上游过宽 |
+| 高（接线） | FTS5 / CapabilityGraph 库有、生产查询/授权面未完全挂上 |
+| 中 | ZIP HTTP 导出附件树；SSH `bootstrapHash`；sandbox-ssh 真实 confine |
+| 中 | Tools live abort 码 vs closer 合成 |
+| 低 | SSH TLS stream forward；E2B FsVersion / Cordis 形态；reconnect 全量 |
+| feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
+
+若要把某一项抬到「已基本对齐」，需**单独改口径**后再开任务。
+
+## 7. 验收
+
+```text
+CARGO_TARGET_DIR=/tmp/girder-cargo-target CARGO_BUILD_JOBS=1 \
+  cargo test -p girder-core --lib -j 1
+CARGO_TARGET_DIR=/tmp/girder-cargo-target CARGO_BUILD_JOBS=1 \
+  cargo test -p girder-rpc -p girder-cli -j 1
+CARGO_TARGET_DIR=/tmp/girder-cargo-target \
+  cargo test -p girder-core --test subagent_tools -j 1
+
+scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
+# 浏览器（人工）：流式 → bash/read → Stop → 刷新同会话
+```
+
+已知环境噪声：全量并行链接在磁盘紧张时可能 LLD SIGBUS（与对齐无关）。
+
+## 8. 文档地图
+
+| 文档 | 角色 |
+|---|---|
+| **本文** `PROJECT_STATUS.md` | 对齐现状与核验结论（唯一入口） |
+| [goals.md](./goals.md) | 目标、范围内外、关门记录 |
+| [event-inventory.md](./event-inventory.md) | 上游事件契约参考 |
+| [README.md](../README.md) | 使用与布局 |
+
+已删除的过程稿：`package-scope-and-plan.md`、`dsh-girder-alignment.md`（内容已吸收进本文与 goals）。
