@@ -732,14 +732,14 @@ async fn receive(
         let args = match strict_business_args(&payload) {
             Ok(args) => args,
             Err(message) => {
-                send_failure(
-                    &out_tx,
-                    &stream_id,
-                    "gateway/arguments-invalid",
-                    message,
-                    &endpoint,
-                )
-                .await;
+                // Non-object payloads are codec `input-invalid`; nested `args` shape issues
+                // stay `arguments-invalid` (DSH gateway / typert split).
+                let code = if payload.is_object() {
+                    "gateway/arguments-invalid"
+                } else {
+                    "gateway/input-invalid"
+                };
+                send_failure(&out_tx, &stream_id, code, message, &endpoint).await;
                 let _ = table.finish(&stream_id, false);
                 return true;
             }

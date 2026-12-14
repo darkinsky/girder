@@ -2416,10 +2416,14 @@ fn create_place(
     }
     if let Some(id) = workspace_id {
         let Some(workspaces) = workspaces else {
-            return Err(RemoteError::Failed(format!("workspace \"{id}\" not found")));
+            return Err(RemoteError::Failed(format!(
+                "workspace/not-found: Workspace \"{id}\" not found"
+            )));
         };
         let Some(workspace) = workspaces.get(id) else {
-            return Err(RemoteError::Failed(format!("workspace \"{id}\" not found")));
+            return Err(RemoteError::Failed(format!(
+                "workspace/not-found: Workspace \"{id}\" not found"
+            )));
         };
         let path = workspace.path.to_string_lossy().into_owned();
         crate::session::workspace::WorkspaceId::from_path(&path)

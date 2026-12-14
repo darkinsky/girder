@@ -2,14 +2,30 @@
 //!
 //! Paths and contents stay inside the shared sandbox owned by [`crate::e2b::Runtime`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
+
 use crate::e2b::{E2BError, Runtime, SandboxInfo};
+
+/// How a write should treat an existing target (DSH `expected` / `checkWriteIntent`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteIntent {
+    /// Atomic overwrite (or create).
+    Overwrite,
+    /// Refuse if the target already exists (`createIfAbsent` / `ln -T`).
+    CreateIfAbsent,
+    /// Refuse unless the current version token matches.
+    ReplaceIfVersion(String),
+}
 
 /// Remote filesystem backend sharing the sandbox owned by `Runtime`.
 #[derive(Clone)]
 pub struct E2BFileSystem {
     runtime: Arc<Runtime>,
+    /// Per-`targetKey` mutexes (DSH `withLock`).
+    locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl std::fmt::Debug for E2BFileSystem {
@@ -24,7 +40,26 @@ impl E2BFileSystem {
     /// Builds an adapter over a shared runtime.
     #[must_use]
     pub fn new(runtime: Arc<Runtime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn with_lock<T, F, Fut>(&self, target_key: &str, operation: F) -> Result<T, E2BError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E2BError>>,
+    {
+        let gate = {
+            let mut map = self.locks.lock().await;
+            Arc::clone(
+                map.entry(target_key.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = gate.lock().await;
+        operation().await
     }
 
     /// Resolves a path against the runtime cwd when relative, then normalizes `.` / `..`.
@@ -124,17 +159,15 @@ impl E2BFileSystem {
             .map_err(|error| E2BError::Transport(error.to_string()))
     }
 
-    /// Writes text via envd `POST /files` (octet-stream).
-    pub async fn write_text(&self, path: &str, content: &str) -> Result<(), E2BError> {
-        self.write_bytes(path, content.as_bytes()).await
+    /// Writes text through the locked atomic path (DSH `writeText` default overwrite).
+    pub async fn write_text(&self, path: &str, content: &str) -> Result<String, E2BError> {
+        self.write_with_intent(path, content.as_bytes(), WriteIntent::Overwrite)
+            .await
     }
 
-    /// Writes bytes via envd `POST /files` (direct overwrite with a fresh `dsh-version`).
-    pub async fn write_bytes(&self, path: &str, content: &[u8]) -> Result<(), E2BError> {
-        let info = self.runtime.get_sandbox().await?;
-        let remote = self.target_key(path).await?;
-        let version_id = uuid_like();
-        self.write_bytes_at(&info, &remote, content, Some(&version_id))
+    /// Writes bytes through the locked atomic path.
+    pub async fn write_bytes(&self, path: &str, content: &[u8]) -> Result<String, E2BError> {
+        self.write_with_intent(path, content, WriteIntent::Overwrite)
             .await
     }
 
@@ -145,41 +178,73 @@ impl E2BFileSystem {
         content: &[u8],
         expected: &str,
     ) -> Result<String, E2BError> {
-        let current = self.version_of(path).await?;
-        if current.as_deref() != Some(expected) {
-            return Err(E2BError::Protocol(format!(
-                "cannot write \"{path}\": file changed since it was read"
-            )));
-        }
-        self.write_atomic(path, content).await
+        self.write_with_intent(
+            path,
+            content,
+            WriteIntent::ReplaceIfVersion(expected.to_owned()),
+        )
+        .await
     }
 
-    /// Atomically stages content under a private `.dsh-*.tmp` directory then renames into place
-    /// (DSH `writeAtomic` / `fs-e2b` alignment), including chmod of the staging dir and file and
-    /// `X-Metadata-dsh-version` on the staged bytes.
-    ///
-    /// Returns the new version token (`e2b:<hex>`).
+    /// Atomically stages content (locked). Returns the new `e2b:<hex>` version token.
     pub async fn write_atomic(&self, path: &str, content: &[u8]) -> Result<String, E2BError> {
-        self.write_atomic_inner(path, content, false).await
+        self.write_with_intent(path, content, WriteIntent::Overwrite)
+            .await
     }
 
-    /// Like [`Self::write_atomic`], but refuses to clobber an existing target (`ln -T` create).
+    /// Locked create-only write (`createIfAbsent` / `ln -T`).
     pub async fn write_atomic_create_if_absent(
         &self,
         path: &str,
         content: &[u8],
     ) -> Result<String, E2BError> {
-        self.write_atomic_inner(path, content, true).await
+        self.write_with_intent(path, content, WriteIntent::CreateIfAbsent)
+            .await
     }
 
-    async fn write_atomic_inner(
+    /// Locked write with DSH-style intent.
+    pub async fn write_with_intent(
         &self,
         path: &str,
         content: &[u8],
-        create_if_absent: bool,
+        intent: WriteIntent,
+    ) -> Result<String, E2BError> {
+        let remote = self.target_key(path).await?;
+        let path_owned = path.to_owned();
+        let content = content.to_vec();
+        self.with_lock(&remote, || async {
+            self.write_atomic_locked(&path_owned, &remote, &content, intent)
+                .await
+        })
+        .await
+    }
+
+    async fn write_atomic_locked(
+        &self,
+        path: &str,
+        remote: &str,
+        content: &[u8],
+        intent: WriteIntent,
     ) -> Result<String, E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        let remote = self.target_key(path).await?;
+        let existing_mode = self.stat_mode(remote).await;
+        let existing = existing_mode.is_some();
+        match &intent {
+            WriteIntent::CreateIfAbsent if existing => {
+                return Err(E2BError::Protocol(format!(
+                    "cannot overwrite existing \"{path}\" without reading it first"
+                )));
+            }
+            WriteIntent::ReplaceIfVersion(expected) => {
+                let current = self.version_of_resolved(remote).await?;
+                if current.as_deref() != Some(expected.as_str()) {
+                    return Err(E2BError::Protocol(format!(
+                        "cannot write \"{path}\": file changed since it was read"
+                    )));
+                }
+            }
+            WriteIntent::Overwrite | WriteIntent::CreateIfAbsent => {}
+        }
         let parent = remote
             .rsplit_once('/')
             .map(|(p, _)| p.to_owned())
@@ -187,12 +252,6 @@ impl E2BFileSystem {
         let version_id = uuid_like();
         let staging = format!("{parent}/.dsh-{version_id}.tmp");
         let temporary = format!("{staging}/content");
-        let existing_mode = self.stat_mode(&remote).await;
-        if create_if_absent && existing_mode.is_some() {
-            return Err(E2BError::Protocol(format!(
-                "cannot overwrite existing \"{path}\" without reading it first"
-            )));
-        }
         self.make_dir_at(&info, &staging).await?;
         let sub = crate::e2b::subprocess::E2BSubprocess::new(Arc::clone(&self.runtime));
         if let Err(error) = sub
@@ -205,10 +264,10 @@ impl E2BFileSystem {
             let _ = self.remove_at(&info, &staging).await;
             return Err(error);
         }
-        let write_result = self
+        if let Err(error) = self
             .write_bytes_at(&info, &temporary, content, Some(&version_id))
-            .await;
-        if let Err(error) = write_result {
+            .await
+        {
             let _ = self.remove_at(&info, &staging).await;
             return Err(error);
         }
@@ -223,8 +282,9 @@ impl E2BFileSystem {
             let _ = self.remove_at(&info, &staging).await;
             return Err(error);
         }
+        let create_if_absent = matches!(intent, WriteIntent::CreateIfAbsent);
         let commit = if create_if_absent {
-            let target_arg = crate::e2b::quote_e2b_shell_arg(&remote);
+            let target_arg = crate::e2b::quote_e2b_shell_arg(remote);
             let temporary_arg = crate::e2b::quote_e2b_shell_arg(&temporary);
             let publication = sub
                 .run(&format!(
@@ -243,14 +303,14 @@ impl E2BFileSystem {
                 Err(error) => Err(error),
             }
         } else {
-            self.rename_at(&info, &temporary, &remote).await
+            self.rename_at(&info, &temporary, remote).await
         };
         match commit {
             Ok(()) => {
                 let _ = self.remove_at(&info, &staging).await;
-                self.version_of_resolved(&remote)
-                    .await?
-                    .ok_or_else(|| E2BError::Protocol(format!("missing version after write: {remote}")))
+                self.version_of_resolved(remote).await?.ok_or_else(|| {
+                    E2BError::Protocol(format!("missing version after write: {remote}"))
+                })
             }
             Err(error) => {
                 let _ = self.remove_at(&info, &staging).await;

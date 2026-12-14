@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-pub use fs::E2BFileSystem;
+pub use fs::{E2BFileSystem, WriteIntent};
 pub use mount::{try_mount, try_mount_from_env, E2BMount};
 pub use pty::{E2BPty, PtySpawn};
 pub use subprocess::{CommandResult, E2BSubprocess};

@@ -40,7 +40,10 @@ impl Default for PtySpawn {
 struct PtyState {
     buffered: Vec<u8>,
     exit_code: Option<i32>,
+    /// Stream pump stopped (Start and any Connect attempts done).
     finished: bool,
+    /// An `end` event was observed (exit known); do not Connect again.
+    finished_with_end: bool,
 }
 
 /// Live E2B PTY handle.
@@ -132,19 +135,20 @@ impl E2BPty {
         };
 
         let pump_state = Arc::clone(&state);
+        let pump_runtime = Arc::clone(&runtime);
+        let pump_info = Arc::clone(&info);
         tokio::spawn(async move {
-            let mut pending = pending;
-            while let Some(chunk) = byte_stream.next().await {
-                let Ok(chunk) = chunk else { break };
-                pending.extend_from_slice(&chunk);
-                let (events, consumed) = take_connect_messages(&pending);
-                if consumed > 0 {
-                    pending.drain(..consumed);
-                }
-                apply_events(&pump_state, &events).await;
-                let finished = pump_state.lock().await.finished;
-                if finished {
-                    break;
+            pump_byte_stream(&pump_state, byte_stream, pending).await;
+            // Start stream ended without an end event — reconnect via process.Process/Connect.
+            let needs_connect = {
+                let guard = pump_state.lock().await;
+                guard.exit_code.is_none() && !guard.finished_with_end
+            };
+            if needs_connect {
+                if let Ok(response) = connect_process_stream(&pump_runtime, &pump_info, pid).await {
+                    if response.status().is_success() {
+                        pump_byte_stream(&pump_state, response.bytes_stream(), Vec::new()).await;
+                    }
                 }
             }
             let mut guard = pump_state.lock().await;
@@ -264,6 +268,53 @@ fn take_connect_messages(bytes: &[u8]) -> (Vec<serde_json::Value>, usize) {
     (out, offset)
 }
 
+async fn pump_byte_stream<S, B>(
+    state: &Arc<Mutex<PtyState>>,
+    mut byte_stream: S,
+    mut pending: Vec<u8>,
+) where
+    S: futures::Stream<Item = Result<B, reqwest::Error>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    while let Some(chunk) = byte_stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        pending.extend_from_slice(chunk.as_ref());
+        let (events, consumed) = take_connect_messages(&pending);
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        apply_events(state, &events).await;
+        let done = {
+            let guard = state.lock().await;
+            guard.finished_with_end
+        };
+        if done {
+            break;
+        }
+    }
+}
+
+async fn connect_process_stream(
+    runtime: &Runtime,
+    info: &SandboxInfo,
+    pid: i64,
+) -> Result<reqwest::Response, E2BError> {
+    let body = serde_json::json!({ "process": { "pid": pid } });
+    let base = Runtime::envd_base(info, &runtime.domain());
+    let url = format!("{base}/process.Process/Connect");
+    let request = runtime
+        .http()
+        .post(&url)
+        .header("Content-Type", "application/connect+json")
+        .header("Connect-Protocol-Version", "1")
+        .body(encode_connect_unary_request(&body));
+    runtime
+        .envd_headers(request, info)
+        .send()
+        .await
+        .map_err(|error| E2BError::Transport(error.to_string()))
+}
+
 async fn apply_events(state: &Arc<Mutex<PtyState>>, events: &[serde_json::Value]) {
     if events.is_empty() {
         return;
@@ -273,6 +324,7 @@ async fn apply_events(state: &Arc<Mutex<PtyState>>, events: &[serde_json::Value]
         append_event_bytes(&mut guard.buffered, value);
         if let Some(code) = extract_exit_code_one(value) {
             guard.exit_code = Some(code);
+            guard.finished_with_end = true;
             guard.finished = true;
         }
     }

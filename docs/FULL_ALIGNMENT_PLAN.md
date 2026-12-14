@@ -17,8 +17,8 @@
 | P3 | ZIP 全量 + prompt 全文金样 | **完成** | `session.v4.jsonl`+header/`subagents`/`media`/`files`/`attachments-missing.txt`；`mounted_toolset_full_prompt_matches_dsh_prose` |
 | P4 | Gateway 词表 / reconnect 全量快照 | **完成** | `RemoteError::wire_code`→`gateway/*`/`remote-access/denied`；cancel→`gateway/cancelled`；control 全量；workspace/session follow 首帧 baseline；subagent `childSessionId` |
 | P5 | SSH `sandbox` RPC + TLS-PSK 流 | **完成** | `SshSandbox::confine`；`HelperConnection::connect_stream` TLS-PSK；无 helper fail-closed |
-| P6 | E2B FsVersion/chmod/前缀 + PTY ladder | **完成** | `canonical_path`/`dsh-version`/`{cwd}/.dsh-e2b`+chmod700；`process.Process` Start/Update/SendSignal + data/wait 流 |
-| P7（可选） | SQLite 事件权威 + 内核沙箱 | 待办 | 分平台验收 |
+| P6 | E2B FsVersion/chmod/前缀 + PTY ladder | **完成** | `canonical_path`/`dsh-version`/`{cwd}/.dsh-e2b`；`withLock`+createIfAbsent；`process.Process` Start/Connect/Update/SendSignal |
+| P7（可选） | SQLite 事件权威 + 内核沙箱 | **完成（opt-in）** | `GIRDER_SESSION_SQLITE`→`SqliteSession` 事件权威；`launch_argv` 无 bwrap/landlock 则 fail-closed |
 
 ## 完成定义
 

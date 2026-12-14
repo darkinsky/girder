@@ -94,8 +94,8 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|---|
 | 无密钥错误文案 `dsh-e2b: configure apiKey or set E2B_API_KEY` | `E2BError::MissingApiKey` | **correct** |
 | 共享 sandbox + cwd + `.dsh-e2b` | `Runtime` + `ensure_cwd` | **correct** | cwd+runtimeRoot MakeDir；runtimeRoot `chmod 700` |
-| 原子 staging 写 | `E2BFileSystem::write_atomic` | **correct** | `canonical_path`；`X-Metadata-dsh-version`；`.dsh-*.tmp`+chmod；`createIfAbsent`/`ln -T` |
-| 命令 / PTY | `subprocess` + `process.Process/*` | **correct** | Start 流 data/wait；SendInput；Update；SendSignal |
+| 原子 staging 写 | `E2BFileSystem::write_*` | **correct** | `withLock`；`canonical_path`；`dsh-version`；`.dsh-*.tmp`+chmod；`createIfAbsent`/`ln -T` |
+| 命令 / PTY | `subprocess` + `process.Process/*` | **correct** | Start 流 + Connect 重连；SendInput；Update；SendSignal |
 | 工具链挂载 | `try_mount` → `None` 若无密钥 | **correct** |
 | Cordis Service 同构 | **out** / partial | Girder 原生模块，非 Cordis |
 
@@ -124,8 +124,9 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 | 优先级提示 | 项 |
 |---|---|
-| 进行中 | 见 [FULL_ALIGNMENT_PLAN.md](./FULL_ALIGNMENT_PLAN.md) P1–P6（完全对齐口径） |
+| 已关门 | [FULL_ALIGNMENT_PLAN.md](./FULL_ALIGNMENT_PLAN.md) P1–P7（P7 为 opt-in SQLite + 沙箱 fail-closed） |
 | 低 / feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
+| 范围外子集 | Cordis `context-*` / `binding-invalid` / `provider-mismatch` 热路径（无 Cordis 解析器） |
 
 完全对齐分期与验收见 `docs/FULL_ALIGNMENT_PLAN.md`。
 
