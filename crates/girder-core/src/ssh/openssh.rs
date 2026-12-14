@@ -30,7 +30,7 @@ impl OpenSshTransport {
                 "-o".to_owned(),
                 "BatchMode=yes".to_owned(),
                 "-o".to_owned(),
-                "StrictHostKeyChecking=accept-new".to_owned(),
+                "StrictHostKeyChecking=yes".to_owned(),
             ],
             binary: "ssh".to_owned(),
         }

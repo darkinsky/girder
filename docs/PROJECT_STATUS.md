@@ -81,7 +81,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | hello + helper SHA-256 不符拒绝 | `HelperConnection` / `HelperProbe` | **correct**（`bootstrapHash` 未校验 → partial 边角） |
 | lease heartbeat | `HelperConnection::start_heartbeat` | partial | 间隔对齐；timeout 用 `request_timeout` 而非 `lease/2` |
 | `process.prepare` 终端 | `prepare_terminal` / `-tt` | partial | 字节流需 stream forward；Helper `write`/`read` 显式拒绝 |
-| StrictHostKeyChecking | DSH=`yes` | Girder=`accept-new` | **wrong**（放宽；应随部署收紧） |
+| StrictHostKeyChecking | DSH=`yes` | Girder=`yes`（已收紧） | **correct** |
 | sandbox-ssh confine | helper `sandbox` RPC | `SshSandbox` digests only | partial | 无真实远程 confine，仅 gate |
 | 无 `ssh` / 无 helper | `Unreachable`，不伪造成功 | **correct** |
 | Node `ssh-helper-runtime` 本体 | **out** | 不移植 |
@@ -97,13 +97,16 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | 工具链挂载 | `try_mount` → `None` 若无密钥 | **correct** |
 | Cordis Service 同构 | **out** / partial | Girder 原生模块，非 Cordis |
 
-### 4.6 文档谎言（已清理）
+### 4.6 文档谎言（已清理 / 已记账）
 
 | 旧说法 | 事实 |
 |---|---|
-| package-scope：`api/terminal-controller`「无 ConPTY」 | 已有 `terminal/conpty.rs`（T4） |
-| package-scope P2 文案仍写「不追求 ConPTY / picker」 | 已被 P4 关门覆盖；过程稿已删除 |
-| 「E2B / SSH 刻意不做」 | 已改为深对齐（仍保留 helper-runtime / Cordis 不做） |
+| package-scope：`api/terminal-controller`「无 ConPTY」 | 已有 `terminal/conpty.rs`（T4）；过程稿已删 |
+| package-scope P2「不追求 ConPTY / picker」 | 已被 P4 关门覆盖；过程稿已删 |
+| 「E2B / SSH 刻意不做」 | 已改为深对齐（helper-runtime / Cordis 仍不做） |
+| P4 T1「完整 FTS5 / ZIP 含 media」 | **库有、生产 RPC/HTTP 未完整接线**（见 §4.2） |
+| P4 T2「capability / whenAllowed 完成」 | **类型落地 ≠ 授权热路径**（见 §4.2） |
+| SSH `StrictHostKeyChecking=accept-new` | **已改为 `yes`**，与 DSH 一致 |
 
 ## 5. 明确不做（不是缺口）
 
@@ -119,8 +122,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 | 优先级提示 | 项 |
 |---|---|
-| 高（语义） | SSH `StrictHostKeyChecking=accept-new` 相对上游过宽 |
-| 高（接线） | FTS5 / CapabilityGraph 库有、生产查询/授权面未完全挂上 |
+| 高（接线） | FTS5 / CapabilityGraph 库有、生产查询/授权面未完全挂上（旧 P4 T1/T2「完成」过声称） |
 | 中 | ZIP HTTP 导出附件树；SSH `bootstrapHash`；sandbox-ssh 真实 confine |
 | 中 | Tools live abort 码 vs closer 合成 |
 | 低 | SSH TLS stream forward；E2B FsVersion / Cordis 形态；reconnect 全量 |
