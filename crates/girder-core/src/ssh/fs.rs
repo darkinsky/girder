@@ -167,6 +167,8 @@ pub async fn scp_upload(
         .args([
             "-o",
             "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
             "-P",
             &port,
             &local_path,
