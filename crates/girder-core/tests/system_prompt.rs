@@ -705,3 +705,50 @@ fn goal_and_pwsh_guidance_names_the_mounted_tools() {
     assert!(!rendered.contains("create_goal"));
     assert!(rendered.contains("[exit code: N]"));
 }
+
+#[test]
+fn mounted_toolset_section_names_and_orders_are_stable() {
+    // Segment-level golden: names + order numbers, not prose. A tool disappearing from the
+    // mount list must drop its section; the identity section is always first.
+    let mut registry = Registry::new();
+    contribute_mounted(
+        &mut registry,
+        &[
+            "bash".to_owned(),
+            "read".to_owned(),
+            "write".to_owned(),
+            "edit".to_owned(),
+            "grep".to_owned(),
+            "web_search".to_owned(),
+        ],
+    );
+    let names_and_orders: Vec<(&str, i32)> = registry
+        .ordered_sections()
+        .into_iter()
+        .map(|section| (section.name.as_str(), section.order))
+        .collect();
+    assert_eq!(
+        names_and_orders,
+        vec![
+            ("harness:identity", section_order::HARNESS_IDENTITY),
+            ("context:file-reference", section_order::FILE_REFERENCE),
+            ("tool:bash", section_order::TOOL_BASH),
+            ("tool:read", section_order::TOOL_READ),
+            ("tool:write", section_order::TOOL_WRITE),
+            ("tool:edit", section_order::TOOL_EDIT),
+            ("tool:grep", section_order::TOOL_GREP),
+            ("tool:web_search", section_order::TOOL_WEB_SEARCH),
+        ]
+    );
+
+    let mut without_read = Registry::new();
+    contribute_mounted(&mut without_read, &["bash".to_owned()]);
+    let without: Vec<&str> = without_read
+        .ordered_sections()
+        .into_iter()
+        .map(|section| section.name.as_str())
+        .collect();
+    assert_eq!(without, vec!["harness:identity", "tool:bash"]);
+    assert!(!without.contains(&"tool:read"));
+    assert!(!without.contains(&"context:file-reference"));
+}

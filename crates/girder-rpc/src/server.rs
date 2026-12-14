@@ -352,6 +352,10 @@ impl RpcServer {
             .or_else(|| self.file_uploads.as_ref().map(|u| &u.catalog))
     }
 
+    pub(crate) fn file_uploads(&self) -> Option<&FileUploadsContext> {
+        self.file_uploads.as_ref()
+    }
+
     pub(crate) fn workspace_changes(&self) -> &crate::routes::WorkspaceChangesStore {
         &self.workspace_changes
     }

@@ -1074,24 +1074,66 @@ fn note_repeat(context: &LoopContext, name: &str, arguments: &str) -> Option<Str
         .observe(name, arguments)
 }
 
+/// DSH `compaction-basic` defaults: pressure at 80% of the window (capped by headroom), retain 16%.
+const COMPACTION_THRESHOLD_RATIO_NUM: u64 = 80;
+const COMPACTION_THRESHOLD_RATIO_DEN: u64 = 100;
+const COMPACTION_RETAIN_RATIO_NUM: u64 = 16;
+const COMPACTION_RETAIN_RATIO_DEN: u64 = 100;
+const COMPACTION_HEADROOM_TOKENS: u64 = 65_536;
+/// Rough tokens-per-message used only to turn a retain-token budget into a keep floor.
+const COMPACTION_TOKENS_PER_MESSAGE: u64 = 200;
+
+/// Builds the auto-compaction policy from the active context window (DSH basic ratios).
+fn derived_compaction_policy(
+    window: u64,
+    max_output_tokens: Option<u32>,
+) -> Option<crate::compaction::hook::CompactionPolicy> {
+    if window == 0 {
+        return None;
+    }
+    let reserved = u64::from(max_output_tokens.unwrap_or(0));
+    let usable = window.saturating_sub(reserved);
+    let threshold_by_ratio = window.saturating_mul(COMPACTION_THRESHOLD_RATIO_NUM)
+        / COMPACTION_THRESHOLD_RATIO_DEN;
+    let threshold_by_headroom = usable.saturating_sub(COMPACTION_HEADROOM_TOKENS);
+    let trigger_tokens = threshold_by_ratio.min(threshold_by_headroom).max(1);
+    let trigger_bytes = usize::try_from(trigger_tokens.saturating_mul(4)).ok()?;
+    let retain_tokens = usable.saturating_mul(COMPACTION_RETAIN_RATIO_NUM)
+        / COMPACTION_RETAIN_RATIO_DEN;
+    let keep_recent = retain_tokens
+        .div_ceil(COMPACTION_TOKENS_PER_MESSAGE)
+        .max(1) as usize;
+    Some(crate::compaction::hook::CompactionPolicy {
+        trigger_messages: usize::MAX,
+        trigger_bytes: Some(trigger_bytes),
+        keep_recent,
+        require_pairing: true,
+    })
+}
+
 async fn compact_history(
     context: &LoopContext,
     messages: &mut Vec<Message>,
     cancel: CancellationToken,
 ) {
-    let derived_policy = context.context_window.and_then(|window| {
-        // Approximate 4 bytes/token at 85% window pressure.
-        let trigger_bytes = usize::try_from(window.saturating_mul(85) / 100)
-            .ok()?
-            .saturating_mul(4);
-        (trigger_bytes > 0).then_some(crate::compaction::hook::CompactionPolicy {
-            trigger_messages: usize::MAX,
-            trigger_bytes: Some(trigger_bytes),
-            keep_recent: 8,
-            require_pairing: true,
-        })
-    });
-    let Some(policy) = context.compaction.as_ref().or(derived_policy.as_ref()) else {
+    compact_history_with(context, messages, cancel, None).await;
+}
+
+/// Compacts under an optional forced policy (overflow recovery uses a minimal keep floor).
+async fn compact_history_with(
+    context: &LoopContext,
+    messages: &mut Vec<Message>,
+    cancel: CancellationToken,
+    forced: Option<crate::compaction::hook::CompactionPolicy>,
+) {
+    let derived_policy = context
+        .context_window
+        .and_then(|window| derived_compaction_policy(window, context.max_output_tokens));
+    let Some(policy) = forced
+        .as_ref()
+        .or(context.compaction.as_ref())
+        .or(derived_policy.as_ref())
+    else {
         return;
     };
     // Collect durable message IDs from the session log so `CompactionCheckpoint.shadowed`
@@ -1898,6 +1940,17 @@ async fn run_steps(
         if decision == PreStepDecision::Reject {
             return Err(LoopError::Blocked);
         }
+        // Safe empty-first-step: nothing in the model history yet and no step-queued steer.
+        // Matches DSH's "empty admitted batch closes completed without a model call" for the
+        // wake-with-blank-inbox case. Normal prompts already sit in `messages` before run_steps.
+        let claimed_step = context
+            .agent
+            .as_ref()
+            .map(|agent| agent.take_queued_step())
+            .unwrap_or_default();
+        if step_index == 1 && messages.is_empty() && claimed_step.is_empty() {
+            return Ok(());
+        }
         let _ = context
             .session
             .append(SessionEvent::StepStart {
@@ -1905,16 +1958,14 @@ async fn run_steps(
                 step: step_index,
             })
             .await;
-        if let Some(agent) = &context.agent {
-            for message in agent.take_queued_step() {
-                let _ = context
-                    .session
-                    .append(SessionEvent::UserMessage {
-                        message: message.clone(),
-                    })
-                    .await;
-                messages.push(Message::new(Role::User, message.content));
-            }
+        for message in claimed_step {
+            let _ = context
+                .session
+                .append(SessionEvent::UserMessage {
+                    message: message.clone(),
+                })
+                .await;
+            messages.push(Message::new(Role::User, message.content));
         }
 
         // Whether *this* step ran tools decides whether another follows.
@@ -2351,6 +2402,7 @@ fn turn_stream<'a>(
         // A recorded offload stays in force for every later request. A provider that answers
         // `IMAGE_OFFLOAD_REQUIRED` drops the oldest remaining images once and is asked again.
         let mut offload_attempted = false;
+        let mut overflow_compacted = false;
         let mut request_failures = 0u32;
         let mut retry_draws = 0u64;
         let (stream, request_prompt, request_events, admitted_reminder) = loop {
@@ -2646,6 +2698,30 @@ fn turn_stream<'a>(
                                 yield Err(LoopError::Session(error));
                                 return;
                             }
+                            continue;
+                        }
+                    }
+                    // DSH context-overflow path: compact once with a minimal keep floor, then retry
+                    // only when the history actually shrank.
+                    if !overflow_compacted
+                        && crate::llm::retrying_provider::retry_code(&error)
+                            == crate::llm::extra::CONTEXT_WINDOW_EXCEEDED
+                    {
+                        overflow_compacted = true;
+                        let before = messages.len();
+                        compact_history_with(
+                            context,
+                            messages,
+                            cancel.clone(),
+                            Some(crate::compaction::hook::CompactionPolicy {
+                                trigger_messages: usize::MAX,
+                                trigger_bytes: Some(0),
+                                keep_recent: 1,
+                                require_pairing: true,
+                            }),
+                        )
+                        .await;
+                        if messages.len() < before {
                             continue;
                         }
                     }

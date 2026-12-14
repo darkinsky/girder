@@ -50,11 +50,12 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|---|---|---|
 | Agent loop | `core/agent-loop` | `core/agent_loop.rs` | partial | 循环/工具/恢复/压缩已接线；无 Cordis hook 同构 |
 | Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | **correct** | live cancel → `ABORTED*`；crash/fork → `TOOL_NOT_STARTED` / `OUTCOME_UNKNOWN` |
-| System prompt | `core/system-prompt` | `core/system_prompt.rs` | partial | 身份+工具段+运行时上下文；非全文机械复制 |
+| System prompt | `core/system-prompt` | `core/system_prompt.rs` | partial | 段序+挂载段名金样有；非全文 prose 复制 |
+| Compaction basic | `compaction-basic` | `agent_loop::compact_history` | **correct** | threshold 0.8 / retain 0.16 / headroom 64k；overflow 压缩后重试一次 |
 | Session follow | `api/session-controller` | `api/remote.rs` + session controller | **correct** | 缺失会话返回 `session/not-found`，不空 snapshot |
 | JSONL / SQLite | `session-persistence-*` | `session/*`, `storage/*` | partial | JSONL 权威；SQLite 目录+FTS5；`with_takeover` 有 |
 | FTS5 | `session-query-sqlite` | `sqlite_catalog::search_fts` + `CatalogCatalogue` | **correct** | `session.search` / query 优先 `search_text`→FTS；无索引目录回退扫描 |
-| ZIP 导出 | `session-log-export` | `session/export.rs` + HTTP | partial | ZIP 构建有；HTTP 路径附件/media 树仍子集 |
+| ZIP 导出 | `session-log-export` | `session/export.rs` + HTTP | partial | HTTP 已接 `media/`（有 attachment store 时）；子会话/`files/` 仍子集 |
 | Schedule recovery | `schedule` | `schedule/live.rs` `pending_delivery` | **correct** | 落盘/恢复/ack |
 | SQLite 显式打开 | — | `girder-cli` `GIRDER_SESSION_SQLITE` | **correct** | 失败硬退出，不回退 JSONL |
 | Gateway / remotes | `api/gateway`, `remotes` | `girder-rpc` + `api/remote*.rs` | partial | peer/mux/deny 有；部分错误码词表外；reconnect 子集 |
@@ -78,8 +79,8 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|---|
 | `SSH_PROTOCOL_VERSION = 3` | `ssh/rpc.rs` 同值 | **correct** |
 | 帧：`u32 BE` + JSON `request/result/error/cancel` | `ssh/rpc.rs` | **correct** |
-| hello + helper SHA-256 不符拒绝 | `HelperConnection` / `HelperProbe` | **correct**（`bootstrapHash` 未校验 → partial 边角） |
-| lease heartbeat | `HelperConnection::start_heartbeat` | partial | 间隔对齐；timeout 用 `request_timeout` 而非 `lease/2` |
+| hello + helper SHA-256 不符拒绝 | `HelperConnection` / `HelperProbe` | **correct** | 含 `bootstrapHash` 配对校验 |
+| lease heartbeat | `HelperConnection::start_heartbeat` | **correct** | 间隔 `lease/3`；单次超时 `lease/2` |
 | `process.prepare` 终端 | `prepare_terminal` / `-tt` | partial | 字节流需 stream forward；Helper `write`/`read` 显式拒绝 |
 | StrictHostKeyChecking | DSH=`yes` | Girder=`yes`（已收紧） | **correct** |
 | sandbox-ssh confine | helper `sandbox` RPC | `SshSandbox` digests only | partial | 无真实远程 confine，仅 gate |
@@ -122,11 +123,11 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 | 优先级提示 | 项 |
 |---|---|
-| 中 | ZIP HTTP 导出附件树；SSH `bootstrapHash`；sandbox-ssh 真实 confine |
-| 中 | Agent 压缩 basic 策略 / prompt 全文金样 / `subagent*` 投影（阶段 2 余项） |
+| 中 | sandbox-ssh 真实 confine；ZIP 子会话/`files/` 树；prompt 全文 prose 金样 |
+| 中 | `subagent`/`subagentTiming` 投影（缺 descriptor 事件，不加空 key） |
 | 低 | SSH TLS stream forward；E2B FsVersion / Cordis 形态；reconnect 全量 |
 | feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
-| 已接线（2026-12-14） | FTS5→`session.search`；CapabilityGraph→`authorise`；live abort→`ABORTED*` |
+| 已接线（2026-12-14） | FTS5 / Capability / live abort；压缩 0.8/0.16/headroom + overflow 一次；SSH lease/2 + bootstrapHash；ZIP media 接线；prompt 段名金样 |
 
 若要把某一项抬到「已基本对齐」，需**单独改口径**后再开任务。
 

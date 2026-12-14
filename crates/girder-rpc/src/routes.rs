@@ -1332,7 +1332,31 @@ pub(crate) async fn api_session_export(
     let Some(record) = catalog.read(session_id).await else {
         return plain_file_error(method, StatusCode::NOT_FOUND, "session not found");
     };
-    let zip = girder_core::session_log_zip(session_id, &record.events);
+    let zip = match server.file_uploads() {
+        Some(uploads) => {
+            use girder_core::ImageShelf;
+            let mut owned: Vec<(String, Vec<u8>, String)> = Vec::new();
+            for id in girder_core::attachment_ids_in_events(&record.events) {
+                let Some(image) = uploads.attachments.fetch(&id) else {
+                    continue;
+                };
+                let ext = match image.media_type.as_str() {
+                    "image/png" => "png",
+                    "image/jpeg" => "jpg",
+                    "image/webp" => "webp",
+                    "image/gif" => "gif",
+                    other => other.rsplit('/').next().unwrap_or("bin"),
+                };
+                owned.push((id, image.data, ext.to_owned()));
+            }
+            let refs: Vec<(String, Vec<u8>, &str)> = owned
+                .iter()
+                .map(|(id, bytes, ext)| (id.clone(), bytes.clone(), ext.as_str()))
+                .collect();
+            girder_core::session_log_zip_with_attachments(session_id, &record.events, &refs)
+        }
+        None => girder_core::session_log_zip(session_id, &record.events),
+    };
     let filename = girder_core::session_log_zip_filename(session_id);
     if method == Method::HEAD {
         return Response::builder()

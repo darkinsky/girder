@@ -94,6 +94,13 @@ pub struct Hello {
     /// Absolute executable path reported by the helper.
     #[serde(default)]
     pub executable: String,
+    /// PTC bootstrap digest when the helper launched with a bootstrap path.
+    #[serde(
+        default,
+        rename = "bootstrapHash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bootstrap_hash: Option<String>,
 }
 
 /// Stream endpoint published by `process.prepare`.
@@ -262,11 +269,25 @@ impl HelperConnection {
             config.max_pending,
         ));
 
-        let hello_params = serde_json::json!({
+        let (bootstrap_path, expected_bootstrap_hash) = match &config.launch {
+            HelperLaunch::NodeScript {
+                bootstrap_path,
+                bootstrap_hash,
+                ..
+            } => (bootstrap_path.clone(), bootstrap_hash.clone()),
+            HelperLaunch::Executable => (None, None),
+        };
+        let mut hello_params = serde_json::json!({
             "protocol": SSH_PROTOCOL_VERSION,
             "workspace": config.helper.workspace,
             "leaseMs": config.lease.as_millis() as u64,
         });
+        if let Some(path) = &bootstrap_path {
+            hello_params
+                .as_object_mut()
+                .expect("hello params object")
+                .insert("bootstrapPath".to_owned(), serde_json::json!(path));
+        }
         let hello_value = peer
             .request("hello", hello_params, config.request_timeout)
             .await
@@ -300,6 +321,14 @@ impl HelperConnection {
             return Err(SshError::Unreachable {
                 host: config.host.display(),
                 reason: "SSH helper runtime differs from the configured launch kind".to_owned(),
+            });
+        }
+        // Fail-closed: a configured bootstrap hash must match the helper's reported digest.
+        // Both sides absent is fine (executable launch / no PTC bootstrap).
+        if hello.bootstrap_hash.as_deref() != expected_bootstrap_hash.as_deref() {
+            return Err(SshError::Unreachable {
+                host: config.host.display(),
+                reason: "SSH PTC bootstrap digest differs from the configured artifact".to_owned(),
             });
         }
 
@@ -366,8 +395,20 @@ impl HelperConnection {
     }
 
     /// Heartbeat once (also used by the background lease loop).
+    ///
+    /// Timeout is `lease/2`, matching DSH: a heartbeat that waits the full request timeout can
+    /// outlive the remote lease and look healthy while the helper is already gone.
     pub async fn heartbeat(&self) -> Result<(), SshError> {
-        self.request("heartbeat", serde_json::json!({})).await?;
+        if self.cancel.is_cancelled() {
+            return Err(SshError::Disconnected {
+                host: self.config.host.display(),
+            });
+        }
+        let timeout = (self.config.lease / 2).max(Duration::from_millis(1));
+        self.peer
+            .request("heartbeat", serde_json::json!({}), timeout)
+            .await
+            .map_err(|error| map_rpc(self.config.host.display(), error))?;
         Ok(())
     }
 
