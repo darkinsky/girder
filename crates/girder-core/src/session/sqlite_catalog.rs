@@ -548,6 +548,29 @@ impl SessionCatalog for SqliteSessionCatalog {
         })
     }
 
+    fn search_text(
+        &self,
+        text: &str,
+        session: Option<&str>,
+        limit: usize,
+    ) -> BoxFut<Result<Option<Vec<crate::api::remote::TextSearchHit>>, RemoteError>> {
+        let catalog = self.clone();
+        let text = text.to_owned();
+        let session = session.map(str::to_owned);
+        Box::pin(async move {
+            let hits = catalog.search_fts(&text, session.as_deref(), limit)?;
+            Ok(Some(
+                hits.into_iter()
+                    .map(|hit| crate::api::remote::TextSearchHit {
+                        session_id: hit.session_id,
+                        seq: hit.seq,
+                        snippet: hit.snippet,
+                    })
+                    .collect(),
+            ))
+        })
+    }
+
     fn changes(&self) -> Option<Arc<Notify>> {
         Some(Arc::clone(&self.changed))
     }

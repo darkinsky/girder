@@ -49,16 +49,16 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | 域 | DSH | Girder | 判定 | 备注 |
 |---|---|---|---|---|
 | Agent loop | `core/agent-loop` | `core/agent_loop.rs` | partial | 循环/工具/恢复/压缩已接线；无 Cordis hook 同构 |
-| Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | partial | `ABORTED_BEFORE_DISPATCH` 库侧有；生产取消靠 closer/`TOOL_NOT_STARTED`，非 DSH live abort 码 |
+| Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | **correct** | live cancel → `ABORTED*`；crash/fork → `TOOL_NOT_STARTED` / `OUTCOME_UNKNOWN` |
 | System prompt | `core/system-prompt` | `core/system_prompt.rs` | partial | 身份+工具段+运行时上下文；非全文机械复制 |
 | Session follow | `api/session-controller` | `api/remote.rs` + session controller | **correct** | 缺失会话返回 `session/not-found`，不空 snapshot |
 | JSONL / SQLite | `session-persistence-*` | `session/*`, `storage/*` | partial | JSONL 权威；SQLite 目录+FTS5；`with_takeover` 有 |
-| FTS5 | `session-query-sqlite` | `sqlite_catalog::search_fts` | partial | 虚表+API 有；**未**完全接到 `query`/`query_rpc` 生产查询面 |
+| FTS5 | `session-query-sqlite` | `sqlite_catalog::search_fts` + `CatalogCatalogue` | **correct** | `session.search` / query 优先 `search_text`→FTS；无索引目录回退扫描 |
 | ZIP 导出 | `session-log-export` | `session/export.rs` + HTTP | partial | ZIP 构建有；HTTP 路径附件/media 树仍子集 |
 | Schedule recovery | `schedule` | `schedule/live.rs` `pending_delivery` | **correct** | 落盘/恢复/ack |
 | SQLite 显式打开 | — | `girder-cli` `GIRDER_SESSION_SQLITE` | **correct** | 失败硬退出，不回退 JSONL |
 | Gateway / remotes | `api/gateway`, `remotes` | `girder-rpc` + `api/remote*.rs` | partial | peer/mux/deny 有；部分错误码词表外；reconnect 子集 |
-| Capability | `api/remote-access` | `access_follow` / `guard/access` | partial | `CapabilityGraph`/`when_allowed` 库类型有；**未**完全接入 `authorise` |
+| Capability | `api/remote-access` | `access_follow` / `guard/access` | **correct** | `CapabilityGraph` 进 `RemoteRegistry::authorise`；未挂图时行为不变（additive） |
 
 ### 4.3 Shell / FS / Web / Sandbox / Subagent
 
@@ -122,11 +122,11 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 | 优先级提示 | 项 |
 |---|---|
-| 高（接线） | FTS5 / CapabilityGraph 库有、生产查询/授权面未完全挂上（旧 P4 T1/T2「完成」过声称） |
 | 中 | ZIP HTTP 导出附件树；SSH `bootstrapHash`；sandbox-ssh 真实 confine |
-| 中 | Tools live abort 码 vs closer 合成 |
+| 中 | Agent 压缩 basic 策略 / prompt 全文金样 / `subagent*` 投影（阶段 2 余项） |
 | 低 | SSH TLS stream forward；E2B FsVersion / Cordis 形态；reconnect 全量 |
 | feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
+| 已接线（2026-12-14） | FTS5→`session.search`；CapabilityGraph→`authorise`；live abort→`ABORTED*` |
 
 若要把某一项抬到「已基本对齐」，需**单独改口径**后再开任务。
 
@@ -147,7 +147,7 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 
 已知环境噪声：全量并行链接在磁盘紧张时可能 LLD SIGBUS（与对齐无关）。
 
-WebUI 对照（2026-12-14，offline）：H/S/C/U 与 T1–T2 已过；修过多轮 turn 跳号（runtime-context 误标为 `user`）。真模型流式需 `DEEPSEEK_API_KEY`。
+WebUI 对照（2026-12-14）：offline + live（credentials → `deepseek-chat`）计划用例已收口。代码修复：turn 跳号（`be15376`）；Capability/FTS/live abort 接线与 EmptyTitle 静默（本轮）。密钥在 `~/.dsh/.credentials.yaml` refs；设 `GIRDER_SESSIONS` 时须显式 `GIRDER_CREDENTIALS_FILE`。
 
 ## 8. 文档地图
 

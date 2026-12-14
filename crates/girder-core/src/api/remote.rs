@@ -469,6 +469,16 @@ pub struct RemoteRegistry {
     /// not replace the resources the mounted policy already sees. A deployment turns this on when
     /// it wants `resource-invalid` to refuse a call that cannot name its resources.
     enforce_resolved_resources: bool,
+    /// Optional capability graph consulted before a mounted policy.
+    ///
+    /// `None` skips the check (additive wiring). When set, a method that `require`s capabilities
+    /// is refused unless the peer's held set covers them — fail-closed rather than silent allow.
+    capability_graph: Option<crate::api::access_follow::CapabilityGraph>,
+    /// Capabilities each peer holds, keyed by [`RemoteCall::peer`].
+    peer_capabilities: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<crate::api::access_follow::Capability>,
+    >,
 }
 
 impl Default for RemoteRegistry {
@@ -492,6 +502,8 @@ impl Default for RemoteRegistry {
             policy: None,
             typert,
             enforce_resolved_resources: false,
+            capability_graph: None,
+            peer_capabilities: BTreeMap::new(),
         }
     }
 }
@@ -516,6 +528,36 @@ impl RemoteRegistry {
     /// Replaces the mounted access policy.
     pub fn set_policy(&mut self, policy: std::sync::Arc<dyn crate::guard::access::Policy>) {
         self.policy = Some(policy);
+    }
+
+    /// Mounts a capability graph consulted by [`Self::authorise`].
+    pub fn set_capability_graph(
+        &mut self,
+        graph: crate::api::access_follow::CapabilityGraph,
+    ) {
+        self.capability_graph = Some(graph);
+    }
+
+    /// [`Self::set_capability_graph`] in the builder shape.
+    #[must_use]
+    pub fn with_capability_graph(
+        mut self,
+        graph: crate::api::access_follow::CapabilityGraph,
+    ) -> Self {
+        self.set_capability_graph(graph);
+        self
+    }
+
+    /// Records the capabilities one peer holds for graph checks.
+    pub fn set_peer_capabilities(
+        &mut self,
+        peer: impl Into<String>,
+        capabilities: impl IntoIterator<Item = crate::api::access_follow::Capability>,
+    ) {
+        self.peer_capabilities.insert(
+            peer.into(),
+            capabilities.into_iter().collect(),
+        );
     }
 
     /// Turns resource-resolution refusals on or off.
@@ -564,6 +606,23 @@ impl RemoteRegistry {
                 method: method.to_owned(),
                 reason: crate::api::remote_access::RESOURCE_INVALID.to_owned(),
             });
+        }
+        if let Some(graph) = &self.capability_graph {
+            let held = self
+                .peer_capabilities
+                .get(&call.peer)
+                .cloned()
+                .unwrap_or_default();
+            if !graph.allows(namespace, method, &held) {
+                return Err(RemoteError::Refused {
+                    namespace: namespace.to_owned(),
+                    method: method.to_owned(),
+                    reason: format!(
+                        "capability required for `{namespace}/{method}` is not held by peer `{}`",
+                        call.peer
+                    ),
+                });
+            }
         }
         let Some(policy) = &self.policy else {
             return Ok(());
@@ -1069,6 +1128,17 @@ pub struct SessionRecord {
     pub events: Vec<SessionEvent>,
 }
 
+/// One full-text hit from [`SessionCatalog::search_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextSearchHit {
+    /// Session that matched.
+    pub session_id: String,
+    /// Event sequence within that session.
+    pub seq: u64,
+    /// Highlighted snippet from the index (may be empty).
+    pub snippet: String,
+}
+
 /// What the session methods need from the host.
 pub trait SessionCatalog: Send + Sync {
     /// Every visible session.
@@ -1140,6 +1210,20 @@ pub trait SessionCatalog: Send + Sync {
     /// Reads the durable millisecond timestamps recorded per event, when available.
     fn read_times(&self, _id: &str) -> BoxFut<Vec<Option<u64>>> {
         Box::pin(async { Vec::new() })
+    }
+
+    /// Optional full-text search over indexed events.
+    ///
+    /// `Ok(None)` means this catalog has no FTS backend — callers must fall back to scanning.
+    /// `Ok(Some(hits))` is the authoritative hit list (possibly empty). Failures refuse rather than
+    /// silently degrading to a full scan that could disagree with the index.
+    fn search_text(
+        &self,
+        _text: &str,
+        _session: Option<&str>,
+        _limit: usize,
+    ) -> BoxFut<Result<Option<Vec<TextSearchHit>>, RemoteError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Wakes a session stream after the catalog may have changed.
@@ -5303,5 +5387,48 @@ mod resource_admission_tests {
             policy.seen.lock().expect("seen").last().map(Vec::as_slice),
             Some([Resource::new("session", "session-a")].as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn a_capability_graph_refuses_peers_that_lack_required_caps() {
+        let mut graph = crate::api::access_follow::CapabilityGraph::new();
+        graph.require(
+            "session",
+            "delete",
+            [crate::api::access_follow::Capability::new("session.write").expect("name")],
+        );
+
+        let mut registry = RemoteRegistry::new()
+            .with_capability_graph(graph);
+        registry.register("session", "delete", |_call| {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        });
+        registry.register("session", "list", |_call| {
+            Box::pin(async { Ok(serde_json::json!({ "items": [] })) })
+        });
+
+        let refused = registry
+            .dispatch("session", "delete", call("session-a"))
+            .await
+            .expect_err("peer holds no capabilities");
+        assert!(
+            matches!(refused, RemoteError::Refused { .. }),
+            "expected Refused, got {refused:?}"
+        );
+
+        registry.set_peer_capabilities(
+            "peer-1",
+            [crate::api::access_follow::Capability::new("session.write").expect("name")],
+        );
+        registry
+            .dispatch("session", "delete", call("session-a"))
+            .await
+            .expect("held capability admits the call");
+
+        // Undeclared methods stay open: the graph is additive.
+        registry
+            .dispatch("session", "list", call("session-a"))
+            .await
+            .expect("undeclared method is not gated by the graph");
     }
 }

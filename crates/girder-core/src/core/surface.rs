@@ -79,6 +79,12 @@ pub const TOOL_NOT_STARTED: &str = "TOOL_NOT_STARTED";
 /// or may not have happened.
 pub const TOOL_OUTCOME_UNKNOWN: &str = "TOOL_OUTCOME_UNKNOWN";
 
+/// Live cancel before the tool body ran — same identity as [`crate::core::ask::TOOL_ABORTED_BEFORE_DISPATCH`].
+pub const TOOL_ABORTED_BEFORE_DISPATCH: &str = "ABORTED_BEFORE_DISPATCH";
+
+/// Live cancel after the body started — same identity as [`crate::core::ask::TOOL_ABORTED`].
+pub const TOOL_ABORTED: &str = "ABORTED";
+
 /// The event types that can occupy the model-visible surface.
 ///
 /// Upstream's `SURFACE_EVENT_TYPES`. Membership is what makes a placement legal: only these five may
@@ -93,8 +99,10 @@ const SURFACE_EVENT_TYPES: &[&str] = &[
 
 /// Event types whose model-visible effect requires an explicit interpreter.
 ///
-/// Upstream's `MESSAGE_PROJECTION_EVENT_TYPES`. This crate has no projection registry, so the honest
-/// behaviour is to refuse the log rather than fold a history that is known to be wrong.
+/// Upstream's `MESSAGE_PROJECTION_EVENT_TYPES`. [`fold_surface`] skips these when they are not
+/// surface-eligible: `image/offload` is applied to the request via
+/// [`crate::session::content_projection::hide_offloaded_images`], not by inventing a surface
+/// message. Unknown projection types that somehow become eligible still refuse the fold.
 const MESSAGE_PROJECTION_EVENT_TYPES: &[&str] = &["image/offload"];
 
 /// How an event entered the ordered surface.
@@ -629,6 +637,13 @@ pub fn fold_surface(log: &[SurfaceEnvelope]) -> Result<SurfaceFold, SurfaceError
             });
         }
         if needs_message_projection(envelope.type_name()) {
+            // Offload (and any future non-surface projection event) is durable state for the
+            // request rebuild, not a surface node. Skipping keeps resume/compaction able to fold
+            // a log that recorded an offload; inventing a message would be wrong, and refusing
+            // the whole fold made every offloaded session unrecoverable through this path.
+            if !is_surface_eligible_type(envelope.type_name()) {
+                continue;
+            }
             return Err(SurfaceError::MissingProjection {
                 type_name: envelope.type_name(),
                 seq: envelope.seq,
@@ -768,6 +783,12 @@ pub enum OpenTurnCloseCause {
     Interrupted,
     /// A fork seed cut inside the source session's open turn.
     Forked,
+    /// Live user/parent cancel while a turn was open.
+    ///
+    /// Distinct from [`Self::Interrupted`]: crash recovery uses `TOOL_NOT_STARTED`, while a live
+    /// abort uses [`TOOL_ABORTED_BEFORE_DISPATCH`] / [`TOOL_ABORTED`] so the model gets the same
+    /// identities DSH's tool pipeline emits.
+    Aborted,
 }
 
 impl OpenTurnCloseCause {
@@ -777,6 +798,7 @@ impl OpenTurnCloseCause {
         match self {
             Self::Interrupted => "interrupted",
             Self::Forked => "forked",
+            Self::Aborted => "user",
         }
     }
 
@@ -789,6 +811,7 @@ impl OpenTurnCloseCause {
             Self::Forked => {
                 "The history inherited by this branch has no record of this tool call starting. The parent session may have executed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly."
             }
+            Self::Aborted => "Error: tool call aborted before dispatch",
         }
     }
 
@@ -801,6 +824,7 @@ impl OpenTurnCloseCause {
             Self::Forked => {
                 "The history inherited by this branch records this tool call starting but does not include its result. The parent session may have completed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly."
             }
+            Self::Aborted => "Error: tool call aborted",
         }
     }
 }
@@ -922,19 +946,23 @@ impl ToolCallRecovery {
     pub fn results(&self) -> Vec<SyntheticToolResult> {
         self.pending_with_state()
             .into_iter()
-            .map(|(call_id, started)| SyntheticToolResult {
-                call_id: call_id.to_owned(),
-                started,
-                code: if started {
-                    TOOL_OUTCOME_UNKNOWN
-                } else {
-                    TOOL_NOT_STARTED
-                },
-                text: if started {
-                    self.cause.outcome_unknown_text().to_owned()
-                } else {
-                    self.cause.not_started_text().to_owned()
-                },
+            .map(|(call_id, started)| {
+                let code = match (self.cause, started) {
+                    (OpenTurnCloseCause::Aborted, false) => TOOL_ABORTED_BEFORE_DISPATCH,
+                    (OpenTurnCloseCause::Aborted, true) => TOOL_ABORTED,
+                    (_, true) => TOOL_OUTCOME_UNKNOWN,
+                    (_, false) => TOOL_NOT_STARTED,
+                };
+                SyntheticToolResult {
+                    call_id: call_id.to_owned(),
+                    started,
+                    code,
+                    text: if started {
+                        self.cause.outcome_unknown_text().to_owned()
+                    } else {
+                        self.cause.not_started_text().to_owned()
+                    },
+                }
             })
             .collect()
     }

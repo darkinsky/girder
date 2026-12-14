@@ -30,8 +30,11 @@ cargo run -p girder-cli -- schema
 `--dist-index` 指向原仓库构建出的 `index.html`。
 
 `girder "…"` talks to a DeepSeek-format endpoint when `DEEPSEEK_API_KEY` (or `ANTHROPIC_API_KEY`)
-is set, and falls back to a scripted provider otherwise. The live path is tested against a mock
-server. No key is stored in this repository.
+is set, and falls back to a scripted provider otherwise. Keys may also come from a credentials
+file (`GIRDER_CREDENTIALS_FILE`, defaulting under the sessions root). If you set `GIRDER_SESSIONS`
+to a custom directory, set `GIRDER_CREDENTIALS_FILE` explicitly (for example
+`$HOME/.dsh/.credentials.yaml`) or the process will not see your usual `~/.dsh` refs. The live
+path is tested against a mock server. No key is stored in this repository.
 
 ## Limits that are still true
 

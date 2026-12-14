@@ -26,11 +26,11 @@ pub mod core_gap;
 
 use core_gap::{
     EncodedSeq, OpenTurnCloseCause, SeqRangeError, SurfaceEnvelope, SurfaceError, SurfaceOp,
-    TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, ToolCallRecovery, decode_seq_ranges,
-    derive_event_message, encode_seq_ranges, fold_surface, interrupted_turn_closers,
-    interrupted_turn_closers_over_events, is_append_surface_event, is_replacement_surface_event,
-    is_surface_eligible_type, needs_message_projection, open_step_closers, open_turn_closers,
-    open_turn_closers_over_events, tool_result_content,
+    TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN,
+    ToolCallRecovery, decode_seq_ranges, derive_event_message, encode_seq_ranges, fold_surface,
+    interrupted_turn_closers, interrupted_turn_closers_over_events, is_append_surface_event,
+    is_replacement_surface_event, is_surface_eligible_type, needs_message_projection,
+    open_step_closers, open_turn_closers, open_turn_closers_over_events, tool_result_content,
 };
 // The crate root re-exports these; the underlying modules are private, which is why the test
 // imports through the root exactly as any downstream user would.
@@ -257,10 +257,23 @@ fn sequence_gaps_are_rejected() {
 }
 
 #[test]
-fn an_uninterpreted_projection_event_is_rejected() {
-    // There is no `image/offload` constructor in the local vocabulary, so the closest reachable
-    // proof is that the predicate and the fold agree about the type it guards.
+fn an_image_offload_is_skipped_by_the_fold() {
+    // Offload is not surface-eligible; the fold must not refuse the whole log, or every session
+    // that ever shed an image would be unrecoverable through this path.
     assert!(needs_message_projection("image/offload"));
+    assert!(!is_surface_eligible_type("image/offload"));
+    let log = vec![
+        user(0, "see this"),
+        SurfaceEnvelope::log_only(
+            SessionEvent::ImageOffload {
+                attachments: vec!["att-1".to_owned()],
+            },
+            1,
+        ),
+        assistant(2, "ok"),
+    ];
+    let fold = fold_surface(&log).expect("offload does not block the fold");
+    assert_eq!(fold.nodes(), &[0, 2]);
 }
 
 // ---- fold: replacements ------------------------------------------------------------------------
@@ -812,6 +825,48 @@ fn a_balanced_log_owes_no_step_closers() {
         turn_end(2, 1, TurnEndReason::Completed),
     ]);
     assert!(open_step_closers(&log, OpenTurnCloseCause::Interrupted).is_empty());
+}
+
+#[test]
+fn a_live_abort_uses_aborted_identities_not_crash_recovery_codes() {
+    // Cancel before a `tool/call` was recorded → ABORTED_BEFORE_DISPATCH.
+    // Cancel after start → ABORTED. Crash recovery keeps TOOL_NOT_STARTED / TOOL_OUTCOME_UNKNOWN.
+    let never_started = events_of(&[
+        turn_start(0, 1),
+        SurfaceEnvelope::log_only(SessionEvent::StepStart { turn: 1, step: 1 }, 1),
+        assistant_requesting(2, "call-1"),
+    ]);
+    let mut recovery = ToolCallRecovery::new(OpenTurnCloseCause::Aborted);
+    for event in &never_started {
+        recovery.observe(event);
+    }
+    let results = recovery.results();
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].started);
+    assert_eq!(results[0].code, TOOL_ABORTED_BEFORE_DISPATCH);
+    assert!(results[0].text.contains("aborted before dispatch"));
+
+    let mut started = never_started.clone();
+    started.push(SessionEvent::ToolCall {
+        id: ToolCallId::new("call-1").expect("brand"),
+        name: "bash".to_owned(),
+        arguments: "{}".to_owned(),
+    });
+    let mut recovery = ToolCallRecovery::new(OpenTurnCloseCause::Aborted);
+    for event in &started {
+        recovery.observe(event);
+    }
+    let results = recovery.results();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].started);
+    assert_eq!(results[0].code, TOOL_ABORTED);
+    assert!(!results[0].text.contains("before dispatch"));
+
+    let mut crash = ToolCallRecovery::new(OpenTurnCloseCause::Interrupted);
+    for event in &never_started {
+        crash.observe(event);
+    }
+    assert_eq!(crash.results()[0].code, TOOL_NOT_STARTED);
 }
 
 #[test]

@@ -1704,10 +1704,12 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
     // `turn/end` below: a result after the closer would fold into the wrong turn, and after the
     // closer lands resume-time repair sees no open turn.
     if let Ok(events) = context.session.replay().await {
-        for closer in crate::core::surface::open_step_closers(
-            &events,
-            crate::core::surface::OpenTurnCloseCause::Interrupted,
-        ) {
+        let cause = if matches!(error, LoopError::Cancelled) {
+            crate::core::surface::OpenTurnCloseCause::Aborted
+        } else {
+            crate::core::surface::OpenTurnCloseCause::Interrupted
+        };
+        for closer in crate::core::surface::open_step_closers(&events, cause) {
             let _ = context.session.append(closer).await;
         }
     }
@@ -2837,8 +2839,14 @@ async fn settle_one(
         arguments: arguments.to_owned(),
         agent_id: context.agent_id.clone(),
     };
-    let (result, additional_contexts) =
+    let (mut result, additional_contexts) =
         dispatch_with_contexts(context, execution, cancel.clone()).await?;
+    // Cancellation after the body ran replaces only a successful outcome — same rule as
+    // `ask::finalize_after_cancellation`. A tool-owned error stays; a clean result becomes
+    // ABORTED (not ABORTED_BEFORE_DISPATCH), because dispatch already passed the pre-body gate.
+    if cancel.is_cancelled() && !result.is_error {
+        result = crate::core::ask::to_tool_result(crate::core::ask::aborted_outcome(None));
+    }
     let is_error = result.is_error;
 
     // An oversized result is saved and replaced by a locator. The decision is made here rather than inside
@@ -3543,7 +3551,9 @@ async fn dispatch_with_contexts(
     notify_session_flush(context).await;
     if cancel.is_cancelled() {
         return Ok((
-            ToolResult::error("Error: tool call aborted before dispatch"),
+            crate::core::ask::to_tool_result(crate::core::ask::aborted_before_dispatch_outcome(
+                None,
+            )),
             Vec::new(),
         ));
     }
@@ -3604,7 +3614,9 @@ async fn run_body(
     session: Option<Arc<dyn crate::session::Session>>,
 ) -> ToolResult {
     if cancel.is_cancelled() {
-        return ToolResult::error("cancelled before the tool started");
+        return crate::core::ask::to_tool_result(crate::core::ask::aborted_before_dispatch_outcome(
+            None,
+        ));
     }
 
     let arguments: serde_json::Value = match serde_json::from_str(&execution.arguments) {

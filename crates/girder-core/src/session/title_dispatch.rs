@@ -86,7 +86,11 @@ pub fn spawn_provider_title(
     tokio::spawn(async move {
         if let Err(error) = write_provider_title(provider.as_ref(), &model, session.as_ref()).await
         {
-            eprintln!("[title] {error}");
+            // Empty-title is expected when the model returns blank; the opening-prompt fallback
+            // already sits on the log, so noisy stderr only confuses operators.
+            if !error.contains("empty title") {
+                eprintln!("[title] {error}");
+            }
         }
     });
 }

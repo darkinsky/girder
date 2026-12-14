@@ -478,7 +478,50 @@ impl Catalogue for CatalogCatalogue {
         let catalog = Arc::clone(&self.catalog);
         let only = query.session.clone();
         let filters = query.session_filters.clone();
+        let text = query.text.clone();
+        let limit = query.limit.unwrap_or(usize::MAX);
         Box::pin(async move {
+            // Prefer FTS when the catalog has an index and the caller asked for text. An empty
+            // query still walks the catalogue: "match everything" is a list, not a MATCH.
+            if !text.trim().is_empty() {
+                match catalog
+                    .search_text(&text, only.as_deref(), limit.max(1))
+                    .await
+                {
+                    Ok(Some(hits)) => {
+                        // FTS seq is the sqlite rowid, not the in-memory event index. Hydrate each
+                        // matched session fully and let `run` re-apply text/kind filters.
+                        let mut ids: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        for hit in hits {
+                            ids.insert(hit.session_id);
+                        }
+                        let mut candidates = Vec::new();
+                        for id in ids {
+                            if !filters.is_empty()
+                                && !catalog_filters_accept(&catalog, &id, &filters)
+                            {
+                                continue;
+                            }
+                            let Some(full) = catalog.read(&id).await else {
+                                continue;
+                            };
+                            candidates.push(Candidate {
+                                id,
+                                events: full.events,
+                            });
+                        }
+                        candidates.sort_by(|left, right| left.id.cmp(&right.id));
+                        return candidates;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        // Index failure: fall through to the scan so a broken FTS does not take
+                        // search offline. The scan remains the fail-open path for JSONL catalogs.
+                    }
+                }
+            }
+
             let mut candidates = Vec::new();
             for record in catalog.list().await {
                 if let Some(only) = &only
