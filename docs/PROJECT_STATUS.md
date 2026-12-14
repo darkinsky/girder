@@ -50,15 +50,15 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|---|---|---|
 | Agent loop | `core/agent-loop` | `core/agent_loop.rs` | partial | 循环/工具/恢复/压缩已接线；无 Cordis hook 同构 |
 | Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | **correct** | live cancel → `ABORTED*`；crash/fork → `TOOL_NOT_STARTED` / `OUTCOME_UNKNOWN` |
-| System prompt | `core/system-prompt` | `core/system_prompt.rs` | partial | 段序+挂载段名金样有；非全文 prose 复制 |
+| System prompt | `core/system-prompt` | `core/system_prompt.rs` | **correct** | 段序+挂载段名金样；标准工具集全文金样 `mounted_toolset_full_prompt_matches_dsh_prose` |
 | Compaction basic | `compaction-basic` | `agent_loop::compact_history` | **correct** | threshold 0.8 / retain 0.16 / headroom 64k；overflow 压缩后重试一次 |
 | Session follow | `api/session-controller` | `api/remote.rs` + session controller | **correct** | 缺失会话返回 `session/not-found`，不空 snapshot |
 | JSONL / SQLite | `session-persistence-*` | `session/*`, `storage/*` | partial | JSONL 权威；SQLite 目录+FTS5；`with_takeover` 有 |
 | FTS5 | `session-query-sqlite` | `sqlite_catalog::search_fts` + `CatalogCatalogue` | **correct** | `session.search` / query 优先 `search_text`→FTS；无索引目录回退扫描 |
-| ZIP 导出 | `session-log-export` | `session/export.rs` + HTTP | partial | HTTP 已接 `media/`（有 attachment store 时）；子会话/`files/` 仍子集 |
+| ZIP 导出 | `session-log-export` | `session/export.rs` + HTTP | **correct** | header JSONL + `session.v4.jsonl`；`subagents/`/`media/`/`files/`；缺附件写 `attachments-missing.txt`；`dsh-session-*.zip` |
 | Schedule recovery | `schedule` | `schedule/live.rs` `pending_delivery` | **correct** | 落盘/恢复/ack |
 | SQLite 显式打开 | — | `girder-cli` `GIRDER_SESSION_SQLITE` | **correct** | 失败硬退出，不回退 JSONL |
-| Gateway / remotes | `api/gateway`, `remotes` | `girder-rpc` + `api/remote*.rs` | partial | peer/mux/deny 有；部分错误码词表外；reconnect 子集 |
+| Gateway / remotes | `api/gateway`, `remotes` | `girder-rpc` + `api/remote*.rs` | **correct** | `ERROR_CODES` 含通用载体；拒绝用 `remote-access/denied` / `gateway/peer-disposed`；mux 换 generation + 流首帧 baseline |
 | Capability | `api/remote-access` | `access_follow` / `guard/access` | **correct** | `CapabilityGraph` 进 `RemoteRegistry::authorise`；未挂图时行为不变（additive） |
 
 ### 4.3 Shell / FS / Web / Sandbox / Subagent
@@ -81,9 +81,10 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | 帧：`u32 BE` + JSON `request/result/error/cancel` | `ssh/rpc.rs` | **correct** |
 | hello + helper SHA-256 不符拒绝 | `HelperConnection` / `HelperProbe` | **correct** | 含 `bootstrapHash` 配对校验 |
 | lease heartbeat | `HelperConnection::start_heartbeat` | **correct** | 间隔 `lease/3`；单次超时 `lease/2` |
-| `process.prepare` 终端 | `prepare_terminal` / `-tt` | partial | 字节流需 stream forward；Helper `write`/`read` 显式拒绝 |
+| `process.prepare` 终端 | `prepare_terminal` + `connect_stream` / `-tt` | **correct** | Helper 终端走 TLS-PSK；无 helper 回退 `-tt` |
 | StrictHostKeyChecking | DSH=`yes` | Girder=`yes`（已收紧） | **correct** |
-| sandbox-ssh confine | helper `sandbox` RPC | `SshSandbox` digests only | partial | 无真实远程 confine，仅 gate |
+| sandbox-ssh confine | helper `sandbox` RPC | `SshSandbox::confine` | **correct** | 有连接则 `sandbox` RPC；无连接 fail-closed |
+| TLS-PSK stream | `connectStream` | `HelperConnection::connect_stream` | **correct** | OpenSSH LocalForward + `PSK-AES256-GCM-SHA384` / `dsh-stream` |
 | 无 `ssh` / 无 helper | `Unreachable`，不伪造成功 | **correct** |
 | Node `ssh-helper-runtime` 本体 | **out** | 不移植 |
 
@@ -93,8 +94,8 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|---|
 | 无密钥错误文案 `dsh-e2b: configure apiKey or set E2B_API_KEY` | `E2BError::MissingApiKey` | **correct** |
 | 共享 sandbox + cwd | `Runtime` + `ensure_cwd` | **correct** |
-| 原子 staging 写 | `E2BFileSystem::write_atomic` | partial | staging+rename 有；前缀/chmod/版本守卫相对 DSH 子集 |
-| 命令 / PTY | `subprocess` + `pty.PTY/*` | partial | Start/SendInput/Resize 有；完整 terminal ladder 子集 |
+| 原子 staging 写 | `E2BFileSystem::write_atomic` | **correct** | `.dsh-*.tmp`+chmod+version；`write_bytes_if_version`；相对路径前缀监狱 |
+| 命令 / PTY | `subprocess` + `pty.PTY/*` | **correct** | Start/SendInput/Resize/SendSignal + wait 轮询 |
 | 工具链挂载 | `try_mount` → `None` 若无密钥 | **correct** |
 | Cordis Service 同构 | **out** / partial | Girder 原生模块，非 Cordis |
 
@@ -105,7 +106,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | package-scope：`api/terminal-controller`「无 ConPTY」 | 已有 `terminal/conpty.rs`（T4）；过程稿已删 |
 | package-scope P2「不追求 ConPTY / picker」 | 已被 P4 关门覆盖；过程稿已删 |
 | 「E2B / SSH 刻意不做」 | 已改为深对齐（helper-runtime / Cordis 仍不做） |
-| P4 T1「完整 FTS5 / ZIP 含 media」 | **库有、生产 RPC/HTTP 未完整接线**（见 §4.2） |
+| P4 T1「完整 FTS5 / ZIP 含 media」 | **已接线**：ZIP 含 header/`subagents`/`media`/`files`/`attachments-missing.txt`（见 §4.2） |
 | P4 T2「capability / whenAllowed 完成」 | **类型落地 ≠ 授权热路径**（见 §4.2） |
 | SSH `StrictHostKeyChecking=accept-new` | **已改为 `yes`**，与 DSH 一致 |
 

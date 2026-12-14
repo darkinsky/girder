@@ -14,10 +14,10 @@
 |---|---|---|---|
 | P1 | `subagent/descriptor` + `subagent`/`subagentTiming` 投影 | **进行中→已接线** | spawn/fork 写 descriptor；state 有两 key |
 | P2 | preStep `Clear` / 空批 / answered-route | **进行中→已接线** | `Clear` 首步不调模型；摘要用最新 assistant 路由 |
-| P3 | ZIP 全量 + prompt 全文金样 | 待办 | 包结构对拍；金样 CI |
-| P4 | Gateway 词表 / reconnect 全量快照 | 待办 | 错误码可识别；重连首帧完整 |
-| P5 | SSH `sandbox` RPC + TLS-PSK 流 | 待办 | 有 helper 可 confine/流；无则 fail-closed |
-| P6 | E2B FsVersion/chmod/前缀 + PTY ladder | 待办 | 有 key 实机；无 key 文案对齐 |
+| P3 | ZIP 全量 + prompt 全文金样 | **完成** | `session.v4.jsonl`+header/`subagents`/`media`/`files`/`attachments-missing.txt`；`mounted_toolset_full_prompt_matches_dsh_prose` |
+| P4 | Gateway 词表 / reconnect 全量快照 | **完成** | 通用码入 `ERROR_CODES`；`access-denied`→`remote-access/denied`/`peer-disposed`；流首帧 baseline |
+| P5 | SSH `sandbox` RPC + TLS-PSK 流 | **完成** | `SshSandbox::confine`；`HelperConnection::connect_stream` TLS-PSK；无 helper fail-closed |
+| P6 | E2B FsVersion/chmod/前缀 + PTY ladder | **完成** | 前缀监狱；atomic+chmod+version；PTY SendSignal/wait |
 | P7（可选） | SQLite 事件权威 + 内核沙箱 | 待办 | 分平台验收 |
 
 ## 完成定义

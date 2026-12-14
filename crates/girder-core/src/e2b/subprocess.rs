@@ -1,7 +1,7 @@
 //! E2B subprocess adapter (`@deepseek-ai/dsh-subprocess-e2b` alignment).
 //!
 //! One-shot commands run through Connect `process.Process/Start` inside the shared sandbox.
-//! Interactive PTY sessions are fail-closed (helper/SDK multiplex not ported).
+//! Interactive PTY sessions use [`crate::e2b::pty::E2BPty`] (Start/SendInput/Resize/SendSignal/wait).
 
 use std::sync::Arc;
 

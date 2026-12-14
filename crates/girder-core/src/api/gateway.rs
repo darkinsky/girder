@@ -105,22 +105,27 @@ pub const EVENTS_RESULT_ENDPOINT: &str = "$events/result";
 /// transport, and silently ignoring the field is how a caller ends up believing it worked.
 pub const RESERVED_IDENTITY_FIELDS: [&str; 2] = ["peer", "principal"];
 
-/// The upstream gateway failure vocabulary, plus `remote-access/denied`.
+/// The upstream gateway failure vocabulary, plus typert universal carriers and
+/// `remote-access/denied`.
 ///
-/// The strings are upstream's `remote-error-codes.ts` entries, not paraphrases: a Client branches
-/// on them, so a local spelling of a remote one is a bug a Client cannot detect. This module's
-/// [`GatewayError`] constructs a subset; the rest are the same vocabulary the stream mux uses when
-/// it refuses a frame.
-pub const ERROR_CODES: [&str; 22] = [
+/// The strings are upstream's `remote-error-codes.ts` entries plus the three universal
+/// codes from `typert/protocol` (`gateway/bad-request`, `gateway/cancelled`,
+/// `gateway/internal`): a Client branches on them, so a local spelling of a remote one is a
+/// bug a Client cannot detect. This module's [`GatewayError`] constructs a subset; the rest
+/// are the same vocabulary the stream mux uses when it refuses a frame.
+pub const ERROR_CODES: [&str; 25] = [
     "gateway/ambiguous-endpoint",
     "gateway/arguments-invalid",
+    "gateway/bad-request",
     "gateway/binding-invalid",
+    "gateway/cancelled",
     "gateway/context-failed",
     "gateway/context-not-found",
     "gateway/context-unavailable",
     "gateway/definition-unavailable",
     "gateway/input-invalid",
     "gateway/interactions-forbidden",
+    "gateway/internal",
     "gateway/invocation-unavailable",
     "gateway/lookup-failed",
     "gateway/lookup-not-found",

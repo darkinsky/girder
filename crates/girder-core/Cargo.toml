@@ -25,6 +25,9 @@ tokio-util = { workspace = true }
 zstd = "0.14.3"
 flate2 = "1.1.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+openssl = "0.10"
+hex = "0.4"
+tokio-openssl = "0.6"
 
 [dev-dependencies]
 nix = { version = "0.31.3", features = ["signal", "process"] }

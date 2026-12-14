@@ -309,7 +309,7 @@ async fn strict_mode_rejects_unknown_and_revoked_peers() {
     let _ = peer.dispose();
     let after = post(&server, &[("Cookie", valid_cookie.as_str())], &rpc_body()).await;
     assert_eq!(after.json()["result"]["ok"], false, "{}", after.body);
-    assert_eq!(after.json()["result"]["error"]["code"], "gateway/access-denied");
+    assert_eq!(after.json()["result"]["error"]["code"], "gateway/peer-disposed");
     assert_eq!(server.calls(), 1);
 }
 

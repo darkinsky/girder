@@ -518,8 +518,10 @@ pub use session::query::{
     searchable_text,
 };
 pub use session::export::{
-    SESSION_LOG_FILENAME, ZipEntry, attachment_ids_in_events, serialize_session_log_jsonl,
-    session_log_zip, session_log_zip_filename, session_log_zip_with_attachments, zip_entries,
+    ATTACHMENTS_MISSING_FILENAME, ExportSessionHeader, MissingAttachment, SESSION_FORMAT_VERSION,
+    SESSION_LOG_FILENAME, SubagentExportLog, ZipEntry, attachment_ids_in_events, file_entry_path,
+    serialize_session_log_jsonl, session_log_zip, session_log_zip_bundle,
+    session_log_zip_filename, session_log_zip_with_attachments, zip_entries,
 };
 pub use api::access_follow::{
     AccessSnapshot, Capability, CapabilityGraph, WhenAllowedHandle, when_allowed,

@@ -34,12 +34,14 @@ impl std::fmt::Debug for SshSubprocess {
 
 /// A live remote terminal session.
 pub enum SshTerminal {
-    /// Helper RPC prepared process (stream endpoints available on the handle).
+    /// Helper RPC prepared process with a TLS-PSK terminal stream.
     Helper {
         /// Process id.
         id: String,
         /// Owning connection.
         connection: Arc<HelperConnection>,
+        /// Authenticated terminal byte stream (`connectStream`).
+        stream: crate::ssh::connection::AuthenticatedStream,
     },
     /// OpenSSH `-tt` fallback PTY.
     Openssh(OpensshPty),
@@ -49,32 +51,15 @@ impl SshTerminal {
     /// Writes bytes to the terminal.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), SshError> {
         match self {
-            Self::Helper { connection, .. } => {
-                // Helper stream I/O goes through forwarded sockets in DSH; Girder deep path
-                // uses process control for resize/signal and OpensshPty for byte I/O when
-                // streams are not yet forwarded. Signal write intent via a no-op check.
-                if connection.hello().root.is_empty() {
-                    return Err(SshError::Disconnected {
-                        host: connection.config().host.display(),
-                    });
-                }
-                let _ = data;
-                Err(SshError::Unreachable {
-                    host: connection.config().host.display(),
-                    reason: "helper terminal byte I/O requires stream forward; use OpensshPty fallback or connectStream".to_owned(),
-                })
-            }
+            Self::Helper { stream, .. } => stream.write_all(data).await,
             Self::Openssh(pty) => pty.write(data).await,
         }
     }
 
-    /// Reads up to `max` bytes (OpenSSH path only).
+    /// Reads up to `max` bytes.
     pub async fn read(&mut self, max: usize) -> Result<Vec<u8>, SshError> {
         match self {
-            Self::Helper { connection, .. } => Err(SshError::Unreachable {
-                host: connection.config().host.display(),
-                reason: "helper terminal byte I/O requires stream forward".to_owned(),
-            }),
+            Self::Helper { stream, .. } => stream.read(max).await,
             Self::Openssh(pty) => pty.read(max).await,
         }
     }
@@ -82,7 +67,14 @@ impl SshTerminal {
     /// Terminates the session.
     pub async fn kill(self) -> Result<(), SshError> {
         match self {
-            Self::Helper { id, connection } => connection.process_terminate(&id).await,
+            Self::Helper {
+                id,
+                connection,
+                stream,
+            } => {
+                stream.close().await;
+                connection.process_terminate(&id).await
+            }
             Self::Openssh(pty) => pty.kill().await,
         }
     }
@@ -180,10 +172,19 @@ impl SshSubprocess {
         }
         if let Some(helper) = &self.helper {
             let prepared = helper.prepare_terminal(&spawn).await?;
+            let Some(endpoint) = prepared.streams.terminal.clone() else {
+                return Err(SshError::Unreachable {
+                    host: self.host.display(),
+                    reason: "helper process.prepare returned no terminal stream endpoint"
+                        .to_owned(),
+                });
+            };
+            let stream = helper.connect_stream(&endpoint).await?;
             helper.process_start(&prepared.id).await?;
             return Ok(SshTerminal::Helper {
                 id: prepared.id,
                 connection: Arc::clone(helper),
+                stream,
             });
         }
         let pty = OpensshPty::spawn(&self.host, &spawn).await?;

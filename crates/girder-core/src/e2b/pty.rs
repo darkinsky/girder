@@ -1,7 +1,7 @@
 //! E2B PTY sessions (`subprocess-e2b` terminal alignment).
 //!
-//! Uses Connect `pty.PTY/Start` (create) plus `pty.PTY/SendInput`. When the envd build lacks PTY
-//! RPCs, callers see a clear protocol error — never a fake local shell.
+//! Uses Connect `pty.PTY/Start`, `SendInput`, `Resize`, and `SendSignal`. When the envd build lacks
+//! PTY RPCs, callers see a clear protocol error — never a fake local shell.
 
 use std::sync::Arc;
 
@@ -146,8 +146,68 @@ impl E2BPty {
             "process": { "pid": self.pid },
             "size": { "cols": cols, "rows": rows }
         });
+        self.pty_unary("Resize", body).await
+    }
+
+    /// Sends a signal to the PTY process (`pty.PTY/SendSignal`, falls back to `process.Process/SendSignal`).
+    pub async fn kill(&self, signal: &str) -> Result<(), E2BError> {
+        let signal = if signal.trim().is_empty() {
+            "SIGKILL"
+        } else {
+            signal
+        };
+        let body = serde_json::json!({
+            "process": { "pid": self.pid },
+            "signal": signal,
+        });
+        match self.pty_unary("SendSignal", body.clone()).await {
+            Ok(()) => Ok(()),
+            Err(E2BError::Protocol(message)) if message.contains("404") || message.contains("Unimplemented") => {
+                let base = Runtime::envd_base(&self.info, &self.runtime.domain());
+                let url = format!("{base}/process.Process/SendSignal");
+                let request = self
+                    .runtime
+                    .http()
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&body);
+                let response = self
+                    .runtime
+                    .envd_headers(request, &self.info)
+                    .send()
+                    .await
+                    .map_err(|error| E2BError::Transport(error.to_string()))?;
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
+                    return Err(E2BError::Protocol(format!(
+                        "process.Process/SendSignal failed ({status}): {text}"
+                    )));
+                }
+                Ok(())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Waits until the remote process exits (poll via `kill -0`), returning the observed exit code when known.
+    pub async fn wait(&self) -> Result<Option<i32>, E2BError> {
+        let sub = crate::e2b::subprocess::E2BSubprocess::new(Arc::clone(&self.runtime));
+        loop {
+            let probe = sub
+                .run(&format!("kill -0 -- {} 2>/dev/null", self.pid))
+                .await?;
+            if !probe.is_success() {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn pty_unary(&self, method: &str, body: serde_json::Value) -> Result<(), E2BError> {
         let base = Runtime::envd_base(&self.info, &self.runtime.domain());
-        let url = format!("{base}/pty.PTY/Resize");
+        let url = format!("{base}/pty.PTY/{method}");
         let request = self
             .runtime
             .http()
@@ -165,7 +225,7 @@ impl E2BPty {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             return Err(E2BError::Protocol(format!(
-                "pty.PTY/Resize failed ({status}): {text}"
+                "pty.PTY/{method} failed ({status}): {text}"
             )));
         }
         Ok(())

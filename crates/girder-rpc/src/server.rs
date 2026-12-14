@@ -717,7 +717,7 @@ async fn rpc_call(
                 Err(rejection) => {
                     return rpc_error_response(
                         rpc_id,
-                        "gateway/access-denied",
+                        "remote-access/denied",
                         &format!("{rejection:?}"),
                     );
                 }
@@ -773,7 +773,7 @@ async fn rpc_call(
         _ => {
             return rpc_error_response(
                 rpc_id,
-                "gateway/bad-request",
+                "gateway/ambiguous-endpoint",
                 "Remote endpoint must be namespace/method",
             );
         }
@@ -790,7 +790,7 @@ async fn rpc_call(
                 Err(rejection) => {
                     return rpc_error_response(
                         rpc_id,
-                        "gateway/access-denied",
+                        "remote-access/denied",
                         &format!("{rejection:?}"),
                     );
                 }
@@ -798,7 +798,7 @@ async fn rpc_call(
             match girder_core::api::gateway::admitted_call(&peer, args) {
                 Ok(call) => call,
                 Err(error) => {
-                    return rpc_error_response(rpc_id, "gateway/access-denied", &error.to_string());
+                    return rpc_error_response(rpc_id, error.code(), &error.to_string());
                 }
             }
         }

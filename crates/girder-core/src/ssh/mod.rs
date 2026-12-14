@@ -33,14 +33,14 @@ pub mod sandbox;
 pub mod subprocess;
 
 pub use connection::{
-    ConnectionConfig, HelperConnection, HelperLaunch, Hello, OpensshPty, PreparedProcess,
-    StreamEndpoint, TerminalSpawn,
+    AuthenticatedStream, ConnectionConfig, HelperConnection, HelperLaunch, Hello, OpensshPty,
+    PreparedProcess, StreamEndpoint, TerminalSpawn,
 };
 pub use fs::SshFileSystem;
 pub use helper::{HelperConfig, HelperHello, HelperProbe};
 pub use openssh::OpenSshTransport;
 pub use rpc::{Frame, RpcError, SshRpcPeer, SSH_PROTOCOL_VERSION};
-pub use sandbox::{SshSandbox, SshSandboxVerdict};
+pub use sandbox::{SshConfinedArgv, SshSandbox, SshSandboxVerdict};
 pub use subprocess::{SshSubprocess, SshTerminal};
 
 use std::path::PathBuf;

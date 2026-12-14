@@ -1332,30 +1332,110 @@ pub(crate) async fn api_session_export(
     let Some(record) = catalog.read(session_id).await else {
         return plain_file_error(method, StatusCode::NOT_FOUND, "session not found");
     };
+    let root_header = catalog
+        .session_header(session_id)
+        .map(|meta| girder_core::ExportSessionHeader::from_meta(session_id, &meta))
+        .unwrap_or_else(|| girder_core::ExportSessionHeader::minimal(session_id));
+
+    // Collect subagent-origin children whose parent is this session.
+    let mut subagents = Vec::new();
+    for listed in catalog.list().await {
+        let Some(meta) = catalog.session_header(&listed.id) else {
+            continue;
+        };
+        if meta.origin.as_deref() != Some("subagent") {
+            continue;
+        }
+        if meta.parent_session.as_deref() != Some(session_id) {
+            continue;
+        }
+        let Some(child) = catalog.read(&listed.id).await else {
+            continue;
+        };
+        subagents.push(girder_core::SubagentExportLog {
+            header: girder_core::ExportSessionHeader::from_meta(&listed.id, &meta),
+            events: child.events,
+        });
+    }
+    let mut media_ids = girder_core::attachment_ids_in_events(&record.events);
+    for child in &subagents {
+        media_ids.extend(girder_core::attachment_ids_in_events(&child.events));
+    }
+    media_ids.sort();
+    media_ids.dedup();
+
     let zip = match server.file_uploads() {
         Some(uploads) => {
             use girder_core::ImageShelf;
-            let mut owned: Vec<(String, Vec<u8>, String)> = Vec::new();
-            for id in girder_core::attachment_ids_in_events(&record.events) {
-                let Some(image) = uploads.attachments.fetch(&id) else {
-                    continue;
-                };
-                let ext = match image.media_type.as_str() {
-                    "image/png" => "png",
-                    "image/jpeg" => "jpg",
-                    "image/webp" => "webp",
-                    "image/gif" => "gif",
-                    other => other.rsplit('/').next().unwrap_or("bin"),
-                };
-                owned.push((id, image.data, ext.to_owned()));
+            let mut media_owned: Vec<(String, Vec<u8>, String)> = Vec::new();
+            let mut files_owned: Vec<(String, Vec<u8>, String)> = Vec::new();
+            let mut missing: Vec<girder_core::MissingAttachment> = Vec::new();
+            for id in &media_ids {
+                if let Some(image) = uploads.attachments.fetch(id) {
+                    let ext = match image.media_type.as_str() {
+                        "image/png" => "png",
+                        "image/jpeg" => "jpg",
+                        "image/webp" => "webp",
+                        "image/gif" => "gif",
+                        other => other.rsplit('/').next().unwrap_or("bin"),
+                    };
+                    media_owned.push((id.clone(), image.data, ext.to_owned()));
+                } else if let Some(file) = uploads.attachments.fetch_file(id) {
+                    if let Some(path) = uploads.attachments.file_host_path(id) {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => files_owned.push((id.clone(), bytes, file.name)),
+                            Err(_) => missing.push(girder_core::MissingAttachment {
+                                path: girder_core::file_entry_path(id, &file.name),
+                                reason: "File attachment object is missing.".to_owned(),
+                            }),
+                        }
+                    } else {
+                        missing.push(girder_core::MissingAttachment {
+                            path: girder_core::file_entry_path(id, &file.name),
+                            reason: "File attachment object is missing.".to_owned(),
+                        });
+                    }
+                } else {
+                    missing.push(girder_core::MissingAttachment {
+                        path: format!("media/{id}"),
+                        reason: "Attachment object is missing.".to_owned(),
+                    });
+                }
             }
-            let refs: Vec<(String, Vec<u8>, &str)> = owned
+            let media_refs: Vec<(String, Vec<u8>, &str)> = media_owned
                 .iter()
                 .map(|(id, bytes, ext)| (id.clone(), bytes.clone(), ext.as_str()))
                 .collect();
-            girder_core::session_log_zip_with_attachments(session_id, &record.events, &refs)
+            let file_refs: Vec<(String, Vec<u8>, &str)> = files_owned
+                .iter()
+                .map(|(id, bytes, name)| (id.clone(), bytes.clone(), name.as_str()))
+                .collect();
+            girder_core::session_log_zip_bundle(
+                &root_header,
+                &record.events,
+                &subagents,
+                &media_refs,
+                &file_refs,
+                &missing,
+            )
         }
-        None => girder_core::session_log_zip(session_id, &record.events),
+        None => {
+            let missing: Vec<girder_core::MissingAttachment> = media_ids
+                .iter()
+                .map(|id| girder_core::MissingAttachment {
+                    path: format!("media/{id}"),
+                    reason: "Attachment object is missing.".to_owned(),
+                })
+                .collect();
+            girder_core::session_log_zip_bundle(
+                &root_header,
+                &record.events,
+                &subagents,
+                &[],
+                &[],
+                &missing,
+            )
+        }
     };
     let filename = girder_core::session_log_zip_filename(session_id);
     if method == Method::HEAD {

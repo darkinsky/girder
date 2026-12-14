@@ -6,13 +6,17 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
 use tokio::sync::Mutex;
+use tokio_openssl::SslStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::ssh::helper::HelperConfig;
@@ -176,8 +180,19 @@ pub struct HelperConnection {
     peer: Arc<SshRpcPeer>,
     child: Mutex<Option<Child>>,
     control_dir: PathBuf,
+    control_path: PathBuf,
+    next_socket: AtomicU64,
     cancel: CancellationToken,
     heartbeat: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// TLS-PSK authenticated helper stream (DSH `connectStream` + `authenticateStream`).
+pub struct AuthenticatedStream {
+    inner: SslStream<UnixStream>,
+    host: String,
+    local_path: PathBuf,
+    control_path: PathBuf,
+    forward_spec: String,
 }
 
 impl HelperConnection {
@@ -339,6 +354,8 @@ impl HelperConnection {
             peer: Arc::clone(&peer),
             child: Mutex::new(Some(child)),
             control_dir,
+            control_path,
+            next_socket: AtomicU64::new(0),
             cancel: cancel.clone(),
             heartbeat: Mutex::new(None),
         });
@@ -353,6 +370,7 @@ impl HelperConnection {
         peer: Arc<SshRpcPeer>,
         control_dir: PathBuf,
     ) -> Arc<Self> {
+        let control_path = control_dir.join("master");
         let cancel = CancellationToken::new();
         Arc::new(Self {
             config,
@@ -360,9 +378,10 @@ impl HelperConnection {
             peer,
             child: Mutex::new(None),
             control_dir,
+            control_path,
+            next_socket: AtomicU64::new(0),
             cancel,
-            heartbeat: Mutex::new(None),
-        })
+            heartbeat: Mutex::new(None),        })
     }
 
     /// Verified hello.
@@ -410,6 +429,114 @@ impl HelperConnection {
             .await
             .map_err(|error| map_rpc(self.config.host.display(), error))?;
         Ok(())
+    }
+
+    /// Forwards one helper stream endpoint through OpenSSH and authenticates with TLS-PSK
+    /// (`PSK-AES256-GCM-SHA384`, identity `dsh-stream`), matching DSH `connectStream`.
+    pub async fn connect_stream(
+        &self,
+        endpoint: &StreamEndpoint,
+    ) -> Result<AuthenticatedStream, SshError> {
+        if self.cancel.is_cancelled() {
+            return Err(SshError::Disconnected {
+                host: self.config.host.display(),
+            });
+        }
+        let root = self.hello.root.trim_end_matches('/');
+        if root.is_empty()
+            || !endpoint.path.starts_with(&format!("{root}/"))
+            || endpoint.path.chars().any(|c| matches!(c, ':' | '\r' | '\n' | '\0'))
+        {
+            return Err(SshError::Unreachable {
+                host: self.config.host.display(),
+                reason: "SSH helper returned an invalid stream path".to_owned(),
+            });
+        }
+        if endpoint.capability.len() != 64
+            || !endpoint.capability.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(SshError::Unreachable {
+                host: self.config.host.display(),
+                reason: "SSH stream capability must be a 64-hex key".to_owned(),
+            });
+        }
+        let slot = self.next_socket.fetch_add(1, Ordering::Relaxed);
+        let local_path = self.control_dir.join(format!("s{slot}"));
+        let forward_spec = format!("{}:{}", local_path.display(), endpoint.path);
+        self.control_command(&[
+            "-O",
+            "forward",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            &forward_spec,
+        ])
+        .await
+        .map_err(|reason| SshError::Unreachable {
+            host: self.config.host.display(),
+            reason,
+        })?;
+
+        let unix = match UnixStream::connect(&local_path).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = self.cancel_forward(&forward_spec, &local_path).await;
+                return Err(SshError::Unreachable {
+                    host: self.config.host.display(),
+                    reason: format!("SSH stream unix connect failed: {error}"),
+                });
+            }
+        };
+
+        match authenticate_stream(unix, &endpoint.capability, self.config.request_timeout).await {
+            Ok(inner) => Ok(AuthenticatedStream {
+                inner,
+                host: self.config.host.display(),
+                local_path,
+                control_path: self.control_path.clone(),
+                forward_spec,
+            }),
+            Err(reason) => {
+                let _ = self.cancel_forward(&forward_spec, &local_path).await;
+                Err(SshError::Unreachable {
+                    host: self.config.host.display(),
+                    reason,
+                })
+            }
+        }
+    }
+
+    async fn control_command(&self, args: &[&str]) -> Result<(), String> {
+        let dest = destination(&self.config.host);
+        let control = self.control_path.display().to_string();
+        let mut command = TokioCommand::new("ssh");
+        command
+            .arg("-S")
+            .arg(&control)
+            .arg("-p")
+            .arg(self.config.host.port.to_string())
+            .args(args)
+            .arg(&dest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = command
+            .output()
+            .await
+            .map_err(|error| format!("ssh control command failed: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
+    async fn cancel_forward(&self, forward_spec: &str, local_path: &std::path::Path) {
+        let _ = self
+            .control_command(&["-O", "cancel", "-L", forward_spec])
+            .await;
+        let _ = tokio::fs::remove_file(local_path).await;
     }
 
     /// Prepares a terminal process on the remote helper (PTY multiplex).
@@ -492,6 +619,108 @@ impl HelperConnection {
         });
         *self.heartbeat.lock().await = Some(handle);
     }
+}
+
+impl AuthenticatedStream {
+    /// Writes bytes to the authenticated stream.
+    pub async fn write_all(&mut self, data: &[u8]) -> Result<(), SshError> {
+        self.inner
+            .write_all(data)
+            .await
+            .map_err(|error| SshError::Unreachable {
+                host: self.host.clone(),
+                reason: format!("SSH stream write failed: {error}"),
+            })
+    }
+
+    /// Reads up to `max` bytes from the authenticated stream.
+    pub async fn read(&mut self, max: usize) -> Result<Vec<u8>, SshError> {
+        let mut buf = vec![0u8; max.max(1)];
+        let n = self
+            .inner
+            .read(&mut buf)
+            .await
+            .map_err(|error| SshError::Unreachable {
+                host: self.host.clone(),
+                reason: format!("SSH stream read failed: {error}"),
+            })?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Tears down the TLS stream and cancels the OpenSSH local forward.
+    pub async fn close(mut self) {
+        let _ = self.inner.shutdown().await;
+        let _ = TokioCommand::new("ssh")
+            .arg("-S")
+            .arg(&self.control_path)
+            .args(["-O", "cancel", "-L", &self.forward_spec])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = tokio::fs::remove_file(&self.local_path).await;
+    }
+}
+
+impl Drop for AuthenticatedStream {
+    fn drop(&mut self) {
+        let local = self.local_path.clone();
+        let control = self.control_path.clone();
+        let forward = self.forward_spec.clone();
+        // Best-effort cleanup when the owner forgets to `close()`.
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("ssh")
+                .arg("-S")
+                .arg(&control)
+                .args(["-O", "cancel", "-L", &forward])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::fs::remove_file(local);
+        });
+    }
+}
+
+async fn authenticate_stream(
+    socket: UnixStream,
+    capability_hex: &str,
+    timeout: Duration,
+) -> Result<SslStream<UnixStream>, String> {
+    let key = hex::decode(capability_hex).map_err(|error| format!("invalid PSK hex: {error}"))?;
+    if key.len() != 32 {
+        return Err("SSH stream PSK must be 32 bytes".to_owned());
+    }
+    let mut builder =
+        SslConnector::builder(SslMethod::tls()).map_err(|error| error.to_string())?;
+    builder
+        .set_cipher_list("PSK-AES256-GCM-SHA384")
+        .map_err(|error| error.to_string())?;
+    builder.set_verify(SslVerifyMode::NONE);
+    let key_for_cb = key.clone();
+    builder.set_psk_client_callback(move |_ssl, _hint, identity, psk| {
+        let id = b"dsh-stream";
+        if identity.len() < id.len() || psk.len() < key_for_cb.len() {
+            return Err(openssl::error::ErrorStack::get());
+        }
+        identity[..id.len()].copy_from_slice(id);
+        psk[..key_for_cb.len()].copy_from_slice(&key_for_cb);
+        Ok(key_for_cb.len())
+    });
+    let connector = builder.build();
+    let ssl = connector
+        .configure()
+        .map_err(|error| error.to_string())?
+        .into_ssl("dsh-stream")
+        .map_err(|error| error.to_string())?;
+    let mut stream = SslStream::new(ssl, socket).map_err(|error| error.to_string())?;
+    tokio::time::timeout(timeout, std::pin::Pin::new(&mut stream).connect())
+        .await
+        .map_err(|_| "SSH stream authentication timed out".to_owned())?
+        .map_err(|error| format!("SSH stream TLS-PSK handshake failed: {error}"))?;
+    Ok(stream)
 }
 
 fn launch_command(launch: &HelperLaunch, helper: &str) -> String {
