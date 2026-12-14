@@ -72,20 +72,18 @@ async fn a_browser_mux_open_returns_an_item_and_end() {
         .await
         .unwrap();
 
+    // Unary methods must not be opened on the mux stream (DSH `gateway/signature-invalid`).
     let first = next_server_message(&mut socket).await;
-    assert_eq!(
-        first,
-        ServerMessage::Item {
-            stream_id: "stream-1".to_owned(),
-            value: Some(serde_json::json!({"value": 7})),
+    match first {
+        ServerMessage::Error {
+            stream_id,
+            error,
+        } => {
+            assert_eq!(stream_id, "stream-1");
+            assert_eq!(error.code, "gateway/signature-invalid");
         }
-    );
-    assert_eq!(
-        next_server_message(&mut socket).await,
-        ServerMessage::End {
-            stream_id: "stream-1".to_owned()
-        }
-    );
+        other => panic!("expected signature-invalid for unary open, got {other:?}"),
+    }
     socket
         .send(Message::Text(
             serde_json::to_string(&serde_json::json!({
@@ -99,13 +97,16 @@ async fn a_browser_mux_open_returns_an_item_and_end() {
         ))
         .await
         .unwrap();
-    assert_eq!(
-        next_server_message(&mut socket).await,
-        ServerMessage::Item {
-            stream_id: "stream-2".to_owned(),
-            value: Some(serde_json::json!({"value": 8})),
+    match next_server_message(&mut socket).await {
+        ServerMessage::Error {
+            stream_id,
+            error,
+        } => {
+            assert_eq!(stream_id, "stream-2");
+            assert_eq!(error.code, "gateway/signature-invalid");
         }
-    );
+        other => panic!("expected signature-invalid for unary open, got {other:?}"),
+    }
 
     cancel.cancel();
     let _ = socket.close(None).await;

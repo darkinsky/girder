@@ -82,10 +82,32 @@ impl Scratch {
     /// tests at a live model, and they would then depend on the network.
     fn run(&self, args: &[&str]) -> Output {
         let mut command = Command::new(BIN);
+        // Hosts without bwrap/landlock refuse workspace-write; e2e prompts need an explicit
+        // unconfined mode unless the caller already chose a sandbox.
+        let mut argv: Vec<&str> = Vec::new();
+        let has_sandbox = args.windows(2).any(|window| {
+            matches!(
+                window,
+                ["--sandbox", "danger-full-access"]
+                    | ["--sandbox", "read-only"]
+                    | ["--sandbox", "workspace-write"]
+            )
+        });
+        let non_prompt = args
+            .iter()
+            .any(|arg| matches!(*arg, "serve" | "help" | "schema"));
+        if !has_sandbox && !non_prompt {
+            argv.extend_from_slice(&["--sandbox", "danger-full-access"]);
+        }
+        argv.extend_from_slice(args);
+        // Force an empty credentials path so a developer machine's ~/.dsh/.credentials.yaml
+        // cannot turn these offline e2e prompts into live API calls.
+        let missing_creds = self.root.join("missing-credentials.yaml");
         command
-            .args(args)
+            .args(&argv)
             .current_dir(self.work())
             .env("GIRDER_SESSIONS", self.sessions())
+            .env("GIRDER_CREDENTIALS_FILE", &missing_creds)
             .env_remove("DEEPSEEK_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .env_remove("GIRDER_OPENAI_API_KEY")

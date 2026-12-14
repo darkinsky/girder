@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::session::projection::{Projection, Seq};
-use crate::session::{SessionEvent, TurnEndReason};
-use crate::session::stats_rollup::TimeSource;
+use girder_core::session::projection::{Projection, Seq};
+use girder_core::session::{SessionEvent, TurnEndReason};
+use girder_core::session::stats_rollup::TimeSource;
 
 /// Current descriptor format version (DSH `SUBAGENT_DESCRIPTOR_VERSION`).
 pub const SUBAGENT_DESCRIPTOR_VERSION: u64 = 3;
@@ -304,7 +304,7 @@ impl Projection for SubagentTimingProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::stats_rollup::Untimed;
+    use girder_core::session::stats_rollup::Untimed;
 
     #[test]
     fn empty_log_wires_null_subagent_and_zero_timing() {

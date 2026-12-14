@@ -6,8 +6,8 @@
 //! delegation API is missing rather than accepting a message it cannot deliver.
 
 // The module is included by path rather than through the crate's re-exports, so these tests compile
-// against the tools as written even before the crate root wires them in. It resolves `girder_core::…`
-// through the alias the library declares for itself, which is why the same source builds here.
+// against the tools as written. `girder_core::…` resolves via the library's `extern crate self`
+// alias inside the crate, and via the normal dependency here.
 #[path = "../src/subagent/tools.rs"]
 pub mod subagent_tools;
 

@@ -821,7 +821,7 @@ fn tracked_child_tool(
                     stop,
                     agent,
                     prior,
-                    crate::subagent::descriptor::SubagentDescriptorData::continuable(
+                    girder_core::subagent::descriptor::SubagentDescriptorData::continuable(
                         if inherit { "fork" } else { "spawn" },
                         label,
                         agent_provider,
@@ -840,7 +840,7 @@ fn tracked_child_tool(
                     };
                     let last_assistant_message = outcome.as_ref().ok().and_then(|result| {
                         (!result.text.trim().is_empty()).then(|| {
-                            vec![crate::ContentBlock::Text {
+                            vec![girder_core::ContentBlock::Text {
                                 text: result.text.clone(),
                             }]
                         })
