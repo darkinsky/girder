@@ -84,12 +84,12 @@ impl E2BSubprocess {
         Ok(path)
     }
 
-    /// Interactive terminals require the full E2B PTY multiplex; refuse clearly.
-    pub async fn spawn_terminal(&self) -> Result<(), E2BError> {
-        Err(E2BError::Protocol(
-            "E2B terminal sessions require the SDK PTY multiplex; one-shot `run` is available"
-                .to_owned(),
-        ))
+    /// Spawns an interactive PTY in the shared sandbox.
+    pub async fn spawn_terminal(
+        &self,
+        spawn: crate::e2b::pty::PtySpawn,
+    ) -> Result<crate::e2b::pty::E2BPty, E2BError> {
+        crate::e2b::pty::E2BPty::create(Arc::clone(&self.runtime), spawn).await
     }
 }
 
@@ -138,13 +138,45 @@ async fn start_and_wait(
 }
 
 /// Connect unary-request envelope: 1 flag byte + 4-byte big-endian length + JSON.
-fn encode_connect_unary_request(body: &serde_json::Value) -> Vec<u8> {
+#[must_use]
+pub(crate) fn encode_connect_unary_request(body: &serde_json::Value) -> Vec<u8> {
     let json = serde_json::to_vec(body).unwrap_or_default();
     let mut out = Vec::with_capacity(5 + json.len());
     out.push(0); // flags: uncompressed
     let len = u32::try_from(json.len()).unwrap_or(0);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&json);
+    out
+}
+
+/// Parses Connect-framed JSON messages from an envd response body.
+#[must_use]
+pub(crate) fn parse_connect_json_messages(bytes: &[u8]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset + 5 <= bytes.len() {
+        offset += 1; // flags
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if offset + len > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[offset..offset + len];
+        offset += len;
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(chunk) {
+            out.push(value);
+        }
+    }
+    if out.is_empty() {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            out.push(value);
+        }
+    }
     out
 }
 
@@ -260,13 +292,8 @@ mod tests {
         assert_eq!(&framed[5..], json.as_slice());
     }
 
-    #[tokio::test]
-    async fn terminal_fail_closed_message() {
-        // Cannot build Runtime without key; assert error shape directly.
-        let err = E2BError::Protocol(
-            "E2B terminal sessions require the SDK PTY multiplex; one-shot `run` is available"
-                .to_owned(),
-        );
-        assert!(err.to_string().contains("PTY"));
+    #[test]
+    fn parse_connect_messages_empty_is_empty() {
+        assert!(parse_connect_json_messages(b"").is_empty());
     }
 }

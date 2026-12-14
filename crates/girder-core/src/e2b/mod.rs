@@ -8,6 +8,8 @@
 //! `process.Process/Start` on the same sandbox host.
 
 pub mod fs;
+pub mod mount;
+pub mod pty;
 pub mod subprocess;
 
 use std::sync::Arc;
@@ -17,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 pub use fs::E2BFileSystem;
-pub use subprocess::E2BSubprocess;
+pub use mount::{try_mount, try_mount_from_env, E2BMount};
+pub use pty::{E2BPty, PtySpawn};
+pub use subprocess::{CommandResult, E2BSubprocess};
 
 /// Default E2B domain (overridable via `E2B_DOMAIN`).
 pub const DEFAULT_DOMAIN: &str = "e2b.app";
@@ -276,8 +280,19 @@ impl Runtime {
     }
 
     async fn ensure_cwd(&self, info: &SandboxInfo) -> Result<(), E2BError> {
-        // Best-effort mkdir via a tiny Connect process start; file write also creates parents.
-        let _ = info;
+        // Called while `state` is locked — must not re-enter `get_sandbox`.
+        let base = Self::envd_base(info, &self.config.resolved_domain());
+        let url = format!("{base}/filesystem.Filesystem/MakeDir");
+        let body = serde_json::json!({ "path": self.config.cwd });
+        let request = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .json(&body);
+        let response = self.envd_headers(request, info).send().await;
+        // Best-effort: parents may already exist; writers also create parents.
+        let _ = response;
         Ok(())
     }
 

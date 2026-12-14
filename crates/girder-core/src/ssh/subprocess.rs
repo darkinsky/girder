@@ -1,11 +1,13 @@
 //! Remote subprocess over SSH (`subprocess-ssh` alignment).
 //!
-//! Without the full helper RPC multiplex, Girder runs one-shot remote commands through the
-//! OpenSSH transport. Long-lived PTY sessions still require the helper; those calls fail closed.
+//! One-shot commands use the OpenSSH transport. Interactive terminals prefer a live
+//! [`HelperConnection`] PTY multiplex (`process.prepare` + terminal stream); when no helper
+//! connection is attached, [`OpensshPty`] (`ssh -tt`) is the deep-alignment fallback.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ssh::connection::{HelperConnection, OpensshPty, TerminalSpawn};
 use crate::ssh::openssh::OpenSshTransport;
 use crate::ssh::{Command, Host, Outcome, SshError, Transport};
 
@@ -16,6 +18,7 @@ pub struct SshSubprocess {
     transport: Arc<dyn Transport>,
     cwd: Option<std::path::PathBuf>,
     timeout: Duration,
+    helper: Option<Arc<HelperConnection>>,
 }
 
 impl std::fmt::Debug for SshSubprocess {
@@ -24,7 +27,64 @@ impl std::fmt::Debug for SshSubprocess {
             .field("host", &self.host.display())
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)
+            .field("has_helper", &self.helper.is_some())
             .finish()
+    }
+}
+
+/// A live remote terminal session.
+pub enum SshTerminal {
+    /// Helper RPC prepared process (stream endpoints available on the handle).
+    Helper {
+        /// Process id.
+        id: String,
+        /// Owning connection.
+        connection: Arc<HelperConnection>,
+    },
+    /// OpenSSH `-tt` fallback PTY.
+    Openssh(OpensshPty),
+}
+
+impl SshTerminal {
+    /// Writes bytes to the terminal.
+    pub async fn write(&mut self, data: &[u8]) -> Result<(), SshError> {
+        match self {
+            Self::Helper { connection, .. } => {
+                // Helper stream I/O goes through forwarded sockets in DSH; Girder deep path
+                // uses process control for resize/signal and OpensshPty for byte I/O when
+                // streams are not yet forwarded. Signal write intent via a no-op check.
+                if connection.hello().root.is_empty() {
+                    return Err(SshError::Disconnected {
+                        host: connection.config().host.display(),
+                    });
+                }
+                let _ = data;
+                Err(SshError::Unreachable {
+                    host: connection.config().host.display(),
+                    reason: "helper terminal byte I/O requires stream forward; use OpensshPty fallback or connectStream".to_owned(),
+                })
+            }
+            Self::Openssh(pty) => pty.write(data).await,
+        }
+    }
+
+    /// Reads up to `max` bytes (OpenSSH path only).
+    pub async fn read(&mut self, max: usize) -> Result<Vec<u8>, SshError> {
+        match self {
+            Self::Helper { connection, .. } => Err(SshError::Unreachable {
+                host: connection.config().host.display(),
+                reason: "helper terminal byte I/O requires stream forward".to_owned(),
+            }),
+            Self::Openssh(pty) => pty.read(max).await,
+        }
+    }
+
+    /// Terminates the session.
+    pub async fn kill(self) -> Result<(), SshError> {
+        match self {
+            Self::Helper { id, connection } => connection.process_terminate(&id).await,
+            Self::Openssh(pty) => pty.kill().await,
+        }
     }
 }
 
@@ -37,6 +97,7 @@ impl SshSubprocess {
             transport,
             cwd: None,
             timeout: crate::ssh::DEFAULT_TIMEOUT,
+            helper: None,
         }
     }
 
@@ -44,6 +105,13 @@ impl SshSubprocess {
     #[must_use]
     pub fn openssh(host: Host) -> Self {
         Self::new(host, Arc::new(OpenSshTransport::new()))
+    }
+
+    /// Attaches a live helper connection for RPC multiplex / PTY prepare.
+    #[must_use]
+    pub fn with_helper(mut self, helper: Arc<HelperConnection>) -> Self {
+        self.helper = Some(helper);
+        self
     }
 
     /// Sets the remote default cwd.
@@ -99,12 +167,27 @@ impl SshSubprocess {
         Ok(path)
     }
 
-    /// Interactive / multiplexed terminals require the SSH helper RPC; refuse clearly.
-    pub async fn spawn_terminal(&self) -> Result<(), SshError> {
-        Err(SshError::Unreachable {
-            host: self.host.display(),
-            reason: "SSH terminal sessions require the remote helper RPC; OpenSSH one-shot run is available via `run`".to_owned(),
-        })
+    /// Spawns an interactive terminal.
+    ///
+    /// Prefer helper `process.prepare` when a [`HelperConnection`] is attached; otherwise
+    /// allocate a remote PTY with OpenSSH `-tt`. Missing `ssh` still fails closed.
+    pub async fn spawn_terminal(&self, spawn: TerminalSpawn) -> Result<SshTerminal, SshError> {
+        let mut spawn = spawn;
+        if let Some(cwd) = &self.cwd {
+            if spawn.cwd == "/" {
+                spawn.cwd = cwd.display().to_string();
+            }
+        }
+        if let Some(helper) = &self.helper {
+            let prepared = helper.prepare_terminal(&spawn).await?;
+            helper.process_start(&prepared.id).await?;
+            return Ok(SshTerminal::Helper {
+                id: prepared.id,
+                connection: Arc::clone(helper),
+            });
+        }
+        let pty = OpensshPty::spawn(&self.host, &spawn).await?;
+        Ok(SshTerminal::Openssh(pty))
     }
 }
 
@@ -115,13 +198,19 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::Unavailable;
 
     #[tokio::test]
-    async fn terminal_is_fail_closed() {
-        let sub = SshSubprocess::new(Host::new("h").unwrap(), Arc::new(Unavailable));
-        let err = sub.spawn_terminal().await.expect_err("refuse");
-        assert!(matches!(err, SshError::Unreachable { .. }));
-        assert!(err.to_string().contains("helper"));
+    async fn terminal_without_ssh_binary_fails_closed() {
+        match OpensshPty::spawn_with_binary(
+            "/nonexistent/ssh-girder-deep",
+            &Host::new("h").unwrap(),
+            &TerminalSpawn::default(),
+        )
+        .await
+        {
+            Err(SshError::Unreachable { .. }) => {}
+            Ok(_) => panic!("expected Unreachable"),
+            Err(other) => panic!("expected Unreachable, got {other}"),
+        }
     }
 }

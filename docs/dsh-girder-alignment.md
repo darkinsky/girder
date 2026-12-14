@@ -149,11 +149,11 @@
 | Node `ssh-helper-runtime` | `packages/ssh/ssh-helper-runtime` | 不移植；OpenSSH + digest probe |
 | E2B Cordis Service 同构 | `packages/e2b/*` | `girder_core::e2b` REST/envd 子集；无密钥 fail-closed |
 
-| SSH / E2B（已部分对齐） | DSH | Girder |
+| SSH / E2B（深对齐） | DSH | Girder |
 |---|---|---|
-| OpenSSH transport | `packages/ssh/ssh` | `ssh::OpenSshTransport` / `Client::openssh` |
-| fs / subprocess / sandbox over SSH | `fs-ssh` / `subprocess-ssh` / `sandbox-ssh` | `ssh::{fs,subprocess,sandbox}`；PTY/helper RPC fail-closed |
-| E2B runtime / fs / subprocess | `e2b` / `fs-e2b` / `subprocess-e2b` | `e2b::{Runtime,fs,subprocess}` |
+| OpenSSH + helper RPC | `packages/ssh/ssh` | `ssh::{OpenSshTransport,rpc,HelperConnection}` hello/heartbeat/lease |
+| fs / subprocess / sandbox over SSH | `fs-ssh` / `subprocess-ssh` / `sandbox-ssh` | `ssh::{fs,subprocess,sandbox}`；PTY via prepare 或 `-tt` |
+| E2B runtime / fs / subprocess / PTY | `e2b` / `fs-e2b` / `subprocess-e2b` | `e2b::{Runtime,fs,subprocess,pty,mount}` + `write_atomic` |
 
 原「刻意终态」中 FTS5 / capability / OTLP / OAuth / ConPTY / Windows ACL / PTC 池 / typert generator / 外部 subagent / `dsh_plugin_packages` 已改口为 **B 口径 P4 T1–T7**（见 package-scope）。SSH/E2B 已从「刻意不做」改为部分对齐。
 

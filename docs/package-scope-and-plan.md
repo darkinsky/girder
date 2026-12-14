@@ -183,9 +183,9 @@
 
 | DSH 包 | 缺口摘要 |
 |---|---|
-| e2b/e2b | `girder_core::e2b::Runtime`：控制面 create/delete + 无密钥 fail-closed；非 Cordis Service |
-| e2b/fs-e2b | envd `/files` + Connect ListDir/Stat；无完整原子 staging / FsVersion 同构 |
-| e2b/subprocess-e2b | Connect `process.Process/Start` 一次性；PTY/终端 fail-closed |
+| e2b/e2b | `Runtime` + `E2BMount` 工具链挂载；控制面 create/delete；无密钥 fail-closed；非 Cordis Service |
+| e2b/fs-e2b | envd `/files` + Connect ListDir/Stat/MakeDir + `write_atomic` staging；FsVersion 同构仍子集 |
+| e2b/subprocess-e2b | Connect process Start + `pty.PTY/{Start,SendInput,Resize}`；SDK 事件流边角仍子集 |
 
 ### `deliverables/`（3）
 
@@ -346,9 +346,9 @@
 
 | DSH 包 | 缺口摘要 |
 |---|---|
-| ssh/ssh | OpenSSH `Transport` + `Client::openssh`；helper digest probe；无完整 RPC multiplex / Master |
-| ssh/fs-ssh | 远程 cat/heredoc/ls；无 helper 锁与 stream path |
-| ssh/subprocess-ssh | 一次性 `run` / `resolve_executable`；终端 fail-closed |
+| ssh/ssh | OpenSSH ControlMaster + `HelperConnection` RPC（hello/heartbeat/lease）+ digest；TLS stream forward 仍子集 |
+| ssh/fs-ssh | 远程 cat/heredoc/ls；helper `fs.*` 多路仍子集 |
+| ssh/subprocess-ssh | `run` + helper `process.prepare` PTY / OpenSSH `-tt` 回退 |
 | ssh/sandbox-ssh | helper 校验后 Allowed；无 helper 时 Denied（不伪造成功） |
 
 ### `spill/`（3）
@@ -769,7 +769,7 @@
 
 ### 明确不做（再强调）
 
-Cordis **JS 内核** / HMR 原语、`apps/web|desktop` 产品壳重写、experimental 整域、Node `ssh-helper-runtime` 本体 —— 见第 1 节与 goals「仍不移植」。SSH OpenSSH / E2B REST+envd 已按 B 口径部分对齐（无密钥/无二进制 fail-closed）。
+Cordis **JS 内核** / HMR 原语、`apps/web|desktop` 产品壳重写、experimental 整域、Node `ssh-helper-runtime` 本体 —— 见第 1 节与 goals「仍不移植」。SSH（RPC/lease/PTY）与 E2B（staging/PTY/mount）已深对齐；无密钥/无二进制 fail-closed；TLS stream forward / FsVersion 同构仍为子集。
 
 ## 5. 相关文档
 

@@ -82,22 +82,76 @@ impl E2BFileSystem {
         self.write_bytes(path, content.as_bytes()).await
     }
 
-    /// Writes bytes via envd `POST /files`.
+    /// Writes bytes via envd `POST /files` (direct overwrite).
     pub async fn write_bytes(&self, path: &str, content: &[u8]) -> Result<(), E2BError> {
         let info = self.runtime.get_sandbox().await?;
+        self.write_bytes_at(&info, &self.resolve(path), content)
+            .await
+    }
+
+    /// Atomically stages content under a private `.girder-*.tmp` directory then renames into place
+    /// (DSH `writeAtomic` / `fs-e2b` alignment).
+    pub async fn write_atomic(&self, path: &str, content: &[u8]) -> Result<(), E2BError> {
+        let info = self.runtime.get_sandbox().await?;
         let remote = self.resolve(path);
-        let base = Runtime::envd_base(&info, &self.runtime.domain());
+        let parent = remote
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_owned())
+            .unwrap_or_else(|| "/".to_owned());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging = format!("{parent}/.girder-{stamp}.tmp");
+        let temporary = format!("{staging}/content");
+        self.make_dir_at(&info, &staging).await?;
+        let write_result = self.write_bytes_at(&info, &temporary, content).await;
+        if let Err(error) = write_result {
+            let _ = self.remove_at(&info, &staging).await;
+            return Err(error);
+        }
+        match self.rename_at(&info, &temporary, &remote).await {
+            Ok(()) => {
+                let _ = self.remove_at(&info, &staging).await;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.remove_at(&info, &staging).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Creates a remote directory (Connect `MakeDir`).
+    pub async fn make_dir(&self, path: &str) -> Result<(), E2BError> {
+        let info = self.runtime.get_sandbox().await?;
+        self.make_dir_at(&info, &self.resolve(path)).await
+    }
+
+    /// Removes a remote path (Connect `Remove`).
+    pub async fn remove(&self, path: &str) -> Result<(), E2BError> {
+        let info = self.runtime.get_sandbox().await?;
+        self.remove_at(&info, &self.resolve(path)).await
+    }
+
+    async fn write_bytes_at(
+        &self,
+        info: &SandboxInfo,
+        remote: &str,
+        content: &[u8],
+    ) -> Result<(), E2BError> {
+        let base = Runtime::envd_base(info, &self.runtime.domain());
         let url = format!("{base}/files");
         let request = self
             .runtime
             .http()
             .post(&url)
-            .query(&[("path", remote.as_str())])
+            .query(&[("path", remote)])
             .header("Content-Type", "application/octet-stream")
             .body(content.to_vec());
         let response = self
             .runtime
-            .envd_headers(request, &info)
+            .envd_headers(request, info)
             .send()
             .await
             .map_err(|error| E2BError::Transport(error.to_string()))?;
@@ -109,6 +163,69 @@ impl E2BFileSystem {
             )));
         }
         Ok(())
+    }
+
+    async fn make_dir_at(&self, info: &SandboxInfo, path: &str) -> Result<(), E2BError> {
+        let body = serde_json::json!({ "path": path });
+        let _ = connect_unary(
+            self.runtime.as_ref(),
+            info,
+            "filesystem.Filesystem",
+            "MakeDir",
+            body,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_at(&self, info: &SandboxInfo, path: &str) -> Result<(), E2BError> {
+        let body = serde_json::json!({ "path": path });
+        let _ = connect_unary(
+            self.runtime.as_ref(),
+            info,
+            "filesystem.Filesystem",
+            "Remove",
+            body,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn rename_at(
+        &self,
+        info: &SandboxInfo,
+        source: &str,
+        destination: &str,
+    ) -> Result<(), E2BError> {
+        let body = serde_json::json!({ "source": source, "destination": destination });
+        match connect_unary(
+            self.runtime.as_ref(),
+            info,
+            "filesystem.Filesystem",
+            "Move",
+            body,
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // Fallback: shell `mv -T` when Connect Move is unavailable.
+                let cmd = format!(
+                    "mv -T -- {} {}",
+                    crate::e2b::quote_e2b_shell_arg(source),
+                    crate::e2b::quote_e2b_shell_arg(destination)
+                );
+                let sub = crate::e2b::subprocess::E2BSubprocess::new(Arc::clone(&self.runtime));
+                let result = sub.run(&cmd).await?;
+                if !result.is_success() {
+                    return Err(E2BError::Protocol(format!(
+                        "atomic rename failed: {}",
+                        result.stderr
+                    )));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Lists a directory via Connect `filesystem.Filesystem/ListDir`.

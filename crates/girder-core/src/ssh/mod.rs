@@ -2,9 +2,10 @@
 //!
 //! The transport is OpenSSH, which is a protocol with its own authentication, forwarding, and multiplexing. This
 //! module owns the *vocabulary* — what a host is, how a remote path is addressed, and how a failure is reported —
-//! and ships an [`openssh`] transport plus [`fs`] / [`subprocess`] / [`sandbox`] / [`helper`] adapters that match
-//! DSH's `fs-ssh` / `subprocess-ssh` / `sandbox-ssh` seams. Full helper RPC multiplex (PTY streams, lease heartbeats)
-//! still requires a deployed helper; without one those paths fail closed.
+//! and ships an [`openssh`] transport plus [`fs`] / [`subprocess`] / [`sandbox`] / [`helper`] /
+//! [`connection`] / [`rpc`] adapters that match DSH's `fs-ssh` / `subprocess-ssh` / `sandbox-ssh`
+//! seams. Helper RPC multiplex (hello, lease heartbeats, `process.prepare` PTY) is available when a
+//! helper is deployed; otherwise OpenSSH `-tt` is the PTY fallback and missing binaries fail closed.
 //!
 //! # Why a host is not a URL
 //!
@@ -23,17 +24,24 @@
 //! A remote command that failed still produced output, and a caller that only saw an error would lose the
 //! diagnostic the command printed before failing. The status is data, not the transport's condition.
 
+pub mod connection;
 pub mod fs;
 pub mod helper;
 pub mod openssh;
+pub mod rpc;
 pub mod sandbox;
 pub mod subprocess;
 
+pub use connection::{
+    ConnectionConfig, HelperConnection, HelperLaunch, Hello, OpensshPty, PreparedProcess,
+    StreamEndpoint, TerminalSpawn,
+};
 pub use fs::SshFileSystem;
 pub use helper::{HelperConfig, HelperHello, HelperProbe};
 pub use openssh::OpenSshTransport;
+pub use rpc::{Frame, RpcError, SshRpcPeer, SSH_PROTOCOL_VERSION};
 pub use sandbox::{SshSandbox, SshSandboxVerdict};
-pub use subprocess::SshSubprocess;
+pub use subprocess::{SshSubprocess, SshTerminal};
 
 use std::path::PathBuf;
 use std::time::Duration;

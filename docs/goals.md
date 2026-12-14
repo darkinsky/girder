@@ -93,6 +93,16 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 | E2B | `e2b::Runtime` 控制面 + envd files/process；无 `E2B_API_KEY` fail-closed；PTY 不做 |
 | 文档 | package-scope / goals / alignment 从「刻意不做」改口为部分对齐 |
 
+### 2026-12-11（SSH / E2B 深对齐）
+
+| 项 | 结果 |
+|---|---|
+| SSH RPC | length-prefixed JSON peer；`HelperConnection` hello + lease heartbeat + `process.prepare` |
+| SSH PTY | helper 终端 prepare；无 helper 时 OpenSSH `-tt` 回退 |
+| E2B staging | `write_atomic`（私有 `.girder-*.tmp` + rename） |
+| E2B PTY | `pty.PTY/Start|SendInput|Resize` |
+| E2B mount | `try_mount` / `E2BMount` 工具链挂载（无密钥 → None） |
+
 ## 对齐现状
 
 - 包级「可不做 / 未完全对齐 / 完成计划」：[package-scope-and-plan.md](./package-scope-and-plan.md)
