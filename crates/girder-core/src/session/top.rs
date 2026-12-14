@@ -287,11 +287,11 @@ pub fn apply_session_list_metadata(
 
 /// Whether a message source is the person's own prompt.
 ///
-/// The distinction upstream spells `event.data.source.kind === 'user'`. A `relay` is another agent
-/// speaking, a `system-prompt` is the harness, and a context form is an injection — all of them arrive
-/// as user-role content, and none of them is the person's last word.
+/// Upstream spells `event.data.source.kind === 'user'`. Runtime-context / time-context /
+/// tmux-context injections are separate kinds; a `User` row with a context `form` is the older
+/// collapsed spelling and is also not a person prompt.
 fn is_human_prompt(source: &MessageSource) -> bool {
-    matches!(source, MessageSource::User { .. })
+    matches!(source, MessageSource::User { form: None, .. })
 }
 
 /// The registerable `sessionListMetadata` unit.

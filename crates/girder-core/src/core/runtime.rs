@@ -691,12 +691,18 @@ impl AgentRuntime {
         }
         this.poke();
 
-        // The turn number counts *user messages*, not `TurnStart` records.
+        // Upstream increments from the agent's lastTurn (turn/start numbers), not from every
+        // user-role row. Runtime-context snapshots are also `user/message` rows; counting them
+        // made the second human prompt become turn 3 after one snapshot.
         let events = session.replay().await.unwrap_or_default();
         let turn = events
             .iter()
-            .filter(|event| matches!(event, SessionEvent::UserMessage { .. }))
-            .count() as u64
+            .filter_map(|event| match event {
+                SessionEvent::TurnStart { turn } => Some(*turn),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
             + 1;
 
         if let Some(running) = this.lock().get_mut(session_id) {

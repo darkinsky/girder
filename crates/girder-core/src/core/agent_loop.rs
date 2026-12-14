@@ -2055,10 +2055,9 @@ async fn record_request_metadata(
         let message = crate::session::message::Message::new(
             context.next_message_id(),
             crate::session::message::Role::User,
-            crate::session::message::MessageSource::User {
+            crate::session::message::MessageSource::RuntimeContext {
                 form: Some(crate::session::message::ContextForm::Snapshot),
-                rpc_id: None,
-                client_time_zone: None,
+                sections: Vec::new(),
             },
             vec![ContentBlock::Text {
                 text: text.to_owned(),

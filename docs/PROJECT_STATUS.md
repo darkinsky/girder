@@ -142,9 +142,12 @@ CARGO_TARGET_DIR=/tmp/girder-cargo-target \
 
 scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 # 浏览器（人工）：流式 → bash/read → Stop → 刷新同会话
+# 对照清单与实测结果：docs/WEBUI_TEST_PLAN.md
 ```
 
 已知环境噪声：全量并行链接在磁盘紧张时可能 LLD SIGBUS（与对齐无关）。
+
+WebUI 对照（2026-12-14，offline）：H/S/C/U 与 T1–T2 已过；修过多轮 turn 跳号（runtime-context 误标为 `user`）。真模型流式需 `DEEPSEEK_API_KEY`。
 
 ## 8. 文档地图
 
@@ -152,6 +155,7 @@ scripts/webui-smoke.sh <dsh>/apps/web/dist/index.html
 |---|---|
 | **本文** `PROJECT_STATUS.md` | 对齐现状与核验结论（唯一入口） |
 | [goals.md](./goals.md) | 目标、范围内外、关门记录 |
+| [WEBUI_TEST_PLAN.md](./WEBUI_TEST_PLAN.md) | WebUI×DSH dist 对照用例与实测 |
 | [event-inventory.md](./event-inventory.md) | 上游事件契约参考 |
 | [README.md](../README.md) | 使用与布局 |
 

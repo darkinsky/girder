@@ -3729,13 +3729,17 @@ fn find_persisted_prompt_turn(
     live_agent: Option<&crate::core::agent::Agent>,
     request_id: &str,
 ) -> Option<u64> {
+    // Only person prompts / retries mint turns. Runtime-context snapshots are user-role rows
+    // with a different source kind and must not inflate this counter.
     let mut count = 0_u64;
     for event in events {
         if let SessionEvent::UserMessage { message } = event {
-            count = count.saturating_add(1);
             let matched = match &message.source {
-                crate::session::message::MessageSource::User { rpc_id, .. }
+                crate::session::message::MessageSource::User {
+                    form: None, rpc_id, ..
+                }
                 | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
+                    count = count.saturating_add(1);
                     rpc_id.as_deref() == Some(request_id)
                 }
                 _ => false,
@@ -3754,7 +3758,9 @@ fn find_persisted_prompt_turn(
             .enumerate()
         {
             let matched = match &msg.source {
-                crate::session::message::MessageSource::User { rpc_id, .. }
+                crate::session::message::MessageSource::User {
+                    form: None, rpc_id, ..
+                }
                 | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
                     rpc_id.as_deref() == Some(request_id)
                 }

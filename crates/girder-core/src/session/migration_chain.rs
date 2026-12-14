@@ -2884,6 +2884,35 @@ fn message_source(
     {
         return Ok(MessageSource::Relay { from });
     }
+    if kind == "runtime-context" {
+        let sections = source
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let name = row.get("name").and_then(Value::as_str)?.to_owned();
+                        let text = row.get("text").and_then(Value::as_str)?.to_owned();
+                        Some(crate::session::message::ContextSnapshotSection { name, text })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(MessageSource::RuntimeContext {
+            form: Some(ContextForm::Snapshot),
+            sections,
+        });
+    }
+    if kind == "time-context" {
+        return Ok(MessageSource::TimeContext {
+            form: Some(context_form(kind)),
+        });
+    }
+    if kind == "tmux-context" {
+        return Ok(MessageSource::TmuxContext {
+            form: Some(context_form(kind)),
+        });
+    }
     let form = if kind == "user" {
         None
     } else {

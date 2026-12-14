@@ -172,6 +172,31 @@ pub enum MessageSource {
         /// `answered` once the person submitted the batch.
         outcome: String,
     },
+
+    /// Injected runtime-context snapshot (`kind: runtime-context` upstream).
+    ///
+    /// Still a user-role row for the model, but not a person prompt: counting these as turns made
+    /// the second real prompt become turn 3 after one snapshot.
+    RuntimeContext {
+        /// Snapshot form when the producer declared one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<ContextForm>,
+        /// Named contributions that formed this snapshot.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<ContextSnapshotSection>,
+    },
+
+    /// Injected time-context notice (`kind: time-context` upstream).
+    TimeContext {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<ContextForm>,
+    },
+
+    /// Injected tmux-context notice (`kind: tmux-context` upstream).
+    TmuxContext {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<ContextForm>,
+    },
 }
 
 impl MessageSource {
