@@ -4,7 +4,6 @@
 //! ProxyJump. The helper RPC path (fs/subprocess/sandbox) builds on top of this transport.
 
 use std::process::Stdio;
-use std::time::Duration;
 
 use tokio::process::Command as TokioCommand;
 use tokio_util::sync::CancellationToken;
@@ -197,6 +196,6 @@ mod tests {
 
     #[test]
     fn timeout_duration_is_honoured_in_error_shape() {
-        let _ = Duration::from_secs(1);
+        let _ = std::time::Duration::from_secs(1);
     }
 }

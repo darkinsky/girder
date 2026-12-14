@@ -822,12 +822,9 @@ pub fn register_workspace_follow(
         let feed = Arc::clone(&feed);
         let access = Arc::clone(&access);
         Box::pin(async move {
-            let mut cursor = open
-                .call
-                .args
-                .get("afterSeq")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            // Every stream generation opens with a full baseline; ignore caller's afterSeq so a
+            // reconnect never starts on an increment (DSH snapshot-stream contract).
+            let mut cursor = 0_u64;
             let mut uplink_open = true;
             loop {
                 let notified = workspaces.notified();
@@ -922,12 +919,8 @@ pub fn register_workspace_follow_with_peers(
             } else {
                 Arc::new(AllowAll)
             };
-            let mut cursor = open
-                .call
-                .args
-                .get("afterSeq")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            // Reconnect generation: always baseline first (ignore afterSeq).
+            let mut cursor = 0_u64;
             let mut uplink_open = true;
             loop {
                 let notified = workspaces.notified();

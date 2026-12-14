@@ -1,7 +1,7 @@
 //! E2B subprocess adapter (`@deepseek-ai/dsh-subprocess-e2b` alignment).
 //!
 //! One-shot commands run through Connect `process.Process/Start` inside the shared sandbox.
-//! Interactive PTY sessions use [`crate::e2b::pty::E2BPty`] (Start/SendInput/Resize/SendSignal/wait).
+//! Interactive PTY sessions use [`crate::e2b::pty::E2BPty`] (Start/SendInput/Update/SendSignal/wait).
 
 use std::sync::Arc;
 
@@ -151,6 +151,7 @@ pub(crate) fn encode_connect_unary_request(body: &serde_json::Value) -> Vec<u8> 
 
 /// Parses Connect-framed JSON messages from an envd response body.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_connect_json_messages(bytes: &[u8]) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     let mut offset = 0;

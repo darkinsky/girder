@@ -97,25 +97,56 @@ impl RemoteError {
         }
     }
 
-    /// The code carried on the wire.
+    /// The code carried on the wire (DSH gateway / remote-access vocabulary).
     ///
-    /// A typed filesystem or gateway failure keeps its upstream code in the message, because this
-    /// enum has one `Failed` variant. The transport reads that prefix so a client branching on
-    /// `workspace-file/not-found` does not see a generic `FAILED`.
+    /// Internal [`Self::code`] stays `UNKNOWN_METHOD` / `NOT_IMPLEMENTED` / … for Rust callers;
+    /// the mux and HTTP invoke path emit these gateway spellings so a Client can branch.
+    /// A typed filesystem or gateway failure keeps its upstream code in the `Failed` message
+    /// prefix (`workspace-file/not-found: …`).
     #[must_use]
     pub fn wire_code(&self) -> std::borrow::Cow<'_, str> {
-        if let Self::Failed(message) = self {
-            if let Some(code) = message.split(':').next() {
-                let typed = code.contains('/')
-                    && code.chars().all(|character| {
-                        character.is_ascii_alphanumeric() || character == '/' || character == '-'
-                    });
-                if typed {
-                    return std::borrow::Cow::Borrowed(code);
+        match self {
+            Self::UnknownMethod { .. } => {
+                std::borrow::Cow::Borrowed("gateway/invocation-unavailable")
+            }
+            Self::NotImplemented { .. } => {
+                std::borrow::Cow::Borrowed("gateway/method-unavailable")
+            }
+            Self::InvalidArguments { .. } => {
+                std::borrow::Cow::Borrowed("gateway/arguments-invalid")
+            }
+            Self::Refused { .. } => std::borrow::Cow::Borrowed("remote-access/denied"),
+            Self::Failed(message) => {
+                if let Some(code) = message.split(':').next() {
+                    let typed = code.contains('/')
+                        && code.chars().all(|character| {
+                            character.is_ascii_alphanumeric()
+                                || character == '/'
+                                || character == '-'
+                        });
+                    if typed {
+                        return std::borrow::Cow::Borrowed(code);
+                    }
                 }
+                std::borrow::Cow::Borrowed("gateway/internal")
             }
         }
-        std::borrow::Cow::Borrowed(self.code())
+    }
+
+    /// `remote-access/denied` details: `{ action, reason }` when this is a refusal.
+    #[must_use]
+    pub fn access_denied_details(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Refused {
+                namespace,
+                method,
+                reason,
+            } => Some(serde_json::json!({
+                "action": format!("{namespace}/{method}"),
+                "reason": reason,
+            })),
+            _ => None,
+        }
     }
 }
 
@@ -818,7 +849,7 @@ impl RemoteRegistry {
         self.authorise(namespace, method, &call)?;
         if self.streams.contains_key(&key) {
             return Err(RemoteError::Failed(format!(
-                "{namespace}.{method} is a stream and must be opened on the mux"
+                "gateway/signature-invalid: {namespace}/{method} is a stream and must be opened on the mux"
             )));
         }
         if let Some(handler) = self.binary_methods.get(&key) {
@@ -859,7 +890,7 @@ impl RemoteRegistry {
         self.authorise(namespace, method, &call)?;
         if self.streams.contains_key(&key) {
             return Err(RemoteError::Failed(format!(
-                "{namespace}.{method} is a stream and must be opened on the mux"
+                "gateway/signature-invalid: {namespace}/{method} is a stream and must be opened on the mux"
             )));
         }
         if let Some(handler) = self.binary_methods.get(&key) {
@@ -2539,7 +2570,8 @@ fn register_follow_with_attachments(
                 let _ = open.fail(RemoteError::InvalidArguments {
                     namespace: "session".to_owned(),
                     method: "follow".to_owned(),
-                    message: "`address.sessionId` is required".to_owned(),
+                    message: "`address.sessionId` or subagent `address.childSessionId` is required"
+                        .to_owned(),
                 }).await;
                 return;
             };
@@ -2907,10 +2939,29 @@ fn assistant_end_is_durable(frame: &Value, durable: &[SessionEvent]) -> bool {
 }
 
 fn follow_session_id(args: &Value) -> Option<String> {
-    args.get("address")
-        .and_then(|address| address.get("sessionId"))
+    let address = args.get("address");
+    let kind = address
+        .and_then(|a| a.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind == "subagent" {
+        if let Some(id) = address
+            .and_then(|a| a.get("childSessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    address
+        .and_then(|a| a.get("sessionId"))
         .and_then(Value::as_str)
         .or_else(|| args.get("sessionId").and_then(Value::as_str))
+        .or_else(|| {
+            address
+                .and_then(|a| a.get("childSessionId"))
+                .and_then(Value::as_str)
+        })
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }

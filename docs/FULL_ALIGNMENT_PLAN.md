@@ -15,9 +15,9 @@
 | P1 | `subagent/descriptor` + `subagent`/`subagentTiming` 投影 | **进行中→已接线** | spawn/fork 写 descriptor；state 有两 key |
 | P2 | preStep `Clear` / 空批 / answered-route | **进行中→已接线** | `Clear` 首步不调模型；摘要用最新 assistant 路由 |
 | P3 | ZIP 全量 + prompt 全文金样 | **完成** | `session.v4.jsonl`+header/`subagents`/`media`/`files`/`attachments-missing.txt`；`mounted_toolset_full_prompt_matches_dsh_prose` |
-| P4 | Gateway 词表 / reconnect 全量快照 | **完成** | 通用码入 `ERROR_CODES`；`access-denied`→`remote-access/denied`/`peer-disposed`；流首帧 baseline |
+| P4 | Gateway 词表 / reconnect 全量快照 | **完成** | `RemoteError::wire_code`→`gateway/*`/`remote-access/denied`；cancel→`gateway/cancelled`；control 全量；workspace/session follow 首帧 baseline；subagent `childSessionId` |
 | P5 | SSH `sandbox` RPC + TLS-PSK 流 | **完成** | `SshSandbox::confine`；`HelperConnection::connect_stream` TLS-PSK；无 helper fail-closed |
-| P6 | E2B FsVersion/chmod/前缀 + PTY ladder | **完成** | 前缀监狱；atomic+chmod+version；PTY SendSignal/wait |
+| P6 | E2B FsVersion/chmod/前缀 + PTY ladder | **完成** | `canonical_path`/`dsh-version`/`{cwd}/.dsh-e2b`+chmod700；`process.Process` Start/Update/SendSignal + data/wait 流 |
 | P7（可选） | SQLite 事件权威 + 内核沙箱 | 待办 | 分平台验收 |
 
 ## 完成定义

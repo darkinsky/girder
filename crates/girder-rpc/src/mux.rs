@@ -890,28 +890,17 @@ async fn receive(
                 }
             }
         } else {
-            tokio::spawn(async move {
-                match remote.dispatch_rpc(&namespace, &method, call).await {
-                    Ok(maybe) => {
-                        let _ = out_tx
-                            .send(Outbound::Frame(ServerMessage::Item {
-                                stream_id: stream_id_for_task.clone(),
-                                value: maybe.map(|r| r.value),
-                            }))
-                            .await;
-                        let _ = out_tx
-                            .send(Outbound::Frame(ServerMessage::End {
-                                stream_id: stream_id_for_task.clone(),
-                            }))
-                            .await;
-                    }
-                    Err(error) => {
-                        send_remote_error(&out_tx, &stream_id_for_task, error, &namespace, &method)
-                            .await;
-                    }
-                }
-                let _ = done_tx.send(Done::Stream(stream_id_for_task));
-            })
+            // Client opened a stream for a unary method — DSH reports signature-invalid.
+            send_failure(
+                &out_tx,
+                &stream_id,
+                "gateway/signature-invalid",
+                &format!("{namespace}/{method} is not a stream"),
+                &endpoint,
+            )
+            .await;
+            let _ = done_tx.send(Done::Stream(stream_id));
+            return true;
         };
         tasks.insert(stream_id, Running { task, cancel });
         return true;
@@ -925,6 +914,14 @@ async fn receive(
         if let Some(running) = tasks.remove(&stream_id) {
             running.cancel.cancel();
             running.task.abort();
+            send_failure(
+                &out_tx,
+                &stream_id,
+                "gateway/cancelled",
+                "Remote stream was cancelled",
+                "",
+            )
+            .await;
         }
         let _ = table.finish(&stream_id, false);
         return true;
@@ -1294,6 +1291,11 @@ async fn send_remote_error(
         "endpoint".to_owned(),
         serde_json::Value::String(format!("{namespace}/{method}")),
     );
+    if let Some(serde_json::Value::Object(extra)) = error.access_denied_details() {
+        for (key, value) in extra {
+            details.insert(key, value);
+        }
+    }
     let _ = out_tx
         .send(Outbound::Frame(ServerMessage::Error {
             stream_id: stream_id.to_owned(),

@@ -30,8 +30,9 @@ impl E2BFileSystem {
     /// Resolves a path against the runtime cwd when relative, then normalizes `.` / `..`.
     ///
     /// Paths that escape the runtime cwd prefix via `..` are refused (prefix jail). Absolute
-    /// paths outside the cwd are still allowed when they stay under `/` (the sandbox root), but
-    /// empty / NUL paths fail closed.
+    /// paths outside the cwd are still allowed (matching DSH `posix.resolve`), but empty / NUL
+    /// paths fail closed. Callers that need symlink identity should follow with
+    /// [`Self::canonical_path`].
     pub fn resolve(&self, path: &str) -> Result<String, E2BError> {
         if path.trim().is_empty() || path.contains('\0') {
             return Err(E2BError::Protocol(
@@ -59,6 +60,30 @@ impl E2BFileSystem {
         Ok(normalized)
     }
 
+    /// Remote `realpath -mz` identity (DSH `canonicalPath` / `FsTargetKey`).
+    ///
+    /// Transport: `realpath -mz -- PATH | base64 -w0`, then NUL-framed UTF-8 decode.
+    pub async fn canonical_path(&self, path: &str) -> Result<String, E2BError> {
+        let display = self.resolve(path)?;
+        let cmd = format!(
+            "set -o pipefail; realpath -mz -- {} | base64 -w0",
+            crate::e2b::quote_e2b_shell_arg(&display)
+        );
+        let sub = crate::e2b::subprocess::E2BSubprocess::new(Arc::clone(&self.runtime));
+        let result = sub.run(&cmd).await?;
+        if !result.is_success() {
+            return Err(E2BError::Protocol(format!(
+                "canonical path failed for `{display}`: {}",
+                result.stderr
+            )));
+        }
+        decode_canonical_path(result.stdout.trim())
+    }
+
+    async fn target_key(&self, path: &str) -> Result<String, E2BError> {
+        self.canonical_path(path).await
+    }
+
     /// Reads a remote text file via envd `GET /files`.
     pub async fn read_text(&self, path: &str) -> Result<String, E2BError> {
         let bytes = self.read_bytes(path).await?;
@@ -68,7 +93,7 @@ impl E2BFileSystem {
     /// Reads remote file bytes.
     pub async fn read_bytes(&self, path: &str) -> Result<Vec<u8>, E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        let remote = self.resolve(path)?;
+        let remote = self.target_key(path).await?;
         let base = Runtime::envd_base(&info, &self.runtime.domain());
         let url = format!("{base}/files");
         let request = self
@@ -104,10 +129,12 @@ impl E2BFileSystem {
         self.write_bytes(path, content.as_bytes()).await
     }
 
-    /// Writes bytes via envd `POST /files` (direct overwrite).
+    /// Writes bytes via envd `POST /files` (direct overwrite with a fresh `dsh-version`).
     pub async fn write_bytes(&self, path: &str, content: &[u8]) -> Result<(), E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        self.write_bytes_at(&info, &self.resolve(path)?, content)
+        let remote = self.target_key(path).await?;
+        let version_id = uuid_like();
+        self.write_bytes_at(&info, &remote, content, Some(&version_id))
             .await
     }
 
@@ -128,20 +155,44 @@ impl E2BFileSystem {
     }
 
     /// Atomically stages content under a private `.dsh-*.tmp` directory then renames into place
-    /// (DSH `writeAtomic` / `fs-e2b` alignment), including chmod of the staging dir and file.
+    /// (DSH `writeAtomic` / `fs-e2b` alignment), including chmod of the staging dir and file and
+    /// `X-Metadata-dsh-version` on the staged bytes.
     ///
     /// Returns the new version token (`e2b:<hex>`).
     pub async fn write_atomic(&self, path: &str, content: &[u8]) -> Result<String, E2BError> {
+        self.write_atomic_inner(path, content, false).await
+    }
+
+    /// Like [`Self::write_atomic`], but refuses to clobber an existing target (`ln -T` create).
+    pub async fn write_atomic_create_if_absent(
+        &self,
+        path: &str,
+        content: &[u8],
+    ) -> Result<String, E2BError> {
+        self.write_atomic_inner(path, content, true).await
+    }
+
+    async fn write_atomic_inner(
+        &self,
+        path: &str,
+        content: &[u8],
+        create_if_absent: bool,
+    ) -> Result<String, E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        let remote = self.resolve(path)?;
+        let remote = self.target_key(path).await?;
         let parent = remote
             .rsplit_once('/')
             .map(|(p, _)| p.to_owned())
             .unwrap_or_else(|| "/".to_owned());
-        let stamp = uuid_like();
-        let staging = format!("{parent}/.dsh-{stamp}.tmp");
+        let version_id = uuid_like();
+        let staging = format!("{parent}/.dsh-{version_id}.tmp");
         let temporary = format!("{staging}/content");
         let existing_mode = self.stat_mode(&remote).await;
+        if create_if_absent && existing_mode.is_some() {
+            return Err(E2BError::Protocol(format!(
+                "cannot overwrite existing \"{path}\" without reading it first"
+            )));
+        }
         self.make_dir_at(&info, &staging).await?;
         let sub = crate::e2b::subprocess::E2BSubprocess::new(Arc::clone(&self.runtime));
         if let Err(error) = sub
@@ -154,7 +205,9 @@ impl E2BFileSystem {
             let _ = self.remove_at(&info, &staging).await;
             return Err(error);
         }
-        let write_result = self.write_bytes_at(&info, &temporary, content).await;
+        let write_result = self
+            .write_bytes_at(&info, &temporary, content, Some(&version_id))
+            .await;
         if let Err(error) = write_result {
             let _ = self.remove_at(&info, &staging).await;
             return Err(error);
@@ -170,13 +223,34 @@ impl E2BFileSystem {
             let _ = self.remove_at(&info, &staging).await;
             return Err(error);
         }
-        match self.rename_at(&info, &temporary, &remote).await {
+        let commit = if create_if_absent {
+            let target_arg = crate::e2b::quote_e2b_shell_arg(&remote);
+            let temporary_arg = crate::e2b::quote_e2b_shell_arg(&temporary);
+            let publication = sub
+                .run(&format!(
+                    "if ln -T -- {temporary_arg} {target_arg}; then printf created; elif test -e {target_arg} || test -L {target_arg}; then printf exists; else exit 1; fi"
+                ))
+                .await;
+            match publication {
+                Ok(result) if result.stdout.trim() == "created" => Ok(()),
+                Ok(result) if result.stdout.trim() == "exists" => Err(E2BError::Protocol(format!(
+                    "cannot overwrite existing \"{path}\" without reading it first"
+                ))),
+                Ok(result) => Err(E2BError::Protocol(format!(
+                    "guarded create returned an invalid publication result: {}",
+                    result.stdout
+                ))),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.rename_at(&info, &temporary, &remote).await
+        };
+        match commit {
             Ok(()) => {
                 let _ = self.remove_at(&info, &staging).await;
-                Ok(self
-                    .version_of_resolved(&remote)
+                self.version_of_resolved(&remote)
                     .await?
-                    .unwrap_or_else(|| format!("e2b:{stamp}")))
+                    .ok_or_else(|| E2BError::Protocol(format!("missing version after write: {remote}")))
             }
             Err(error) => {
                 let _ = self.remove_at(&info, &staging).await;
@@ -187,20 +261,20 @@ impl E2BFileSystem {
 
     /// Version token for a path (`e2b:<sha256>`), when the path exists.
     pub async fn version_of(&self, path: &str) -> Result<Option<String>, E2BError> {
-        let remote = self.resolve(path)?;
+        let remote = self.target_key(path).await?;
         self.version_of_resolved(&remote).await
     }
 
     /// Creates a remote directory (Connect `MakeDir`).
     pub async fn make_dir(&self, path: &str) -> Result<(), E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        self.make_dir_at(&info, &self.resolve(path)?).await
+        self.make_dir_at(&info, &self.target_key(path).await?).await
     }
 
     /// Removes a remote path (Connect `Remove`).
     pub async fn remove(&self, path: &str) -> Result<(), E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        self.remove_at(&info, &self.resolve(path)?).await
+        self.remove_at(&info, &self.target_key(path).await?).await
     }
 
     async fn write_bytes_at(
@@ -208,19 +282,23 @@ impl E2BFileSystem {
         info: &SandboxInfo,
         remote: &str,
         content: &[u8],
+        version_id: Option<&str>,
     ) -> Result<(), E2BError> {
         let base = Runtime::envd_base(info, &self.runtime.domain());
         let url = format!("{base}/files");
-        let request = self
+        let mut request = self
             .runtime
             .http()
             .post(&url)
             .query(&[("path", remote)])
-            .header("Content-Type", "application/octet-stream")
-            .body(content.to_vec());
+            .header("Content-Type", "application/octet-stream");
+        if let Some(version) = version_id {
+            // envd persists `X-Metadata-*` as user-defined file metadata (DSH `dsh-version`).
+            request = request.header("X-Metadata-dsh-version", version);
+        }
         let response = self
             .runtime
-            .envd_headers(request, info)
+            .envd_headers(request.body(content.to_vec()), info)
             .send()
             .await
             .map_err(|error| E2BError::Transport(error.to_string()))?;
@@ -300,7 +378,7 @@ impl E2BFileSystem {
     /// Lists a directory via Connect `filesystem.Filesystem/ListDir`.
     pub async fn list_dir(&self, path: &str) -> Result<Vec<String>, E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        let remote = self.resolve(path)?;
+        let remote = self.target_key(path).await?;
         let body = serde_json::json!({ "path": remote });
         let response = connect_unary(self.runtime.as_ref(), &info, "filesystem.Filesystem", "ListDir", body).await?;
         let entries = response
@@ -333,7 +411,7 @@ impl E2BFileSystem {
     /// Stats a path via Connect `filesystem.Filesystem/Stat`.
     pub async fn stat(&self, path: &str) -> Result<serde_json::Value, E2BError> {
         let info = self.runtime.get_sandbox().await?;
-        let remote = self.resolve(path)?;
+        let remote = self.target_key(path).await?;
         let body = serde_json::json!({ "path": remote });
         connect_unary(self.runtime.as_ref(), &info, "filesystem.Filesystem", "Stat", body).await
     }
@@ -405,13 +483,26 @@ fn uuid_like() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{nanos:x}")
+    // Printable US-ASCII uuid-shaped token for `X-Metadata-dsh-version`.
+    format!(
+        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+        (nanos >> 96) as u32,
+        (nanos >> 80) as u16,
+        ((nanos >> 64) as u16) & 0x0fff,
+        ((nanos >> 48) as u16) & 0x0fff,
+        nanos as u64 & 0x0000_ffff_ffff_ffff
+    )
 }
 
 fn entry_version(entry: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
+    let dsh_version = entry
+        .pointer("/metadata/dsh-version")
+        .cloned()
+        .or_else(|| entry.pointer("/metadata/Dsh-Version").cloned())
+        .unwrap_or(serde_json::Value::Null);
     let facts = serde_json::json!([
-        entry.pointer("/metadata/dsh-version").cloned().unwrap_or(serde_json::Value::Null),
+        dsh_version,
         entry.get("path").cloned().unwrap_or(serde_json::Value::Null),
         entry.get("type").cloned().unwrap_or(serde_json::Value::Null),
         entry.get("size").cloned().unwrap_or(serde_json::Value::Null),
@@ -422,6 +513,75 @@ fn entry_version(entry: &serde_json::Value) -> String {
     let mut hasher = Sha256::new();
     hasher.update(facts.to_string().as_bytes());
     format!("e2b:{:x}", hasher.finalize())
+}
+
+fn decode_canonical_path(encoded: &str) -> Result<String, E2BError> {
+    if encoded.is_empty() || !encoded.bytes().all(is_b64_byte) {
+        return Err(E2BError::Protocol(
+            "fs-e2b: canonical path transport returned invalid base64".to_owned(),
+        ));
+    }
+    let framed = decode_base64(encoded).ok_or_else(|| {
+        E2BError::Protocol("fs-e2b: canonical path transport returned invalid base64".to_owned())
+    })?;
+    if framed.len() < 2 || *framed.last().unwrap_or(&1) != 0 || framed[..framed.len() - 1].contains(&0)
+    {
+        return Err(E2BError::Protocol(
+            "fs-e2b: canonical path transport returned invalid NUL framing".to_owned(),
+        ));
+    }
+    let path = std::str::from_utf8(&framed[..framed.len() - 1]).map_err(|_| {
+        E2BError::Protocol("fs-e2b: canonical path is not valid UTF-8".to_owned())
+    })?;
+    if !path.starts_with('/') {
+        return Err(E2BError::Protocol(
+            "fs-e2b: canonical path is not absolute".to_owned(),
+        ));
+    }
+    Ok(path.to_owned())
+}
+
+fn is_b64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'='
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let (b0, b1) = (value(chunk[0])?, value(chunk[1])?);
+        let b2 = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(value(chunk[2])?)
+        };
+        let b3 = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(value(chunk[3])?)
+        };
+        out.push((b0 << 2) | (b1 >> 4));
+        if let Some(b2) = b2 {
+            out.push((b1 << 4) | (b2 >> 2));
+            if let Some(b3) = b3 {
+                out.push((b2 << 6) | b3);
+            }
+        }
+    }
+    Some(out)
 }
 
 async fn connect_unary(
@@ -479,8 +639,23 @@ mod tests {
             "type": "file",
             "size": 1,
             "mode": 420,
+            "metadata": { "dsh-version": "abc" },
         });
         assert_eq!(entry_version(&entry), entry_version(&entry));
         assert!(entry_version(&entry).starts_with("e2b:"));
+        let without = serde_json::json!({
+            "path": "/x",
+            "type": "file",
+            "size": 1,
+            "mode": 420,
+        });
+        assert_ne!(entry_version(&entry), entry_version(&without));
+    }
+
+    #[test]
+    fn decode_canonical_path_accepts_nul_framed_utf8() {
+        // "/tmp\0" base64
+        let encoded = "L3RtcAA=";
+        assert_eq!(decode_canonical_path(encoded).unwrap(), "/tmp");
     }
 }

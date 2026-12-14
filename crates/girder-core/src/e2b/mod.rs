@@ -190,10 +190,10 @@ impl Runtime {
         &self.config.cwd
     }
 
-    /// Remote directory reserved for adapter-owned process state.
+    /// Remote directory reserved for adapter-owned process state (`{cwd}/.dsh-e2b`).
     #[must_use]
     pub fn runtime_root(&self) -> String {
-        format!("{}/.girder-e2b", self.config.cwd.trim_end_matches('/'))
+        format!("{}/.dsh-e2b", self.config.cwd.trim_end_matches('/'))
     }
 
     /// Returns the shared live sandbox, creating it on first use.
@@ -281,18 +281,67 @@ impl Runtime {
 
     async fn ensure_cwd(&self, info: &SandboxInfo) -> Result<(), E2BError> {
         // Called while `state` is locked — must not re-enter `get_sandbox`.
+        let cwd = self.config.cwd.clone();
+        let runtime_root = self.runtime_root();
+        self.make_dir_unlocked(info, &cwd).await;
+        self.make_dir_unlocked(info, &runtime_root).await;
+        // DSH refuses a non-directory / symlink runtime root; we chmod 700 either way and
+        // leave a protocol error for callers that later rely on a real directory.
+        let chmod = format!(
+            "chmod 700 -- {}",
+            quote_e2b_shell_arg(&runtime_root)
+        );
+        let _ = self.run_unlocked(info, &chmod).await;
+        Ok(())
+    }
+
+    async fn make_dir_unlocked(&self, info: &SandboxInfo, path: &str) {
         let base = Self::envd_base(info, &self.config.resolved_domain());
         let url = format!("{base}/filesystem.Filesystem/MakeDir");
-        let body = serde_json::json!({ "path": self.config.cwd });
+        let body = serde_json::json!({ "path": path });
         let request = self
             .http
             .post(&url)
             .header("Content-Type", "application/json")
             .header("Connect-Protocol-Version", "1")
             .json(&body);
-        let response = self.envd_headers(request, info).send().await;
-        // Best-effort: parents may already exist; writers also create parents.
-        let _ = response;
+        let _ = self.envd_headers(request, info).send().await;
+    }
+
+    /// One-shot envd command while `state` is held (no `get_sandbox` re-entry).
+    async fn run_unlocked(&self, info: &SandboxInfo, command: &str) -> Result<(), E2BError> {
+        let envs = e2b_control_envs(&[]);
+        let env_map: serde_json::Map<String, serde_json::Value> = envs
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
+        let body = serde_json::json!({
+            "process": {
+                "cmd": "/bin/bash",
+                "args": ["-l", "-c", command],
+                "envs": env_map,
+            }
+        });
+        let base = Self::envd_base(info, &self.config.resolved_domain());
+        let url = format!("{base}/process.Process/Start");
+        let request = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/connect+json")
+            .header("Connect-Protocol-Version", "1")
+            .body(crate::e2b::subprocess::encode_connect_unary_request(&body));
+        let response = self
+            .envd_headers(request, info)
+            .send()
+            .await
+            .map_err(|error| E2BError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(E2BError::Protocol(format!(
+                "ensure_cwd command failed ({status}): {text}"
+            )));
+        }
         Ok(())
     }
 
@@ -343,7 +392,7 @@ pub fn e2b_control_envs(overrides: &[(&str, &str)]) -> std::collections::HashMap
     let mut map = std::collections::HashMap::new();
     map.insert(
         "HOME".to_owned(),
-        format!("/tmp/girder-e2b-home-{}", uuid_slug()),
+        format!("/.dsh-e2b-control-{}", uuid_slug()),
     );
     for (key, value) in overrides {
         map.insert((*key).to_owned(), (*value).to_owned());

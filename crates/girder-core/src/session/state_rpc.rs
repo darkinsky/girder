@@ -73,7 +73,9 @@ pub const METHOD: &str = "state";
 ///
 /// A poll walks the catalog. Past this the frame says the host is larger than the page, rather than
 /// reading every log on every tick.
-const CONTROL_SESSION_LIMIT: usize = 64;
+/// No artificial cap: a reconnect baseline must cover every listed session (DSH
+/// `session.control` has no page limit on the opening snapshot).
+const CONTROL_SESSION_LIMIT: usize = usize::MAX;
 
 /// The resource kind this method declares to an access policy.
 ///

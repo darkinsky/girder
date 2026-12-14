@@ -93,9 +93,9 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | 不变量（DSH） | Girder | 判定 |
 |---|---|---|
 | 无密钥错误文案 `dsh-e2b: configure apiKey or set E2B_API_KEY` | `E2BError::MissingApiKey` | **correct** |
-| 共享 sandbox + cwd | `Runtime` + `ensure_cwd` | **correct** |
-| 原子 staging 写 | `E2BFileSystem::write_atomic` | **correct** | `.dsh-*.tmp`+chmod+version；`write_bytes_if_version`；相对路径前缀监狱 |
-| 命令 / PTY | `subprocess` + `pty.PTY/*` | **correct** | Start/SendInput/Resize/SendSignal + wait 轮询 |
+| 共享 sandbox + cwd + `.dsh-e2b` | `Runtime` + `ensure_cwd` | **correct** | cwd+runtimeRoot MakeDir；runtimeRoot `chmod 700` |
+| 原子 staging 写 | `E2BFileSystem::write_atomic` | **correct** | `canonical_path`；`X-Metadata-dsh-version`；`.dsh-*.tmp`+chmod；`createIfAbsent`/`ln -T` |
+| 命令 / PTY | `subprocess` + `process.Process/*` | **correct** | Start 流 data/wait；SendInput；Update；SendSignal |
 | 工具链挂载 | `try_mount` → `None` 若无密钥 | **correct** |
 | Cordis Service 同构 | **out** / partial | Girder 原生模块，非 Cordis |
 
