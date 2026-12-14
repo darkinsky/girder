@@ -145,13 +145,14 @@ pub enum LoopError {
 
 /// Whether a proposed step may run.
 ///
-/// Upstream's `PreStepDecision`, reduced to the two outcomes this loop acts on. Replacing the
-/// admitted messages is left to the inbox; a listener that wants to stop the step returns
-/// [`Self::Reject`] and does not call `next`.
+/// Upstream's `PreStepDecision`. [`Self::Clear`] is the rewrite-to-empty batch: first step closes
+/// as completed without a model call (DSH empty admitted batch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreStepDecision {
-    /// Run the step.
+    /// Run the step with the admitted messages.
     Enter,
+    /// Drop this step's newly admitted messages. On step 1 that means no model call.
+    Clear,
     /// Close the turn as blocked. No model call is made for this step.
     Reject,
 }
@@ -1074,6 +1075,20 @@ fn note_repeat(context: &LoopContext, name: &str, arguments: &str) -> Option<Str
         .observe(name, arguments)
 }
 
+/// Latest assistant `MessageSource::Model` route from the session log (DSH `compactionAnsweredRoute`).
+async fn answered_route_model(context: &LoopContext) -> Option<String> {
+    let events = context.session.replay().await.ok()?;
+    for event in events.into_iter().rev() {
+        if let SessionEvent::AssistantMessage { message } = event
+            && let crate::session::message::MessageSource::Model { model, .. } = message.source
+            && !model.is_empty()
+        {
+            return Some(model);
+        }
+    }
+    None
+}
+
 /// DSH `compaction-basic` defaults: pressure at 80% of the window (capped by headroom), retain 16%.
 const COMPACTION_THRESHOLD_RATIO_NUM: u64 = 80;
 const COMPACTION_THRESHOLD_RATIO_DEN: u64 = 100;
@@ -1209,9 +1224,13 @@ async fn compact_history_with(
                     trigger: "auto".to_owned(),
                 })
                 .await;
+            // Prefer the route that produced the latest assistant message (DSH answered-route).
+            let summary_model = answered_route_model(context)
+                .await
+                .unwrap_or_else(|| context.model.clone());
             let summary_text = match crate::compaction::collect_model_summary(
                 Arc::clone(&context.provider),
-                context.model.clone(),
+                summary_model,
                 dropped_llm,
                 cancel,
             )
@@ -1940,15 +1959,24 @@ async fn run_steps(
         if decision == PreStepDecision::Reject {
             return Err(LoopError::Blocked);
         }
-        // Safe empty-first-step: nothing in the model history yet and no step-queued steer.
-        // Matches DSH's "empty admitted batch closes completed without a model call" for the
-        // wake-with-blank-inbox case. Normal prompts already sit in `messages` before run_steps.
-        let claimed_step = context
-            .agent
-            .as_ref()
-            .map(|agent| agent.take_queued_step())
-            .unwrap_or_default();
-        if step_index == 1 && messages.is_empty() && claimed_step.is_empty() {
+        // Claim step-queued steers before deciding emptiness. `Clear` drops them (DSH rewrite to []).
+        let claimed_step = if decision == PreStepDecision::Clear {
+            let _ = context.agent.as_ref().map(|agent| agent.take_queued_step());
+            Vec::new()
+        } else {
+            context
+                .agent
+                .as_ref()
+                .map(|agent| agent.take_queued_step())
+                .unwrap_or_default()
+        };
+        // Empty first step → completed without a model call / step/start.
+        // `Clear` is the pre-step rewrite-to-[] case (history may already exist).
+        // `messages.is_empty()` covers a true blank wake with nothing admitted yet.
+        if step_index == 1
+            && (decision == PreStepDecision::Clear
+                || (messages.is_empty() && claimed_step.is_empty()))
+        {
             return Ok(());
         }
         let _ = context

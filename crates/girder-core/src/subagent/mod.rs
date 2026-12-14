@@ -23,6 +23,7 @@
 
 pub mod deep;
 pub mod depth;
+pub mod descriptor;
 pub mod external;
 pub mod extra;
 pub mod interrupt;
@@ -145,7 +146,17 @@ pub async fn delegate(
     max_depth: u32,
     cancel: CancellationToken,
 ) -> Result<DelegationResult, SubagentError> {
-    delegate_with(context, prompt, depth, max_depth, cancel, None, Vec::new()).await
+    delegate_with(
+        context,
+        prompt,
+        depth,
+        max_depth,
+        cancel,
+        None,
+        Vec::new(),
+        descriptor::SubagentDescriptorData::continuable("spawn", "delegate", None, None, None),
+    )
+    .await
 }
 
 /// Runs one child, using `agent` as its inbox when the caller has one.
@@ -160,6 +171,7 @@ pub async fn delegate_with(
     cancel: CancellationToken,
     agent: Option<Arc<crate::core::agent::Agent>>,
     prior: Vec<crate::llm::Message>,
+    descriptor: descriptor::SubagentDescriptorData,
 ) -> Result<DelegationResult, SubagentError> {
     // Checked before anything is spent. A refusal must not cost a model call.
     if !depth.can_delegate(max_depth) {
@@ -193,7 +205,12 @@ pub async fn delegate_with(
     ));
 
     // The child's context: same provider and bus, its own session, and the depth it must respect.
+    // Descriptor is durable on the child log before any turn/start (DSH continuation contract).
     let child_session: Arc<dyn Session> = Arc::new(MemorySession::new());
+    child_session
+        .append(crate::session::SessionEvent::SubagentDescriptor(descriptor))
+        .await
+        .map_err(|error| SubagentError::Child(LoopError::Session(error)))?;
     let mut child = LoopContext::new(
         Arc::clone(&context.provider),
         child_tools,
@@ -304,14 +321,42 @@ pub fn subagent_tool(context: Arc<LoopContext>, max_depth: u32) -> ToolDefinitio
                             "`prompt` is required and must not be empty",
                         ));
                     };
+                    let label = args
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or("subagent")
+                        .to_owned();
+                    let agent_provider = args
+                        .get("provider")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    let agent_model = args
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    let agent_reasoning_effort = args
+                        .get("reasoning_effort")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
 
                     // Depth comes from the *caller's* context, never from the arguments.
-                    match delegate(
+                    match delegate_with(
                         &context,
                         prompt.to_owned(),
                         context.depth,
                         max_depth,
                         ctx.cancel,
+                        None,
+                        Vec::new(),
+                        descriptor::SubagentDescriptorData::continuable(
+                            "spawn",
+                            label,
+                            agent_provider,
+                            agent_model,
+                            agent_reasoning_effort,
+                        ),
                     )
                     .await
                     {

@@ -2687,6 +2687,22 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
         "image/offload" => SessionEvent::ImageOffload {
             attachments: offloaded_attachments(row, rows),
         },
+        "subagent/descriptor" => {
+            // Credible v3 payloads fold; anything else still emits a non-credible one-shot so
+            // projections reset to null without aborting the restore.
+            match serde_json::from_value::<crate::subagent::descriptor::SubagentDescriptorData>(
+                Value::Object(row.data.clone()),
+            ) {
+                Ok(data) => SessionEvent::SubagentDescriptor(data),
+                Err(_) => SessionEvent::SubagentDescriptor(
+                    crate::subagent::descriptor::SubagentDescriptorData::OneShot {
+                        version: 0,
+                        provider: String::new(),
+                        label: None,
+                    },
+                ),
+            }
+        }
         "team/mode" => SessionEvent::TeamMode {
             enabled: row
                 .data

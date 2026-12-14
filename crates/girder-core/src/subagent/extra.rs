@@ -35,14 +35,11 @@
 //! 2. **Structured results** (`structured.ts`, 155 lines, `STRUCTURED_OUTPUT_TOOL`): capturing the
 //!    child's schema-validated final value needs the tool-dispatch pipeline and the
 //!    `tools/result` two-phase commit this crate does not model.
-//! 3. **Durable descriptors** (`descriptor.ts` + `projection.ts`, 453 lines): folding
-//!    `subagent/descriptor` records needs that event in [`crate::SessionEvent`], which the enum does
-//!    not have.
+//! 3. **Durable descriptors** (`descriptor.ts` + `projection.ts`): now in
+//!    [`crate::subagent::descriptor`] + [`crate::SessionEvent::SubagentDescriptor`].
 //!
 //! This module ports the *first* gap, in the part that is a pure function of catalog facts: naming,
-//! catalog rows, and the traversal/resolution walk (about 390 of those 1,037 lines). The projection
-//! folds and the descriptor schema are left out and named as gap 3 above, because porting them
-//! without their event vocabulary would produce readers that cannot be fed.
+//! catalog rows, and the traversal/resolution walk (about 390 of those 1,037 lines).
 //!
 //! # Why names are a correctness problem, not cosmetics
 //!

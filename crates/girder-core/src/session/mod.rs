@@ -604,6 +604,13 @@ pub enum SessionEvent {
         attachments: Vec<String>,
     },
 
+    /// Durable identity of a session-backed subagent child.
+    ///
+    /// Log-only: no surface placement, never enters model history. Written once on the child
+    /// session before its first `turn/start`.
+    #[serde(rename = "subagent/descriptor")]
+    SubagentDescriptor(crate::subagent::descriptor::SubagentDescriptorData),
+
     /// A decision recorded for an action card.
     ///
     /// Upstream's `action-cards/decision`. The card projection reads this event, so a dismiss
@@ -782,6 +789,7 @@ impl SessionEvent {
             Self::SessionFeedbackRecord { .. } => "feedback/record",
             Self::CompactionSummary { .. } => "compaction/summary",
             Self::ImageOffload { .. } => "image/offload",
+            Self::SubagentDescriptor(_) => "subagent/descriptor",
             Self::TeamMode { .. } => "team/mode",
             Self::TeamTask { .. } => "team/task",
             Self::ActionCardsDecision { .. } => "action-cards/decision",
@@ -838,6 +846,7 @@ impl SessionEvent {
             | Self::CompactionCheckpoint { .. }
             | Self::CompactionEnd { .. }
             | Self::ImageOffload { .. }
+            | Self::SubagentDescriptor(_)
             | Self::TeamMode { .. }
             | Self::TeamTask { .. }
             | Self::ActionCardsDecision { .. }

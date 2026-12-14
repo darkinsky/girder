@@ -70,7 +70,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | sandbox local | partial | PathPolicy；Windows ACL `cfg(windows)` |
 | ConPTY | partial | `terminal/conpty.rs` 有模块；非 Windows → `Unsupported`（旧稿写「无 ConPTY」为 **stale-doc**） |
 | OS directory picker | partial | `workspace/native_picker.rs` |
-| Subagent 进程内 | partial | fork/spawn in-process |
+| Subagent 进程内 | partial | fork/spawn in-process；已写 `subagent/descriptor` + `subagent`/`subagentTiming` 投影 |
 | 外部 subagent | partial | feature `external-subagent`；默认不启用 |
 
 ### 4.4 SSH
@@ -123,13 +123,10 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 | 优先级提示 | 项 |
 |---|---|
-| 中 | sandbox-ssh 真实 confine；ZIP 子会话/`files/` 树；prompt 全文 prose 金样 |
-| 中 | `subagent`/`subagentTiming` 投影（缺 descriptor 事件，不加空 key） |
-| 低 | SSH TLS stream forward；E2B FsVersion / Cordis 形态；reconnect 全量 |
-| feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
-| 已接线（2026-12-14） | FTS5 / Capability / live abort；压缩 0.8/0.16/headroom + overflow 一次；SSH lease/2 + bootstrapHash；ZIP media 接线；prompt 段名金样 |
+| 进行中 | 见 [FULL_ALIGNMENT_PLAN.md](./FULL_ALIGNMENT_PLAN.md) P1–P6（完全对齐口径） |
+| 低 / feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
 
-若要把某一项抬到「已基本对齐」，需**单独改口径**后再开任务。
+完全对齐分期与验收见 `docs/FULL_ALIGNMENT_PLAN.md`。
 
 ## 7. 验收
 

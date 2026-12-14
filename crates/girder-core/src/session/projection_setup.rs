@@ -183,8 +183,10 @@ fn apply_timed_overrides(
     let clock: Arc<dyn crate::session::stats_rollup::TimeSource> =
         Arc::new(SliceClock(times.to_vec()));
     let stats = crate::session::stats_rollup::StatsProjection::new(Arc::clone(&clock));
-    let meta = crate::session::top::SessionListMetadataProjection::new(clock);
-    let targets: [&dyn Projection; 2] = [&stats, &meta];
+    let meta = crate::session::top::SessionListMetadataProjection::new(Arc::clone(&clock));
+    let timing =
+        crate::subagent::descriptor::SubagentTimingProjection::new(Arc::clone(&clock));
+    let targets: [&dyn Projection; 3] = [&stats, &meta, &timing];
     for target in targets {
         if summary_only && !target.in_summary() {
             continue;
@@ -284,7 +286,52 @@ pub fn base_projections() -> Vec<Arc<dyn Projection>> {
         Arc::new(ImageLimitsProjection),
         // The current objective. The log fold is null; a live `goals.*` write fills it per session.
         Arc::new(crate::goal::projection::GoalProjection),
+        // Child identity (null until a `subagent/descriptor` lands).
+        Arc::new(crate::subagent::descriptor::SubagentProjection),
+        // Child timing (Untimed here; `apply_timed_overrides` re-folds with wall times).
+        Arc::new(crate::subagent::descriptor::SubagentTimingProjection::new(
+            Arc::new(Untimed),
+        )),
+        // Route that produced the latest assistant message (compaction answered-route).
+        Arc::new(AnsweredRouteProjection),
     ]
+}
+
+/// Fold of the latest assistant message's provider/model (DSH `compactionAnsweredRoute`).
+struct AnsweredRouteProjection;
+
+impl Projection for AnsweredRouteProjection {
+    fn key(&self) -> &'static str {
+        "compactionAnsweredRoute"
+    }
+
+    fn init(&self) -> Value {
+        Value::Null
+    }
+
+    fn apply(&self, state: Value, event: &SessionEvent, _seq: Seq) -> Value {
+        let SessionEvent::AssistantMessage { message } = event else {
+            return state;
+        };
+        let crate::session::message::MessageSource::Model { provider, model, .. } =
+            &message.source
+        else {
+            return state;
+        };
+        if provider.is_empty() || model.is_empty() {
+            return state;
+        }
+        if state.get("provider").and_then(Value::as_str) == Some(provider.as_str())
+            && state.get("model").and_then(Value::as_str) == Some(model.as_str())
+        {
+            return state;
+        }
+        json!({ "provider": provider, "model": model })
+    }
+
+    fn in_summary(&self) -> bool {
+        true
+    }
 }
 
 struct TodosProjection;

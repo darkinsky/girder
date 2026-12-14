@@ -705,6 +705,22 @@ fn tracked_child_tool(
                         "`prompt` is required and must not be empty",
                     ));
                 };
+                let label = args
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(if inherit { "fork" } else { "subagent" })
+                    .to_owned();
+                let agent_provider = args
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let agent_model = args.get("model").and_then(Value::as_str).map(str::to_owned);
+                let agent_reasoning_effort = args
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let context = match parent {
                     ParentSource::Fixed(context) => context,
                     ParentSource::Live(parents) => {
@@ -805,6 +821,13 @@ fn tracked_child_tool(
                     stop,
                     agent,
                     prior,
+                    crate::subagent::descriptor::SubagentDescriptorData::continuable(
+                        if inherit { "fork" } else { "spawn" },
+                        label,
+                        agent_provider,
+                        agent_model,
+                        agent_reasoning_effort,
+                    ),
                 )
                 .await;
                 watcher.abort();
