@@ -55,9 +55,10 @@ fn a_v0_user_message_migrates() {
         ],
     );
     let events = read_session_file(&path).expect("migrated");
-    let Some(SessionEvent::UserMessage { message }) = events.iter().find(|event| {
-        matches!(event, SessionEvent::UserMessage { .. })
-    }) else {
+    let Some(SessionEvent::UserMessage { message }) = events
+        .iter()
+        .find(|event| matches!(event, SessionEvent::UserMessage { .. }))
+    else {
         panic!("expected a user message, got {events:?}");
     };
     assert_eq!(message.text(), "hello");
@@ -84,7 +85,11 @@ fn packed_v1_chunks_fold_into_the_assistant_message() {
     )));
     assert!(events.iter().any(|event| matches!(
         event,
-        SessionEvent::ModelUsage { input_tokens: 3, output_tokens: 1, .. }
+        SessionEvent::ModelUsage {
+            input_tokens: 3,
+            output_tokens: 1,
+            ..
+        }
     )));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -142,7 +147,9 @@ fn a_newer_log_is_not_reported_as_corrupt() {
     let path = dir.join("future.jsonl.zst");
     write_log(
         &path,
-        &[r#"{"type":"session","version":5,"id":"future","createdAt":10,"isSeeded":false,"delegationDepth":0}"#],
+        &[
+            r#"{"type":"session","version":5,"id":"future","createdAt":10,"isSeeded":false,"delegationDepth":0}"#,
+        ],
     );
     let error = read_session_file(&path).expect_err("too new");
     assert!(error.to_string().contains("format v5"), "{error}");

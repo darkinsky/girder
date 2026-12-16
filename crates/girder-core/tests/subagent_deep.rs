@@ -1099,7 +1099,6 @@ fn the_initialize_response_must_be_an_object() {
     ));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod subagent {
     pub use super::subagent_deep_gap as deep;

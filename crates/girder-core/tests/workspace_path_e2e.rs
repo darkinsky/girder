@@ -425,7 +425,12 @@ async fn dot_slash_and_dotdot_segments_reach_the_same_file() {
     std::fs::write(fixture.workspace.join("b"), "the same file\n").expect("written");
     let tool = read_tool(fixture.workspace.clone());
 
-    let plain = run(&tool, serde_json::json!({"file_path": "b"}), fixture.context()).await;
+    let plain = run(
+        &tool,
+        serde_json::json!({"file_path": "b"}),
+        fixture.context(),
+    )
+    .await;
     let winding = run(
         &tool,
         serde_json::json!({"file_path": "./a/../b"}),

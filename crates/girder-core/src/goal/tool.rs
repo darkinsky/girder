@@ -133,8 +133,8 @@ fn parse_positive_rounds(value: Option<&Value>) -> Result<Option<u32>, String> {
             if n == 0 {
                 return Err("`max_goal_rounds` must be a positive integer".to_owned());
             }
-            let cap = u32::try_from(n)
-                .map_err(|_| "`max_goal_rounds` is out of range".to_owned())?;
+            let cap =
+                u32::try_from(n).map_err(|_| "`max_goal_rounds` is out of range".to_owned())?;
             Ok(Some(cap))
         }
     }
@@ -164,7 +164,12 @@ fn create_goal(args: &Value, state: &Arc<Mutex<GoalState>>) -> ToolResult {
         return ToolResult::error("the goal id could not be built");
     };
 
-    match state.create(id, objective.trim(), max_rounds, crate::schedule::now_millis()) {
+    match state.create(
+        id,
+        objective.trim(),
+        max_rounds,
+        crate::schedule::now_millis(),
+    ) {
         Ok(_) => render_state(&state),
         Err(error) => ToolResult::error(format!("cannot create the goal: {error}")),
     }

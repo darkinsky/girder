@@ -880,7 +880,6 @@ async fn the_method_is_a_declared_read() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod api {
     pub use super::api_tools_gap as tools;

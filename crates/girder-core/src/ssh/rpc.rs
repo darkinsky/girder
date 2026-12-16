@@ -4,13 +4,13 @@
 //! Heartbeat, close, `process.terminate`, and `fs.streamClose` have reserved pending capacity.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Wire version shared with the remote helper.
@@ -155,14 +155,21 @@ impl SshRpcPeer {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let failure = Arc::new(Mutex::new(None));
         let cancel = CancellationToken::new();
-        let writer = Arc::new(Mutex::new(Box::new(output) as Box<dyn AsyncWrite + Send + Unpin>));
+        let writer = Arc::new(Mutex::new(
+            Box::new(output) as Box<dyn AsyncWrite + Send + Unpin>
+        ));
 
         let pending_r = Arc::clone(&pending);
         let failure_r = Arc::clone(&failure);
         let cancel_r = cancel.clone();
         let reader_task = tokio::spawn(async move {
-            if let Err(error) =
-                read_loop(input, Arc::clone(&pending_r), max_frame_bytes, cancel_r.clone()).await
+            if let Err(error) = read_loop(
+                input,
+                Arc::clone(&pending_r),
+                max_frame_bytes,
+                cancel_r.clone(),
+            )
+            .await
             {
                 let mut guard = failure_r.lock().await;
                 if guard.is_none() {
@@ -336,7 +343,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
 /// In-memory duplex for unit tests: a channel-backed writer that feeds a reader.
 pub fn memory_pair() -> (MemoryReader, MemoryWriter) {
     let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    (MemoryReader { rx, buf: Vec::new() }, MemoryWriter { tx })
+    (
+        MemoryReader {
+            rx,
+            buf: Vec::new(),
+        },
+        MemoryWriter { tx },
+    )
 }
 
 /// Test reader half.

@@ -160,17 +160,6 @@ fn schema(scratch: &Scratch, format: &str) -> Output {
 // 1. Every schema format renders a document of the right shape.
 // ---------------------------------------------------------------------------------------------
 
-
-
-
-
-
-
-
-
-
-
-
 // ---------------------------------------------------------------------------------------------
 // 2. `--tool` really runs the named tool.
 // ---------------------------------------------------------------------------------------------
@@ -295,8 +284,6 @@ fn offline_mode_is_announced_on_stderr_without_an_api_key() {
 // 3. An unknown format is rejected and the valid values are listed.
 // ---------------------------------------------------------------------------------------------
 
-
-
 // ---------------------------------------------------------------------------------------------
 // 4. `--session` writes a decodable log.
 // ---------------------------------------------------------------------------------------------
@@ -394,7 +381,6 @@ fn prompt_without_session_writes_no_log() {
 // ---------------------------------------------------------------------------------------------
 // 5. The other entry points: `--boot-report`, `--verbose`, and `serve`.
 // ---------------------------------------------------------------------------------------------
-
 
 /// `--verbose` must append the session events to stdout as one JSON object per line.
 ///
@@ -528,12 +514,7 @@ fn help_documents_the_entry_point_flags() {
         stderr(&output)
     );
     let text = stdout(&output);
-    for flag in [
-        "--session",
-        "--tool",
-        "--verbose",
-        "--model",
-    ] {
+    for flag in ["--session", "--tool", "--verbose", "--model"] {
         assert!(
             text.contains(flag),
             "`{flag}` must appear in `--help`; it is how a caller discovers the flag"
@@ -546,4 +527,3 @@ fn help_documents_the_entry_point_flags() {
         );
     }
 }
-

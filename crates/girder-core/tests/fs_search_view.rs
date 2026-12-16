@@ -621,7 +621,6 @@ fn the_match_noun_is_singular_only_for_exactly_one() {
     assert!(format_grep_output(&two, None).starts_with("Found 2 matches\n"));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod fs {
     pub use super::fs_gap as search_view;

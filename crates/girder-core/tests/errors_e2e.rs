@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use girder_core::{
     AtomicError, BudgetDecision, ContextBudget, ContextUsage, DirectoryCatalog, Mode,
-    ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry, SessionCatalog,
-    SessionError, SessionEvent, SessionStore, check_context_budget, register_session_state_method,
+    ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry, SessionCatalog, SessionError,
+    SessionEvent, SessionStore, check_context_budget, register_session_state_method,
 };
 
 /// A fresh scratch tree, with its session directory created.
@@ -308,9 +308,6 @@ async fn an_empty_id_is_refused_without_minting_a_dot_prefixed_log() {
 
 // ---- 4. a log whose tail was never finished -----------------------------------------------------
 
-
-
-
 /// A second complete frame, built from a different event than the others.
 ///
 /// Declared separately because the mid-log test needs three *distinct* frames: reusing one event
@@ -553,4 +550,3 @@ async fn the_same_missing_session_reaches_a_client_as_four_different_answers() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
-

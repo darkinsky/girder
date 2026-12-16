@@ -101,10 +101,11 @@ impl HelperProbe {
         let line = format!(
             "test -x {path} && (sha256sum -- {path} 2>/dev/null || shasum -a 256 -- {path}) | awk '{{print $1}}'"
         );
-        let command = Command::new(self.host.clone(), line).ok_or_else(|| SshError::Unreachable {
-            host: self.host.display(),
-            reason: "blank helper probe command".to_owned(),
-        })?;
+        let command =
+            Command::new(self.host.clone(), line).ok_or_else(|| SshError::Unreachable {
+                host: self.host.display(),
+                reason: "blank helper probe command".to_owned(),
+            })?;
         let outcome = self.transport.run(command).await?;
         if !outcome.is_success() {
             return Err(SshError::Unreachable {
@@ -116,7 +117,13 @@ impl HelperProbe {
                 ),
             });
         }
-        let remote_hash = outcome.stdout.lines().next().unwrap_or("").trim().to_ascii_lowercase();
+        let remote_hash = outcome
+            .stdout
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if remote_hash != self.config.hash {
             return Err(SshError::Unreachable {
                 host: self.host.display(),
@@ -157,12 +164,14 @@ mod tests {
     #[test]
     fn rejects_bad_hash() {
         assert!(HelperConfig::new("/opt/helper", "abc", "/tmp/ws").is_none());
-        assert!(HelperConfig::new(
-            "/opt/helper",
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "/tmp/ws",
-        )
-        .is_some());
+        assert!(
+            HelperConfig::new(
+                "/opt/helper",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "/tmp/ws",
+            )
+            .is_some()
+        );
     }
 
     #[tokio::test]

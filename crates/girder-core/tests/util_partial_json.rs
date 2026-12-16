@@ -639,7 +639,6 @@ fn whitespace_around_every_token_is_ignored() {
     assert!(!view.invalid());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod util {
     pub use super::util_gap as partial_json;

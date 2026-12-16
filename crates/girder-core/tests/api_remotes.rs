@@ -757,7 +757,6 @@ async fn a_waterfall_ticket_names_its_event() {
     assert!(ticket.outcome().await.is_rejected());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod api {
     pub use super::api_remotes_gap as remotes;

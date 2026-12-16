@@ -1271,7 +1271,6 @@ fn predicates_are_comparable_so_a_normalized_request_can_be_cached() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_query_gap as query_plan;

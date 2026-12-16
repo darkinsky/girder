@@ -156,6 +156,14 @@ async fn model_cannot_resume_a_paused_goal() {
 async fn create_requires_non_empty_objective_and_refuses_duplicate_open_goal() {
     let state = state();
     assert!(create(&state, serde_json::json!({})).await.is_error);
-    assert!(!create(&state, serde_json::json!({ "objective": "one" })).await.is_error);
-    assert!(create(&state, serde_json::json!({ "objective": "two" })).await.is_error);
+    assert!(
+        !create(&state, serde_json::json!({ "objective": "one" }))
+            .await
+            .is_error
+    );
+    assert!(
+        create(&state, serde_json::json!({ "objective": "two" }))
+            .await
+            .is_error
+    );
 }

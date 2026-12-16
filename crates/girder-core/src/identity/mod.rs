@@ -36,9 +36,7 @@ pub fn get_or_create_anonymous_user_id(paths: &Paths) -> String {
 #[must_use]
 pub fn get_or_create_from_environment() -> String {
     let paths = match Paths::from_environment(
-        std::env::var_os("HOME")
-            .as_ref()
-            .and_then(|v| v.to_str()),
+        std::env::var_os("HOME").as_ref().and_then(|v| v.to_str()),
         std::env::var_os("GIRDER_HOME")
             .as_ref()
             .and_then(|v| v.to_str()),
@@ -64,17 +62,11 @@ pub fn get_or_create_at(file: &Path, random_uuid: Option<&str>) -> String {
 
     let mut id = read_persisted(file);
     if id.is_none() {
-        let created = random_uuid
-            .map(str::to_owned)
-            .unwrap_or_else(uuid_v4);
+        let created = random_uuid.map(str::to_owned).unwrap_or_else(uuid_v4);
         if let Some(parent) = file.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(file)
-        {
+        match OpenOptions::new().write(true).create_new(true).open(file) {
             Ok(mut handle) => {
                 let _ = writeln!(handle, "{created}");
                 id = Some(created);
@@ -173,17 +165,11 @@ mod tests {
     #[test]
     fn mints_and_reuses_persisted_id() {
         clear_memo_for_test();
-        let root = std::env::temp_dir().join(format!(
-            "girder-anon-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("girder-anon-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("temp home");
         let file = root.join(ANONYMOUS_USER_ID_FILE_NAME);
-        let first = get_or_create_at(
-            &file,
-            Some("11111111-1111-4111-8111-111111111111"),
-        );
+        let first = get_or_create_at(&file, Some("11111111-1111-4111-8111-111111111111"));
         clear_memo_for_test();
         let second = get_or_create_at(&file, Some("22222222-2222-4222-8222-222222222222"));
         assert_eq!(first, second);
@@ -194,18 +180,12 @@ mod tests {
     #[test]
     fn rejects_corrupt_file_and_overwrites() {
         clear_memo_for_test();
-        let root = std::env::temp_dir().join(format!(
-            "girder-anon-bad-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("girder-anon-bad-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("temp home");
         let file = root.join(ANONYMOUS_USER_ID_FILE_NAME);
         fs::write(&file, "not-a-uuid\n").expect("seed");
-        let id = get_or_create_at(
-            &file,
-            Some("33333333-3333-4333-8333-333333333333"),
-        );
+        let id = get_or_create_at(&file, Some("33333333-3333-4333-8333-333333333333"));
         assert_eq!(id, "33333333-3333-4333-8333-333333333333");
         let _ = fs::remove_dir_all(&root);
     }

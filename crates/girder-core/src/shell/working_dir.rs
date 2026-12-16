@@ -82,8 +82,7 @@ use serde_json::{Value, json};
 
 use girder_core::{
     ChatMessage, ChatRole, ContentBlock, ContextForm, MessageId, MessageSource, Projection,
-    ProjectionSeq as Seq, SessionEvent, ToolResult,
-    ToolValue,
+    ProjectionSeq as Seq, SessionEvent, ToolResult, ToolValue,
 };
 
 // ---------------------------------------------------------------------------------------------

@@ -429,7 +429,6 @@ fn a_removed_session_disappears_from_the_listing_and_the_count() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_layout as layout;

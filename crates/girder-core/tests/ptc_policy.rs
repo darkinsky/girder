@@ -270,7 +270,6 @@ fn the_reported_allow_is_the_effective_plan() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod ptc {
     pub use super::ptc_policy as policy;

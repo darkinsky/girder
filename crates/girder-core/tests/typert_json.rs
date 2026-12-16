@@ -491,7 +491,6 @@ fn an_empty_catalogue_is_still_a_valid_document() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod typert {
     pub use super::typert_json as json;

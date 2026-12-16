@@ -189,7 +189,6 @@ async fn a_deleted_session_disappears_from_the_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 // ---- the gap list -----------------------------------------------------------------------------
 
 #[test]

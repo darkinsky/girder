@@ -35,7 +35,7 @@ pub use file::{
 };
 pub use normalize::{
     DEFAULT_NORMALIZED_MAX_BYTES, DEFAULT_NORMALIZED_MAX_DIMENSION, DEFAULT_NORMALIZED_MAX_PIXELS,
-    DEFAULT_REQUEST_LONG_EDGE, NormalizeError, NormalizationPolicy, NormalizedImage,
+    DEFAULT_REQUEST_LONG_EDGE, NormalizationPolicy, NormalizeError, NormalizedImage,
     initial_dimensions, long_edge_dimensions, normalize_image, normalize_image_dimensions,
     request_image_dimensions,
 };

@@ -6,8 +6,8 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
@@ -20,10 +20,8 @@ use tokio_openssl::SslStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::ssh::helper::HelperConfig;
-use crate::ssh::openssh::{destination, OpenSshTransport};
-use crate::ssh::rpc::{
-    SshRpcPeer, SSH_MAX_FRAME_BYTES, SSH_MAX_PENDING, SSH_PROTOCOL_VERSION,
-};
+use crate::ssh::openssh::{OpenSshTransport, destination};
+use crate::ssh::rpc::{SSH_MAX_FRAME_BYTES, SSH_MAX_PENDING, SSH_PROTOCOL_VERSION, SshRpcPeer};
 use crate::ssh::{Host, SshError};
 
 /// How the remote helper is launched.
@@ -307,12 +305,11 @@ impl HelperConnection {
             .request("hello", hello_params, config.request_timeout)
             .await
             .map_err(|error| map_rpc(config.host.display(), error))?;
-        let hello: Hello = serde_json::from_value(hello_value).map_err(|error| {
-            SshError::Unreachable {
+        let hello: Hello =
+            serde_json::from_value(hello_value).map_err(|error| SshError::Unreachable {
                 host: config.host.display(),
                 reason: format!("invalid hello: {error}"),
-            }
-        })?;
+            })?;
         if hello.protocol != SSH_PROTOCOL_VERSION {
             return Err(SshError::Unreachable {
                 host: config.host.display(),
@@ -381,7 +378,8 @@ impl HelperConnection {
             control_path,
             next_socket: AtomicU64::new(0),
             cancel,
-            heartbeat: Mutex::new(None),        })
+            heartbeat: Mutex::new(None),
+        })
     }
 
     /// Verified hello.
@@ -445,7 +443,10 @@ impl HelperConnection {
         let root = self.hello.root.trim_end_matches('/');
         if root.is_empty()
             || !endpoint.path.starts_with(&format!("{root}/"))
-            || endpoint.path.chars().any(|c| matches!(c, ':' | '\r' | '\n' | '\0'))
+            || endpoint
+                .path
+                .chars()
+                .any(|c| matches!(c, ':' | '\r' | '\n' | '\0'))
         {
             return Err(SshError::Unreachable {
                 host: self.config.host.display(),
@@ -540,7 +541,10 @@ impl HelperConnection {
     }
 
     /// Prepares a terminal process on the remote helper (PTY multiplex).
-    pub async fn prepare_terminal(&self, spawn: &TerminalSpawn) -> Result<PreparedProcess, SshError> {
+    pub async fn prepare_terminal(
+        &self,
+        spawn: &TerminalSpawn,
+    ) -> Result<PreparedProcess, SshError> {
         if spawn.argv.is_empty() {
             return Err(SshError::Unreachable {
                 host: self.config.host.display(),
@@ -586,11 +590,7 @@ impl HelperConnection {
         }
         let _ = self
             .peer
-            .request(
-                "close",
-                serde_json::json!({}),
-                self.config.request_timeout,
-            )
+            .request("close", serde_json::json!({}), self.config.request_timeout)
             .await;
         self.peer
             .close(crate::ssh::rpc::RpcError::Disconnected)
@@ -693,8 +693,7 @@ async fn authenticate_stream(
     if key.len() != 32 {
         return Err("SSH stream PSK must be 32 bytes".to_owned());
     }
-    let mut builder =
-        SslConnector::builder(SslMethod::tls()).map_err(|error| error.to_string())?;
+    let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|error| error.to_string())?;
     builder
         .set_cipher_list("PSK-AES256-GCM-SHA384")
         .map_err(|error| error.to_string())?;
@@ -730,11 +729,7 @@ fn launch_command(launch: &HelperLaunch, helper: &str) -> String {
             format!("NODE_OPTIONS='--disable-sigusr1' {}", quote(helper))
         }
         HelperLaunch::NodeScript { node, .. } => {
-            format!(
-                "{} --disable-sigusr1 {}",
-                quote(node),
-                quote(helper)
-            )
+            format!("{} --disable-sigusr1 {}", quote(node), quote(helper))
         }
     }
 }
@@ -744,10 +739,7 @@ fn map_rpc(host: String, error: crate::ssh::rpc::RpcError) -> SshError {
         crate::ssh::rpc::RpcError::Disconnected | crate::ssh::rpc::RpcError::Cancelled => {
             SshError::Disconnected { host }
         }
-        crate::ssh::rpc::RpcError::Timeout => SshError::Timeout {
-            host,
-            seconds: 30,
-        },
+        crate::ssh::rpc::RpcError::Timeout => SshError::Timeout { host, seconds: 30 },
         other => SshError::Unreachable {
             host,
             reason: other.to_string(),

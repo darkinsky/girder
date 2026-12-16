@@ -520,7 +520,6 @@ async fn deleting_inactive_tasks_leaves_the_active_ones() {
         .expect("the active task is untouched");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod schedule {
     pub use super::schedule_rpc as rpc;

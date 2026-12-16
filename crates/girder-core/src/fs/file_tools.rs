@@ -60,7 +60,12 @@ pub fn read_tool(workspace: PathBuf) -> ToolDefinition {
     .with_call_kind(crate::core::presentation::CallKind::Read)
 }
 
-fn parse_positive_int(args: &Value, key: &str, default: usize, max: Option<usize>) -> Result<usize, String> {
+fn parse_positive_int(
+    args: &Value,
+    key: &str,
+    default: usize,
+    max: Option<usize>,
+) -> Result<usize, String> {
     let Some(raw) = args.get(key) else {
         return Ok(default);
     };
@@ -125,10 +130,11 @@ async fn read(
         Ok(v) => v,
         Err(error) => return Ok(ToolResult::error(error)),
     };
-    let limit = match parse_positive_int(args, "limit", DEFAULT_READ_LIMIT, Some(DEFAULT_READ_LIMIT)) {
-        Ok(v) => v,
-        Err(error) => return Ok(ToolResult::error(error)),
-    };
+    let limit =
+        match parse_positive_int(args, "limit", DEFAULT_READ_LIMIT, Some(DEFAULT_READ_LIMIT)) {
+            Ok(v) => v,
+            Err(error) => return Ok(ToolResult::error(error)),
+        };
 
     let text = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
@@ -341,10 +347,13 @@ async fn write(
 
     let operation = if existed { "update" } else { "create" };
     let display_path = path.display().to_string();
-    let label = if existed { "Updated file" } else { "Created file" };
-    let envelope = format!(
-        "<path>{display_path}</path>\n<type>file</type>\n<content>\n{label}\n</content>"
-    );
+    let label = if existed {
+        "Updated file"
+    } else {
+        "Created file"
+    };
+    let envelope =
+        format!("<path>{display_path}</path>\n<type>file</type>\n<content>\n{label}\n</content>");
     let value = json!({
         "path": display_path,
         "operation": operation,

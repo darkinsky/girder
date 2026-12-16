@@ -418,7 +418,6 @@ fn two_roots_are_the_same_configuration_but_not_the_same_scope() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {
     pub use super::intercept_gap as intercept;

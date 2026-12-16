@@ -532,7 +532,8 @@ pub fn build_web_from_env() -> Web {
     if let Some(provider) = fetch {
         let _ = web.register_fetch(Arc::new(provider) as Arc<dyn FetchProvider>);
     } else {
-        let _ = web.register_fetch(Arc::new(HttpFetchProvider::default()) as Arc<dyn FetchProvider>);
+        let _ =
+            web.register_fetch(Arc::new(HttpFetchProvider::default()) as Arc<dyn FetchProvider>);
     }
     if let Some(provider) = search {
         let _ = web.register_search(Arc::new(provider));
@@ -759,7 +760,11 @@ impl FetchProvider for HttpFetchProvider {
             };
             let total_len = bytes.len();
             let truncated = total_len > max_bytes;
-            let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
+            let slice = if truncated {
+                &bytes[..max_bytes]
+            } else {
+                &bytes[..]
+            };
             let body = if content_type == "application/json" || content_type.ends_with("+json") {
                 match serde_json::from_slice::<serde_json::Value>(slice) {
                     Ok(value) => FetchBody::Json { value },
@@ -773,7 +778,8 @@ impl FetchProvider for HttpFetchProvider {
                 || content_type == "application/javascript"
             {
                 let raw = String::from_utf8_lossy(slice);
-                let text = if content_type == "text/html" || content_type == "application/xhtml+xml" {
+                let text = if content_type == "text/html" || content_type == "application/xhtml+xml"
+                {
                     strip_html_to_text(&raw)
                 } else {
                     raw.into_owned()

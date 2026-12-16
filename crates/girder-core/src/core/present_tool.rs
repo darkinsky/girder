@@ -79,7 +79,8 @@ fn present(
         ));
     }
 
-    let mut validated: Vec<(PathBuf, String, Option<String>, u64)> = Vec::with_capacity(files.len());
+    let mut validated: Vec<(PathBuf, String, Option<String>, u64)> =
+        Vec::with_capacity(files.len());
     for (index, item) in files.iter().enumerate() {
         let Some(raw_path) = item.get("path").and_then(Value::as_str) else {
             return ToolResult::error(format!("files[{index}].path is required"));

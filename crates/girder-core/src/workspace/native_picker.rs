@@ -89,7 +89,13 @@ $d = New-Object System.Windows.Forms.FolderBrowserDialog
 if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath; exit 0 } else { exit 1 }
 "#;
     let output = Command::new("powershell")
-        .args(["-NoProfile", "-NoLogo", "-NonInteractive", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NoLogo",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
         .output()
         .map_err(|error| NativePickerError::Failed(error.to_string()))?;
     if !output.status.success() {

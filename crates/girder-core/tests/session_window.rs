@@ -1045,7 +1045,6 @@ fn the_fold_debug_surface_names_its_state() {
     assert_eq!(fold.session(), &session("s1"));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_window_gap as window;

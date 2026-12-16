@@ -130,7 +130,6 @@ impl Harness {
 
 // ---- environment ------------------------------------------------------------------------------
 
-
 #[tokio::test]
 async fn environment_reports_upstream_terminal_limits_and_bounds() {
     let harness = Harness::local();
@@ -182,9 +181,7 @@ async fn the_reported_maximum_is_the_maximum_create_enforces() {
     );
 }
 
-
 // ---- shells -----------------------------------------------------------------------------------
-
 
 /// The shells this host is guaranteed to have, for tests that need one that runs.
 ///

@@ -1070,14 +1070,13 @@ impl AgentRuntime {
                 Ok(_) => {}
                 Err(error) => {
                     let turn = assistant_turn.max(first_turn);
-                    let reason =
-                        if matches!(error, crate::core::agent_loop::LoopError::Cancelled) {
-                            FinishReason::Aborted
-                        } else {
-                            FinishReason::Error {
-                                message: error.to_string(),
-                            }
-                        };
+                    let reason = if matches!(error, crate::core::agent_loop::LoopError::Cancelled) {
+                        FinishReason::Aborted
+                    } else {
+                        FinishReason::Error {
+                            message: error.to_string(),
+                        }
+                    };
                     if assistant_open {
                         self.assistant.abandon(session_id);
                     }

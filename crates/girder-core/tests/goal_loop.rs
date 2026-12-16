@@ -12,9 +12,9 @@
 use std::sync::Arc;
 
 use girder_core::{
-    AgentRuntime, ChunkStream, ContentBlock, EventBus, FinishReason, GoalId, GoalState,
-    LlmError, LlmProvider, LlmRequest, MemorySession, RuntimeConfig, Session, SessionEvent,
-    StreamChunk, ToolRegistry, ToolRegistryView,
+    AgentRuntime, ChunkStream, ContentBlock, EventBus, FinishReason, GoalId, GoalState, LlmError,
+    LlmProvider, LlmRequest, MemorySession, RuntimeConfig, Session, SessionEvent, StreamChunk,
+    ToolRegistry, ToolRegistryView,
 };
 use tokio_util::sync::CancellationToken;
 

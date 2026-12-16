@@ -1010,7 +1010,6 @@ fn a_gesture_ends_only_at_whitespace_and_that_is_what_keeps_paths_out() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod skill {
     pub use super::skill_gap as policy;

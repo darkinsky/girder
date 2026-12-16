@@ -888,8 +888,7 @@ impl FollowAccess for PeerFollowAccess {
             &self.peer,
             "workspace.follow",
             &[girder_core::api::remotes::Resource::new(
-                "session",
-                session_id,
+                "session", session_id,
             )],
         )
     }

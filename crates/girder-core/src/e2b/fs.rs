@@ -440,7 +440,14 @@ impl E2BFileSystem {
         let info = self.runtime.get_sandbox().await?;
         let remote = self.target_key(path).await?;
         let body = serde_json::json!({ "path": remote });
-        let response = connect_unary(self.runtime.as_ref(), &info, "filesystem.Filesystem", "ListDir", body).await?;
+        let response = connect_unary(
+            self.runtime.as_ref(),
+            &info,
+            "filesystem.Filesystem",
+            "ListDir",
+            body,
+        )
+        .await?;
         let entries = response
             .get("entries")
             .and_then(|v| v.as_array())
@@ -461,7 +468,9 @@ impl E2BFileSystem {
     pub async fn exists(&self, path: &str) -> Result<bool, E2BError> {
         match self.stat(path).await {
             Ok(_) => Ok(true),
-            Err(E2BError::Protocol(message)) if message.contains("not found") || message.contains("404") => {
+            Err(E2BError::Protocol(message))
+                if message.contains("not found") || message.contains("404") =>
+            {
                 Ok(false)
             }
             Err(other) => Err(other),
@@ -473,7 +482,14 @@ impl E2BFileSystem {
         let info = self.runtime.get_sandbox().await?;
         let remote = self.target_key(path).await?;
         let body = serde_json::json!({ "path": remote });
-        connect_unary(self.runtime.as_ref(), &info, "filesystem.Filesystem", "Stat", body).await
+        connect_unary(
+            self.runtime.as_ref(),
+            &info,
+            "filesystem.Filesystem",
+            "Stat",
+            body,
+        )
+        .await
     }
 
     async fn version_of_resolved(&self, remote: &str) -> Result<Option<String>, E2BError> {
@@ -563,12 +579,30 @@ fn entry_version(entry: &serde_json::Value) -> String {
         .unwrap_or(serde_json::Value::Null);
     let facts = serde_json::json!([
         dsh_version,
-        entry.get("path").cloned().unwrap_or(serde_json::Value::Null),
-        entry.get("type").cloned().unwrap_or(serde_json::Value::Null),
-        entry.get("size").cloned().unwrap_or(serde_json::Value::Null),
-        entry.get("mode").cloned().unwrap_or(serde_json::Value::Null),
-        entry.get("modifiedTime").cloned().unwrap_or(serde_json::Value::Null),
-        entry.get("symlinkTarget").cloned().unwrap_or(serde_json::Value::Null),
+        entry
+            .get("path")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        entry
+            .get("type")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        entry
+            .get("size")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        entry
+            .get("mode")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        entry
+            .get("modifiedTime")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        entry
+            .get("symlinkTarget")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
     ]);
     let mut hasher = Sha256::new();
     hasher.update(facts.to_string().as_bytes());
@@ -584,15 +618,16 @@ fn decode_canonical_path(encoded: &str) -> Result<String, E2BError> {
     let framed = decode_base64(encoded).ok_or_else(|| {
         E2BError::Protocol("fs-e2b: canonical path transport returned invalid base64".to_owned())
     })?;
-    if framed.len() < 2 || *framed.last().unwrap_or(&1) != 0 || framed[..framed.len() - 1].contains(&0)
+    if framed.len() < 2
+        || *framed.last().unwrap_or(&1) != 0
+        || framed[..framed.len() - 1].contains(&0)
     {
         return Err(E2BError::Protocol(
             "fs-e2b: canonical path transport returned invalid NUL framing".to_owned(),
         ));
     }
-    let path = std::str::from_utf8(&framed[..framed.len() - 1]).map_err(|_| {
-        E2BError::Protocol("fs-e2b: canonical path is not valid UTF-8".to_owned())
-    })?;
+    let path = std::str::from_utf8(&framed[..framed.len() - 1])
+        .map_err(|_| E2BError::Protocol("fs-e2b: canonical path is not valid UTF-8".to_owned()))?;
     if !path.starts_with('/') {
         return Err(E2BError::Protocol(
             "fs-e2b: canonical path is not absolute".to_owned(),

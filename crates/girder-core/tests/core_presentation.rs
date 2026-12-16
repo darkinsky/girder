@@ -488,7 +488,6 @@ fn a_file_diff_records_whether_it_created_the_file() {
     assert_eq!(edited.old_text.as_deref(), Some("before"));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {
     pub use super::tools_contract_gap as presentation;

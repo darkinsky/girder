@@ -246,7 +246,6 @@ fn choose_agrees_with_the_backend_capability_table() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_backend as backend;

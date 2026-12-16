@@ -486,7 +486,6 @@ fn the_parse_feeds_the_start() {
     assert_eq!(started[1].failed, None);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod mcp {
     pub use super::mcp_config as config;

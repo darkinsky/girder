@@ -417,7 +417,9 @@ async fn a_confined_shell_uses_the_sandbox_or_refuses_to_start() {
         }
         Err(ShellError::Sandbox(message)) => {
             assert!(
-                message.contains("sandbox") || message.contains("bubblewrap") || message.contains("Landlock"),
+                message.contains("sandbox")
+                    || message.contains("bubblewrap")
+                    || message.contains("Landlock"),
                 "{message}"
             );
         }

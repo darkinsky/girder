@@ -108,7 +108,11 @@ impl SshSandbox {
                     .to_owned(),
             });
         };
-        let probe = HelperProbe::new(self.host.clone(), Arc::clone(&self.transport), helper.clone());
+        let probe = HelperProbe::new(
+            self.host.clone(),
+            Arc::clone(&self.transport),
+            helper.clone(),
+        );
         match probe.verify().await {
             Ok(hello) => Ok(SshSandboxVerdict::Allowed {
                 helper_root: hello.root,
@@ -135,7 +139,11 @@ impl SshSandbox {
     ///
     /// Fail-closed when no live helper connection is attached, the helper refuses the request, or
     /// the result shape is invalid. Never returns the original argv as if it were confined.
-    pub async fn confine(&self, argv: &[String], policy: &Value) -> Result<SshConfinedArgv, SshError> {
+    pub async fn confine(
+        &self,
+        argv: &[String],
+        policy: &Value,
+    ) -> Result<SshConfinedArgv, SshError> {
         if argv.is_empty() {
             return Err(SshError::Unreachable {
                 host: self.host.display(),

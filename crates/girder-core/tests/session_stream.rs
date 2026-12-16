@@ -421,7 +421,6 @@ fn a_message_event_keeps_its_role_through_the_frame() {
     assert_eq!(message.content.len(), 1);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_stream as stream;

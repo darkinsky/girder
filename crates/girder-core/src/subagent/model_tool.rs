@@ -60,9 +60,7 @@ pub fn register_list_subagent_models_tool(tools: &ToolRegistry, routes: Arc<Rout
                         .filter(|(p, _)| p == provider)
                         .collect();
                     if matching.is_empty() {
-                        return Ok(ToolResult::error(format!(
-                            "unknown provider `{provider}`"
-                        )));
+                        return Ok(ToolResult::error(format!("unknown provider `{provider}`")));
                     }
                     let mut text = format!("Models for `{provider}`:\n");
                     let mut models_json = Vec::with_capacity(matching.len());

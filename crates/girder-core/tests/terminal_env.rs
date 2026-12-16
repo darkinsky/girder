@@ -622,7 +622,6 @@ fn the_environment_is_cloneable_and_comparable() {
     assert_eq!(environment.shells.len(), copy.shells.len());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod terminal {
     pub use super::terminal_env as env;

@@ -212,6 +212,47 @@ impl RunningChildren {
             .and_then(|held| held.get(session_id).cloned())
     }
 
+    /// Cancels and forgets descendants of `root_session_id`, deepest first.
+    ///
+    /// A child is cancelled before it is removed so in-flight work observes the token. Removal is
+    /// what [`Self::wait_for_tree_work`] treats as stopped. An empty tree returns immediately.
+    pub fn drain_descendants(&self, root_session_id: &str) {
+        let ranked = {
+            let parents = self
+                .parents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let children = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ranked = Vec::new();
+            for id in children.keys() {
+                if !descends_from(id, root_session_id, &parents) {
+                    continue;
+                }
+                ranked.push((descendant_depth(id, &parents), id.clone()));
+            }
+            ranked
+        };
+        let mut ranked = ranked;
+        ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        for (_, id) in &ranked {
+            if let Some(agent) = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .cloned()
+            {
+                agent.cancel(false);
+            }
+        }
+        for (_, id) in &ranked {
+            self.remove(id);
+        }
+    }
+
     /// Waits until all currently running descendants of `root_session_id` have stopped.
     ///
     /// Returns whether there was descendant work to wait for. The parent map is maintained at the
@@ -250,6 +291,35 @@ impl RunningChildren {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
+}
+
+fn descends_from(id: &str, root: &str, parents: &BTreeMap<String, String>) -> bool {
+    let mut current = id;
+    let mut guard = 0;
+    while let Some(parent) = parents.get(current) {
+        if parent == root {
+            return true;
+        }
+        current = parent;
+        guard += 1;
+        if guard > 64 {
+            return false;
+        }
+    }
+    false
+}
+
+fn descendant_depth(id: &str, parents: &BTreeMap<String, String>) -> usize {
+    let mut depth = 0;
+    let mut current = id;
+    while let Some(parent) = parents.get(current) {
+        depth += 1;
+        current = parent;
+        if depth > 64 {
+            break;
+        }
+    }
+    depth
 }
 
 /// Builds the message a prompt delivers.
@@ -416,8 +486,7 @@ pub fn register_subagent_methods(
                     });
                 }
             };
-            static NEXT_MSG_ID: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1);
+            static NEXT_MSG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let seq = NEXT_MSG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(json!({
                 "ok": true,

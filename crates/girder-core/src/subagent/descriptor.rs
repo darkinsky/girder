@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use girder_core::session::projection::{Projection, Seq};
-use girder_core::session::{SessionEvent, TurnEndReason};
 use girder_core::session::stats_rollup::TimeSource;
+use girder_core::session::{SessionEvent, TurnEndReason};
 
 /// Current descriptor format version (DSH `SUBAGENT_DESCRIPTOR_VERSION`).
 pub const SUBAGENT_DESCRIPTOR_VERSION: u64 = 3;
@@ -30,9 +30,7 @@ impl ToolFilter {
     /// Whether the filter names at least one tool.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.allow
-            .as_ref()
-            .is_some_and(|v| !v.is_empty())
+        self.allow.as_ref().is_some_and(|v| !v.is_empty())
             || self.deny.as_ref().is_some_and(|v| !v.is_empty())
     }
 }
@@ -61,10 +59,18 @@ pub enum SubagentDescriptorData {
         /// Short creation label (required).
         label: String,
         /// Child agent provider route, when declared.
-        #[serde(rename = "agentProvider", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "agentProvider",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         agent_provider: Option<String>,
         /// Child model, when declared.
-        #[serde(rename = "agentModel", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "agentModel",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         agent_model: Option<String>,
         /// Child reasoning effort, when declared.
         #[serde(
@@ -77,7 +83,11 @@ pub enum SubagentDescriptorData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         persona: Option<String>,
         /// Tool scoping.
-        #[serde(rename = "toolFilter", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "toolFilter",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         tool_filter: Option<ToolFilter>,
     },
 }
@@ -108,9 +118,9 @@ impl SubagentDescriptorData {
     #[must_use]
     pub fn is_credible(&self) -> bool {
         match self {
-            Self::OneShot { version, provider, .. } => {
-                *version == SUBAGENT_DESCRIPTOR_VERSION && !provider.is_empty()
-            }
+            Self::OneShot {
+                version, provider, ..
+            } => *version == SUBAGENT_DESCRIPTOR_VERSION && !provider.is_empty(),
             Self::Continuable {
                 version,
                 provider,
@@ -170,10 +180,7 @@ impl Projection for SubagentProjection {
     }
 
     fn wire(&self, state: &Value) -> Value {
-        state
-            .get("identity")
-            .cloned()
-            .unwrap_or(Value::Null)
+        state.get("identity").cloned().unwrap_or(Value::Null)
     }
 
     fn in_summary(&self) -> bool {
@@ -255,15 +262,11 @@ impl Projection for SubagentTimingProjection {
                 if let Some(active) = state.get("active").cloned() {
                     let since = active.get("since").and_then(Value::as_i64).unwrap_or(0);
                     if let Some(ms) = t {
-                        let settled = state
-                            .get("settledMs")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
+                        let settled = state.get("settledMs").and_then(Value::as_u64).unwrap_or(0);
                         let delta = u64::try_from((ms - since).max(0)).unwrap_or(0);
                         state["settledMs"] = json!(settled.saturating_add(delta));
                     }
-                    state["lastTurnCompleted"] =
-                        json!(matches!(reason, TurnEndReason::Completed));
+                    state["lastTurnCompleted"] = json!(matches!(reason, TurnEndReason::Completed));
                     if let Some(obj) = state.as_object_mut() {
                         obj.remove("active");
                     }
@@ -281,10 +284,7 @@ impl Projection for SubagentTimingProjection {
     }
 
     fn wire(&self, state: &Value) -> Value {
-        let settled = state
-            .get("settledMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let settled = state.get("settledMs").and_then(Value::as_u64).unwrap_or(0);
         let mut out = serde_json::Map::new();
         out.insert("settledMs".to_owned(), json!(settled));
         if let Some(active) = state.get("active") {
@@ -311,10 +311,7 @@ mod tests {
         let identity = SubagentProjection;
         assert_eq!(identity.wire(&identity.init()), Value::Null);
         let timing = SubagentTimingProjection::new(Arc::new(Untimed));
-        assert_eq!(
-            timing.wire(&timing.init()),
-            json!({ "settledMs": 0 })
-        );
+        assert_eq!(timing.wire(&timing.init()), json!({ "settledMs": 0 }));
     }
 
     #[test]
@@ -323,11 +320,7 @@ mod tests {
         let state = projection.apply(
             projection.init(),
             &SessionEvent::SubagentDescriptor(SubagentDescriptorData::continuable(
-                "spawn",
-                "review",
-                None,
-                None,
-                None,
+                "spawn", "review", None, None, None,
             )),
             3,
         );

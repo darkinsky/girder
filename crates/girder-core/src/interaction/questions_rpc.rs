@@ -1526,7 +1526,9 @@ pub fn register_question_answers(
 
 async fn follow_attach_wait(open: girder_core::StreamOpen, queue: Arc<QuestionQueue>) {
     let Some(call_id) = argument(&open.call.args, "callId") else {
-        let _ = open.fail(invalid(ATTACH_WAIT_METHOD, "`callId` is required")).await;
+        let _ = open
+            .fail(invalid(ATTACH_WAIT_METHOD, "`callId` is required"))
+            .await;
         return;
     };
     let session = argument(&open.call.args, "sessionId")
@@ -1535,7 +1537,10 @@ async fn follow_attach_wait(open: girder_core::StreamOpen, queue: Arc<QuestionQu
     let Some(record) = matching_open(&queue, call_id, session) else {
         return;
     };
-    if !open.push(json!({ "remainingMs": remaining_ms(&record) })).await {
+    if !open
+        .push(json!({ "remainingMs": remaining_ms(&record) }))
+        .await
+    {
         return;
     }
     let mut uplink_open = true;

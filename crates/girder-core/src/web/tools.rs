@@ -55,10 +55,7 @@ pub fn fetch_tool(web: Arc<Web>) -> ToolDefinition {
 }
 
 async fn fetch(args: &Value, web: &Web) -> Result<ToolResult, crate::core::tools::ToolError> {
-    let url = args
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let url = args.get("url").and_then(Value::as_str).unwrap_or_default();
     if url.trim().is_empty() {
         return Ok(ToolResult::error("`url` is required"));
     }
@@ -127,7 +124,9 @@ pub fn search_tool(web: Arc<Web>) -> ToolDefinition {
 
 async fn search(args: &Value, web: &Web) -> Result<ToolResult, crate::core::tools::ToolError> {
     let Some(raw_queries) = args.get("queries").and_then(Value::as_array) else {
-        return Ok(ToolResult::error("`queries` must be an array of 1 to 10 search strings"));
+        return Ok(ToolResult::error(
+            "`queries` must be an array of 1 to 10 search strings",
+        ));
     };
     if raw_queries.is_empty() || raw_queries.len() > MAX_SEARCH_QUERIES {
         return Ok(ToolResult::error(format!(

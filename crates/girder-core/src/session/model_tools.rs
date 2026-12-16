@@ -46,10 +46,14 @@ pub fn register_list_session_tool(tools: &ToolRegistry, catalog: Arc<dyn Session
                 None | Some(Value::Null) => 20usize,
                 Some(v) => {
                     let Some(n) = v.as_i64() else {
-                        return Ok(ToolResult::error("`limit` must be an integer between 1 and 100"));
+                        return Ok(ToolResult::error(
+                            "`limit` must be an integer between 1 and 100",
+                        ));
                     };
                     if !(1..=100).contains(&n) {
-                        return Ok(ToolResult::error("`limit` must be an integer between 1 and 100"));
+                        return Ok(ToolResult::error(
+                            "`limit` must be an integer between 1 and 100",
+                        ));
                     }
                     n as usize
                 }
@@ -150,7 +154,9 @@ pub fn register_session_send_message_tool(
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
             else {
-                return Ok(ToolResult::error("`message` is required and must not be blank"));
+                return Ok(ToolResult::error(
+                    "`message` is required and must not be blank",
+                ));
             };
             if session_id == ctx.execution.agent_id.as_str() {
                 return Ok(ToolResult::error(

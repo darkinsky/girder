@@ -1693,7 +1693,6 @@ fn a_longer_query_scales_each_matched_document_but_keeps_the_order() {
     assert_eq!(best(&two), Some("dsh-auto-review".to_owned()));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod boot {
     pub use super::plugin_market_gap as plugin_market;

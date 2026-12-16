@@ -439,7 +439,6 @@ fn an_empty_command_is_refused_before_anything_is_spawned() {
     assert!(StdioConfig::new("uvx").validate().is_ok());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod mcp {
     pub use super::mcp_stdio as stdio;

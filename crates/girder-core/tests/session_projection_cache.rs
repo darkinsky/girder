@@ -1212,7 +1212,6 @@ fn a_store_that_recovers_serves_the_next_write() {
     assert!(cache.store().read("heal").is_some());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::projection_extra_gap as projection_cache;

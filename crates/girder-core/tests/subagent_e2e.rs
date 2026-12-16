@@ -44,9 +44,9 @@ use std::time::Duration;
 use girder_core::{
     AgentId, BoxFut, ChunkStream, ContentBlock, Depth, EventBus, FinishReason, Interrupter,
     LlmError, LlmProvider, LlmRequest, LoopContext, MemorySession, Session, StreamChunk,
-    SubagentRegistry, SubagentStatus, ToolCallId, ToolDefinition, ToolExecution,
-    ToolRegistry, ToolRegistryView, ToolResult, ToolRunContext, subagent_interrupt_tool,
-    subagent_tool, traced_subagent_tool,
+    SubagentRegistry, SubagentStatus, ToolCallId, ToolDefinition, ToolExecution, ToolRegistry,
+    ToolRegistryView, ToolResult, ToolRunContext, subagent_interrupt_tool, subagent_tool,
+    traced_subagent_tool,
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;

@@ -605,7 +605,6 @@ fn a_user_message_that_merely_mentions_one_tag_is_still_a_request() {
     assert_eq!(segment.requests, vec![text]);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod compaction {
     pub use super::compaction_summary as summary;

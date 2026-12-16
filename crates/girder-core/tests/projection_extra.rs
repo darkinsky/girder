@@ -458,8 +458,7 @@ fn the_adapter_keeps_the_projection_reachable() {
     assert_eq!(versioned.projection().key(), "turnBoundary");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
-    pub use super::projection_extra as projection_extra;
+    pub use super::projection_extra;
 }

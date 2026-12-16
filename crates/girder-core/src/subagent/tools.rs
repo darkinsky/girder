@@ -959,7 +959,10 @@ pub fn subagent_wait_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
 
                 let Some(id) = target_id else {
                     let val = serde_json::json!({ "timedOut": false });
-                    return Ok(ToolResult::with_value("no running subagents to wait for", val));
+                    return Ok(ToolResult::with_value(
+                        "no running subagents to wait for",
+                        val,
+                    ));
                 };
 
                 match registry.wait(&id, timeout, &ctx.cancel).await {
@@ -1028,8 +1031,8 @@ pub fn subagent_send_tool(registry: Arc<SubagentRegistry>) -> ToolDefinition {
                     let is_running = entry.as_ref().is_some_and(SubagentEntry::is_running)
                         || agent.phase() == girder_core::AgentPhase::Running;
                     let raw_id = format!("msg-{id}-{}", girder_core::now_millis());
-                    let message_id = girder_core::MessageId::new(raw_id.clone())
-                        .unwrap_or_else(|_| {
+                    let message_id =
+                        girder_core::MessageId::new(raw_id.clone()).unwrap_or_else(|_| {
                             girder_core::MessageId::new("msg").expect("constant is valid")
                         });
                     let message = girder_core::session::message::Message::user(message_id, text);

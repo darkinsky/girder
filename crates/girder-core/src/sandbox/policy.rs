@@ -1336,9 +1336,7 @@ pub fn platform_chain(os: &str) -> &'static [Runner] {
 #[must_use]
 pub fn static_enforcement(runner: Runner) -> SandboxEnforcement {
     match runner {
-        Runner::Bwrap | Runner::Landlock | Runner::Seatbelt => {
-            SandboxEnforcement::Full
-        }
+        Runner::Bwrap | Runner::Landlock | Runner::Seatbelt => SandboxEnforcement::Full,
         Runner::WindowsAcl => SandboxEnforcement::Partial,
     }
 }

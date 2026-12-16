@@ -130,14 +130,9 @@ pub async fn upload_image_binary(
         ));
     }
     let policy = girder_core::NormalizationPolicy::default();
-    let normalized = girder_core::normalize_image(
-        &decoded.data,
-        &decoded.media_type,
-        width,
-        height,
-        &policy,
-    )
-    .map_err(|error| RemoteError::Failed(format!("session/attachment-invalid: {error}")))?;
+    let normalized =
+        girder_core::normalize_image(&decoded.data, &decoded.media_type, width, height, &policy)
+            .map_err(|error| RemoteError::Failed(format!("session/attachment-invalid: {error}")))?;
     let stored = girder_core::DecodedImage {
         data: normalized.data.clone(),
         media_type: normalized.media_type.clone(),

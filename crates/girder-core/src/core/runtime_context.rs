@@ -186,9 +186,7 @@ mod tests {
     #[test]
     fn restore_treats_an_existing_reminder_as_already_admitted() {
         let mut projection = RuntimeContextProjection::new();
-        let admitted = projection
-            .project(&[section("cwd /work")])
-            .expect("admit");
+        let admitted = projection.project(&[section("cwd /work")]).expect("admit");
         let mut again = RuntimeContextProjection::new();
         again.restore(&[Message::new(
             Role::User,

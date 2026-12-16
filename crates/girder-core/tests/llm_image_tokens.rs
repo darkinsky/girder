@@ -228,7 +228,6 @@ fn reports_the_dimensions_it_priced() {
     assert!(!price.dimensions.is_empty());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::llm_gap as image_tokens;

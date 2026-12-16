@@ -1748,7 +1748,6 @@ fn every_pending_reason_has_a_wire_spelling() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod boot {
     pub use super::hmr_gap as hmr;

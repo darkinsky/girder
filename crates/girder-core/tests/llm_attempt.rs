@@ -1064,7 +1064,6 @@ fn attempt_ids_derive_from_the_session() {
     assert_eq!(Settlement::Attempt.as_str(), "assistant/attempt");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::llm_attempt_gap as attempt;

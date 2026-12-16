@@ -47,9 +47,8 @@
 use std::path::{Path, PathBuf};
 
 use girder_core::{
-    ContentBlock, DirectoryCatalog, SessionCatalog,
-    SessionEvent, SessionLayout, SessionStore, ToolCallId, TurnEndReason,
-    read_session_file,
+    ContentBlock, DirectoryCatalog, SessionCatalog, SessionEvent, SessionLayout, SessionStore,
+    ToolCallId, TurnEndReason, read_session_file,
 };
 
 /// A phrase that exists only in the conversation written before the restart, so finding it after a

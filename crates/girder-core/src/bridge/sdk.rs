@@ -687,11 +687,13 @@ impl Server {
                 NativeCommand::Permission(name) => self.switch_permission(&session_id, &name)?,
                 NativeCommand::Plan(plan) => {
                     if let Some(bus) = crate::session::event_bus() {
-                        bus.emit::<crate::core::plan_mode::SlashCommandClaimed>(serde_json::json!({
-                            "command": "plan",
-                            "sessionId": session_id,
-                            "active": plan.active,
-                        }));
+                        bus.emit::<crate::core::plan_mode::SlashCommandClaimed>(
+                            serde_json::json!({
+                                "command": "plan",
+                                "sessionId": session_id,
+                                "active": plan.active,
+                            }),
+                        );
                     }
                     self.switch_plan(
                         &session_id,

@@ -367,7 +367,10 @@ fn string_map_field(entry: &Value, field: &str) -> BTreeMap<String, String> {
 fn parse_oauth_field(entry: &Value) -> Option<McpOAuthConfig> {
     let oauth = entry.get("oauth")?;
     if oauth.is_boolean() {
-        return oauth.as_bool().unwrap_or(false).then(McpOAuthConfig::default);
+        return oauth
+            .as_bool()
+            .unwrap_or(false)
+            .then(McpOAuthConfig::default);
     }
     let obj = oauth.as_object()?;
     let client_id = obj

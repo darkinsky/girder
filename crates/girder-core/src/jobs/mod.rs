@@ -550,7 +550,11 @@ impl JobRegistry {
     }
 
     /// Consumes unread model-visible output (stdout/stderr) from the job's ring and advances its cursor.
-    pub fn consume_output(&self, id: &str, max_bytes: usize) -> Result<(Job, String, bool), JobError> {
+    pub fn consume_output(
+        &self,
+        id: &str,
+        max_bytes: usize,
+    ) -> Result<(Job, String, bool), JobError> {
         let mut jobs = self.lock();
         let job = jobs
             .get_mut(id)

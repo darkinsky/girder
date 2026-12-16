@@ -47,14 +47,15 @@ impl DomainCatalog {
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Domain>> {
-        self.domains
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.domains.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Registers `storageDomain.listDomains|list|get|set|update|delete`.
-pub fn register_storage_domain_methods(registry: &mut RemoteRegistry, catalog: &Arc<DomainCatalog>) {
+pub fn register_storage_domain_methods(
+    registry: &mut RemoteRegistry,
+    catalog: &Arc<DomainCatalog>,
+) {
     let listed = Arc::clone(catalog);
     registry.register(NAMESPACE, "listDomains", move |_call: RemoteCall| {
         let catalog = Arc::clone(&listed);

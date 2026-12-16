@@ -862,7 +862,6 @@ fn a_rejected_upgrade_is_a_plain_http_response_with_a_body_length() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod api {
     pub use super::api_extra_gap as extra;

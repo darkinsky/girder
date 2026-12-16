@@ -27,7 +27,8 @@
 pub mod account;
 mod account_platform;
 pub mod account_rpc;
-mod account_signin;
+pub(crate) mod account_signin;
+pub mod deepseek_auth;
 pub mod local;
 pub mod permission_presets_rpc;
 pub mod permissions;

@@ -817,7 +817,6 @@ async fn the_gate_survives_a_panicking_holder() {
     assert_eq!(gate.active(), 0);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod storage {
     pub use super::persistence_win32_gap as persistence_win32;

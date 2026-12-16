@@ -116,7 +116,6 @@ fn items_of(listing: &Value) -> Vec<Value> {
 
 // ---- the round trip ---------------------------------------------------------------------------
 
-
 #[tokio::test]
 async fn get_of_nothing_is_a_miss_not_an_error() {
     // Upstream answers `GoalView | undefined`. A session that has not created a goal yet is the
@@ -458,7 +457,10 @@ async fn clear_discards_the_goal_and_reports_what_it_removed() {
         .expect("a goal is clearable");
     assert_eq!(cleared["id"], id.as_str());
     assert_eq!(cleared["cleared"], true);
-    assert_eq!(cleared["revision"], 2, "upstream tombstone revision is current + 1");
+    assert_eq!(
+        cleared["revision"], 2,
+        "upstream tombstone revision is current + 1"
+    );
     assert_eq!(cleared["activation"], "disarmed");
     assert!(store.is_empty(), "the goal is gone from the store");
 

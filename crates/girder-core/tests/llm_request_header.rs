@@ -616,7 +616,6 @@ fn a_removed_tool_is_observable_as_a_change() {
     assert!(!header_equals(&with_one, &with_two));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::request_header_gap as request_header;

@@ -594,8 +594,7 @@ fn an_unmatched_placeholder_id_is_ignored_by_the_first_id_rule() {
     assert_agrees(&chunks);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
-    pub use super::stream_blocks as stream_blocks;
+    pub use super::stream_blocks;
 }

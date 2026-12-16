@@ -47,12 +47,12 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use girder_core::{
-    AgentId, AgentRuntime, ChatMessage, ChunkStream, ContentBlock,
-    DirectoryCatalog, EventBus, FinishReason, LiveTurns, LlmError, LlmProvider, LlmRequest,
-    LoopContext, LoopError, ObservedEvent, ProjectionRegistry, RemoteCall, RemoteError,
-    RemoteRegistry, RuntimeConfig, Session, SessionCatalog, SessionEvent, SessionStore, StreamChunk,
-    TokenUsage, ToolRegistry, ToolRegistryView, read_session_file,
-    register_session_state_method_with, registry_with_runtime, run as run_loop,
+    AgentId, AgentRuntime, ChatMessage, ChunkStream, ContentBlock, DirectoryCatalog, EventBus,
+    FinishReason, LiveTurns, LlmError, LlmProvider, LlmRequest, LoopContext, LoopError,
+    ObservedEvent, ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry, RuntimeConfig,
+    Session, SessionCatalog, SessionEvent, SessionStore, StreamChunk, TokenUsage, ToolRegistry,
+    ToolRegistryView, read_session_file, register_session_state_method_with, registry_with_runtime,
+    run as run_loop,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -744,7 +744,10 @@ async fn a_cancelled_endless_stream_stops_between_chunks_and_closes_with_aborted
         tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(5);
             while slow_started.load(Ordering::SeqCst) == 0 {
-                assert!(Instant::now() < deadline, "the endless stream never started");
+                assert!(
+                    Instant::now() < deadline,
+                    "the endless stream never started"
+                );
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             token.cancel();

@@ -289,40 +289,49 @@ fn watch_snapshot(terminals: &TerminalRegistry, session_id: &str) -> serde_json:
 /// Streams a terminal snapshot, output, and input acknowledgements.
 async fn attach_stream(open: girder_core::StreamOpen, terminals: Arc<TerminalRegistry>) {
     let Some(terminal_id) = open.call.args.get("id").and_then(Value::as_str) else {
-        let _ = open.fail(RemoteError::InvalidArguments {
-            namespace: NAMESPACE.to_owned(),
-            method: METHOD_ATTACH.to_owned(),
-            message: "`id` is required".to_owned(),
-        }).await;
+        let _ = open
+            .fail(RemoteError::InvalidArguments {
+                namespace: NAMESPACE.to_owned(),
+                method: METHOD_ATTACH.to_owned(),
+                message: "`id` is required".to_owned(),
+            })
+            .await;
         return;
     };
     let Some(session) = terminals.get(terminal_id) else {
-        let _ = open.fail(RemoteError::Failed(format!(
-            "terminal/unavailable: no terminal `{terminal_id}` is known to this deployment"
-        ))).await;
+        let _ = open
+            .fail(RemoteError::Failed(format!(
+                "terminal/unavailable: no terminal `{terminal_id}` is known to this deployment"
+            )))
+            .await;
         return;
     };
     if let Some(owner) = session_owner(&open.call.args)
         && session.owner_session_id().as_deref() != Some(owner)
     {
-        let _ = open.fail(RemoteError::Failed(format!(
-            "terminal/unavailable: terminal `{terminal_id}` is not owned by session `{owner}`"
-        ))).await;
+        let _ = open
+            .fail(RemoteError::Failed(format!(
+                "terminal/unavailable: terminal `{terminal_id}` is not owned by session `{owner}`"
+            )))
+            .await;
         return;
     }
 
     let info_value = info(&session);
-    if !open.push(json!({
-        "type": "snapshot",
-        "sequence": 0,
-        "screen": session.transcript(),
-        "info": info_value,
-        "writable": session.status().is_running(),
-        "inputWindow": {
-            "maxBytes": crate::terminal::rpc_extra::MAX_INPUT_BYTES,
-            "frameOverheadBytes": 42,
-        },
-    })).await {
+    if !open
+        .push(json!({
+            "type": "snapshot",
+            "sequence": 0,
+            "screen": session.transcript(),
+            "info": info_value,
+            "writable": session.status().is_running(),
+            "inputWindow": {
+                "maxBytes": crate::terminal::rpc_extra::MAX_INPUT_BYTES,
+                "frameOverheadBytes": 42,
+            },
+        }))
+        .await
+    {
         return;
     }
 
@@ -910,10 +919,7 @@ pub fn register_terminal_retain_method(
 }
 
 /// Holds an active retention lease on a terminal until the stream is cancelled or the terminal closes.
-async fn retain_stream(
-    open: girder_core::StreamOpen,
-    terminals: std::sync::Arc<TerminalRegistry>,
-) {
+async fn retain_stream(open: girder_core::StreamOpen, terminals: std::sync::Arc<TerminalRegistry>) {
     let id = open
         .call
         .args
@@ -925,25 +931,31 @@ async fn retain_stream(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let Some(id) = id else {
-        let _ = open.fail(RemoteError::InvalidArguments {
-            namespace: NAMESPACE.to_owned(),
-            method: "retain".to_owned(),
-            message: "`id` is required".to_owned(),
-        }).await;
+        let _ = open
+            .fail(RemoteError::InvalidArguments {
+                namespace: NAMESPACE.to_owned(),
+                method: "retain".to_owned(),
+                message: "`id` is required".to_owned(),
+            })
+            .await;
         return;
     };
     let Some(session) = terminals.get(&id) else {
-        let _ = open.fail(RemoteError::Failed(format!(
-            "terminal/unavailable: no terminal `{id}` is known to this deployment"
-        ))).await;
+        let _ = open
+            .fail(RemoteError::Failed(format!(
+                "terminal/unavailable: no terminal `{id}` is known to this deployment"
+            )))
+            .await;
         return;
     };
     if let Some(owner) = session_owner(&open.call.args)
         && session.owner_session_id().as_deref() != Some(owner)
     {
-        let _ = open.fail(RemoteError::Failed(format!(
-            "terminal/unavailable: terminal `{id}` is not owned by session `{owner}`"
-        ))).await;
+        let _ = open
+            .fail(RemoteError::Failed(format!(
+                "terminal/unavailable: terminal `{id}` is not owned by session `{owner}`"
+            )))
+            .await;
         return;
     }
     if !open.push(serde_json::json!({ "type": "retained" })).await {

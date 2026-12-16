@@ -1032,10 +1032,7 @@ fn a_tool_call_chunk_with_no_name_and_no_arguments_is_not_a_token() {
         args: Vec::new(),
     };
 
-    assert_eq!(
-        girder_core::llm::attempt::first_token_time(&[empty]),
-        None
-    );
+    assert_eq!(girder_core::llm::attempt::first_token_time(&[empty]), None);
 }
 
 #[test]
@@ -1058,10 +1055,7 @@ fn a_usage_or_finish_chunk_never_measures_latency() {
         },
     ];
 
-    assert_eq!(
-        girder_core::llm::attempt::first_token_time(&framing),
-        None
-    );
+    assert_eq!(girder_core::llm::attempt::first_token_time(&framing), None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1106,7 +1100,6 @@ fn an_uninteresting_event_leaves_the_state_equal() {
 
     assert_eq!(after, state);
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {

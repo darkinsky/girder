@@ -164,7 +164,9 @@ enum Mode {
     /// Explain one installation spec.
     Plugin(String),
     /// Generate Typert bindings.
-    TypertGenerate { out: Option<std::path::PathBuf> },
+    TypertGenerate {
+        out: Option<std::path::PathBuf>,
+    },
     /// ACP on stdio, before boot.
     Acp,
     /// SDK JSON-RPC on stdio, before boot.
@@ -222,15 +224,72 @@ async fn main() -> Result<()> {
             // A missing key stays closed. The offline script answers a prompt by itself, and this
             // protocol must not report that invented turn as a model stop.
             let creds = local_credentials().ok();
+            if let Some(creds) = creds.clone() {
+                let (origin, transport) =
+                    girder_core::credentials::account_rpc::account_config_from_env();
+                girder_core::credentials::account_rpc::bind_inference_auth(
+                    creds, origin, transport,
+                );
+            }
             let sessions = sessions_root().join("acp");
+            let catalog_bus = std::sync::Arc::new(girder_core::EventBus::new());
+            girder_core::session::bind_event_bus(std::sync::Arc::clone(&catalog_bus));
             match girder_core::provider_from_environment_lookup(|name| {
                 lookup_credential(creds.as_deref(), name)
             }) {
                 Ok(provider) => {
-                    girder_core::bridge::serve_acp_stdio_with_provider_persistent(
+                    let routes = build_routes(&cli.model);
+                    let model = cli.model.clone();
+                    let listing: std::sync::Arc<
+                        std::sync::Mutex<Option<girder_core::llm::deepseek_files::ModelListing>>,
+                    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let listing_generation =
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let discovered = std::sync::Arc::clone(&listing);
+                    let discovered_generation = std::sync::Arc::clone(&listing_generation);
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build();
+                        let Ok(runtime) = runtime else {
+                            return;
+                        };
+                        if let Ok(Some(found)) = runtime
+                            .block_on(girder_core::llm::listing_fetch::discover_listing_from_env())
+                        {
+                            *discovered
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found);
+                            discovered_generation
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    let seen =
+                        std::sync::Arc::new(std::sync::Mutex::new((settings_mtime(), 0_u64)));
+                    girder_core::bridge::serve_acp_stdio_with_provider_persistent_routes(
                         provider,
                         cli.model.clone(),
                         sessions,
+                        routes,
+                        cli.max_depth,
+                        move |force| {
+                            let mtime = settings_mtime();
+                            let generation =
+                                listing_generation.load(std::sync::atomic::Ordering::Relaxed);
+                            let mut seen = seen
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if !force && seen.0 == mtime && seen.1 == generation {
+                                return None;
+                            }
+                            *seen = (mtime, generation);
+                            drop(seen);
+                            let listing = listing
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            Some(build_routes_with_listing(&model, listing.as_ref()))
+                        },
                     )
                     .context("acp")?;
                 }
@@ -242,6 +301,13 @@ async fn main() -> Result<()> {
         }
         Mode::Sdk => {
             let creds = local_credentials().ok();
+            if let Some(creds) = creds.clone() {
+                let (origin, transport) =
+                    girder_core::credentials::account_rpc::account_config_from_env();
+                girder_core::credentials::account_rpc::bind_inference_auth(
+                    creds, origin, transport,
+                );
+            }
             let catalog = sdk_session_catalog();
             let attachments =
                 std::sync::Arc::new(girder_core::AttachmentFileStore::open(attachments_root())?);
@@ -654,7 +720,8 @@ async fn serve(
     // parses to learn the endpoint, and a multi-line prefix in front of it would break that parse. Nothing is
     // dropped — a server that started from a `.env` layer and never said so leaves an operator reading the exported
     // environment and finding none of the values actually in force.
-    if let Some(env) = boot_env_layers().map_err(|msg| anyhow::anyhow!("{msg}"))
+    if let Some(env) = boot_env_layers()
+        .map_err(|msg| anyhow::anyhow!("{msg}"))
         .map(|layers| boot_env_report(&layers))?
     {
         eprint!("{env}");
@@ -837,23 +904,16 @@ async fn serve(
     let settings_file = Arc::new(girder_core::FileSettingsStore::open(
         sessions_root().join("settings.json"),
     ));
-    settings_file.spawn_hot_reload(
-        std::time::Duration::from_secs(2),
-        cordis.cancellation(),
-    );
+    settings_file.spawn_hot_reload(std::time::Duration::from_secs(2), cordis.cancellation());
     let settings_store: Arc<dyn girder_core::SettingsStore> = Arc::clone(&settings_file) as _;
-    let _ = cordis.provide::<girder_core::SessionCatalogKey>(
-        "session-catalog",
-        Arc::clone(&catalog),
-    );
+    let _ =
+        cordis.provide::<girder_core::SessionCatalogKey>("session-catalog", Arc::clone(&catalog));
     let _ = cordis.provide::<girder_core::ToolsKey>(
         "core-tools",
         Arc::clone(&tools) as Arc<dyn girder_core::ToolRegistryView>,
     );
-    let _ = cordis.provide::<girder_core::SettingsStoreKey>(
-        "settings-file",
-        Arc::clone(&settings_store),
-    );
+    let _ = cordis
+        .provide::<girder_core::SettingsStoreKey>("settings-file", Arc::clone(&settings_store));
     let _ = cordis.provide::<girder_core::SettingsSchemasKey>(
         "settings-schemas",
         Arc::new(std::sync::Mutex::new(
@@ -1208,6 +1268,12 @@ fn sessions_root() -> std::path::PathBuf {
         |_| std::path::PathBuf::from(".").join("girder-sessions"),
         |paths| paths.sessions(),
     )
+}
+
+fn settings_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(sessions_root().join("settings.json"))
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 /// Registers the tools whose capability a deployment supplies.
@@ -1730,14 +1796,8 @@ fn register_workspace_file_surface(
     // Platform site `startSignIn` posts PKCE to. The browser returns to `/oauth/callback`, which
     // exchanges the code and stores the grant. Without an origin, `startSignIn` rejects so the
     // dialog shows a failure instead of treating a resolved body as an attempt.
-    let platform_origin = std::env::var("GIRDER_PLATFORM_ORIGIN")
-        .ok()
-        .and_then(|value| girder_core::credentials::account_rpc::parse_platform_origin(&value));
-    let platform_transport = girder_core::credentials::account_rpc::account_transport(
-        std::env::var("GIRDER_PLATFORM_HEADERS").ok().as_deref(),
-        std::env::var("GIRDER_PLATFORM_COOKIE").ok().as_deref(),
-        std::env::var("GIRDER_PLATFORM_CLIENT").ok().as_deref(),
-    );
+    let (platform_origin, platform_transport) =
+        girder_core::credentials::account_rpc::account_config_from_env();
     let credentials: Arc<dyn girder_core::CredentialSource> = match local_credentials {
         Some(creds) => creds,
         None => Arc::new(girder_core::MemoryCredentialSource::new()),
@@ -2561,6 +2621,10 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     let _mcp = mount_mcp(Arc::clone(&tools), &prompt_settings).await;
 
     let local_creds = local_credentials().ok();
+    if let Some(creds) = local_creds.clone() {
+        let (origin, transport) = girder_core::credentials::account_rpc::account_config_from_env();
+        girder_core::credentials::account_rpc::bind_inference_auth(creds, origin, transport);
+    }
     let refresh_creds = local_creds.clone();
     tokio::spawn(async move {
         if let Err(error) = girder_core::llm::listing_fetch::discover_listing_from_lookup(|name| {

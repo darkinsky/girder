@@ -398,7 +398,6 @@ fn an_approval_denial_built_directly_matches_the_one_from_the_seam() {
     assert!(denial_outcome(&Gate::Ask { reason: None }).is_none());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {
     pub use super::tools_final_gap as ask;

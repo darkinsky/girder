@@ -867,7 +867,6 @@ fn the_three_method_names_match_upstream() {
     assert_eq!(OBSERVE_STATE_METHOD, "observeState");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod api {
     pub use super::api_final_gap as api_final;

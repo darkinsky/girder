@@ -188,10 +188,6 @@ async fn applications_for_path(
 
 // ---- the desktop answer -----------------------------------------------------------------------
 
-
-
-
-
 // ---- workspacePathApplications: the unavailable short-circuit ----------------------------------
 
 #[tokio::test]
@@ -666,8 +662,6 @@ fn the_file_manager_spellings_match_a_client_s_expectations() {
 }
 
 // ---- the convenience registration -------------------------------------------------------------
-
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod workspace {

@@ -531,7 +531,6 @@ fn a_policy_can_escalate_a_record_but_never_downgrade_one() {
     assert_eq!(escalate(&failing).severity, Severity::Error);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_gap as telemetry;

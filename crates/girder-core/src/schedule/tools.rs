@@ -178,30 +178,34 @@ fn rrule_to_timing(rrule: &str) -> Result<Value, String> {
         return Ok(json!({ "kind": "after", "after_seconds": 60 }));
     }
     match freq {
-        "MINUTELY" => Ok(json!({ "kind": "every", "every_seconds": interval.saturating_mul(60).max(60) })),
+        "MINUTELY" => {
+            Ok(json!({ "kind": "every", "every_seconds": interval.saturating_mul(60).max(60) }))
+        }
         "HOURLY" => Ok(json!({ "kind": "every", "every_seconds": interval.saturating_mul(3600) })),
         "DAILY" => {
             if let (Some(h), Some(m)) = (byhour, byminute) {
-                Ok(json!({ "kind": "cron", "cron": { "expression": format!("{m} {h} * * *"), "time_zone": "UTC" } }))
+                Ok(
+                    json!({ "kind": "cron", "cron": { "expression": format!("{m} {h} * * *"), "time_zone": "UTC" } }),
+                )
             } else {
                 Ok(json!({ "kind": "every", "every_seconds": interval.saturating_mul(86_400) }))
             }
         }
-        "WEEKLY" => Ok(json!({ "kind": "every", "every_seconds": interval.saturating_mul(7 * 86_400) })),
+        "WEEKLY" => {
+            Ok(json!({ "kind": "every", "every_seconds": interval.saturating_mul(7 * 86_400) }))
+        }
         "MONTHLY" | "YEARLY" => {
             let m = byminute.unwrap_or(0);
             let h = byhour.unwrap_or(9);
-            Ok(json!({ "kind": "cron", "cron": { "expression": format!("{m} {h} 1 * *"), "time_zone": "UTC" } }))
+            Ok(
+                json!({ "kind": "cron", "cron": { "expression": format!("{m} {h} 1 * *"), "time_zone": "UTC" } }),
+            )
         }
         other => Err(format!("unsupported FREQ `{other}` in `rrule`")),
     }
 }
 
-fn handle_create(
-    args: &Value,
-    store: &Arc<dyn ScheduleStore>,
-    session_id: &str,
-) -> ToolResult {
+fn handle_create(args: &Value, store: &Arc<dyn ScheduleStore>, session_id: &str) -> ToolResult {
     let Some(rrule) = args.get("rrule").and_then(Value::as_str) else {
         return ToolResult::json(json!({
             "code": "invalid_rule",
@@ -271,7 +275,10 @@ fn handle_view(args: &Value, store: &Arc<dyn ScheduleStore>, _session_id: &str) 
 }
 
 fn handle_edit(args: &Value, store: &Arc<dyn ScheduleStore>, _session_id: &str) -> ToolResult {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if action == "delete" {
         if PATCH_FIELDS
             .iter()

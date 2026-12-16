@@ -566,8 +566,7 @@ fn a_block_end_without_a_start_is_accepted() {
     assert_eq!(assembler.finish().expect("closed"), vec![visible("whole")]);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
-    pub use super::block_assembler as block_assembler;
+    pub use super::block_assembler;
 }

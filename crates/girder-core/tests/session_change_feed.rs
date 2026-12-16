@@ -494,7 +494,6 @@ fn every_delivery_carries_the_causing_events_seq() {
     assert_eq!(event_seqs, vec![1, 2, 9]);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::projection_final_gap as change_feed;

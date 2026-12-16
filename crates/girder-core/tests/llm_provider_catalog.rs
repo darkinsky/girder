@@ -997,7 +997,6 @@ fn the_precedence_chain_is_route_then_model_then_catalog() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::provider_catalog_gap as provider_catalog;

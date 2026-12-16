@@ -51,14 +51,12 @@ pub async fn export_records(records: &[Record]) -> Result<(), OtelError> {
 
 #[cfg(feature = "otel")]
 async fn export_records_enabled(records: &[Record]) -> Result<(), OtelError> {
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").map_err(|_| OtelError::NoEndpoint)?;
+    let endpoint =
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").map_err(|_| OtelError::NoEndpoint)?;
     if endpoint.trim().is_empty() {
         return Err(OtelError::NoEndpoint);
     }
-    let url = format!(
-        "{}/v1/logs",
-        endpoint.trim_end_matches('/')
-    );
+    let url = format!("{}/v1/logs", endpoint.trim_end_matches('/'));
     let body = serde_json::json!({
         "resourceLogs": [{
             "scopeLogs": [{
@@ -97,9 +95,6 @@ mod tests {
     #[tokio::test]
     async fn disabled_or_unconfigured_refuses() {
         let err = export_records(&[]).await.expect_err("must refuse");
-        assert!(matches!(
-            err,
-            OtelError::Disabled | OtelError::NoEndpoint
-        ));
+        assert!(matches!(err, OtelError::Disabled | OtelError::NoEndpoint));
     }
 }

@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use girder_core::{
-    AgentRuntime, ChunkStream, CompactionPolicy, EventBus, FinishReason, LlmError,
-    LlmProvider, LlmRequest, RuntimeConfig, SessionStore, StreamChunk, TokenUsage, ToolRegistry,
+    AgentRuntime, ChunkStream, CompactionPolicy, EventBus, FinishReason, LlmError, LlmProvider,
+    LlmRequest, RuntimeConfig, SessionStore, StreamChunk, TokenUsage, ToolRegistry,
 };
 use tokio_util::sync::CancellationToken;
 

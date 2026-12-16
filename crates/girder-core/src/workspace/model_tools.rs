@@ -39,10 +39,14 @@ pub fn register_list_workspace_tool(tools: &ToolRegistry, workspaces: Arc<Worksp
                 None | Some(Value::Null) => 20usize,
                 Some(v) => {
                     let Some(n) = v.as_i64() else {
-                        return Ok(ToolResult::error("`limit` must be an integer between 1 and 100"));
+                        return Ok(ToolResult::error(
+                            "`limit` must be an integer between 1 and 100",
+                        ));
                     };
                     if !(1..=100).contains(&n) {
-                        return Ok(ToolResult::error("`limit` must be an integer between 1 and 100"));
+                        return Ok(ToolResult::error(
+                            "`limit` must be an integer between 1 and 100",
+                        ));
                     }
                     n as usize
                 }

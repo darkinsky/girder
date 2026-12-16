@@ -1480,7 +1480,6 @@ fn changes_deleting_a_key_are_ordered_as_recorded() {
     assert_eq!(options, entry(&json!({ "a": 1, "b": 3, "c": 4 })));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod boot {
     pub use super::boot_loader_gap as loader;

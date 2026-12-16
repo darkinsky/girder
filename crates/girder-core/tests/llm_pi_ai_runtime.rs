@@ -184,9 +184,7 @@ fn pending_and_deferred_are_non_retryable_piai_errors() {
         deferred.failure.as_ref().unwrap().message,
         "pi-ai deferred response for model \"test-model\" is not supported"
     );
-    assert!(extra::is_known(
-        deferred.failure.as_ref().unwrap().code
-    ));
+    assert!(extra::is_known(deferred.failure.as_ref().unwrap().code));
 }
 
 #[test]
@@ -457,10 +455,7 @@ fn a_leading_http_status_wins_over_a_status_quoted_in_the_body() {
         classify_pi_ai_error("500 upstream error: 401 Unauthorized from origin"),
         extra::SERVER
     );
-    assert_eq!(
-        classify_pi_ai_error("401 Unauthorized"),
-        extra::AUTH
-    );
+    assert_eq!(classify_pi_ai_error("401 Unauthorized"), extra::AUTH);
     assert_eq!(classify_pi_ai_error("403 Forbidden"), extra::AUTH);
     // Without a leading status the whole message is scanned.
     assert_eq!(
@@ -527,11 +522,7 @@ fn transport_truncation_is_not_a_model_error() {
         "HTTP2 request did not get a response",
         "WebSocket closed unexpectedly",
     ] {
-        assert_eq!(
-            classify_pi_ai_error(wording),
-            extra::TRANSPORT,
-            "{wording}"
-        );
+        assert_eq!(classify_pi_ai_error(wording), extra::TRANSPORT, "{wording}");
     }
 }
 
@@ -541,10 +532,7 @@ fn timeouts_and_unrecognized_text_get_their_own_codes() {
         classify_pi_ai_error("request timed out after 30s"),
         extra::TIMEOUT
     );
-    assert_eq!(
-        classify_pi_ai_error("Request timeout"),
-        extra::TIMEOUT
-    );
+    assert_eq!(classify_pi_ai_error("Request timeout"), extra::TIMEOUT);
     assert_eq!(classify_pi_ai_error("something unexpected"), PI_AI_ERROR);
     assert!(extra::is_known(classify_pi_ai_error(
         "something unexpected"
@@ -1694,7 +1682,6 @@ fn the_role_tag_names_each_message_kind() {
         assert_eq!(message.role_tag(), tag);
     }
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {

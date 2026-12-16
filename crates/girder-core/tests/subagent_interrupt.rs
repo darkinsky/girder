@@ -80,10 +80,21 @@ async fn interrupting_a_running_subagent_reports_requested() {
 
     let result = call(&tool, serde_json::json!({ "agent": id })).await;
 
-    assert!(!result.is_error, "a request is not a failure: {}", text_of(&result));
-    assert_eq!(interrupter.calls(), 1, "the interrupter must actually be asked");
+    assert!(
+        !result.is_error,
+        "a request is not a failure: {}",
+        text_of(&result)
+    );
+    assert_eq!(
+        interrupter.calls(),
+        1,
+        "the interrupter must actually be asked"
+    );
     let text = text_of(&result);
-    assert!(text.contains("requested"), "the outcome must name the request: {text}");
+    assert!(
+        text.contains("requested"),
+        "the outcome must name the request: {text}"
+    );
     assert!(text.contains("\"accepted\":true"), "{text}");
 }
 
@@ -109,9 +120,19 @@ async fn interrupting_a_finished_subagent_reports_its_status_without_requesting(
         text_of(&result)
     );
     let text = text_of(&result);
-    assert!(text.contains("already_finished"), "the outcome must be explicit: {text}");
-    assert!(text.contains("finished"), "the status must be reported: {text}");
-    assert_eq!(interrupter.calls(), 0, "a finished child must not reach the cancel mechanism");
+    assert!(
+        text.contains("already_finished"),
+        "the outcome must be explicit: {text}"
+    );
+    assert!(
+        text.contains("finished"),
+        "the status must be reported: {text}"
+    );
+    assert_eq!(
+        interrupter.calls(),
+        0,
+        "a finished child must not reach the cancel mechanism"
+    );
 }
 
 #[tokio::test]
@@ -126,7 +147,10 @@ async fn interrupting_a_failed_subagent_reports_the_status_it_reached() {
     assert!(!result.is_error);
     let text = text_of(&result);
     assert!(text.contains("already_finished"), "{text}");
-    assert!(text.contains("failed"), "the failure state must survive: {text}");
+    assert!(
+        text.contains("failed"),
+        "the failure state must survive: {text}"
+    );
     assert_eq!(interrupter.calls(), 0);
 }
 
@@ -140,7 +164,11 @@ async fn interrupting_an_unknown_id_is_an_error() {
 
     assert!(result.is_error, "an unknown id is a caller mistake");
     assert!(text_of(&result).contains("sa-99"));
-    assert_eq!(interrupter.calls(), 0, "nothing to cancel for an unknown id");
+    assert_eq!(
+        interrupter.calls(),
+        0,
+        "nothing to cancel for an unknown id"
+    );
 }
 
 #[tokio::test]
@@ -260,14 +288,20 @@ fn arming_a_subagent_makes_it_interruptible() {
     let outcome = cancellers.interrupt("child-1");
 
     assert_eq!(outcome, girder_core::InterruptOutcome::Requested);
-    assert!(armed.token().is_cancelled(), "the token the work holds is cancelled");
+    assert!(
+        armed.token().is_cancelled(),
+        "the token the work holds is cancelled"
+    );
 }
 
 #[test]
 fn interrupting_an_unarmed_id_names_it() {
     let cancellers = girder_core::Cancellers::new();
     let outcome = cancellers.interrupt("nobody");
-    assert!(matches!(outcome, girder_core::InterruptOutcome::Unknown { .. }));
+    assert!(matches!(
+        outcome,
+        girder_core::InterruptOutcome::Unknown { .. }
+    ));
 }
 
 #[test]

@@ -91,21 +91,22 @@ pub fn request_image_dimensions(width: u64, height: u64, max_pixels: u64) -> (u6
             (((projected_width as f64) * (height as f64) / (width as f64)).round()).max(1.0) as u64;
         while projected_width.saturating_mul(projected_height) > max_pixels && projected_width > 1 {
             projected_width -= 1;
-            projected_height =
-                (((projected_width as f64) * (height as f64) / (width as f64)).round()).max(1.0)
-                    as u64;
+            projected_height = (((projected_width as f64) * (height as f64) / (width as f64))
+                .round())
+            .max(1.0) as u64;
         }
         (projected_width, projected_height)
     } else {
         let mut projected_height = ((height as f64) * scale).floor().max(1.0) as u64;
-        let mut projected_width =
-            (((projected_height as f64) * (width as f64) / (height as f64)).round()).max(1.0) as u64;
+        let mut projected_width = (((projected_height as f64) * (width as f64) / (height as f64))
+            .round())
+        .max(1.0) as u64;
         while projected_width.saturating_mul(projected_height) > max_pixels && projected_height > 1
         {
             projected_height -= 1;
-            projected_width =
-                (((projected_height as f64) * (width as f64) / (height as f64)).round()).max(1.0)
-                    as u64;
+            projected_width = (((projected_height as f64) * (width as f64) / (height as f64))
+                .round())
+            .max(1.0) as u64;
         }
         (projected_width, projected_height)
     }
@@ -280,12 +281,12 @@ pub fn normalize_image(
 
     let decoded = decode(data)?;
     let (target_w, target_h) = initial_dimensions(width, height, policy);
-    let resized = if u64::from(decoded.width()) == target_w && u64::from(decoded.height()) == target_h
-    {
-        decoded
-    } else {
-        resize_to(&decoded, target_w, target_h)
-    };
+    let resized =
+        if u64::from(decoded.width()) == target_w && u64::from(decoded.height()) == target_h {
+            decoded
+        } else {
+            resize_to(&decoded, target_w, target_h)
+        };
     let alpha = has_alpha(&resized);
     let (encoded, out_type) = encode_ladder(&resized, alpha, policy.max_bytes)?;
 
@@ -356,8 +357,7 @@ mod tests {
     fn pass_through_keeps_small_png() {
         let bytes = tiny_png(32, 24);
         let policy = NormalizationPolicy::default();
-        let normalized =
-            normalize_image(&bytes, "image/png", 32, 24, &policy).expect("normalize");
+        let normalized = normalize_image(&bytes, "image/png", 32, 24, &policy).expect("normalize");
         assert_eq!(normalized.data, bytes);
         assert_eq!(normalized.media_type, "image/png");
         assert_eq!((normalized.width, normalized.height), (32, 24));

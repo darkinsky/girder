@@ -228,6 +228,10 @@ pub enum ApprovalError {
         /// Why.
         reason: String,
     },
+
+    /// The client cancelled the question instead of choosing allow or reject.
+    #[error("the approval request was cancelled")]
+    Cancelled,
 }
 
 /// The seam a deployment implements to ask a person.

@@ -34,6 +34,9 @@ use crate::llm::{
 /// Default endpoint. Upstream's `PUBLIC_BASE_URL`.
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/anthropic";
 
+/// Failure when sign-out withdraws the account token of a request that is still running.
+const ACCOUNT_SIGNED_OUT: &str = "The DeepSeek account signed out before this request finished. Sign in to DeepSeek to use the account provider.";
+
 /// Default model id.
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 
@@ -157,6 +160,9 @@ pub struct DeepSeekProvider {
     calls: crate::settings::call_config::ConfigTable,
     /// Where `sha256:` image bytes live, when this provider should inline them.
     attachments: Option<std::path::PathBuf>,
+    /// Model route passed to `deepseek-auth` billing. `None` is an unconnected route:
+    /// API key, then account.
+    auth_route: Option<String>,
 }
 
 impl DeepSeekProvider {
@@ -185,6 +191,7 @@ impl DeepSeekProvider {
             client: client(reqwest::redirect::Policy::default())?,
             // A 307 must not forward a session log to another recipient.
             log_client: client(reqwest::redirect::Policy::none())?,
+            auth_route: None,
             session_log_enabled,
             calls: crate::settings::call_config::ConfigTable::new(
                 crate::settings::call_config::CallConfig::default(),
@@ -208,6 +215,21 @@ impl DeepSeekProvider {
     #[must_use]
     pub fn with_session_log(mut self, enabled: bool) -> Self {
         self.session_log_enabled = enabled;
+        self
+    }
+
+    /// Names the `deepseek-auth` route whose connection decides billing order.
+    ///
+    /// An account route tries the account token, then the API key. An API-key route tries only
+    /// the key. Leaving this unset keeps the unconnected order: key, then account, which is what
+    /// lets a signed-in account authenticate when no API key is stored.
+    ///
+    /// [`crate::credentials::deepseek_auth::OFFICIAL_API_KEY_ROUTE`] (`deepseek-official`) is
+    /// connected automatically on the first inference call. Passing that name here bills the
+    /// official key only.
+    #[must_use]
+    pub fn with_auth_route(mut self, route: impl Into<String>) -> Self {
+        self.auth_route = Some(route.into());
         self
     }
 
@@ -547,7 +569,14 @@ impl DeepSeekProvider {
             "anthropic-version".to_owned(),
             self.config.anthropic_version.clone(),
         );
-        headers.insert("x-api-key".to_owned(), self.config.api_key.clone());
+        if self.config.api_key.is_empty()
+            && let Some(token) =
+                crate::credentials::deepseek_auth::account_token_for_url(&self.config.endpoint())
+        {
+            headers.insert("x-dsh-auth-token".to_owned(), token);
+        } else {
+            headers.insert("x-api-key".to_owned(), self.config.api_key.clone());
+        }
         crate::llm::deepseek_files::file_scope(
             &self.config.base_url,
             &crate::llm::deepseek_files::scope_credentials(&headers),
@@ -823,6 +852,7 @@ impl LlmProvider for DeepSeekProvider {
         let log = log.filter(|_| self.session_log_enabled && request.purpose.is_none());
         let url = self.config.endpoint();
         let key = self.config.api_key.clone();
+        let auth_route = self.auth_route.clone();
         let version = self.config.anthropic_version.clone();
         let client = self.client.clone();
         let log_client = self.log_client.clone();
@@ -845,26 +875,45 @@ impl LlmProvider for DeepSeekProvider {
             } else {
                 client
             };
-            let response = client
-                .post(&url)
-                .header("x-api-key", key)
+            let credential = crate::credentials::deepseek_auth::authorize_inference(
+                &url,
+                &key,
+                auth_route.as_deref(),
+            )
+            .await
+            .map_err(|error| LlmError::Provider(error.to_string()))?;
+            let mut request = client.post(&url);
+            for (name, value) in &credential.headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let send = request
                 .header("anthropic-version", version)
                 .header("accept", "text/event-stream")
                 .header("content-type", "application/json")
                 .json(&body)
-                .send()
-                .await
-                .map_err(|error| {
+                .send();
+            tokio::pin!(send);
+            let response = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(LlmError::Cancelled),
+                () = credential.until_revoked() => {
+                    return Err(LlmError::Provider(ACCOUNT_SIGNED_OUT.to_owned()));
+                }
+                result = &mut send => result.map_err(|error| {
                     if cancel.is_cancelled() {
                         LlmError::Cancelled
                     } else {
                         LlmError::Provider(format!("request failed: {error}"))
                     }
-                })?;
+                })?,
+            };
 
             if !response.status().is_success() {
                 let status = response.status();
                 let text = response.text().await.unwrap_or_default();
+                if status.as_u16() == 401 {
+                    credential.reject().await;
+                }
                 return Err(LlmError::Provider(format!(
                     "HTTP {status}: {}",
                     text.trim()
@@ -891,23 +940,34 @@ impl LlmProvider for DeepSeekProvider {
                 let mut parser = SseParser::default();
                 let mut stream = Box::pin(stream);
                 let mut translator = Translator::default();
+                let mut revoked = std::pin::pin!(credential.until_revoked());
 
-                while let Some(chunk) = stream.next().await {
-                    if cancel.is_cancelled() {
-                        yield Err(LlmError::Cancelled);
-                        return;
-                    }
-                    match chunk {
-                        Ok(bytes) => {
-                            for event in parser.feed(&bytes) {
-                                for outcome in translator.translate(&event) {
-                                    yield outcome;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            yield Err(LlmError::Cancelled);
+                            return;
+                        }
+                        () = &mut revoked => {
+                            yield Err(LlmError::Provider(ACCOUNT_SIGNED_OUT.to_owned()));
+                            return;
+                        }
+                        chunk = stream.next() => {
+                            let Some(chunk) = chunk else { break; };
+                            match chunk {
+                                Ok(bytes) => {
+                                    for event in parser.feed(&bytes) {
+                                        for outcome in translator.translate(&event) {
+                                            yield outcome;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    yield Err(LlmError::Provider(format!("stream error: {error}")));
+                                    return;
                                 }
                             }
-                        }
-                        Err(error) => {
-                            yield Err(LlmError::Provider(format!("stream error: {error}")));
-                            return;
                         }
                     }
                 }
@@ -1302,5 +1362,172 @@ mod attachment_wire_tests {
             "{missing_text}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod account_inference_tests {
+    use std::sync::Arc;
+
+    use super::{ACCOUNT_SIGNED_OUT, DeepSeekConfig, DeepSeekProvider};
+    use crate::credentials::account::{
+        ACCOUNT_GRANT_KEY, CredentialRecord, CredentialSource, MemoryCredentialSource,
+    };
+    use crate::credentials::account_rpc::AccountTransport;
+    use crate::credentials::account_signin::Hub;
+    use crate::credentials::deepseek_auth::{DeepSeekAuth, scope};
+    use crate::llm::{LlmProvider, LlmRequest};
+
+    fn granted(
+        origin: &str,
+        inference: &str,
+    ) -> (Arc<MemoryCredentialSource>, Arc<Hub>, Arc<DeepSeekAuth>) {
+        let store = Arc::new(MemoryCredentialSource::new());
+        store
+            .write_record(
+                ACCOUNT_GRANT_KEY,
+                &CredentialRecord {
+                    kind: "grant".to_owned(),
+                    payload: serde_json::json!({
+                        "version": 1,
+                        "token": "tok_visible",
+                        "issuer": origin,
+                    }),
+                },
+            )
+            .expect("grant");
+        let hub = Arc::new(Hub::with_transport(
+            Some(origin.to_owned()),
+            store.clone(),
+            AccountTransport {
+                inference_origin: Some(inference.to_owned()),
+                ..AccountTransport::default()
+            },
+        ));
+        let auth = Arc::new(DeepSeekAuth::new(store.clone(), Some(Arc::clone(&hub))));
+        (store, hub, auth)
+    }
+
+    #[tokio::test]
+    async fn a_401_rejects_the_account_token() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut bytes = [0_u8; 1024];
+            let _ = socket.read(&mut bytes);
+            let body = r#"{"error":{"message":"invalid api key"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes());
+        });
+        let inference = format!("http://{address}");
+        let (store, _hub, auth) = granted("http://127.0.0.1:9", &inference);
+        let provider =
+            DeepSeekProvider::new(DeepSeekConfig::new(&inference, "")).expect("provider");
+        let Err(error) = scope(auth, async move {
+            provider
+                .stream(
+                    LlmRequest::new("deepseek-chat", vec![]),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+        })
+        .await
+        else {
+            panic!("a 401 must fail the call");
+        };
+        let message = error.to_string();
+        assert!(message.contains("401"), "{message}");
+        assert!(message.contains("invalid api key"), "{message}");
+        assert!(
+            store
+                .read_record(ACCOUNT_GRANT_KEY)
+                .expect("read")
+                .is_none()
+        );
+        assert!(store.expiry_seq() > 0);
+    }
+
+    #[tokio::test]
+    async fn sign_out_cancels_the_request_carrying_the_token() {
+        use std::io::Read;
+        use std::sync::Mutex;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut bytes = [0_u8; 2048];
+            let _ = socket.read(&mut bytes);
+            *recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                String::from_utf8_lossy(&bytes).into_owned();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        let inference = format!("http://{address}");
+        let (store, hub, auth) = granted("http://127.0.0.1:9", &inference);
+        let provider =
+            DeepSeekProvider::new(DeepSeekConfig::new(&inference, "")).expect("provider");
+        let request = scope(Arc::clone(&auth), async move {
+            provider
+                .stream(
+                    LlmRequest::new("deepseek-chat", vec![]),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::pin!(request);
+        let started = std::time::Instant::now();
+        loop {
+            let traffic = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if traffic.contains("x-dsh-auth-token: tok_visible")
+                || started.elapsed() > std::time::Duration::from_secs(2)
+            {
+                break;
+            }
+            tokio::select! {
+                biased;
+                result = &mut request => {
+                    let _ = result;
+                    panic!("request ended before sign-out");
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
+        let traffic = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            traffic.contains("x-dsh-auth-token: tok_visible"),
+            "{traffic}"
+        );
+        hub.sign_out(store.as_ref(), &serde_json::json!({}))
+            .await
+            .expect("sign out");
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(2), request.as_mut())
+            .await
+            .expect("sign-out cancels the request");
+        let Err(error) = finished else {
+            panic!("sign-out must fail the in-flight request");
+        };
+        assert!(error.to_string().contains(ACCOUNT_SIGNED_OUT), "{}", error);
     }
 }

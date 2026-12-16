@@ -709,7 +709,9 @@ async fn follow_changes(
         match girder_core::workspace::watch::plan_watch(Some(&root), requested, initial.as_ref()) {
             Ok(plan) => plan,
             Err(error) => {
-                let _ = open.fail(failed(format!("{}: {error}", error.code()))).await;
+                let _ = open
+                    .fail(failed(format!("{}: {error}", error.code())))
+                    .await;
                 return;
             }
         };

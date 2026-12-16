@@ -122,10 +122,11 @@ impl SshSubprocess {
 
     /// Runs a remote command line to completion.
     pub async fn run(&self, line: impl Into<String>) -> Result<Outcome, SshError> {
-        let mut command = Command::new(self.host.clone(), line).ok_or_else(|| SshError::Unreachable {
-            host: self.host.display(),
-            reason: "blank remote command".to_owned(),
-        })?;
+        let mut command =
+            Command::new(self.host.clone(), line).ok_or_else(|| SshError::Unreachable {
+                host: self.host.display(),
+                reason: "blank remote command".to_owned(),
+            })?;
         if let Some(cwd) = &self.cwd {
             command = command.in_directory(cwd.clone());
         }
@@ -149,7 +150,13 @@ impl SshSubprocess {
                 reason: format!("remote executable `{name}` not found"),
             });
         }
-        let path = outcome.stdout.lines().next().unwrap_or("").trim().to_owned();
+        let path = outcome
+            .stdout
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         if path.is_empty() {
             return Err(SshError::Unreachable {
                 host: self.host.display(),

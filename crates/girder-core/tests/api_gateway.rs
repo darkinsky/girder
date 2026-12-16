@@ -888,7 +888,6 @@ fn a_wire_claim_cannot_become_an_authorised_call() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod api {
     pub use super::gateway_gap as gateway;

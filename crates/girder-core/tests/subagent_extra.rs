@@ -767,7 +767,6 @@ fn session_ids_are_validated_where_they_are_built() {
     assert!(!is_session_id("has space"));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod subagent {
     pub use super::subagent_extra_gap as extra;

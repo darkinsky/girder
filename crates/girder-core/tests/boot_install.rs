@@ -1183,7 +1183,6 @@ fn omission_admits_every_platform_and_a_declaration_excludes_the_rest() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod boot {
     pub use super::boot_gap as install;

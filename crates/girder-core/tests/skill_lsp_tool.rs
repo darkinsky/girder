@@ -140,7 +140,10 @@ async fn a_loaded_skill_names_its_files_without_inlining_them() {
 
     assert!(out.contains("template.md"), "{out}");
     assert!(out.contains("checklist.txt"), "{out}");
-    assert!(!out.contains("# heading"), "the file's contents must not be inlined: {out}");
+    assert!(
+        !out.contains("# heading"),
+        "the file's contents must not be inlined: {out}"
+    );
 }
 
 #[tokio::test]
@@ -177,7 +180,11 @@ async fn an_unknown_name_in_an_empty_registry_says_no_skills_exist() {
     let result = run_skill(&registry, serde_json::json!({"name": "review"})).await;
 
     assert!(result.is_error);
-    assert!(text_of(&result).contains("no skills"), "{}", text_of(&result));
+    assert!(
+        text_of(&result).contains("no skills"),
+        "{}",
+        text_of(&result)
+    );
 }
 
 #[test]
@@ -185,8 +192,14 @@ fn the_skill_schema_declares_name_as_required() {
     let registry = skills_registry(StaticSkills::new("builtin", 0));
 
     let tool = skill_tool(registry);
-    let required = tool.parameters["required"].as_array().expect("required array");
-    assert!(required.iter().any(|field| field == "name"), "{:?}", tool.parameters);
+    let required = tool.parameters["required"]
+        .as_array()
+        .expect("required array");
+    assert!(
+        required.iter().any(|field| field == "name"),
+        "{:?}",
+        tool.parameters
+    );
     assert!(tool.parameters["properties"]["name"].is_object());
     assert!(tool.is_concurrency_safe.is_some());
 }
@@ -530,7 +543,11 @@ async fn a_missing_path_is_refused() {
     .expect("a lookup is a result");
 
     assert!(result.is_error);
-    assert!(text_of(&result).contains("file_path"), "{}", text_of(&result));
+    assert!(
+        text_of(&result).contains("file_path"),
+        "{}",
+        text_of(&result)
+    );
 }
 
 #[tokio::test]
@@ -551,7 +568,11 @@ async fn an_unreadable_file_is_refused_with_its_path() {
     .expect("a lookup is a result");
 
     assert!(result.is_error);
-    assert!(text_of(&result).contains("absent.rs"), "{}", text_of(&result));
+    assert!(
+        text_of(&result).contains("absent.rs"),
+        "{}",
+        text_of(&result)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

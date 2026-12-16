@@ -359,10 +359,18 @@ async fn waiting_on_a_running_child_times_out_without_pretending_it_finished() {
     let tool = subagent_wait_tool(Arc::clone(&registry));
     let result = call(&tool, serde_json::json!({ "agent": id, "timeout_ms": 1 })).await;
 
-    assert!(!result.is_error, "upstream wait_agent reports timedOut=true cleanly");
+    assert!(
+        !result.is_error,
+        "upstream wait_agent reports timedOut=true cleanly"
+    );
     let text = text_of(&result);
     assert!(text.contains("still running"), "{text}");
-    assert_eq!(result.value, Some(girder_core::ToolValue::Json(serde_json::json!({ "timedOut": true, "agent": id }))));
+    assert_eq!(
+        result.value,
+        Some(girder_core::ToolValue::Json(
+            serde_json::json!({ "timedOut": true, "agent": id })
+        ))
+    );
     assert!(registry.get(&id).expect("recorded").is_running());
 }
 
@@ -400,10 +408,7 @@ async fn waiting_on_an_unknown_id_says_where_to_look() {
     assert!(result.is_error);
     let text = text_of(&result);
     assert!(text.contains("sa-404"), "{text}");
-    assert!(
-        text.contains("list_agents"),
-        "say what to do next: {text}"
-    );
+    assert!(text.contains("list_agents"), "say what to do next: {text}");
 }
 
 #[tokio::test]
@@ -411,7 +416,10 @@ async fn waiting_without_running_agents_returns_cleanly() {
     let tool = subagent_wait_tool(SubagentRegistry::shared());
     let result = call(&tool, serde_json::json!({})).await;
     assert!(!result.is_error, "{result:?}");
-    assert!(text_of(&result).contains("no running subagents"), "{result:?}");
+    assert!(
+        text_of(&result).contains("no running subagents"),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

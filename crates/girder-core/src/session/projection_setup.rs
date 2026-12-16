@@ -184,8 +184,7 @@ fn apply_timed_overrides(
         Arc::new(SliceClock(times.to_vec()));
     let stats = crate::session::stats_rollup::StatsProjection::new(Arc::clone(&clock));
     let meta = crate::session::top::SessionListMetadataProjection::new(Arc::clone(&clock));
-    let timing =
-        crate::subagent::descriptor::SubagentTimingProjection::new(Arc::clone(&clock));
+    let timing = crate::subagent::descriptor::SubagentTimingProjection::new(Arc::clone(&clock));
     let targets: [&dyn Projection; 3] = [&stats, &meta, &timing];
     for target in targets {
         if summary_only && !target.in_summary() {
@@ -313,8 +312,9 @@ impl Projection for AnsweredRouteProjection {
         let SessionEvent::AssistantMessage { message } = event else {
             return state;
         };
-        let crate::session::message::MessageSource::Model { provider, model, .. } =
-            &message.source
+        let crate::session::message::MessageSource::Model {
+            provider, model, ..
+        } = &message.source
         else {
             return state;
         };

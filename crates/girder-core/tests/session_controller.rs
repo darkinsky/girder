@@ -749,7 +749,6 @@ fn an_error_renders_its_code_and_detail() {
     assert!(erased.to_string().contains("nope"));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_controller_gap as controller;

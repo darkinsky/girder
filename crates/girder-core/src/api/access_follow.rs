@@ -49,10 +49,7 @@ impl CapabilityGraph {
         capabilities: impl IntoIterator<Item = Capability>,
     ) {
         let key = format!("{namespace}/{method}");
-        self.methods
-            .entry(key)
-            .or_default()
-            .extend(capabilities);
+        self.methods.entry(key).or_default().extend(capabilities);
     }
 
     /// Capabilities required for one method, if declared.
@@ -66,12 +63,7 @@ impl CapabilityGraph {
     /// Undeclared methods are allowed: the graph is additive, not a deny-by-default firewall —
     /// [`crate::api::remote::RemoteRegistry`] already refuses unknown methods.
     #[must_use]
-    pub fn allows(
-        &self,
-        namespace: &str,
-        method: &str,
-        held: &BTreeSet<Capability>,
-    ) -> bool {
+    pub fn allows(&self, namespace: &str, method: &str, held: &BTreeSet<Capability>) -> bool {
         match self.required(namespace, method) {
             None => true,
             Some(needed) => needed.iter().all(|cap| held.contains(cap)),
@@ -103,11 +95,7 @@ pub fn when_allowed(
     allowed: bool,
     on_allow: impl FnOnce() -> Vec<Effect> + Send,
 ) -> WhenAllowedHandle {
-    let effects = if allowed {
-        on_allow()
-    } else {
-        Vec::new()
-    };
+    let effects = if allowed { on_allow() } else { Vec::new() };
     WhenAllowedHandle {
         inner: Arc::new(Mutex::new(Some(effects))),
         was_allowed: allowed,

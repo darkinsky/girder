@@ -115,7 +115,10 @@ impl ExportSessionHeader {
 /// Serializes events as canonical JSONL: one physical header line, then one event per line,
 /// with a trailing newline (DSH `serializeSessionLog`).
 #[must_use]
-pub fn serialize_session_log_jsonl(header: &ExportSessionHeader, events: &[SessionEvent]) -> String {
+pub fn serialize_session_log_jsonl(
+    header: &ExportSessionHeader,
+    events: &[SessionEvent],
+) -> String {
     let mut out = String::new();
     out.push_str(&header.to_header_line().to_string());
     out.push('\n');
@@ -440,11 +443,7 @@ mod tests {
             &[],
             &[child],
             &[],
-            &[(
-                "sha256:abcd1234".to_owned(),
-                b"PDF".to_vec(),
-                "notes.pdf",
-            )],
+            &[("sha256:abcd1234".to_owned(), b"PDF".to_vec(), "notes.pdf")],
             &missing,
         );
         assert!(
@@ -459,9 +458,6 @@ mod tests {
             zip.windows(ATTACHMENTS_MISSING_FILENAME.len())
                 .any(|w| w == ATTACHMENTS_MISSING_FILENAME.as_bytes())
         );
-        assert_eq!(
-            session_log_zip_filename("root"),
-            "dsh-session-root.zip"
-        );
+        assert_eq!(session_log_zip_filename("root"), "dsh-session-root.zip");
     }
 }

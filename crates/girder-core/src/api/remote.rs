@@ -109,9 +109,7 @@ impl RemoteError {
             Self::UnknownMethod { .. } => {
                 std::borrow::Cow::Borrowed("gateway/invocation-unavailable")
             }
-            Self::NotImplemented { .. } => {
-                std::borrow::Cow::Borrowed("gateway/method-unavailable")
-            }
+            Self::NotImplemented { .. } => std::borrow::Cow::Borrowed("gateway/method-unavailable"),
             Self::InvalidArguments { .. } => {
                 std::borrow::Cow::Borrowed("gateway/arguments-invalid")
             }
@@ -562,10 +560,7 @@ impl RemoteRegistry {
     }
 
     /// Mounts a capability graph consulted by [`Self::authorise`].
-    pub fn set_capability_graph(
-        &mut self,
-        graph: crate::api::access_follow::CapabilityGraph,
-    ) {
+    pub fn set_capability_graph(&mut self, graph: crate::api::access_follow::CapabilityGraph) {
         self.capability_graph = Some(graph);
     }
 
@@ -585,10 +580,8 @@ impl RemoteRegistry {
         peer: impl Into<String>,
         capabilities: impl IntoIterator<Item = crate::api::access_follow::Capability>,
     ) {
-        self.peer_capabilities.insert(
-            peer.into(),
-            capabilities.into_iter().collect(),
-        );
+        self.peer_capabilities
+            .insert(peer.into(), capabilities.into_iter().collect());
     }
 
     /// Turns resource-resolution refusals on or off.
@@ -2571,22 +2564,27 @@ fn register_follow_with_attachments(
         Box::pin(async move {
             let args = call_fields(&open.call.args).clone();
             let Some(session_id) = follow_session_id(&args) else {
-                let _ = open.fail(RemoteError::InvalidArguments {
-                    namespace: "session".to_owned(),
-                    method: "follow".to_owned(),
-                    message: "`address.sessionId` or subagent `address.childSessionId` is required"
-                        .to_owned(),
-                }).await;
+                let _ = open
+                    .fail(RemoteError::InvalidArguments {
+                        namespace: "session".to_owned(),
+                        method: "follow".to_owned(),
+                        message:
+                            "`address.sessionId` or subagent `address.childSessionId` is required"
+                                .to_owned(),
+                    })
+                    .await;
                 return;
             };
             let history_request: SessionPageRequest = match serde_json::from_value(args.clone()) {
                 Ok(request) => request,
                 Err(error) => {
-                    let _ = open.fail(RemoteError::InvalidArguments {
-                        namespace: "session".to_owned(),
-                        method: "follow".to_owned(),
-                        message: error.to_string(),
-                    }).await;
+                    let _ = open
+                        .fail(RemoteError::InvalidArguments {
+                            namespace: "session".to_owned(),
+                            method: "follow".to_owned(),
+                            message: error.to_string(),
+                        })
+                        .await;
                     return;
                 }
             };
@@ -2748,7 +2746,9 @@ fn register_follow_with_attachments(
                             &times,
                             &mut cursor,
                             attachments.as_deref(),
-                        ).await {
+                        )
+                        .await
+                        {
                             return;
                         }
                     }
@@ -2771,7 +2771,9 @@ fn register_follow_with_attachments(
                     &[],
                     &mut cursor,
                     attachments.as_deref(),
-                ).await {
+                )
+                .await
+                {
                     return;
                 }
                 tokio::select! {
@@ -4528,10 +4530,13 @@ pub fn register_job_methods(
                 notified.as_mut().enable();
                 let rows = job_list_value(&jobs, session_id.as_deref());
                 if rows != previous {
-                    if !open.push(serde_json::json!({
-                        "type": "rows",
-                        "jobs": rows["jobs"],
-                    })).await {
+                    if !open
+                        .push(serde_json::json!({
+                            "type": "rows",
+                            "jobs": rows["jobs"],
+                        }))
+                        .await
+                    {
                         return;
                     }
                     previous = rows;
@@ -5453,8 +5458,7 @@ mod resource_admission_tests {
             [crate::api::access_follow::Capability::new("session.write").expect("name")],
         );
 
-        let mut registry = RemoteRegistry::new()
-            .with_capability_graph(graph);
+        let mut registry = RemoteRegistry::new().with_capability_graph(graph);
         registry.register("session", "delete", |_call| {
             Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
         });

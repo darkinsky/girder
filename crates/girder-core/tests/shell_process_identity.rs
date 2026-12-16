@@ -667,7 +667,6 @@ fn a_real_child_is_alive_while_running_and_not_after_reaping() {
     assert!(!is_alive(&probe, &identity));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod shell {
     pub use super::subprocess_gap as process_identity;

@@ -30,7 +30,8 @@ pub(super) enum PlatformError {
     Failed(&'static str),
 }
 
-/// Reads the token from a stored grant. A raw token is accepted; a JSON grant must name this origin.
+/// Reads the token from a stored grant string. Tests cover the legacy shape; live reads use records.
+#[cfg(test)]
 pub(super) fn grant_token(raw: &str, origin: &str) -> Result<String, &'static str> {
     let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
         return if token_text(raw) {
@@ -170,6 +171,7 @@ pub(super) async fn read_profile(
     origin: &str,
     token: &str,
     headers: &HeaderPairs,
+    timeout: Duration,
 ) -> Result<Value, PlatformError> {
     let data = authed(
         origin,
@@ -178,15 +180,25 @@ pub(super) async fn read_profile(
         token,
         headers,
         None,
+        timeout,
     )
     .await?;
     project_profile(&data).ok_or(PlatformError::Failed("protocol"))
+}
+
+/// Projects an `auth_exchange` user into the profile shape, or `None` when it does not parse.
+///
+/// An invalid optional user does not discard a token that already exchanged.
+#[must_use]
+pub(super) fn profile_from_user(value: &Value) -> Option<Value> {
+    project_profile(value)
 }
 
 pub(super) async fn read_balance(
     origin: &str,
     token: &str,
     headers: &HeaderPairs,
+    timeout: Duration,
 ) -> Result<Value, PlatformError> {
     let data = authed(
         origin,
@@ -195,6 +207,7 @@ pub(super) async fn read_balance(
         token,
         headers,
         None,
+        timeout,
     )
     .await?;
     let normal = wallets(data.get("normal_wallets")).ok_or(PlatformError::Failed("protocol"))?;
@@ -206,6 +219,7 @@ pub(super) async fn read_notifications(
     origin: &str,
     token: &str,
     headers: &HeaderPairs,
+    timeout: Duration,
 ) -> Result<Value, PlatformError> {
     let data = authed(
         origin,
@@ -214,6 +228,7 @@ pub(super) async fn read_notifications(
         token,
         headers,
         None,
+        timeout,
     )
     .await?;
     let delay = data
@@ -240,6 +255,7 @@ pub(super) async fn read_notification_content(
     token: &str,
     id: &str,
     headers: &HeaderPairs,
+    timeout: Duration,
 ) -> Result<Value, PlatformError> {
     if !notification_id(id) {
         return Err(PlatformError::Failed("protocol"));
@@ -248,7 +264,7 @@ pub(super) async fn read_notification_content(
         "/api/v0/users/notifications/content?id={}",
         encode_component(id)
     );
-    let data = authed(origin, "GET", &path, token, headers, None).await?;
+    let data = authed(origin, "GET", &path, token, headers, None, timeout).await?;
     let projected = project_notification(&data).ok_or(PlatformError::Failed("protocol"))?;
     if projected.get("id").and_then(Value::as_str) != Some(id) {
         return Err(PlatformError::Failed("protocol"));
@@ -262,6 +278,7 @@ pub(super) async fn report_event(
     id: &str,
     event: &str,
     headers: &HeaderPairs,
+    timeout: Duration,
 ) -> Result<(), PlatformError> {
     if !notification_id(id) || !matches!(event, "displayed" | "cta_clicked" | "dismissed") {
         return Err(PlatformError::Failed("protocol"));
@@ -273,6 +290,7 @@ pub(super) async fn report_event(
         token,
         headers,
         Some(json!({ "notification_id": id, "type": event })),
+        timeout,
     )
     .await?;
     if data.get("acked").and_then(Value::as_bool).is_none() {
@@ -285,6 +303,7 @@ pub(super) async fn logout(
     origin: &str,
     token: &str,
     headers: &HeaderPairs,
+    timeout: Duration,
 ) -> Result<(), PlatformError> {
     authed(
         origin,
@@ -293,6 +312,7 @@ pub(super) async fn logout(
         token,
         headers,
         None,
+        timeout,
     )
     .await?;
     Ok(())
@@ -305,10 +325,11 @@ pub(super) async fn revoke_again(
     headers: &HeaderPairs,
     extra_retries: u32,
     delay: Duration,
+    timeout: Duration,
 ) {
     for attempt in 0..extra_retries {
         tokio::time::sleep(delay.saturating_mul(1_u32 << attempt.min(5))).await;
-        if logout(origin, token, headers).await.is_ok() {
+        if logout(origin, token, headers, timeout).await.is_ok() {
             return;
         }
     }
@@ -321,10 +342,11 @@ async fn authed(
     token: &str,
     headers: &HeaderPairs,
     body: Option<Value>,
+    timeout: Duration,
 ) -> Result<Value, PlatformError> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .build()
         .map_err(|_| PlatformError::Failed("network"))?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
@@ -573,6 +595,7 @@ fn encode_component(value: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn token_text(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
@@ -733,6 +756,7 @@ mod tests {
             &Vec::new(),
             2,
             std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(30),
         )
         .await;
         assert_eq!(

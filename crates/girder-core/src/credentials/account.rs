@@ -381,6 +381,52 @@ pub trait CredentialSource: Send + Sync {
     fn reveal(&self, _reference: &str) -> Option<String> {
         None
     }
+
+    /// Reads one credential record. API keys stay in [`Self::reveal`]; grants live here.
+    ///
+    /// `Ok(None)` is an absent key. `Err` is a store failure, not a missing key.
+    fn read_record(&self, _key: &str) -> Result<Option<CredentialRecord>, String> {
+        Ok(None)
+    }
+
+    /// Writes one credential record, replacing any record already stored at `key`.
+    fn write_record(&self, key: &str, _record: &CredentialRecord) -> Result<(), String> {
+        let _ = key;
+        Err("this credential source does not store records".to_owned())
+    }
+
+    /// Removes one credential record.
+    ///
+    /// `Ok(true)` when a record was removed. An absent key is `Ok(false)`.
+    fn delete_record(&self, _key: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// How many times the DeepSeek account grant record has been written or deleted.
+    ///
+    /// `account.watch` uses this for `credentials-changed`. Reference writes do not advance it.
+    fn grant_revision(&self) -> u64 {
+        0
+    }
+
+    /// Wakes `account.watch` after [`Self::grant_revision`] advances.
+    fn grant_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+
+    /// Records that the server rejected the stored account grant.
+    ///
+    /// Unset and sign-out do not call this. `account.watchExpiry` is the only reader.
+    fn notify_session_expired(&self) {}
+}
+
+/// One credential record as stored under `records:` (`{kind, payload}`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CredentialRecord {
+    /// `grant` for an account login or a device id.
+    pub kind: String,
+    /// Owner-defined JSON. The account grant is `{version, token, issuer}`.
+    pub payload: serde_json::Value,
 }
 
 /// A source that keeps values in this process's memory.
@@ -397,10 +443,16 @@ pub struct MemoryCredentialSource {
     /// where a value came from, and a source that forgot it would report `configured` with no
     /// provenance — which is the one fact a "which layer is winning" bug needs.
     values: RwLock<BTreeMap<String, (String, String)>>,
+    /// Grant records, keyed by the upstream record id (`deepseek-account-platform/default`).
+    records: RwLock<BTreeMap<String, CredentialRecord>>,
     revision: AtomicU64,
     /// Waiters registered by `account.watch`.
     changed: Arc<tokio::sync::Notify>,
-    /// Removals of the DeepSeek account credential. Other references do not advance it.
+    /// Account grant record writes and deletes. Reference changes do not advance it.
+    grant_revision: AtomicU64,
+    /// Waiters for [`Self::grant_revision`].
+    grant_changed: Arc<tokio::sync::Notify>,
+    /// Server-rejected account grants. Sign-out does not advance it.
     expiry_seq: AtomicU64,
     /// Waiters registered by `account.watchExpiry`.
     expiry: Arc<tokio::sync::Notify>,
@@ -410,8 +462,11 @@ impl Default for MemoryCredentialSource {
     fn default() -> Self {
         Self {
             values: RwLock::new(BTreeMap::new()),
+            records: RwLock::new(BTreeMap::new()),
             revision: AtomicU64::new(0),
             changed: Arc::new(tokio::sync::Notify::new()),
+            grant_revision: AtomicU64::new(0),
+            grant_changed: Arc::new(tokio::sync::Notify::new()),
             expiry_seq: AtomicU64::new(0),
             expiry: Arc::new(tokio::sync::Notify::new()),
         }
@@ -447,6 +502,21 @@ impl MemoryCredentialSource {
     fn write(&self) -> RwLockWriteGuard<'_, BTreeMap<String, (String, String)>> {
         self.values.write().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn records(&self) -> RwLockReadGuard<'_, BTreeMap<String, CredentialRecord>> {
+        self.records.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn records_mut(&self) -> RwLockWriteGuard<'_, BTreeMap<String, CredentialRecord>> {
+        self.records.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bump_grant(&self, key: &str) {
+        if key == ACCOUNT_GRANT_KEY {
+            self.grant_revision.fetch_add(1, Ordering::Relaxed);
+            self.grant_changed.notify_waiters();
+        }
+    }
 }
 
 impl CredentialSource for MemoryCredentialSource {
@@ -474,10 +544,6 @@ impl CredentialSource for MemoryCredentialSource {
         if removed {
             self.revision.fetch_add(1, Ordering::Relaxed);
             self.changed.notify_waiters();
-            if reference == DEEPSEEK_ACCOUNT_REFERENCE {
-                self.expiry_seq.fetch_add(1, Ordering::Release);
-                self.expiry.notify_waiters();
-            }
         }
         Ok(removed)
     }
@@ -504,11 +570,56 @@ impl CredentialSource for MemoryCredentialSource {
             .map(|(value, _)| value.clone())
             .filter(|value| !value.is_empty())
     }
+
+    fn read_record(&self, key: &str) -> Result<Option<CredentialRecord>, String> {
+        Ok(self.records().get(key).cloned())
+    }
+
+    fn write_record(&self, key: &str, record: &CredentialRecord) -> Result<(), String> {
+        self.records_mut().insert(key.to_owned(), record.clone());
+        self.bump_grant(key);
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<crate::credentials::RecordUpdated>(key.to_owned());
+        }
+        Ok(())
+    }
+
+    fn delete_record(&self, key: &str) -> Result<bool, String> {
+        let removed = self.records_mut().remove(key).is_some();
+        if removed {
+            self.bump_grant(key);
+            if let Some(bus) = crate::session::event_bus() {
+                bus.emit::<crate::credentials::RecordUpdated>(key.to_owned());
+            }
+        }
+        Ok(removed)
+    }
+
+    fn grant_revision(&self) -> u64 {
+        self.grant_revision.load(Ordering::Relaxed)
+    }
+
+    fn grant_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.grant_changed))
+    }
+
+    fn notify_session_expired(&self) {
+        self.expiry_seq.fetch_add(1, Ordering::Release);
+        self.expiry.notify_waiters();
+    }
 }
 
-/// The credential reference that stores the DeepSeek account grant.
+/// Record key of the DeepSeek account grant.
 ///
-/// Removing this reference is the local signal `account.watchExpiry` forwards as `session-expired`.
+/// Upstream `credentialKey('deepseek-account-platform', 'default')`.
+pub const ACCOUNT_GRANT_KEY: &str = "deepseek-account-platform/default";
+
+/// Record key of the stable device id sent to `auth_exchange`.
+pub const ACCOUNT_DEVICE_KEY: &str = "deepseek-account-platform/device";
+
+/// Legacy reference that stored the grant as a JSON string in `refs`.
+///
+/// Read once and copied into [`ACCOUNT_GRANT_KEY`]. New writes do not use it.
 pub const DEEPSEEK_ACCOUNT_REFERENCE: &str = "deepseek-account";
 
 /// The source a deployment gets when it configures none.

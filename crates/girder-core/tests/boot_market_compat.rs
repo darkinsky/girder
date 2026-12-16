@@ -2298,7 +2298,6 @@ fn a_listing_projects_the_plugin_it_was_given() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod boot {
     pub use super::boot_gap as install;

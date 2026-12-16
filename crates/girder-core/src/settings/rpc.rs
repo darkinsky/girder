@@ -479,9 +479,7 @@ pub fn register_settings_methods_with_bus(
                         "path": path.display().to_string(),
                     }))
                 }
-                Err(reason) => Err(RemoteError::Failed(format!(
-                    "settings/no-opener: {reason}"
-                ))),
+                Err(reason) => Err(RemoteError::Failed(format!("settings/no-opener: {reason}"))),
             }
         })
     });

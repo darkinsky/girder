@@ -110,12 +110,13 @@ impl ProductAnalyticsService {
 
 fn parse_event(args: &Value) -> Result<ProductEvent, RemoteError> {
     let candidate = args.get("event").unwrap_or(args);
-    let event: ProductEvent =
-        serde_json::from_value(candidate.clone()).map_err(|error| RemoteError::InvalidArguments {
+    let event: ProductEvent = serde_json::from_value(candidate.clone()).map_err(|error| {
+        RemoteError::InvalidArguments {
             namespace: NAMESPACE.to_owned(),
             method: REPORT_METHOD.to_owned(),
             message: error.to_string(),
-        })?;
+        }
+    })?;
     if event.event_name.trim().is_empty() {
         return Err(RemoteError::InvalidArguments {
             namespace: NAMESPACE.to_owned(),
@@ -173,7 +174,11 @@ pub fn register_product_analytics_methods(
         Box::pin(async move { Ok(Value::Bool(svc.enabled())) })
     });
 
-    registry.declare(NAMESPACE, WATCH_POLICY_METHOD, Declaration::read("analytics"));
+    registry.declare(
+        NAMESPACE,
+        WATCH_POLICY_METHOD,
+        Declaration::read("analytics"),
+    );
     let svc = Arc::clone(service);
     registry.register_stream(NAMESPACE, WATCH_POLICY_METHOD, move |open| {
         let svc = Arc::clone(&svc);

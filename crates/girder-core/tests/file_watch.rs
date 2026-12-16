@@ -294,8 +294,7 @@ fn a_watcher_exposes_its_configuration_and_baseline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod fs {
-    pub use super::file_watch as file_watch;
+    pub use super::file_watch;
 }

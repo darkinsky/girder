@@ -231,7 +231,11 @@ async fn two_runs_get_distinct_ids() {
     let tool = girder_core::workflow_tool(Arc::clone(&registry));
 
     for _ in 0..2 {
-        let result = call(&tool, json!({"script": "s()", "meta": meta(&unique("distinct"))})).await;
+        let result = call(
+            &tool,
+            json!({"script": "s()", "meta": meta(&unique("distinct"))}),
+        )
+        .await;
         assert!(!result.is_error, "{}", text_of(&result));
     }
 

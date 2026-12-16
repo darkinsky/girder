@@ -134,7 +134,6 @@ fn item<'a>(response: &'a Value, id: &str) -> &'a Value {
 
 // ---- the round trip ---------------------------------------------------------------------------
 
-
 #[tokio::test]
 async fn a_text_answer_arrives_in_custom() {
     let (registry, queue) = registry();
@@ -151,7 +150,6 @@ async fn a_text_answer_arrives_in_custom() {
     assert_eq!(answered["answer"]["custom"], json!("blue"));
     assert_eq!(answered["answer"]["selected"], json!([]));
 }
-
 
 // ---- the deviation: a second answer is refused -------------------------------------------------
 
@@ -412,11 +410,7 @@ async fn a_non_boolean_confirmation_is_refused() {
     assert!(queue.get(&id).expect("recorded").state.is_open());
 }
 
-
-
 // ---- cancelling --------------------------------------------------------------------------------
-
-
 
 // ---- the waiting side --------------------------------------------------------------------------
 
@@ -602,11 +596,7 @@ async fn an_owned_ask_carries_the_session_it_was_attributed_to() {
     );
 }
 
-
 // ---- listing bounds ----------------------------------------------------------------------------
-
-
-
 
 // ---- declarations and the unserved method ------------------------------------------------------
 
@@ -625,9 +615,6 @@ impl Policy for RecordingPolicy {
         AccessDecision::Allow
     }
 }
-
-
-
 
 #[tokio::test]
 async fn attach_wait_reports_the_remaining_time_until_the_question_is_answered() {
@@ -720,7 +707,6 @@ fn an_empty_store_lists_nothing_and_a_failed_insert_is_reported() {
         })
     );
 }
-
 
 #[tokio::test]
 async fn an_answer_arriving_as_the_timeout_fires_is_preferred_to_the_default() {
@@ -886,7 +872,6 @@ async fn a_continued_question_steers_one_late_reply() {
     .expect("missing");
     assert_eq!(missing, json!(false));
 }
-
 
 struct FixedLog {
     id: String,

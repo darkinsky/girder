@@ -123,12 +123,14 @@ fn prepared<'a>(
     data: &'a [u8],
 ) -> impl Fn(&str) -> Option<girder_core::llm::deepseek_serialize::SerializeImage> + 'a {
     move |attachment: &str| {
-        Some(girder_core::llm::deepseek_serialize::SerializeImage::inline(
-            attachment,
-            format!("[image {attachment}]"),
-            PNG,
-            data.to_vec(),
-        ))
+        Some(
+            girder_core::llm::deepseek_serialize::SerializeImage::inline(
+                attachment,
+                format!("[image {attachment}]"),
+                PNG,
+                data.to_vec(),
+            ),
+        )
     }
 }
 
@@ -313,12 +315,14 @@ fn an_expired_mapping_is_planned_as_a_fresh_upload() {
 fn an_unsupported_media_type_is_refused_before_any_transport() {
     let data = png_bytes();
     let lookup = |attachment: &str| {
-        Some(girder_core::llm::deepseek_serialize::SerializeImage::inline(
-            attachment,
-            "handle",
-            "image/bmp",
-            data.clone(),
-        ))
+        Some(
+            girder_core::llm::deepseek_serialize::SerializeImage::inline(
+                attachment,
+                "handle",
+                "image/bmp",
+                data.clone(),
+            ),
+        )
     };
     let plans = provider()
         .plan_image_uploads(&request_with_images(&["a"]), &lookup, &UploadIndex::empty())
@@ -396,12 +400,14 @@ fn different_media_types_of_one_attachment_are_different_variants() {
     // old file id: the provider keys its own file on that type.
     let data = png_bytes();
     let as_jpeg = |attachment: &str| {
-        Some(girder_core::llm::deepseek_serialize::SerializeImage::inline(
-            attachment,
-            "handle",
-            "image/jpeg",
-            data.clone(),
-        ))
+        Some(
+            girder_core::llm::deepseek_serialize::SerializeImage::inline(
+                attachment,
+                "handle",
+                "image/jpeg",
+                data.clone(),
+            ),
+        )
     };
     let request = request_with_images(&["a"]);
     let png_variant = provider()
@@ -443,12 +449,14 @@ fn a_request_whose_first_image_resolves_and_second_does_not_fails_whole() {
     let data = png_bytes();
     let lookup = |attachment: &str| {
         if attachment == "ok" {
-            Some(girder_core::llm::deepseek_serialize::SerializeImage::inline(
-                attachment,
-                "handle",
-                PNG,
-                data.clone(),
-            ))
+            Some(
+                girder_core::llm::deepseek_serialize::SerializeImage::inline(
+                    attachment,
+                    "handle",
+                    PNG,
+                    data.clone(),
+                ),
+            )
         } else {
             None
         }

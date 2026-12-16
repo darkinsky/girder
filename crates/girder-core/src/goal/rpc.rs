@@ -257,7 +257,10 @@ impl MemoryGoalStore {
     /// Mirrors mutations into the live `GoalState` shared with `AgentRuntime` and goal tools,
     /// and reads back any goal created by tools so both surfaces stay in sync.
     pub fn bind_live_state(&self, state: Arc<Mutex<GoalState>>) {
-        *self.live_state.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+        *self
+            .live_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
 
     fn sync_from_live(&self) {

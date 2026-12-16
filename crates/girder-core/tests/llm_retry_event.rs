@@ -911,7 +911,6 @@ fn a_count_past_the_safe_integer_bound_is_refused() {
     ));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::llm_retry_event_gap as retry_event;

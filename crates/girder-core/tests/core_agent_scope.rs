@@ -423,7 +423,6 @@ fn an_empty_log_accounts_for_nothing() {
     assert_eq!(fold_consumed_work(&[]), ConsumedWork::default());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {
     pub use super::agent_scope_gap as agent_scope;

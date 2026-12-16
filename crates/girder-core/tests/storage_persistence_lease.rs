@@ -563,7 +563,6 @@ fn an_io_failure_keeps_its_cause() {
     assert!(error.source().is_some());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod storage {
     pub use super::persistence_lease_gap as persistence_lease;

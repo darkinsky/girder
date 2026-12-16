@@ -357,7 +357,6 @@ fn the_default_index_is_empty() {
     assert!(Index::default().is_empty());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_workspace as workspace;

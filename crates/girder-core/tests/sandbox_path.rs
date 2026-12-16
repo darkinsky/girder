@@ -429,7 +429,6 @@ fn an_unknown_verdict_explains_itself() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod sandbox {
     pub use super::sandbox_path as path;

@@ -228,13 +228,7 @@ async fn run(args: &Value, registry: &Arc<WorkflowRegistry>, ctx: &ToolRunContex
     }
 }
 
-fn emit_agent_start(
-    bus: &crate::EventBus,
-    run_id: &str,
-    seq: u64,
-    label: &str,
-    child_id: &str,
-) {
+fn emit_agent_start(bus: &crate::EventBus, run_id: &str, seq: u64, label: &str, child_id: &str) {
     bus.emit::<crate::workflow::WorkflowAgentStart>(json!({
         "runId": run_id,
         "seq": seq,
@@ -243,13 +237,7 @@ fn emit_agent_start(
     }));
 }
 
-fn emit_agent_end(
-    bus: &crate::EventBus,
-    run_id: &str,
-    seq: u64,
-    child_id: &str,
-    outcome: &str,
-) {
+fn emit_agent_end(bus: &crate::EventBus, run_id: &str, seq: u64, child_id: &str, outcome: &str) {
     bus.emit::<crate::workflow::WorkflowAgentEnd>(json!({
         "runId": run_id,
         "seq": seq,

@@ -10,7 +10,7 @@ use futures::StreamExt;
 use tokio::sync::Mutex;
 
 use crate::e2b::subprocess::encode_connect_unary_request;
-use crate::e2b::{e2b_control_envs, quote_e2b_shell_arg, E2BError, Runtime, SandboxInfo};
+use crate::e2b::{E2BError, Runtime, SandboxInfo, e2b_control_envs, quote_e2b_shell_arg};
 
 /// Spec for one remote PTY.
 #[derive(Clone, Debug, PartialEq, Eq)]

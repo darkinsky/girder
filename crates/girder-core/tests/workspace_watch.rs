@@ -579,7 +579,6 @@ fn a_flushed_drain_reports_emptiness_honestly() {
     assert!(changes.drain(|_| file("v:1")).is_empty());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod workspace {
     pub use super::workspace_watch_gap as watch;

@@ -1406,7 +1406,6 @@ fn the_resolved_file_policy_is_the_files_module_s_default() {
     assert_eq!(MAX_SAFE_INTEGER, 9_007_199_254_740_991);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::deepseek_options_gap as deepseek_options;

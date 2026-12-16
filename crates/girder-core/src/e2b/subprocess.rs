@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::e2b::{quote_e2b_shell_arg, e2b_control_envs, E2BError, Runtime, SandboxInfo};
+use crate::e2b::{E2BError, Runtime, SandboxInfo, e2b_control_envs, quote_e2b_shell_arg};
 
 /// Result of one remote command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,11 +54,7 @@ impl E2BSubprocess {
         }
         let info = self.runtime.get_sandbox().await?;
         let cwd = self.runtime.cwd();
-        let wrapped = format!(
-            "cd {} && {}",
-            quote_e2b_shell_arg(cwd),
-            line
-        );
+        let wrapped = format!("cd {} && {}", quote_e2b_shell_arg(cwd), line);
         start_and_wait(self.runtime.as_ref(), &info, &wrapped).await
     }
 
@@ -204,26 +200,18 @@ fn parse_process_stream(bytes: &[u8]) -> Result<CommandResult, E2BError> {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(chunk) {
             if let Some(event) = value.get("event") {
                 if let Some(data) = event.get("data") {
-                    if let Some(text) = data
-                        .get("stdout")
-                        .and_then(|s| s.as_str())
-                        .or_else(|| {
-                            data.get("stdout")
-                                .and_then(|s| s.get("data"))
-                                .and_then(|s| s.as_str())
-                        })
-                    {
+                    if let Some(text) = data.get("stdout").and_then(|s| s.as_str()).or_else(|| {
+                        data.get("stdout")
+                            .and_then(|s| s.get("data"))
+                            .and_then(|s| s.as_str())
+                    }) {
                         stdout.push_str(text);
                     }
-                    if let Some(text) = data
-                        .get("stderr")
-                        .and_then(|s| s.as_str())
-                        .or_else(|| {
-                            data.get("stderr")
-                                .and_then(|s| s.get("data"))
-                                .and_then(|s| s.as_str())
-                        })
-                    {
+                    if let Some(text) = data.get("stderr").and_then(|s| s.as_str()).or_else(|| {
+                        data.get("stderr")
+                            .and_then(|s| s.get("data"))
+                            .and_then(|s| s.as_str())
+                    }) {
                         stderr.push_str(text);
                     }
                 }

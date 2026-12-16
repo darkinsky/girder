@@ -405,8 +405,7 @@ fn a_shared_table_serves_two_threads() {
     assert_eq!(streams.open_count(), 0);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
-    pub use super::stream_method as stream_method;
+    pub use super::stream_method;
 }

@@ -55,8 +55,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use girder_core::{
     ConfigSchema, ConfigValue, FieldRule, FieldSchema, MemorySettingsStore, Mode, RemoteCall,
-    RemoteError, RemoteRegistry, SettingsStore,
-    register_settings_methods, write_text_atomic,
+    RemoteError, RemoteRegistry, SettingsStore, register_settings_methods, write_text_atomic,
 };
 use serde_json::{Value, json};
 
@@ -240,7 +239,6 @@ const NINE_METHODS: [&str; 9] = [
 ];
 
 // ---- 1. a written value is the value that is read back ----------------------------------------
-
 
 // ---- 2. a value survives the store that wrote it ----------------------------------------------
 
@@ -562,11 +560,8 @@ fn an_out_of_range_value_is_refused_with_a_message_naming_the_range() {
     assert_eq!(map["maxTokens"], json!(8192));
 }
 
-
 // ---- 5. an unknown key is absent, and the two layers say so differently -----------------------
-
 
 // ---- 6. a changed setting takes effect on the next call ---------------------------------------
 
 // ---- 8. the surface is the seven methods, and describe is the declared gap --------------------
-

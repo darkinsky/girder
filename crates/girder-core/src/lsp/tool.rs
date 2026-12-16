@@ -227,9 +227,8 @@ fn render_result(answer: &Answer, root: &Path, op_name: &str) -> ToolResult {
             )
         }
         Answer::Nothing => {
-            let msg = format!(
-                "`{op_name}` returned nothing; the server could not determine an answer"
-            );
+            let msg =
+                format!("`{op_name}` returned nothing; the server could not determine an answer");
             ToolResult::with_value(msg, json!({ "operation": op_name, "locations": [] }))
         }
         Answer::Locations(locations) if locations.is_empty() => {
@@ -259,9 +258,7 @@ fn render_result(answer: &Answer, root: &Path, op_name: &str) -> ToolResult {
             }
             let truncated_count = total > MAX_LOCATIONS;
             if truncated_count {
-                out.push_str(&format!(
-                    "\n(showing {MAX_LOCATIONS} of {total} locations)"
-                ));
+                out.push_str(&format!("\n(showing {MAX_LOCATIONS} of {total} locations)"));
             }
             let (out, truncated_chars) = truncate_chars(&out, MAX_RESULT_CHARS);
             ToolResult::with_value(

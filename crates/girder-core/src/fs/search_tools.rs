@@ -54,14 +54,18 @@ fn resolve_search_root(
             if raw.trim().is_empty() {
                 return Err("`path` must not be empty".to_owned());
             }
-            let lexical =
-                crate::workspace::path::normalize(&crate::workspace::path::resolve(Some(base), raw));
+            let lexical = crate::workspace::path::normalize(&crate::workspace::path::resolve(
+                Some(base),
+                raw,
+            ));
             if !allow_outside && !crate::workspace::path::contains(workspace, &lexical) {
                 return Err(format!("`path` = `{raw}` is outside the workspace"));
             }
             if !allow_outside
-                && let (Ok(root), Ok(real)) =
-                    (std::fs::canonicalize(workspace), std::fs::canonicalize(&lexical))
+                && let (Ok(root), Ok(real)) = (
+                    std::fs::canonicalize(workspace),
+                    std::fs::canonicalize(&lexical),
+                )
                 && !crate::workspace::path::contains(&root, &real)
             {
                 return Err(format!("`path` = `{raw}` is outside the workspace"));
@@ -135,10 +139,7 @@ fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> Too
 
     let total = matched.len();
     if total == 0 {
-        return ToolResult::with_value(
-            "No files found",
-            json!({ "root": root_str, "paths": [] }),
-        );
+        return ToolResult::with_value("No files found", json!({ "root": root_str, "paths": [] }));
     }
 
     let shown: Vec<String> = matched
@@ -159,7 +160,11 @@ fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> Too
     ToolResult::with_value(out, json!({ "root": root_str, "paths": shown }))
 }
 
-fn run_rg_glob(root: &Path, pattern: &str, boundary: Option<&Path>) -> Option<Vec<(PathBuf, u128)>> {
+fn run_rg_glob(
+    root: &Path,
+    pattern: &str,
+    boundary: Option<&Path>,
+) -> Option<Vec<(PathBuf, u128)>> {
     if !has_rg() {
         return None;
     }
@@ -335,7 +340,9 @@ fn validate_include_glob(raw: &str) -> Result<Option<&str>, String> {
         return Ok(None);
     }
     if raw.starts_with('!') {
-        return Err("`include` must be a single positive glob (negation `!` is not allowed)".to_owned());
+        return Err(
+            "`include` must be a single positive glob (negation `!` is not allowed)".to_owned(),
+        );
     }
     let mut brace_depth: i32 = 0;
     for ch in raw.chars() {
@@ -522,12 +529,9 @@ fn run_rg_grep(
                 continue;
             }
         }
-        let line_number = usize::try_from(
-            data.get("line_number")
-                .and_then(Value::as_u64)
-                .unwrap_or(1),
-        )
-        .unwrap_or(1);
+        let line_number =
+            usize::try_from(data.get("line_number").and_then(Value::as_u64).unwrap_or(1))
+                .unwrap_or(1);
         let line_text = data
             .get("lines")
             .and_then(|l| l.get("text"))

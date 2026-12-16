@@ -287,8 +287,7 @@ fn sniff_agrees_with_every_supported_type() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
-    pub use super::image_block as image_block;
+    pub use super::image_block;
 }

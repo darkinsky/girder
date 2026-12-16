@@ -59,6 +59,11 @@ pub enum LoopStep {
         id: String,
         /// Tool name.
         name: String,
+        /// Raw argument text the model produced.
+        ///
+        /// Kept as text so a projection can parse it when it is JSON and still show the original
+        /// string when it is not.
+        arguments: String,
     },
 
     /// A tool finished.
@@ -1108,16 +1113,14 @@ fn derived_compaction_policy(
     }
     let reserved = u64::from(max_output_tokens.unwrap_or(0));
     let usable = window.saturating_sub(reserved);
-    let threshold_by_ratio = window.saturating_mul(COMPACTION_THRESHOLD_RATIO_NUM)
-        / COMPACTION_THRESHOLD_RATIO_DEN;
+    let threshold_by_ratio =
+        window.saturating_mul(COMPACTION_THRESHOLD_RATIO_NUM) / COMPACTION_THRESHOLD_RATIO_DEN;
     let threshold_by_headroom = usable.saturating_sub(COMPACTION_HEADROOM_TOKENS);
     let trigger_tokens = threshold_by_ratio.min(threshold_by_headroom).max(1);
     let trigger_bytes = usize::try_from(trigger_tokens.saturating_mul(4)).ok()?;
-    let retain_tokens = usable.saturating_mul(COMPACTION_RETAIN_RATIO_NUM)
-        / COMPACTION_RETAIN_RATIO_DEN;
-    let keep_recent = retain_tokens
-        .div_ceil(COMPACTION_TOKENS_PER_MESSAGE)
-        .max(1) as usize;
+    let retain_tokens =
+        usable.saturating_mul(COMPACTION_RETAIN_RATIO_NUM) / COMPACTION_RETAIN_RATIO_DEN;
+    let keep_recent = retain_tokens.div_ceil(COMPACTION_TOKENS_PER_MESSAGE).max(1) as usize;
     Some(crate::compaction::hook::CompactionPolicy {
         trigger_messages: usize::MAX,
         trigger_bytes: Some(trigger_bytes),
@@ -1241,10 +1244,7 @@ async fn compact_history_with(
                     &crate::compaction::summary::summarize(&dropped),
                 ),
             };
-            let shadowed: Vec<String> = dropped
-                .iter()
-                .map(|m| m.id.as_str().to_owned())
-                .collect();
+            let shadowed: Vec<String> = dropped.iter().map(|m| m.id.as_str().to_owned()).collect();
             if !summary_text.is_empty() {
                 let _ = context
                     .session
@@ -3068,6 +3068,7 @@ fn tool_calls<'a>(
                 yield Ok(LoopStep::ToolStarted {
                     id: id.to_string(),
                     name: (*name).to_owned(),
+                    arguments: (*arguments).to_owned(),
                 });
                 let _ = context
                     .session
@@ -3153,6 +3154,7 @@ fn tool_calls<'a>(
                     yield Ok(LoopStep::ToolStarted {
                         id: id.to_string(),
                         name: (*name).to_owned(),
+                        arguments: (*arguments).to_owned(),
                     });
                     let _ = context
                         .session
@@ -3260,6 +3262,7 @@ fn tool_calls<'a>(
                     yield Ok(LoopStep::ToolStarted {
                         id: id.to_string(),
                         name: (*name).to_owned(),
+                        arguments: (*arguments).to_owned(),
                     });
                     let _ = context
                         .session
@@ -3718,9 +3721,9 @@ async fn run_body(
     session: Option<Arc<dyn crate::session::Session>>,
 ) -> ToolResult {
     if cancel.is_cancelled() {
-        return crate::core::ask::to_tool_result(crate::core::ask::aborted_before_dispatch_outcome(
-            None,
-        ));
+        return crate::core::ask::to_tool_result(
+            crate::core::ask::aborted_before_dispatch_outcome(None),
+        );
     }
 
     let arguments: serde_json::Value = match serde_json::from_str(&execution.arguments) {

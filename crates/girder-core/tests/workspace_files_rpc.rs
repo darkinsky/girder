@@ -621,7 +621,6 @@ async fn a_missing_workspace_id_is_an_argument_error() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-
 #[tokio::test]
 async fn changes_opens_ready_then_reports_a_written_file() {
     let (base, root) = fixture("changes-stream");

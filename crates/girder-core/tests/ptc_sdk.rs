@@ -1355,7 +1355,6 @@ fn an_empty_tool_set_renders_empty_maps() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod ptc {
     pub use super::ptc_sdk_gap as sdk;

@@ -550,10 +550,13 @@ pub fn register_session_state_method_with_attachments(
                         );
                         cursors.insert(full.id, full.events.len());
                     }
-                    if !open.push(serde_json::json!({
-                        "type": "baseline",
-                        "value": { "projections": Value::Object(blocks) },
-                    })).await {
+                    if !open
+                        .push(serde_json::json!({
+                            "type": "baseline",
+                            "value": { "projections": Value::Object(blocks) },
+                        }))
+                        .await
+                    {
                         return;
                     }
                     opened = true;
@@ -565,7 +568,9 @@ pub fn register_session_state_method_with_attachments(
                 if !push_live_goal_updates(&open, &listed, &mut sent_goals, &mut goal_seqs).await {
                     return;
                 }
-                if !push_live_preset_updates(&open, &listed, &mut sent_presets, &mut preset_seqs).await {
+                if !push_live_preset_updates(&open, &listed, &mut sent_presets, &mut preset_seqs)
+                    .await
+                {
                     return;
                 }
                 if !push_live_inbox_updates(
@@ -574,7 +579,9 @@ pub fn register_session_state_method_with_attachments(
                     queues.as_ref(),
                     &mut sent_inboxes,
                     &mut inbox_seqs,
-                ).await {
+                )
+                .await
+                {
                     return;
                 }
                 tokio::select! {
@@ -630,12 +637,15 @@ async fn push_control_diffs(
                 if changes.is_empty() {
                     continue;
                 }
-                if !open.push(serde_json::json!({
-                    "type": "projection",
-                    "sessionId": full.id,
-                    "seq": seq,
-                    "changes": changes,
-                })).await {
+                if !open
+                    .push(serde_json::json!({
+                        "type": "projection",
+                        "sessionId": full.id,
+                        "seq": seq,
+                        "changes": changes,
+                    }))
+                    .await
+                {
                     return false;
                 }
             }
@@ -779,11 +789,14 @@ async fn observe_projections_stream(
                 if changes.is_empty() {
                     continue;
                 }
-                if !open.push(serde_json::json!({
-                    "type": "projection",
-                    "seq": seq,
-                    "changes": changes,
-                })).await {
+                if !open
+                    .push(serde_json::json!({
+                        "type": "projection",
+                        "seq": seq,
+                        "changes": changes,
+                    }))
+                    .await
+                {
                     return;
                 }
             }
@@ -815,12 +828,15 @@ async fn push_live_goal_updates(
             continue;
         }
         let seq = seqs.get(&record.id).copied().unwrap_or(0).saturating_add(1);
-        if !open.push(serde_json::json!({
-            "type": "projection",
-            "sessionId": record.id,
-            "seq": seq,
-            "changes": [{ "key": "goal", "val": next }],
-        })).await {
+        if !open
+            .push(serde_json::json!({
+                "type": "projection",
+                "sessionId": record.id,
+                "seq": seq,
+                "changes": [{ "key": "goal", "val": next }],
+            }))
+            .await
+        {
             return false;
         }
         sent.insert(record.id.clone(), next);
@@ -849,12 +865,15 @@ async fn push_live_preset_updates(
             continue;
         }
         let seq = seqs.get(&record.id).copied().unwrap_or(0).saturating_add(1);
-        if !open.push(serde_json::json!({
-            "type": "projection",
-            "sessionId": record.id,
-            "seq": seq,
-            "changes": [{ "key": "agentPreset", "val": next_value }],
-        })).await {
+        if !open
+            .push(serde_json::json!({
+                "type": "projection",
+                "sessionId": record.id,
+                "seq": seq,
+                "changes": [{ "key": "agentPreset", "val": next_value }],
+            }))
+            .await
+        {
             return false;
         }
         sent.insert(record.id.clone(), next_value);
@@ -885,12 +904,15 @@ async fn push_live_inbox_updates(
             continue;
         }
         let seq = seqs.get(&record.id).copied().unwrap_or(0).saturating_add(1);
-        if !open.push(serde_json::json!({
-            "type": "projection",
-            "sessionId": record.id,
-            "seq": seq,
-            "changes": [{ "key": "inbox", "val": next }],
-        })).await {
+        if !open
+            .push(serde_json::json!({
+                "type": "projection",
+                "sessionId": record.id,
+                "seq": seq,
+                "changes": [{ "key": "inbox", "val": next }],
+            }))
+            .await
+        {
             return false;
         }
         sent.insert(record.id.clone(), next.clone());

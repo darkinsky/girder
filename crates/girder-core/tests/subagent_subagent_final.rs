@@ -1162,7 +1162,6 @@ fn a_session_without_a_policy_discovers_from_the_parent_route_alone() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod subagent {
     pub use super::subagent_final_gap as subagent_final;

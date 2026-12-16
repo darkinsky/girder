@@ -161,9 +161,7 @@ async fn opened(
 }
 
 async fn next_frame(
-    frames: &mut tokio::sync::mpsc::Receiver<
-        Result<serde_json::Value, girder_core::RemoteError>,
-    >,
+    frames: &mut tokio::sync::mpsc::Receiver<Result<serde_json::Value, girder_core::RemoteError>>,
 ) -> serde_json::Value {
     tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
         .await

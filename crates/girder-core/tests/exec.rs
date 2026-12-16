@@ -113,7 +113,9 @@ async fn pwsh_uses_direct_argv_in_foreground_and_background() {
         };
         for background in [false, true] {
             args["run_in_background"] = json!(background);
-            let result = (tool.execute)(args.clone(), confined.clone()).await.unwrap();
+            let result = (tool.execute)(args.clone(), confined.clone())
+                .await
+                .unwrap();
             assert!(result.is_error && result.to_text().contains("refusing to run"));
         }
         assert_eq!(jobs.ids().len(), 1);
@@ -530,9 +532,12 @@ async fn the_bash_tool_runs_a_command_and_reports_success() {
         ..Default::default()
     };
 
-    let result = (tool.execute)(serde_json::json!({ "command": "echo tool-ran", "description": "test" }), context)
-        .await
-        .unwrap();
+    let result = (tool.execute)(
+        serde_json::json!({ "command": "echo tool-ran", "description": "test" }),
+        context,
+    )
+    .await
+    .unwrap();
 
     assert!(!result.is_error);
     assert!(result.to_text().contains("tool-ran"));
@@ -554,9 +559,12 @@ async fn the_bash_tool_reports_a_nonzero_exit_as_an_error() {
         ..Default::default()
     };
 
-    let result = (tool.execute)(serde_json::json!({ "command": "exit 7", "description": "test" }), context)
-        .await
-        .unwrap();
+    let result = (tool.execute)(
+        serde_json::json!({ "command": "exit 7", "description": "test" }),
+        context,
+    )
+    .await
+    .unwrap();
 
     assert!(
         result.to_text().contains("[exit code: 7]"),
@@ -749,9 +757,12 @@ async fn a_writable_session_may_run_a_shell_command() {
         ..Default::default()
     };
 
-    let result = (tool.execute)(serde_json::json!({ "command": "echo tool-ran", "description": "test" }), context)
-        .await
-        .expect("ran");
+    let result = (tool.execute)(
+        serde_json::json!({ "command": "echo tool-ran", "description": "test" }),
+        context,
+    )
+    .await
+    .expect("ran");
 
     assert!(!result.is_error);
 }
@@ -860,7 +871,11 @@ async fn a_failing_command_still_forgets_reads() {
     .await
     .expect("ran");
 
-    assert!(result.to_text().contains("[exit code: 3]"), "{}", result.to_text());
+    assert!(
+        result.to_text().contains("[exit code: 3]"),
+        "{}",
+        result.to_text()
+    );
     assert!(observations.observed(&dir.join("a.txt")).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

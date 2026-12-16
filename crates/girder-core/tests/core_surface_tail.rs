@@ -821,7 +821,6 @@ fn detaching_refuses_parameters_a_javascript_client_would_corrupt() {
     assert!(project_tool_schema(&source, false).is_ok());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod core {
     pub use super::core_final_gap as surface_tail;

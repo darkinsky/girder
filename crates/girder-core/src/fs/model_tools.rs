@@ -99,7 +99,11 @@ async fn read_image(
     let policy = crate::NormalizationPolicy::default();
     let normalized = match crate::normalize_image(&data, media_type, width, height, &policy) {
         Ok(normalized) => normalized,
-        Err(error) => return Ok(ToolResult::error(format!("cannot normalize image: {error}"))),
+        Err(error) => {
+            return Ok(ToolResult::error(format!(
+                "cannot normalize image: {error}"
+            )));
+        }
     };
     let data_len = normalized.data.len();
     let width = normalized.width;
@@ -117,9 +121,9 @@ async fn read_image(
     };
     context.observe(
         &path,
-        crate::core::observation::Observation::Present(
-            crate::core::observation::version_of(&format!("{data_len}:{width}x{height}")),
-        ),
+        crate::core::observation::Observation::Present(crate::core::observation::version_of(
+            &format!("{data_len}:{width}x{height}"),
+        )),
     );
     let display_path = path.display().to_string();
     let mut image_obj = json!({

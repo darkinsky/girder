@@ -34,9 +34,9 @@ pub mod scoped_events_gap;
 use girder_core::{Event, EventBus, ListenerScope, Order, ScopeGraph, ScopeKey, child_scope};
 
 use scoped_events_gap::{
-    Admission, Ancestry, SCOPED_EVENTS, Support, admit_outside_bus_events,
-    encoded_is_within, is_scoped_waterfall, mint_child, native_upstream_events, scoped_event,
-    support, unsupported_upstream_events,
+    Admission, Ancestry, SCOPED_EVENTS, Support, admit_outside_bus_events, encoded_is_within,
+    is_scoped_waterfall, mint_child, native_upstream_events, scoped_event, support,
+    unsupported_upstream_events,
 };
 
 /// A notify event the tests dispatch through the real bus.

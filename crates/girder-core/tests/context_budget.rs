@@ -190,7 +190,6 @@ fn the_constructor_keeps_every_field_verbatim() {
     assert_eq!(budget.input_allowance(), 0);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod context {
     pub use super::context_budget as budget;

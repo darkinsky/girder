@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 pub use fs::{E2BFileSystem, WriteIntent};
-pub use mount::{try_mount, try_mount_from_env, E2BMount};
+pub use mount::{E2BMount, try_mount, try_mount_from_env};
 pub use pty::{E2BPty, PtySpawn};
 pub use subprocess::{CommandResult, E2BSubprocess};
 
@@ -287,10 +287,7 @@ impl Runtime {
         self.make_dir_unlocked(info, &runtime_root).await;
         // DSH refuses a non-directory / symlink runtime root; we chmod 700 either way and
         // leave a protocol error for callers that later rely on a real directory.
-        let chmod = format!(
-            "chmod 700 -- {}",
-            quote_e2b_shell_arg(&runtime_root)
-        );
+        let chmod = format!("chmod 700 -- {}", quote_e2b_shell_arg(&runtime_root));
         let _ = self.run_unlocked(info, &chmod).await;
         Ok(())
     }

@@ -15,40 +15,42 @@ pub fn register_plugin_manager_tool(tools: &ToolRegistry, entries: Arc<Registry>
         let entries = Arc::clone(&entries);
         Box::pin(async move { Ok(plugin_manager(&entries, &args)) })
     });
-    tools.register(ToolDefinition::new(
-        "plugin_manager",
-        "Manage plugins, bundles, and version exemptions in the current profile.",
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action"],
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "list_plugins",
-                        "list_bundles",
-                        "set_plugin",
-                        "set_bundle",
-                        "install_bundle",
-                        "remove_bundle",
-                        "list_version_exemptions",
-                        "set_version_exemption"
-                    ]
-                },
-                "target": { "type": "string" },
-                "enabled": { "type": "boolean" },
-                "runtimeVersion": { "type": "string" },
-                "acceptRisk": { "type": "boolean" },
-                "approvedBuilds": { "type": "array", "items": { "type": "string" } },
-                "registry": { "type": "string" },
-                "offset": { "type": "integer" },
-                "limit": { "type": "integer" }
-            }
-        }),
-        execute,
-    )
-    .with_call_kind(crate::core::presentation::CallKind::Other));
+    tools.register(
+        ToolDefinition::new(
+            "plugin_manager",
+            "Manage plugins, bundles, and version exemptions in the current profile.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list_plugins",
+                            "list_bundles",
+                            "set_plugin",
+                            "set_bundle",
+                            "install_bundle",
+                            "remove_bundle",
+                            "list_version_exemptions",
+                            "set_version_exemption"
+                        ]
+                    },
+                    "target": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "runtimeVersion": { "type": "string" },
+                    "acceptRisk": { "type": "boolean" },
+                    "approvedBuilds": { "type": "array", "items": { "type": "string" } },
+                    "registry": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }),
+            execute,
+        )
+        .with_call_kind(crate::core::presentation::CallKind::Other),
+    );
 }
 
 /// Registers `plugin_market` against the in-process index catalogue.
@@ -151,7 +153,11 @@ fn page_slice<T: serde::Serialize>(items: &[T], args: &Value) -> Value {
         .unwrap_or(50);
     let total = items.len();
     let end = offset.saturating_add(limit).min(total);
-    let slice = if offset < total { &items[offset..end] } else { &[] };
+    let slice = if offset < total {
+        &items[offset..end]
+    } else {
+        &[]
+    };
     let next_offset = if end < total { json!(end) } else { Value::Null };
     json!({
         "entries": slice,
@@ -308,7 +314,11 @@ fn plugin_market(market: &MarketCatalog, entries: &Registry, args: &Value) -> To
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return ToolResult::error("target is required");
             };
-            let Some(name) = args.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+            let Some(name) = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
                 return ToolResult::error("name is required for list_versions");
             };
             let Some(document) = market.document(target) else {

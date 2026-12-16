@@ -114,7 +114,12 @@ async fn a_read_of_a_missing_file_is_a_result_not_an_error() {
 
     assert!(result.is_error);
     let text = text_of(&result);
-    assert!(text.contains("FS_NOT_FOUND") || text.contains("cannot read") || text.contains("No such file"), "{text}");
+    assert!(
+        text.contains("FS_NOT_FOUND")
+            || text.contains("cannot read")
+            || text.contains("No such file"),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -336,10 +341,19 @@ async fn a_patch_updates_adds_moves_and_deletes_files() {
         .expect("applied");
 
     assert!(!result.is_error, "{}", text_of(&result));
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nTWO\n");
-    assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "hello\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "one\nTWO\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+        "hello\n"
+    );
     assert!(!dir.join("old.txt").exists(), "move source removed");
-    assert_eq!(std::fs::read_to_string(dir.join("moved.txt")).unwrap(), "moved!\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("moved.txt")).unwrap(),
+        "moved!\n"
+    );
     assert!(!dir.join("gone.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -472,7 +486,10 @@ async fn a_write_replaces_the_file_without_leaving_a_staging_file() {
     .await
     .expect("write");
 
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "new content");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "new content"
+    );
     let leftovers: Vec<String> = std::fs::read_dir(&dir)
         .expect("listed")
         .filter_map(std::result::Result::ok)
@@ -500,7 +517,11 @@ async fn a_read_only_session_refuses_a_write_inside_the_workspace() {
     .expect("write");
 
     assert!(result.is_error);
-    assert!(text_of(&result).contains("read-only"), "{}", text_of(&result));
+    assert!(
+        text_of(&result).contains("read-only"),
+        "{}",
+        text_of(&result)
+    );
     assert!(!dir.join("a.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

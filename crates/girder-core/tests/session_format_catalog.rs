@@ -718,7 +718,6 @@ fn every_refusal_carries_a_sentence_with_the_numbers_in_it() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::format_catalog_gap as format_catalog;

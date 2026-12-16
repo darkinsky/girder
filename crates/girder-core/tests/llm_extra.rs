@@ -659,7 +659,6 @@ fn joining_then_classifying_finds_a_code_the_message_does_not_mention() {
     assert!(is_context_window_exceeded(&detail));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
     pub use super::llm_extra_gap as extra;

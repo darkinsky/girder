@@ -76,7 +76,10 @@ fn an_uncapped_grep_still_reports_a_plain_count() {
 
     assert!(output.contains("f0.txt:1: needle 0-0"), "{output}");
     assert!(output.contains("f0.txt:3: needle 0-2"), "{output}");
-    assert!(!output.contains("Showing first"), "nothing was withheld:\n{output}");
+    assert!(
+        !output.contains("Showing first"),
+        "nothing was withheld:\n{output}"
+    );
 }
 
 #[test]
@@ -97,10 +100,12 @@ fn a_search_with_no_hits_reads_as_an_answer() {
 #[test]
 fn a_text_only_route_is_told_the_image_was_omitted() {
     // Read the projection the loop now applies, at the same reachability a caller has.
-    let message = girder_core::session::content_projection::user_message(vec![ContentBlock::Image {
-        attachment: "sha256:abc".to_owned(),
-    }]);
-    let projected = girder_core::session::content_projection::project_images_for_text_model(&[message]);
+    let message =
+        girder_core::session::content_projection::user_message(vec![ContentBlock::Image {
+            attachment: "sha256:abc".to_owned(),
+        }]);
+    let projected =
+        girder_core::session::content_projection::project_images_for_text_model(&[message]);
 
     let text = projected[0]
         .content
@@ -123,9 +128,10 @@ fn a_text_only_route_is_told_the_image_was_omitted() {
 #[test]
 fn an_image_accepting_route_leaves_the_message_alone() {
     // The loop's `accepts_images` branch: nothing is rewritten.
-    let message = girder_core::session::content_projection::user_message(vec![ContentBlock::Image {
-        attachment: "sha256:abc".to_owned(),
-    }]);
+    let message =
+        girder_core::session::content_projection::user_message(vec![ContentBlock::Image {
+            attachment: "sha256:abc".to_owned(),
+        }]);
     let messages = vec![message];
     let projected = if true {
         messages.clone()

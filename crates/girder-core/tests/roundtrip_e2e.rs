@@ -41,8 +41,8 @@
 )]
 
 use girder_core::{
-    ChatMessage, ChatRole, ContentBlock, MessageId, MessageSource,
-    ModelSelection, SessionEvent, ToolCallId, TurnEndReason,
+    ChatMessage, ChatRole, ContentBlock, MessageId, MessageSource, ModelSelection, SessionEvent,
+    ToolCallId, TurnEndReason,
 };
 use serde_json::{Value, json};
 
@@ -262,7 +262,6 @@ fn log_turns(events: &[SessionEvent]) -> Vec<(String, String)> {
         .collect()
 }
 
-
 /// The turns of a log with the tool annotations removed.
 ///
 /// The transcript rides tool calls and results on the `user` channel as `[tool call] …` /
@@ -299,9 +298,7 @@ fn json_messages(body: &Value) -> Vec<(String, String)> {
 
 // ---- 2. OpenAI shape -------------------------------------------------------------------------
 
-
 // ---- 3. Anthropic shape ----------------------------------------------------------------------
-
 
 // ---- 4. compaction playback equivalence -------------------------------------------------------
 
@@ -348,9 +345,6 @@ fn compactable_log() -> Vec<SessionEvent> {
         },
     ]
 }
-
-
-
 
 // ---- a small guard on the fixture itself ------------------------------------------------------
 

@@ -72,7 +72,10 @@ async fn presents_existing_files_and_infers_kind() {
 
     let set = set.lock().expect("unpoisoned");
     assert_eq!(set.len(), 2);
-    assert_eq!(set.entries()[0].description.as_deref(), Some("Summary report"));
+    assert_eq!(
+        set.entries()[0].description.as_deref(),
+        Some("Summary report")
+    );
     assert_eq!(set.entries()[1].kind, DeliverableKind::Spreadsheet);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -98,9 +101,13 @@ async fn missing_file_or_directory_or_empty_files_is_refused() {
         .is_error
     );
     assert!(
-        run(&dir, &set, serde_json::json!({ "files": [{ "path": "sub" }] }))
-            .await
-            .is_error
+        run(
+            &dir,
+            &set,
+            serde_json::json!({ "files": [{ "path": "sub" }] })
+        )
+        .await
+        .is_error
     );
     assert_eq!(set.lock().expect("unpoisoned").len(), 0);
     let _ = std::fs::remove_dir_all(&dir);

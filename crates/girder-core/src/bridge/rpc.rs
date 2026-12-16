@@ -19,7 +19,9 @@ use super::sdk::Server as SdkServer;
 ///
 /// Returns the first read or write error.
 pub fn serve_acp_stdio() -> std::io::Result<()> {
-    serve_concurrent_protocol(Arc::new(AcpServer::new()))
+    serve_concurrent_protocol(Arc::new(
+        AcpServer::new().with_children(Arc::new(crate::subagent::rpc::RunningChildren::new())),
+    ))
 }
 
 /// Serves ACP on stdio, running each admitted prompt on `provider`.
@@ -34,7 +36,10 @@ pub fn serve_acp_stdio_with_provider(
     provider: Arc<dyn crate::LlmProvider>,
     model: impl Into<String>,
 ) -> std::io::Result<()> {
-    serve_concurrent_protocol(Arc::new(AcpServer::with_provider(provider, model)))
+    serve_concurrent_protocol(Arc::new(
+        AcpServer::with_provider(provider, model)
+            .with_children(Arc::new(crate::subagent::rpc::RunningChildren::new())),
+    ))
 }
 
 /// Serves ACP on stdio and stores sessions under `root`.
@@ -43,7 +48,11 @@ pub fn serve_acp_stdio_with_provider(
 ///
 /// Returns the first read or write error.
 pub fn serve_acp_stdio_persistent(root: impl Into<std::path::PathBuf>) -> std::io::Result<()> {
-    serve_concurrent_protocol(Arc::new(AcpServer::new().persist_under(root)))
+    serve_concurrent_protocol(Arc::new(
+        AcpServer::new()
+            .persist_under(root)
+            .with_children(Arc::new(crate::subagent::rpc::RunningChildren::new())),
+    ))
 }
 
 /// Serves ACP on stdio with a provider and a durable session directory.
@@ -57,8 +66,58 @@ pub fn serve_acp_stdio_with_provider_persistent(
     root: impl Into<std::path::PathBuf>,
 ) -> std::io::Result<()> {
     serve_concurrent_protocol(Arc::new(
-        AcpServer::with_provider(provider, model).persist_under(root),
+        AcpServer::with_provider(provider, model)
+            .persist_under(root)
+            .with_children(Arc::new(crate::subagent::rpc::RunningChildren::new())),
     ))
+}
+
+/// Serves ACP on stdio with a provider, a durable session directory, and a live model catalogue.
+///
+/// `configOptions` and image admission read this catalogue. Stdout stays protocol-only.
+///
+/// # Errors
+///
+/// Returns the first read or write error.
+pub fn serve_acp_stdio_with_provider_persistent_routes(
+    provider: Arc<dyn crate::LlmProvider>,
+    model: impl Into<String>,
+    root: impl Into<std::path::PathBuf>,
+    routes: Arc<crate::RouteRegistry>,
+    max_depth: u32,
+    reload: impl Fn(bool) -> Option<Arc<crate::RouteRegistry>> + Send + Sync + 'static,
+) -> std::io::Result<()> {
+    let server = Arc::new(
+        AcpServer::with_provider(provider, model)
+            .persist_under(root)
+            .with_routes(routes)
+            .with_children(Arc::new(crate::subagent::rpc::RunningChildren::new()))
+            .with_max_depth(max_depth),
+    );
+    let watching = Arc::clone(&server);
+    let reload = Arc::new(reload);
+    thread::Builder::new()
+        .name("acp-catalog".to_owned())
+        .spawn(move || {
+            use crate::core::events::Event as _;
+            let bus = crate::session::event_bus().cloned();
+            let mut observed = bus.map(|bus| {
+                bus.observe(Some(vec![
+                    crate::llm::llm_final::AdaptersUpdated::NAME,
+                    crate::ModelsUpdated::NAME,
+                ]))
+            });
+            while !watching.is_closed() {
+                let forced = observed
+                    .as_mut()
+                    .is_some_and(|events| events.try_recv().is_ok());
+                if let Some(next) = reload(forced) {
+                    watching.replace_routes(next);
+                }
+                thread::sleep(std::time::Duration::from_secs(2));
+            }
+        })?;
+    serve_concurrent_protocol(server)
 }
 
 /// Serves the SDK runtime on stdio. Stdout receives protocol frames only.
@@ -201,13 +260,14 @@ where
         };
         match decode_line(&line) {
             Frame::Request { id, method, params } => {
+                server.prepare_request(&id, &method);
                 let server = Arc::clone(&server);
                 let responses = responses.clone();
                 workers.push(
                     thread::Builder::new()
                         .name("jsonrpc-request".to_owned())
                         .spawn(move || {
-                            let response = match server.dispatch(&method, &params) {
+                            let response = match server.dispatch_request(&id, &method, &params) {
                                 Ok(result) => result_line(&id, &result),
                                 Err(fault) => error_line(&id, fault.code, &fault.message),
                             };
@@ -225,10 +285,11 @@ where
         }
     }
 
-    drop(responses);
+    server.shutdown();
     for worker in workers {
         let _ = worker.join();
     }
+    drop(responses);
     writer
         .join()
         .map_err(|_| std::io::Error::other("JSON-RPC writer thread panicked"))??;
@@ -238,6 +299,15 @@ where
 trait Protocol: Send + Sync {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault>;
 
+    fn dispatch_request(&self, id: &Value, method: &str, params: &Value) -> Result<Value, Fault> {
+        let _ = id;
+        self.dispatch(method, params)
+    }
+
+    fn prepare_request(&self, _id: &Value, _method: &str) {}
+
+    fn shutdown(&self) {}
+
     fn set_notification_sink(&self, _: mpsc::Sender<String>) {}
 
     fn resolve_response(&self, _: &Value, _: Option<&Value>, _: Option<&Value>) {}
@@ -246,6 +316,18 @@ trait Protocol: Send + Sync {
 impl Protocol for AcpServer {
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, Fault> {
         self.handle(method, params)
+    }
+
+    fn dispatch_request(&self, id: &Value, method: &str, params: &Value) -> Result<Value, Fault> {
+        AcpServer::dispatch_request(self, id, method, params)
+    }
+
+    fn prepare_request(&self, id: &Value, method: &str) {
+        AcpServer::prepare_request(self, id, method);
+    }
+
+    fn shutdown(&self) {
+        AcpServer::shutdown(self);
     }
 
     fn set_notification_sink(&self, sink: mpsc::Sender<String>) {

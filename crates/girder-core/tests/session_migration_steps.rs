@@ -1353,7 +1353,6 @@ fn the_envelope_round_trips_through_json() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::migration_steps_gap as migration_steps;

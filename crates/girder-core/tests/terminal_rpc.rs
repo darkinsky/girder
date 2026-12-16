@@ -258,10 +258,6 @@ fn ids(value: &Value) -> Vec<String> {
 
 // ---- list -------------------------------------------------------------------------------------
 
-
-
-
-
 // ---- create -----------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -302,7 +298,6 @@ async fn create_forwards_the_shell_directory_and_size_to_the_launcher() {
     assert_eq!(specs[0].shell.as_deref(), Some("/bin/sh"));
     assert_eq!(specs[0].cwd.as_deref(), Some(cwd.as_path()));
 }
-
 
 #[tokio::test]
 async fn create_for_an_existing_id_returns_the_same_terminal() {
@@ -398,15 +393,9 @@ async fn create_with_wrong_argument_types_is_invalid_arguments() {
 
 // ---- send -------------------------------------------------------------------------------------
 
-
-
-
 // ---- read -------------------------------------------------------------------------------------
 
-
-
 // ---- close ------------------------------------------------------------------------------------
-
 
 #[tokio::test]
 async fn close_of_an_unknown_id_succeeds_and_says_nothing_was_closed() {
@@ -440,8 +429,6 @@ async fn a_close_that_the_shell_refuses_is_reported_and_keeps_the_id() {
 }
 
 // ---- the declared surface ---------------------------------------------------------------------
-
-
 
 #[tokio::test]
 async fn watch_pushes_the_roster_then_the_next_change() {
@@ -736,4 +723,3 @@ async fn retain_stream_handles_empty_transcript_uplink_end_and_terminal_close() 
     assert!(end.is_none(), "expected hold stream to close, got {end:?}");
     let _ = running.await;
 }
-

@@ -319,8 +319,8 @@ fn base_precedes_extra_even_when_extra_would_reframe_it() {
 // ---- the ordered section registry --------------------------------------------------------------
 
 use system_prompt::{
-    CONTEXT_SNAPSHOT_HEADER, ContextSpec, FILE_REFERENCE_PROMPT, PromptError, Registry, SectionSpec,
-    context_order, contribute_mounted, join_context_sections, section_order,
+    CONTEXT_SNAPSHOT_HEADER, ContextSpec, FILE_REFERENCE_PROMPT, PromptError, Registry,
+    SectionSpec, context_order, contribute_mounted, join_context_sections, section_order,
 };
 
 /// Upstream `SECTION_ORDERS`, transcribed from

@@ -1261,7 +1261,6 @@ fn a_streaming_descriptor_declares_its_mode_and_uplink() {
     assert!(matches!(page().receiver, Receiver::Direct));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod typert {
     pub use super::typert_gap as registry;

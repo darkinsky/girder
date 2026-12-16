@@ -175,7 +175,14 @@ async fn sqlite_imports_current_and_migrated_logs_and_refuses_newer_ones() {
         catalog.read("current").await.expect("current").events,
         vec![SessionEvent::TurnStart { turn: 1 }]
     );
-    assert!(catalog.read("old").await.expect("migrated").events.is_empty());
+    assert!(
+        catalog
+            .read("old")
+            .await
+            .expect("migrated")
+            .events
+            .is_empty()
+    );
     assert_eq!(
         catalog
             .import_directory(&root)

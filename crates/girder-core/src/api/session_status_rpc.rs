@@ -62,15 +62,19 @@ pub fn register_session_status_methods(
 ) {
     let store = Store::default();
     let listened = store.clone();
-    bus.on::<SessionEventNotice, _>("session-status", Order::Append, move |event: SessionEventArgs| {
-        if event.kind != "turn/end" {
-            return;
-        }
-        let Some(turn) = event.turn else {
-            return;
-        };
-        listened.complete(&event.session_id, turn, event.failed.unwrap_or(false));
-    });
+    bus.on::<SessionEventNotice, _>(
+        "session-status",
+        Order::Append,
+        move |event: SessionEventArgs| {
+            if event.kind != "turn/end" {
+                return;
+            }
+            let Some(turn) = event.turn else {
+                return;
+            };
+            listened.complete(&event.session_id, turn, event.failed.unwrap_or(false));
+        },
+    );
 
     let mark_store = store.clone();
     let mark_catalog = Arc::clone(catalog);
@@ -95,7 +99,10 @@ pub fn register_session_status_methods(
                 .values()
                 .cloned()
                 .collect::<Vec<_>>();
-            if !open.push(json!({ "type": "baseline", "items": baseline })).await {
+            if !open
+                .push(json!({ "type": "baseline", "items": baseline }))
+                .await
+            {
                 return;
             }
             let mut uplink_open = true;
@@ -122,7 +129,10 @@ pub fn register_session_status_methods(
                     }
                 } else {
                     for state in batch {
-                        if !open.push(json!({ "type": "changed", "state": state })).await {
+                        if !open
+                            .push(json!({ "type": "changed", "state": state }))
+                            .await
+                        {
                             return;
                         }
                     }

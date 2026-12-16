@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use girder_core::{
-    CatalogCatalogue, SearchQuery, SessionCatalog, SessionEvent, SessionHeaderMeta, SqliteSessionCatalog,
-    search_sessions,
+    CatalogCatalogue, SearchQuery, SessionCatalog, SessionEvent, SessionHeaderMeta,
+    SqliteSessionCatalog, search_sessions,
 };
 
 #[tokio::test]

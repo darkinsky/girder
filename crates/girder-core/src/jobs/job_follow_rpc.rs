@@ -44,11 +44,13 @@ pub fn register_job_follow(registry: &mut RemoteRegistry, jobs: &Arc<JobRegistry
 
 async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
     let Some(job_id) = open.call.args.get("jobId").and_then(Value::as_str) else {
-        let _ = open.fail(RemoteError::InvalidArguments {
-            namespace: NAMESPACE.to_owned(),
-            method: METHOD.to_owned(),
-            message: "`jobId` is required".to_owned(),
-        }).await;
+        let _ = open
+            .fail(RemoteError::InvalidArguments {
+                namespace: NAMESPACE.to_owned(),
+                method: METHOD.to_owned(),
+                message: "`jobId` is required".to_owned(),
+            })
+            .await;
         return;
     };
     let session_id = open
@@ -61,19 +63,23 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
     let job = match jobs.get(&job_id) {
         Ok(job) if job.visible_to(session_id) => job,
         Ok(_) => {
-            let _ = open.fail(RemoteError::InvalidArguments {
-                namespace: NAMESPACE.to_owned(),
-                method: METHOD.to_owned(),
-                message: format!("no job `{job_id}`"),
-            }).await;
+            let _ = open
+                .fail(RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: METHOD.to_owned(),
+                    message: format!("no job `{job_id}`"),
+                })
+                .await;
             return;
         }
         Err(error) => {
-            let _ = open.fail(RemoteError::InvalidArguments {
-                namespace: NAMESPACE.to_owned(),
-                method: METHOD.to_owned(),
-                message: error.to_string(),
-            }).await;
+            let _ = open
+                .fail(RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: METHOD.to_owned(),
+                    message: error.to_string(),
+                })
+                .await;
             return;
         }
     };
@@ -121,10 +127,13 @@ async fn follow_stream(open: girder_core::StreamOpen, jobs: Arc<JobRegistry>) {
             continue;
         }
         if job.status.is_terminal() {
-            if open.push(serde_json::json!({
-                "type": "status",
-                "job": job_view(&job),
-            })).await {
+            if open
+                .push(serde_json::json!({
+                    "type": "status",
+                    "job": job_view(&job),
+                }))
+                .await
+            {
                 return;
             }
             return;

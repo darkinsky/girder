@@ -201,7 +201,6 @@ fn a_limit_above_the_counter_bound_still_refuses_by_ceiling_first() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod subagent {
     pub use super::subagent_depth as depth;

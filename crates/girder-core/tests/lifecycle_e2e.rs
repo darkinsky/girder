@@ -53,11 +53,12 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use girder_core::{
-    AgentRuntime, BoxFut, ChunkStream, DirectoryCatalog, EventBus,
-    FinishReason, LiveTurns, LlmError, LlmProvider, LlmRequest, ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry, RuntimeConfig, SessionCatalog, SessionEvent,
-    SessionStore, StreamChunk, TokenUsage, ToolRegistry, ToolRegistryView, TurnEndReason,
-    read_session_file,
-    register_session_state_method_with, registry_with_runtime, };
+    AgentRuntime, BoxFut, ChunkStream, DirectoryCatalog, EventBus, FinishReason, LiveTurns,
+    LlmError, LlmProvider, LlmRequest, ProjectionRegistry, RemoteCall, RemoteError, RemoteRegistry,
+    RuntimeConfig, SessionCatalog, SessionEvent, SessionStore, StreamChunk, TokenUsage,
+    ToolRegistry, ToolRegistryView, TurnEndReason, read_session_file,
+    register_session_state_method_with, registry_with_runtime,
+};
 use serde_json::{Value, json};
 
 // ---- fixtures ----------------------------------------------------------------------------------
@@ -278,7 +279,6 @@ async fn export_markdown(harness: &Harness, id: &str) -> Value {
 }
 
 // ---- 1. the whole lifecycle ----------------------------------------------------------------------
-
 
 // ---- 2. cancel, then resume ---------------------------------------------------------------------
 

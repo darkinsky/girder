@@ -1931,7 +1931,6 @@ fn the_profile_patch_filename_and_profiles_directory_are_the_upstream_spellings(
     assert_eq!(TELEMETRY_ROW_ID, "session-telemetry-otel");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod boot {
     pub use super::boot_app_gap as app;

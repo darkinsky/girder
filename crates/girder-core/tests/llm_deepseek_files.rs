@@ -41,7 +41,9 @@ use deepseek_files_gap::{
     refusal_message, request_image_max_bytes, resolve_listed_catalog, resolve_request_image_target,
     route_budgets, scope_credentials, text_model_projection, upload_bytes_agree, upload_filename,
 };
-use girder_core::session::content_projection::{ImageAttachmentAccess, ImageAttachmentRef, ImageBlock};
+use girder_core::session::content_projection::{
+    ImageAttachmentAccess, ImageAttachmentRef, ImageBlock,
+};
 use girder_core::{ContentBlock, ImageDimensions, Message, Role, image_tokens};
 
 const ATTACHMENT: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2331,7 +2333,6 @@ fn a_file_attachment_is_always_handle_text() {
     assert!(text.contains("42 bytes"), "{text}");
     assert!(text.contains("do not claim to have read it"), "{text}");
 }
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {

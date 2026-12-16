@@ -99,17 +99,9 @@ async fn set(registry: &RemoteRegistry, key: &str, value: Value) -> Value {
 
 // ---- the round trip ---------------------------------------------------------------------------
 
-
-
-
 // ---- listing ----------------------------------------------------------------------------------
 
-
-
 // ---- deletion ---------------------------------------------------------------------------------
-
-
-
 
 // ---- key validation ---------------------------------------------------------------------------
 
@@ -132,17 +124,7 @@ async fn assert_key_refused(registry: &RemoteRegistry, key: &str) {
     );
 }
 
-
-
-
-
-
-
-
 // ---- access policy ----------------------------------------------------------------------------
-
-
-
 
 // ---- the upstream write modes ----------------------------------------------------------------
 
@@ -314,7 +296,6 @@ async fn mutate_refuses_a_path_through_a_non_object_with_the_position() {
     }
 }
 
-
 #[tokio::test]
 async fn a_write_mode_requires_its_payload() {
     let (registry, _store) = registry();
@@ -403,8 +384,6 @@ async fn a_fresh_in_memory_store_starts_empty() {
     assert!(store.get("anything").is_none());
 }
 
-
-
 // ---- the declared gaps ------------------------------------------------------------------------
 
 #[tokio::test]
@@ -440,7 +419,6 @@ async fn the_upstream_methods_this_build_lacks_are_declared_not_missing() {
         .collect();
     assert_eq!(names, UNIMPLEMENTED);
 }
-
 
 #[tokio::test]
 async fn settings_describe_includes_model_namespaces_and_pi_ai_schema_choices() {
@@ -499,13 +477,6 @@ fn deepseek_section() -> Value {
         }]
     })
 }
-
-
-
-
-
-
-
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod settings {

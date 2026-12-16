@@ -96,7 +96,9 @@ impl ToolResultsStore {
         let Some(value) = state.by_call_id.remove(call_id) else {
             return;
         };
-        state.order.retain(|k| k != &ResultKey::CallId(call_id.to_owned()));
+        state
+            .order
+            .retain(|k| k != &ResultKey::CallId(call_id.to_owned()));
         state.by_seq.insert(seq, value);
         state.order.push_back(ResultKey::Seq(seq));
         self.evict_if_needed(session_id, state);

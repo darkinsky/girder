@@ -379,8 +379,7 @@ fn a_wait_that_rewinds_is_reported_as_zero_not_wrapped() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod llm {
-    pub use super::stream_stall as stream_stall;
+    pub use super::stream_stall;
 }

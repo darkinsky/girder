@@ -36,6 +36,18 @@ impl Fault {
             message: message.into(),
         }
     }
+
+    /// A method the server does not implement.
+    ///
+    /// JSON-RPC `-32601`. The ACP connection uses this for unknown agent methods, the same class
+    /// the Agent Client Protocol SDK reports as method-not-found.
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: -32601,
+            message: message.into(),
+        }
+    }
 }
 
 /// One decoded frame.

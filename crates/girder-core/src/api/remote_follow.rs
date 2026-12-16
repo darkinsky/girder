@@ -41,16 +41,22 @@ pub fn register_remote_access_follow_with(
             let peer = open.call.peer.clone();
             let initial = snapshot(&peer);
             if initial.owner {
-                if !open.push(serde_json::json!({ "type": "baseline", "owner": true })).await {
+                if !open
+                    .push(serde_json::json!({ "type": "baseline", "owner": true }))
+                    .await
+                {
                     return;
                 }
             } else {
                 let mut previous = initial.grants;
-                if !open.push(serde_json::json!({
-                    "type": "baseline",
-                    "owner": false,
-                    "grants": previous.clone(),
-                })).await {
+                if !open
+                    .push(serde_json::json!({
+                        "type": "baseline",
+                        "owner": false,
+                        "grants": previous.clone(),
+                    }))
+                    .await
+                {
                     return;
                 }
                 let mut uplink_open = true;

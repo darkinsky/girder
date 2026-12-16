@@ -658,7 +658,9 @@ impl Registry {
                     notices.push(retirement.clone());
                 }
             }
-            (prev, Some(next)) if prev.as_ref().map(|p| p.name.as_str()) != Some(next.name.as_str()) => {
+            (prev, Some(next))
+                if prev.as_ref().map(|p| p.name.as_str()) != Some(next.name.as_str()) =>
+            {
                 if let Some(prev) = prev
                     && let Some(retirement) = &prev.retirement
                     && !retirement.trim().is_empty()
@@ -782,7 +784,9 @@ impl ScopedRegistry {
             merged.section(section.clone());
         }
         for context in self.local.contexts.values() {
-            merged.contexts.insert(context.name.clone(), context.clone());
+            merged
+                .contexts
+                .insert(context.name.clone(), context.clone());
         }
         for (name, val) in &self.local.variables {
             merged.variables.insert(name.clone(), val.clone());
@@ -1154,11 +1158,7 @@ pub fn contribute_mounted(registry: &mut Registry, tool_names: &[String]) {
 }
 
 /// Registers optional deployment framing sections when the host supplies persona text.
-pub fn contribute_persona(
-    registry: &mut Registry,
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-) {
+pub fn contribute_persona(registry: &mut Registry, prefix: Option<&str>, suffix: Option<&str>) {
     if let Some(text) = prefix.filter(|t| !t.trim().is_empty()) {
         registry.section(
             SectionSpec::new(

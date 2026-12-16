@@ -209,7 +209,10 @@ fn check_arguments(
         }
         if let Some(pages_val) = args.get("pages") {
             let Some(pages) = pages_val.as_array() else {
-                return Err(invalid(name, "pages must be an array of positive integers".to_owned()));
+                return Err(invalid(
+                    name,
+                    "pages must be an array of positive integers".to_owned(),
+                ));
             };
             if pages.is_empty() {
                 return Err(invalid(name, "pages must not be empty".to_owned()));
@@ -217,7 +220,10 @@ fn check_arguments(
             let mut seen = std::collections::HashSet::with_capacity(pages.len());
             for page in pages {
                 let Some(n) = page.as_i64() else {
-                    return Err(invalid(name, "every page must be a positive integer".to_owned()));
+                    return Err(invalid(
+                        name,
+                        "every page must be a positive integer".to_owned(),
+                    ));
                 };
                 if n < 1 {
                     return Err(invalid(name, "every page must be >= 1".to_owned()));

@@ -356,7 +356,8 @@ pub struct Agent {
     spec: AgentSpec,
     selection: std::sync::Mutex<ModelSelectionState>,
     inbox: std::sync::Mutex<crate::api::inbox::Inbox>,
-    cancel: tokio_util::sync::CancellationToken,
+    /// Replaced after a cancel. A `CancellationToken` cannot be cleared, so the next turn needs a new one.
+    cancel: std::sync::Mutex<tokio_util::sync::CancellationToken>,
     phase: std::sync::Mutex<AgentPhase>,
     wake_requested: std::sync::atomic::AtomicBool,
     phase_notify: std::sync::Arc<tokio::sync::Notify>,
@@ -399,7 +400,7 @@ impl Agent {
             spec,
             selection: std::sync::Mutex::new(selection),
             inbox: std::sync::Mutex::new(crate::api::inbox::Inbox::new()),
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel: std::sync::Mutex::new(tokio_util::sync::CancellationToken::new()),
             phase: std::sync::Mutex::new(AgentPhase::Idle),
             wake_requested: std::sync::atomic::AtomicBool::new(false),
             phase_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -578,7 +579,10 @@ impl Agent {
     /// The token that cancels its current turn.
     #[must_use]
     pub fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
-        self.cancel.clone()
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The model selection view.
@@ -712,7 +716,10 @@ impl Agent {
     /// `keep_inbox` decides whether queued input survives. Both behaviours are needed: a user
     /// interrupt usually wants to keep what they typed, while shutting down does not.
     pub fn cancel(&self, keep_inbox: bool) {
-        self.cancel.cancel();
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel();
         if !keep_inbox {
             let mut inbox = self.lock_inbox();
             let turn = inbox.take_turn();
@@ -728,9 +735,14 @@ impl Agent {
     ///
     /// A `CancellationToken` cannot be un-cancelled, so a fresh turn needs a fresh token. Making this
     /// explicit rather than hiding it in `cancel` keeps the state visible: a caller that forgets to
-    /// reset starts every turn already cancelled.
-    pub fn reset_cancel(&mut self) {
-        self.cancel = tokio_util::sync::CancellationToken::new();
+    /// reset starts every turn already cancelled. `&self` because the ACP session holds the agent
+    /// in an `Arc` and still has to arm the next prompt after a cancel.
+    pub fn reset_cancel(&self) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tokio_util::sync::CancellationToken::new();
     }
 
     fn lock_selection(&self) -> std::sync::MutexGuard<'_, ModelSelectionState> {

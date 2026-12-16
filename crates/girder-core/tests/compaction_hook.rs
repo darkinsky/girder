@@ -539,7 +539,6 @@ fn the_defaults_are_the_documented_ones() {
     assert_eq!(policy.trigger_bytes, None);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod compaction {
     pub use super::compaction_hook as hook;

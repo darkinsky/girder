@@ -607,8 +607,7 @@ fn a_model_selection_projection_folds_a_real_selection() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
-    pub use super::projection_host as projection_host;
+    pub use super::projection_host;
 }

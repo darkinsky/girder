@@ -385,8 +385,7 @@ fn a_window_at_the_end_of_the_file_does_not_run_past_it() {
     assert!(!rendered.contains("later line"), "rendered: {rendered}");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod fs {
-    pub use super::str_replace_editor as str_replace_editor;
+    pub use super::str_replace_editor;
 }

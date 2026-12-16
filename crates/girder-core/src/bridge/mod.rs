@@ -10,8 +10,8 @@ mod sdk;
 
 pub use rpc::{
     serve_acp_stdio, serve_acp_stdio_persistent, serve_acp_stdio_with_provider,
-    serve_acp_stdio_with_provider_persistent, serve_sdk_stdio, serve_sdk_stdio_persistent,
-    serve_sdk_stdio_persistent_with_attachments, serve_sdk_stdio_with_provider,
-    serve_sdk_stdio_with_provider_persistent,
+    serve_acp_stdio_with_provider_persistent, serve_acp_stdio_with_provider_persistent_routes,
+    serve_sdk_stdio, serve_sdk_stdio_persistent, serve_sdk_stdio_persistent_with_attachments,
+    serve_sdk_stdio_with_provider, serve_sdk_stdio_with_provider_persistent,
     serve_sdk_stdio_with_provider_persistent_and_attachments,
 };

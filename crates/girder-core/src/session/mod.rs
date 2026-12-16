@@ -713,9 +713,7 @@ pub enum SessionEvent {
 
     /// Turn-level workspace file changes announced at turn end.
     #[serde(rename = "workspace/changes")]
-    WorkspaceChanges {
-        turn: u64,
-    },
+    WorkspaceChanges { turn: u64 },
 
     /// A previously submitted user message recalled by the user.
     #[serde(rename = "user/recall")]

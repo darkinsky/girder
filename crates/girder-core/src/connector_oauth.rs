@@ -133,7 +133,11 @@ impl OAuthRegistry {
     /// Minimal HTML success/failure page for the browser callback.
     #[must_use]
     pub fn callback_html(ok: bool, detail: &str) -> String {
-        let title = if ok { "Authorized" } else { "Authorization failed" };
+        let title = if ok {
+            "Authorized"
+        } else {
+            "Authorization failed"
+        };
         format!(
             "<!doctype html><meta charset=utf-8><title>{title}</title>\
              <body><h1>{title}</h1><p>{}</p>\

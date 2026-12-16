@@ -728,7 +728,6 @@ fn the_global_resource_projects_to_the_empty_id_a_policy_expects() {
     assert!(!AllowList::new().decide(&projected).is_allowed());
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod api {
     pub use super::remote_access_gap as remote_access;

@@ -350,4 +350,3 @@ fn every_thread_deciding_the_same_call_gets_a_byte_identical_answer() {
         handle.join().expect("a deciding thread must not panic");
     }
 }
-

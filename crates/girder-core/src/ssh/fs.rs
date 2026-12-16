@@ -116,10 +116,7 @@ impl SshFileSystem {
     /// Whether a remote path exists.
     pub async fn exists(&self, path: &str) -> Result<bool, SshError> {
         let remote = self.remote_path(path);
-        let line = format!(
-            "test -e {} && echo yes || echo no",
-            shell_quote(&remote)
-        );
+        let line = format!("test -e {} && echo yes || echo no", shell_quote(&remote));
         let outcome = self.run(line).await?;
         Ok(outcome.stdout.trim() == "yes")
     }
@@ -135,10 +132,11 @@ impl SshFileSystem {
     }
 
     async fn run(&self, line: String) -> Result<crate::ssh::Outcome, SshError> {
-        let command = Command::new(self.host.clone(), line).ok_or_else(|| SshError::Unreachable {
-            host: self.host.display(),
-            reason: "blank remote command".to_owned(),
-        })?;
+        let command =
+            Command::new(self.host.clone(), line).ok_or_else(|| SshError::Unreachable {
+                host: self.host.display(),
+                reason: "blank remote command".to_owned(),
+            })?;
         self.transport.run(command).await
     }
 }
@@ -148,11 +146,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 /// Copies a local file to the remote host with `scp` (BatchMode).
-pub async fn scp_upload(
-    host: &Host,
-    local: &Path,
-    remote: &str,
-) -> Result<(), SshError> {
+pub async fn scp_upload(host: &Host, local: &Path, remote: &str) -> Result<(), SshError> {
     let binary = "scp";
     if which(binary).is_none() {
         return Err(SshError::Unreachable {

@@ -718,6 +718,7 @@ dependencies = [
  "futures",
  "girder-macros",
  "hex",
+ "icu_normalizer",
  "image",
  "libc",
  "nix",

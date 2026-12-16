@@ -46,7 +46,9 @@ impl Transport for OpenSshTransport {
     fn run(&self, command: Command) -> BoxFut<Result<Outcome, SshError>> {
         let binary = self.binary.clone();
         let extra = self.extra_args.clone();
-        Box::pin(async move { run_openssh(&binary, &extra, command, &CancellationToken::new()).await })
+        Box::pin(
+            async move { run_openssh(&binary, &extra, command, &CancellationToken::new()).await },
+        )
     }
 }
 
@@ -143,8 +145,7 @@ fn looks_like_auth_failure(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("permission denied")
         || lower.contains("authentication failed")
-        || lower.contains("publickey")
-            && lower.contains("denied")
+        || lower.contains("publickey") && lower.contains("denied")
 }
 
 fn which(name: &str) -> Option<std::path::PathBuf> {
@@ -169,10 +170,7 @@ mod tests {
 
     #[test]
     fn destination_includes_user() {
-        let host = Host::new("example.com")
-            .unwrap()
-            .as_user("alice")
-            .unwrap();
+        let host = Host::new("example.com").unwrap().as_user("alice").unwrap();
         assert_eq!(destination(&host), "alice@example.com");
     }
 

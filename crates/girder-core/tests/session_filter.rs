@@ -414,7 +414,6 @@ fn apply_preserves_the_selected_values() {
     assert_eq!(kept, vec![row]);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_filter as filter;

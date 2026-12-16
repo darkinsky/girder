@@ -1142,7 +1142,6 @@ fn a_path_built_for_a_hostile_id_still_lands_under_the_root() {
     }
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_extra_gap as extra;

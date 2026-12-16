@@ -58,9 +58,11 @@ async fn sqlite_writes_promote_a_compatible_version() {
         .expect("v1 write");
     drop(unit);
 
-    let v2 = UnitDescriptor::new("settings", 2, vec!["values".to_owned()])
-        .compatible_with(1);
-    let unit = backend.open(v2, cancel.clone()).await.expect("compatible v2");
+    let v2 = UnitDescriptor::new("settings", 2, vec!["values".to_owned()]).compatible_with(1);
+    let unit = backend
+        .open(v2, cancel.clone())
+        .await
+        .expect("compatible v2");
     unit.put_record("values", "two", json!(2), cancel.clone())
         .await
         .expect("v2 write");

@@ -211,7 +211,6 @@ fn a_limit_of_one_leaves_only_the_ellipsis() {
     );
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod session {
     pub use super::session_title as title;

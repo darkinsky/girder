@@ -861,7 +861,11 @@ impl SettingsSchemaRegistry {
     /// # Errors
     ///
     /// Returns [`ValidationError`] when `raw` violates the namespace's schema.
-    pub fn resolve_namespace(&self, namespace: &str, raw: &Value) -> Result<Value, ValidationError> {
+    pub fn resolve_namespace(
+        &self,
+        namespace: &str,
+        raw: &Value,
+    ) -> Result<Value, ValidationError> {
         match self.namespaces.get(namespace) {
             Some(schema) => resolve(raw, schema),
             None => Ok(raw.clone()),

@@ -684,7 +684,6 @@ fn channel_round_trips_through_a_chunk() {
     assert_eq!(Chunk::stdout("o").channel, Channel::Stdout);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod shell {
     pub use super::shell_gap as render;

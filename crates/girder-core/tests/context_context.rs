@@ -690,7 +690,6 @@ fn retention_stats_serialize_with_the_upstream_field_names() {
     assert!(json.contains("\"truncated\":true"), "{json}");
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod context {
     pub use super::context_gap as context;

@@ -755,7 +755,6 @@ fn a_huge_count_parameter_cannot_allocate_or_hang() {
     assert!(read(&screen, 0, 5).total_lines <= 3);
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod terminal {
     pub use super::terminal_controller_gap as controller;

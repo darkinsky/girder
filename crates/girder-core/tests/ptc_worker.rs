@@ -39,12 +39,7 @@ async fn run(tools: &ToolRegistry, args: Value, mode: Option<SandboxMode>) -> To
 async fn a_missing_description_is_refused_before_node_starts() {
     let tools = Arc::new(ToolRegistry::new());
     register_run_code_tool(&tools);
-    let result = run(
-        &tools,
-        json!({"code": "return 1"}),
-        Some(SandboxMode::Full),
-    )
-    .await;
+    let result = run(&tools, json!({"code": "return 1"}), Some(SandboxMode::Full)).await;
     assert!(result.is_error);
     assert!(
         text(&result).contains("description"),
@@ -156,7 +151,12 @@ async fn nested_calls_stop_at_the_quota() {
 async fn workspace_write_uses_the_sandbox_or_refuses() {
     let tools = Arc::new(ToolRegistry::new());
     register_run_code_tool(&tools);
-    let result = run(&tools, json!({"description": "simple arithmetic", "code": "return 1 + 1"}), None).await;
+    let result = run(
+        &tools,
+        json!({"description": "simple arithmetic", "code": "return 1 + 1"}),
+        None,
+    )
+    .await;
     if result.is_error {
         let message = text(&result);
         assert!(

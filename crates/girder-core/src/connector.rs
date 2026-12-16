@@ -546,21 +546,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let binary = dir.join("lark-cli");
-        std::fs::write(
-            &binary,
-            b"#!/bin/sh\necho \"op:$1\"\nexit 0\n",
-        )
-        .expect("script");
+        std::fs::write(&binary, b"#!/bin/sh\necho \"op:$1\"\nexit 0\n").expect("script");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
         }
         let mut registry = RemoteRegistry::new();
-        let config = ConnectorConfig::default().bind(
-            "@deepseek-ai/dsh-feishu",
-            binary.to_str().expect("utf8"),
-        );
+        let config = ConnectorConfig::default()
+            .bind("@deepseek-ai/dsh-feishu", binary.to_str().expect("utf8"));
         register_connector_account_methods_with(&mut registry, &config);
         let value = registry
             .dispatch(
@@ -575,7 +570,12 @@ mod tests {
             .expect("spawned");
         assert_eq!(value["kind"], "cli");
         assert_eq!(value["operation"], "check");
-        assert!(value["stdout"].as_str().unwrap_or_default().contains("op:check"));
+        assert!(
+            value["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("op:check")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

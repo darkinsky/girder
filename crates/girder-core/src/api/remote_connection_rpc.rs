@@ -56,7 +56,11 @@ fn random_bytes(len: usize) -> Vec<u8> {
         let mut hasher = Sha256::new();
         hasher.update(now_millis().to_le_bytes());
         hasher.update(std::process::id().to_le_bytes());
-        hasher.update(ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        hasher.update(
+            ENTROPY_COUNTER
+                .fetch_add(1, Ordering::Relaxed)
+                .to_le_bytes(),
+        );
         let digest = hasher.finalize();
         let take = (len - filled).min(digest.len());
         out[filled..filled + take].copy_from_slice(&digest[..take]);
@@ -338,9 +342,7 @@ impl RemoteConnectionService {
         let is_loopback = host.eq_ignore_ascii_case("localhost")
             || host == "[::1]"
             || host == "::1"
-            || host
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
         if is_loopback {
             return (url, RemoteAvailability::UnreachableHost, login_url_allowed);
         }
@@ -697,7 +699,11 @@ pub fn register_remote_connection_methods(
     registry: &mut RemoteRegistry,
     service: &Arc<RemoteConnectionService>,
 ) {
-    registry.declare(NAMESPACE, STATUS_METHOD, Declaration::read("remoteConnection"));
+    registry.declare(
+        NAMESPACE,
+        STATUS_METHOD,
+        Declaration::read("remoteConnection"),
+    );
     let svc = Arc::clone(service);
     registry.register(NAMESPACE, STATUS_METHOD, move |call: RemoteCall| {
         let svc = Arc::clone(&svc);
@@ -707,21 +713,33 @@ pub fn register_remote_connection_methods(
         })
     });
 
-    registry.declare(NAMESPACE, CREATE_METHOD, Declaration::write("remoteConnection"));
+    registry.declare(
+        NAMESPACE,
+        CREATE_METHOD,
+        Declaration::write("remoteConnection"),
+    );
     let svc = Arc::clone(service);
     registry.register(NAMESPACE, CREATE_METHOD, move |_call: RemoteCall| {
         let svc = Arc::clone(&svc);
         Box::pin(async move { svc.create_ticket() })
     });
 
-    registry.declare(NAMESPACE, LOGIN_URL_METHOD, Declaration::read("remoteConnection"));
+    registry.declare(
+        NAMESPACE,
+        LOGIN_URL_METHOD,
+        Declaration::read("remoteConnection"),
+    );
     let svc = Arc::clone(service);
     registry.register(NAMESPACE, LOGIN_URL_METHOD, move |_call: RemoteCall| {
         let svc = Arc::clone(&svc);
         Box::pin(async move { svc.login_url().map(Value::String) })
     });
 
-    registry.declare(NAMESPACE, CANCEL_METHOD, Declaration::write("remoteConnection"));
+    registry.declare(
+        NAMESPACE,
+        CANCEL_METHOD,
+        Declaration::write("remoteConnection"),
+    );
     let svc = Arc::clone(service);
     registry.register(NAMESPACE, CANCEL_METHOD, move |call: RemoteCall| {
         let svc = Arc::clone(&svc);
@@ -746,10 +764,14 @@ pub fn register_remote_connection_methods(
         Declaration::read("remoteConnection"),
     );
     let svc = Arc::clone(service);
-    registry.register(NAMESPACE, PAIRING_REQUESTS_METHOD, move |_call: RemoteCall| {
-        let svc = Arc::clone(&svc);
-        Box::pin(async move { Ok(svc.pairing_requests()) })
-    });
+    registry.register(
+        NAMESPACE,
+        PAIRING_REQUESTS_METHOD,
+        move |_call: RemoteCall| {
+            let svc = Arc::clone(&svc);
+            Box::pin(async move { Ok(svc.pairing_requests()) })
+        },
+    );
 
     registry.declare(
         NAMESPACE,
@@ -770,21 +792,20 @@ pub fn register_remote_connection_methods(
                     method: DECIDE_PAIRING_METHOD.to_owned(),
                     message: "`id` is required".to_owned(),
                 })?;
-            let decision_val =
-                call.args
-                    .get("decision")
-                    .cloned()
-                    .ok_or_else(|| RemoteError::InvalidArguments {
-                        namespace: NAMESPACE.to_owned(),
-                        method: DECIDE_PAIRING_METHOD.to_owned(),
-                        message: "`decision` must be `allow` or `deny`".to_owned(),
-                    })?;
-            let decision: PairingDecision =
-                serde_json::from_value(decision_val).map_err(|_| RemoteError::InvalidArguments {
+            let decision_val = call.args.get("decision").cloned().ok_or_else(|| {
+                RemoteError::InvalidArguments {
                     namespace: NAMESPACE.to_owned(),
                     method: DECIDE_PAIRING_METHOD.to_owned(),
                     message: "`decision` must be `allow` or `deny`".to_owned(),
-                })?;
+                }
+            })?;
+            let decision: PairingDecision = serde_json::from_value(decision_val).map_err(|_| {
+                RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: DECIDE_PAIRING_METHOD.to_owned(),
+                    message: "`decision` must be `allow` or `deny`".to_owned(),
+                }
+            })?;
             Ok(Value::String(
                 svc.decide_pairing(id, decision).as_str().to_owned(),
             ))

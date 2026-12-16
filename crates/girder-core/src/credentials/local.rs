@@ -16,7 +16,7 @@ use serde_norway::{Mapping, Value};
 
 use crate::credentials::ReferenceUpdated;
 use crate::credentials::account::{
-    CredentialInfo, CredentialSource, DEEPSEEK_ACCOUNT_REFERENCE, is_valid_reference,
+    ACCOUNT_GRANT_KEY, CredentialInfo, CredentialRecord, CredentialSource, is_valid_reference,
 };
 use crate::util::atomic_write::{Mode, write_text_atomic};
 
@@ -32,7 +32,8 @@ const GROUP_OTHER_BITS: u32 = 0o077;
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
     refs: BTreeMap<String, String>,
-    records: Option<Value>,
+    /// Record objects keyed by upstream record id. Each value is `{kind, payload}` JSON.
+    records: BTreeMap<String, serde_json::Value>,
     extras: Vec<(Value, Value)>,
     mtime: Option<SystemTime>,
     len: u64,
@@ -65,6 +66,8 @@ pub struct LocalCredentialSource {
     user_env: BTreeMap<String, String>,
     revision: AtomicU64,
     changed: Arc<tokio::sync::Notify>,
+    grant_revision: AtomicU64,
+    grant_changed: Arc<tokio::sync::Notify>,
     expiry_seq: AtomicU64,
     expiry: Arc<tokio::sync::Notify>,
 }
@@ -92,6 +95,8 @@ impl LocalCredentialSource {
             user_env,
             revision: AtomicU64::new(0),
             changed: Arc::new(tokio::sync::Notify::new()),
+            grant_revision: AtomicU64::new(0),
+            grant_changed: Arc::new(tokio::sync::Notify::new()),
             expiry_seq: AtomicU64::new(0),
             expiry: Arc::new(tokio::sync::Notify::new()),
         })
@@ -118,6 +123,8 @@ impl LocalCredentialSource {
             user_env,
             revision: AtomicU64::new(0),
             changed: Arc::new(tokio::sync::Notify::new()),
+            grant_revision: AtomicU64::new(0),
+            grant_changed: Arc::new(tokio::sync::Notify::new()),
             expiry_seq: AtomicU64::new(0),
             expiry: Arc::new(tokio::sync::Notify::new()),
         })
@@ -232,15 +239,70 @@ impl CredentialSource for LocalCredentialSource {
         self.changed.notify_waiters();
         if let Some(bus) = crate::session::event_bus() {
             bus.emit::<ReferenceUpdated>(reference.to_owned());
-            if reference == DEEPSEEK_ACCOUNT_REFERENCE {
-                bus.emit::<super::account::SessionExpired>(());
-            }
-        }
-        if reference == DEEPSEEK_ACCOUNT_REFERENCE {
-            self.expiry_seq.fetch_add(1, Ordering::Release);
-            self.expiry.notify_waiters();
         }
         Ok(true)
+    }
+
+    fn read_record(&self, key: &str) -> Result<Option<CredentialRecord>, String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        reconcile_snapshot(&self.path, &mut guard)?;
+        match guard.records.get(key) {
+            None => Ok(None),
+            Some(value) => parse_record(value).map(Some),
+        }
+    }
+
+    fn write_record(&self, key: &str, record: &CredentialRecord) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = load_snapshot(&self.path)?;
+        next.records.insert(
+            key.to_owned(),
+            serde_json::json!({ "kind": record.kind, "payload": record.payload }),
+        );
+        persist_snapshot(&self.path, &mut next)?;
+        *guard = next;
+        drop(guard);
+        if key == ACCOUNT_GRANT_KEY {
+            self.grant_revision.fetch_add(1, Ordering::Relaxed);
+            self.grant_changed.notify_waiters();
+        }
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<crate::credentials::RecordUpdated>(key.to_owned());
+        }
+        Ok(())
+    }
+
+    fn delete_record(&self, key: &str) -> Result<bool, String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = load_snapshot(&self.path)?;
+        if next.records.remove(key).is_none() {
+            *guard = next;
+            return Ok(false);
+        }
+        persist_snapshot(&self.path, &mut next)?;
+        *guard = next;
+        drop(guard);
+        if key == ACCOUNT_GRANT_KEY {
+            self.grant_revision.fetch_add(1, Ordering::Relaxed);
+            self.grant_changed.notify_waiters();
+        }
+        if let Some(bus) = crate::session::event_bus() {
+            bus.emit::<crate::credentials::RecordUpdated>(key.to_owned());
+        }
+        Ok(true)
+    }
+
+    fn grant_revision(&self) -> u64 {
+        self.grant_revision.load(Ordering::Relaxed)
+    }
+
+    fn grant_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.grant_changed))
+    }
+
+    fn notify_session_expired(&self) {
+        self.expiry_seq.fetch_add(1, Ordering::Release);
+        self.expiry.notify_waiters();
     }
 
     fn revision(&self) -> u64 {
@@ -397,7 +459,7 @@ fn parse_document(text: &str, path: &Path) -> Result<Snapshot, String> {
         }
         return Ok(Snapshot {
             refs,
-            records: None,
+            records: BTreeMap::new(),
             extras: Vec::new(),
             mtime: None,
             len: 0,
@@ -441,7 +503,26 @@ fn parse_document(text: &str, path: &Path) -> Result<Snapshot, String> {
         }
     }
 
-    let records = map.get(&records_key).cloned();
+    let mut records = BTreeMap::new();
+    if let Some(records_val) = map.get(&records_key)
+        && !records_val.is_null()
+    {
+        let Value::Mapping(records_map) = records_val else {
+            return Err(format!(
+                "credentials-local: {} `records` must be a mapping",
+                path.display()
+            ));
+        };
+        for (k, v) in records_map {
+            let Some(name) = k.as_str() else {
+                return Err(format!(
+                    "credentials-local: {} `records` keys must be strings",
+                    path.display()
+                ));
+            };
+            records.insert(name.to_owned(), yaml_to_json(v));
+        }
+    }
     let extras = map
         .into_iter()
         .filter(|(k, _)| k != &version_key && k != &refs_key && k != &records_key)
@@ -455,6 +536,85 @@ fn parse_document(text: &str, path: &Path) -> Result<Snapshot, String> {
         len: 0,
         exists: true,
     })
+}
+
+fn parse_record(value: &serde_json::Value) -> Result<CredentialRecord, String> {
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .filter(|kind| !kind.is_empty())
+        .ok_or_else(|| "credentials-local: a record needs a non-empty `kind`".to_owned())?;
+    let payload = value
+        .get("payload")
+        .cloned()
+        .ok_or_else(|| "credentials-local: a record needs a `payload`".to_owned())?;
+    Ok(CredentialRecord {
+        kind: kind.to_owned(),
+        payload,
+    })
+}
+
+fn yaml_to_json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(flag) => serde_json::Value::Bool(*flag),
+        Value::Number(number) => {
+            if let Some(value) = number.as_u64() {
+                serde_json::Value::Number(value.into())
+            } else if let Some(value) = number.as_i64() {
+                serde_json::Value::Number(value.into())
+            } else if let Some(value) = number.as_f64() {
+                serde_json::Number::from_f64(value)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        Value::String(text) => serde_json::Value::String(text.clone()),
+        Value::Sequence(items) => {
+            serde_json::Value::Array(items.iter().map(yaml_to_json).collect())
+        }
+        Value::Mapping(map) => {
+            let mut object = serde_json::Map::new();
+            for (key, item) in map {
+                if let Some(name) = key.as_str() {
+                    object.insert(name.to_owned(), yaml_to_json(item));
+                }
+            }
+            serde_json::Value::Object(object)
+        }
+        Value::Tagged(tagged) => yaml_to_json(&tagged.value),
+    }
+}
+
+fn json_to_yaml(value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(flag) => Value::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            if let Some(value) = number.as_u64() {
+                Value::Number(serde_norway::Number::from(value))
+            } else if let Some(value) = number.as_i64() {
+                Value::Number(serde_norway::Number::from(value))
+            } else if let Some(value) = number.as_f64() {
+                serde_norway::from_str::<Value>(&value.to_string()).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            }
+        }
+        serde_json::Value::String(text) => Value::String(text.clone()),
+        serde_json::Value::Array(items) => {
+            Value::Sequence(items.iter().map(json_to_yaml).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut mapping = Mapping::new();
+            for (key, item) in map {
+                mapping.insert(Value::String(key.clone()), json_to_yaml(item));
+            }
+            Value::Mapping(mapping)
+        }
+    }
 }
 
 fn persist_snapshot(path: &Path, snapshot: &mut Snapshot) -> Result<(), String> {
@@ -484,8 +644,15 @@ fn persist_snapshot(path: &Path, snapshot: &mut Snapshot) -> Result<(), String> 
         }
         root.insert(Value::String("refs".to_owned()), Value::Mapping(refs_map));
     }
-    if let Some(records) = &snapshot.records {
-        root.insert(Value::String("records".to_owned()), records.clone());
+    if !snapshot.records.is_empty() {
+        let mut records_map = Mapping::new();
+        for (key, value) in &snapshot.records {
+            records_map.insert(Value::String(key.clone()), json_to_yaml(value));
+        }
+        root.insert(
+            Value::String("records".to_owned()),
+            Value::Mapping(records_map),
+        );
     }
     for (k, v) in &snapshot.extras {
         root.insert(k.clone(), v.clone());
@@ -578,6 +745,58 @@ mod tests {
         assert!(!reopened.unset("DEEPSEEK_API_KEY").expect("second unset"));
         assert!(reopened.resolve_value("DEEPSEEK_API_KEY").is_none());
 
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn grant_records_round_trip_beside_refs() {
+        use crate::credentials::account::{ACCOUNT_GRANT_KEY, CredentialRecord, CredentialSource};
+
+        let path = scratch_path("records");
+        let source = LocalCredentialSource::open_with_env_maps(
+            &path,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .expect("open");
+        source
+            .set("DEEPSEEK_API_KEY", "sk-1234567890abcdefgh")
+            .expect("ref");
+        source
+            .write_record(
+                ACCOUNT_GRANT_KEY,
+                &CredentialRecord {
+                    kind: "grant".to_owned(),
+                    payload: serde_json::json!({
+                        "version": 1,
+                        "token": "tok_visible",
+                        "issuer": "https://platform.deepseek.com"
+                    }),
+                },
+            )
+            .expect("record");
+        let reopened = LocalCredentialSource::open_with_env_maps(
+            &path,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .expect("reopen");
+        assert_eq!(
+            reopened.resolve_value("DEEPSEEK_API_KEY").as_deref(),
+            Some("sk-1234567890abcdefgh")
+        );
+        let record = reopened
+            .read_record(ACCOUNT_GRANT_KEY)
+            .expect("read")
+            .expect("grant");
+        assert_eq!(record.kind, "grant");
+        assert_eq!(record.payload["token"], "tok_visible");
+        let text = std::fs::read_to_string(&path).expect("yaml");
+        assert!(text.contains("records:"));
+        assert!(text.contains("deepseek-account-platform/default"));
+        assert!(text.contains("tok_visible"));
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 

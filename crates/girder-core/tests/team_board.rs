@@ -1331,7 +1331,6 @@ fn a_task_list_serializes_its_rows_and_omits_an_absent_cursor() {
     assert_eq!(list.to_json(), json!({ "tasks": [] }));
 }
 
-
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod team {
     pub use super::team_gap as board;
