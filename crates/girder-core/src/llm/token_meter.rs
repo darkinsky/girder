@@ -109,7 +109,10 @@ pub fn estimate_blocks(blocks: &[ContentBlock]) -> u64 {
             } => estimate_text(name)
                 .saturating_add(estimate_text(arguments))
                 .saturating_add(BLOCK_OVERHEAD),
-            ContentBlock::Image { attachment } | ContentBlock::File { attachment } => {
+            ContentBlock::Image { attachment } => {
+                estimate_text(attachment.as_str()).saturating_add(BLOCK_OVERHEAD)
+            }
+            ContentBlock::File { attachment } => {
                 estimate_text(attachment).saturating_add(BLOCK_OVERHEAD)
             }
         })

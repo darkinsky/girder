@@ -215,10 +215,11 @@ fn registered_root(
         .into_iter()
         .find(|workspace| workspace.id == id)
         .map(|workspace| workspace.path)
-        .ok_or_else(|| RemoteError::InvalidArguments {
-            namespace: NAMESPACE.to_owned(),
-            method: method.to_owned(),
-            message: format!("unknown workspace `{id}`"),
+        .ok_or_else(|| {
+            let _ = method;
+            RemoteError::Failed(format!(
+                "workspace/not-found: Workspace \"{id}\" not found"
+            ))
         })
 }
 
@@ -437,9 +438,10 @@ fn register_read(
 
 /// Resolves a regular file for `stat`/`read`.
 ///
-/// Relative paths stay inside the registered workspace. Absolute paths are allowed by the
-/// upstream file API, but a symlink is still rejected before canonicalization so its target
-/// cannot silently change the file identity.
+/// Upstream `locateFile` resolves a relative path against the workspace and then reads it even
+/// when that path leaves the workspace. Absolute paths do the same. A symlink is still rejected
+/// before canonicalization so its target cannot silently change the file identity. `list` and
+/// `search` keep using [`confine`].
 async fn resolve_file_target(
     workspaces: &WorkspaceRegistry,
     sessions: Option<&dyn crate::api::remote::SessionCatalog>,
@@ -470,13 +472,6 @@ async fn resolve_file_target(
         workspace_root.join(requested)
     };
     let normalized = normalize_path(&candidate);
-    if !absolute && !crate::workspace::path::contains(&workspace_root, &normalized) {
-        return Err(RemoteError::Refused {
-            namespace: NAMESPACE.to_owned(),
-            method: method.to_owned(),
-            reason: format!("`{requested}` escapes the workspace"),
-        });
-    }
     let link_metadata = tokio::fs::symlink_metadata(&normalized)
         .await
         .map_err(|error| {

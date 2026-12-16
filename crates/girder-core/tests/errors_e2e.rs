@@ -180,10 +180,9 @@ async fn a_missing_session_is_absent_from_the_catalog_and_named_by_state() {
         message.contains("no session"),
         "the sentence says a session does not exist rather than that something failed: {message}"
     );
-    // Its own code, not the generic one: there is no NOT_FOUND variant in this build, so a client
-    // that wants to distinguish this from a disk error has nothing to branch on. Recorded here so
-    // the gap is visible if the taxonomy grows a variant.
+    // The Rust `code()` stays `FAILED`. The wire code is the prefix a client branches on.
     assert_eq!(error.code(), "FAILED");
+    assert_eq!(error.wire_code(), "session/not-found");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -349,10 +348,10 @@ async fn a_damaged_log_reads_as_an_empty_session_through_the_catalog() {
         "and the record claims the conversation never started"
     );
 
-    // `session.state` therefore succeeds on a damaged session and reports zero events.
+    // `session.state` therefore succeeds on a damaged session and reports an empty log.
     let value = state(&root, "s1").await.expect("state answers");
     assert_eq!(
-        value["events"], 0,
+        value["cursor"], -1,
         "a client is told the session is empty rather than damaged"
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -500,53 +499,32 @@ fn an_oversized_request_reports_a_positive_excess_to_shed() {
 
 #[tokio::test]
 async fn the_same_missing_session_reaches_a_client_as_four_different_answers() {
-    // One condition -- "that id names no session" -- arrives under three error codes and a `false`.
-    // This is the sharpest gap this suite found: a client cannot branch on the code to decide
-    // whether to create the session, retry, or show an error, because the code describes the method
-    // that failed rather than the thing that was missing. The messages are all correct; the codes
-    // are not.
+    // Delete of an id that was never stored is "nothing to remove": false, not an error.
+    // Rename, fork, and state name that same miss as `session/not-found`.
     let root = scratch("missing-codes");
     let catalog = directory_catalog(&root);
 
-    // `delete` answers false, which is usable.
     assert!(!catalog.delete("nope").await.expect("no error"));
 
-    // `rename` reports UNKNOWN_METHOD -- the code for a client typo in the method name -- even
-    // though the method exists and the *session* is what is missing.
     let renamed = catalog
         .rename("nope", "label")
         .await
         .expect_err("renaming a missing session fails");
-    assert_eq!(renamed.code(), "UNKNOWN_METHOD");
-    // The id survives in the message, which is the only part a human can use.
-    assert!(
-        renamed.to_string().contains("nope"),
-        "the message names the id even though the code misleads: {renamed}"
-    );
+    assert_eq!(renamed.wire_code(), "session/not-found");
+    assert!(renamed.to_string().contains("nope"), "{renamed}");
 
-    // `fork` reports INVALID_ARGUMENTS: the arguments were well formed and the source is gone, so a
-    // client that validates before sending reads this as its own bug.
     let forked = catalog
         .fork("nope", None)
         .await
         .expect_err("forking a missing session fails");
-    assert_eq!(forked.code(), "INVALID_ARGUMENTS");
-    assert!(
-        forked.to_string().contains("no session `nope`"),
-        "and this one does say what was missing: {forked}"
-    );
+    assert_eq!(forked.wire_code(), "session/not-found");
+    assert!(forked.to_string().contains("nope"), "{forked}");
 
-    // `state` reports FAILED, the fallback for anything that does not fit elsewhere.
+    // `state` keeps the Rust code `FAILED` and puts `session/not-found` on the wire.
     let described = state(&root, "nope").await.expect_err("state refuses");
     assert_eq!(described.code(), "FAILED");
+    assert_eq!(described.wire_code(), "session/not-found");
 
-    // Four answers, four codes, three of them describing the wrong thing. A `NOT_FOUND` variant
-    // would collapse all of this into one branchable answer.
-    let codes = ["false", renamed.code(), forked.code(), described.code()];
-    assert_eq!(
-        codes,
-        ["false", "UNKNOWN_METHOD", "INVALID_ARGUMENTS", "FAILED"],
-        "the spread itself is the finding: the same fact, reported four ways"
-    );
+    assert_eq!(forked.wire_code(), described.wire_code());
     let _ = std::fs::remove_dir_all(&root);
 }

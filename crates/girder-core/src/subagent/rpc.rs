@@ -396,7 +396,7 @@ fn message_from(
                         }
                     })?;
                 blocks.push(ContentBlock::Image {
-                    attachment: reference.id,
+                    attachment: crate::llm::ImageContentRef::from_image_ref(&reference),
                 });
             }
             other => {

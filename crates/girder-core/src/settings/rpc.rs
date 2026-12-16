@@ -2,8 +2,8 @@
 //!
 //! Upstream serves settings from `packages/api/settings-controller`, which registers **eight**
 //! `@Remote` methods across two namespaces: five on `settings` (`describe`, `update`, `replace`,
-//! `mutate`, `openSettingsDocument`) and three on `credentials` (`describe`, `set`, `unset`). None
-//! of them existed here, so a client that opened a configuration page had nothing to call.
+//! `mutate`, `openSettingsDocument`) and three on `credentials` (`describe`, `set`, `unset`).
+//! The settings methods are registered here. Credentials stay in [`crate::credentials`].
 //!
 //! This module closes the part of that gap the crate can honour. It is a key/value surface over
 //! [`SettingsStore`]: one stored value per key, with the read/write split the access layer needs.
@@ -16,27 +16,19 @@
 //! | `settings.set` | — | same: upstream writes a namespace's user section, not one key |
 //! | `settings.list` | — | the keys this store holds, for a client that renders a flat list |
 //! | `settings.delete` | — | the removal half of `set` |
-//! | `settings.update` | `update(ns, patch, expectedRevision)` | shallow merge into the stored object |
-//! | `settings.replace` | `replace(ns, section, expectedRevision)` | wholesale replacement of it |
-//! | `settings.mutate` | `mutate(ns, ops, expectedRevision)` | path-addressed `set`/`unset` edits |
+//! | `settings.update` | `update(ns, patch, expectedRevision)` | deep-merge objects; arrays replace |
+//! | `settings.replace` | `replace(ns, section, expectedRevision)` | section layered over the inherited base |
+//! | `settings.mutate` | `mutate(ns, ops, expectedRevision)` | path edits; object `unset` restores base |
 //!
-//! # What is **not** implemented, and why
+//! `settings.describe` projects each namespace onto upstream's `SettingsNamespaceView`: `ns`,
+//! `autoGenerate`, the schemastery `schema`, the resolved `value`, `base`, `user`, `applies`,
+//! `secrets` as `{ path, set }`, and `revision`. A field whose schema `meta.role` is `secret` is
+//! omitted from those values and recorded in `secrets`. An undeclared key whose name is a secret
+//! (`apiKey`, `token`, `password`, …) is omitted the same way. `apiKeyEnv` is an environment-variable
+//! name, not a secret, and stays in the value.
 //!
-//! - `settings.describe` — upstream answers with one redacted view per namespace carrying the
-//!   serialized `schemastery` schema, the resolved layered value, the composition base layer, the
-//!   secret slots, and a revision. A key/value store has no schema, no layers, and no revision, so
-//!   the honest answer is "not implemented" rather than a view whose `schema` a client would try to
-//!   rehydrate. A client that renders its own form from [`list`] does not need it.
-//! - `settings.openSettingsDocument` — upstream materializes the provider-owned settings *document*
-//!   and opens it in a native text editor. There is no document behind this store and no editor
-//!   integration in this crate, so there is nothing to open.
-//! - The three `credentials.*` methods — a different namespace and a different seam (secret
-//!   references, not settings values). They belong with [`crate::credentials`], not here.
-//!
-//! Declaring a method implemented that is not would be worse than the gap: a client would render a
-//! form from fields that do not exist and write values nothing reads. The gaps are recorded through
-//! [`RemoteRegistry::declare_unimplemented`], so a caller gets `NOT_IMPLEMENTED` naming the method
-//! instead of a transport-level 404.
+//! `settings.openSettingsDocument` opens the provider document when one is configured.
+//! The three `credentials.*` methods live in [`crate::credentials`].
 //!
 //! # Storage is a seam, and the default one is volatile
 //!
@@ -82,19 +74,18 @@
 //! the wrong reason. A method with no declaration is treated as a read of its namespace, which for
 //! `set` would let a read-only peer write.
 //!
-//! # Optimistic concurrency is refused rather than ignored
+//! # Optimistic concurrency is a conflict, not a bad request
 //!
-//! Upstream's three write modes take an `expectedRevision` and fail a stale writer instead of
-//! overwriting a concurrent change. [`SettingsStore`] keeps no revisions, so a supplied
-//! `expectedRevision` is refused with a message saying so. Silently ignoring it would be the one
-//! failure a client cannot see: it would believe a conflict was detected when the last writer won.
+//! Upstream's three write modes take an `expectedRevision` and fail a stale writer with
+//! `settings/conflict` instead of overwriting a concurrent change. A namespace that has never been
+//! written is revision `0`. A matching revision writes; a different one is refused and writes
+//! nothing. Omitting the field writes unconditionally, which is what upstream does with `undefined`.
 //!
 //! # Responses omit what the store cannot answer
 //!
 //! Upstream's write modes answer with a namespace view (`schema`, `value`, `base`, `user`,
-//! `applies`, `secrets`, `revision`). These answer with `{ns, value}`, and the per-key methods with
-//! `{key, value}`. A field that was fabricated — a `revision` of `0` on a store that has none —
-//! would be read as a fact by the next client, so it is absent instead.
+//! `applies`, `secrets`, `revision`). These do the same, and keep `ns` beside that view. The
+//! per-key methods answer with `{key, value}`.
 //!
 //! # Wire shapes
 //!
@@ -149,11 +140,10 @@ pub const REPLACE_METHOD: &str = "replace";
 /// Applies path-addressed edits to one namespace's stored object.
 pub const MUTATE_METHOD: &str = "mutate";
 
-/// Describes every namespace for a configuration page. Not implemented; see the module docs.
+/// Describes every namespace for a configuration page.
 pub const DESCRIBE_METHOD: &str = "describe";
 
-/// Opens the provider-owned settings document in a native editor. Not implemented; see the module
-/// docs.
+/// Opens the provider-owned settings document in a native editor.
 pub const OPEN_DOCUMENT_METHOD: &str = "openSettingsDocument";
 
 /// The upstream methods this build records as gaps.
@@ -575,25 +565,16 @@ fn update(
         return Err(invalid(UPDATE_METHOD, "`patch` is required"));
     };
 
-    let mut current = match store.get(&ns) {
-        None => Map::new(),
-        Some(Value::Object(map)) => map,
+    let current = match store.get(&ns) {
+        None => Value::Object(Map::new()),
+        Some(Value::Object(map)) => Value::Object(map),
         Some(other) => return Err(not_a_section(UPDATE_METHOD, &ns, &other)),
     };
-    // Shallow merge, which is what upstream's `update` means by "merge a patch into one namespace's
-    // stored user section": a nested object in the patch replaces the stored one rather than being
-    // merged into it. A deep merge would be a second, unstated rule about arrays and nulls.
-    for (field, value) in patch {
-        current.insert(field, value);
-    }
-    store_section(
-        store,
-        revisions,
-        bus,
-        UPDATE_METHOD,
-        &ns,
-        &Value::Object(current),
-    )
+    // `mergeLayers`: plain objects merge recursively, and every other JSON value — arrays, null,
+    // scalars — replaces the stored one. A nested object in the patch therefore keeps sibling keys
+    // the patch did not name.
+    let merged = merge_layers(&current, &Value::Object(patch));
+    store_section(store, revisions, bus, UPDATE_METHOD, &ns, &merged)
 }
 
 /// Runs one `settings.replace`.
@@ -609,14 +590,10 @@ fn replace(
     let Some(section) = request.section else {
         return Err(invalid(REPLACE_METHOD, "`section` is required"));
     };
-    store_section(
-        store,
-        revisions,
-        bus,
-        REPLACE_METHOD,
-        &ns,
-        &Value::Object(section),
-    )
+    // Upstream replaces the stored override with `mergeLayers(base, section)`, so an inherited
+    // field the caller omitted is written back rather than dropped from the user layer.
+    let stored = merge_layers(&base_for_namespace(&ns), &Value::Object(section));
+    store_section(store, revisions, bus, REPLACE_METHOD, &ns, &stored)
 }
 
 /// Runs one `settings.mutate`.
@@ -637,6 +614,7 @@ fn mutate(
         None => Value::Object(Map::new()),
         Some(value) => value,
     };
+    let base = base_for_namespace(&ns);
     // The edits are parsed here rather than into `WriteRequest` directly so a malformed op is
     // reported against `mutate` with the op's position, which is what a caller needs to find it.
     for (index, raw) in raw_ops.into_iter().enumerate() {
@@ -646,7 +624,7 @@ fn mutate(
                 format!("`ops[{index}]` is not a path edit: {error}"),
             )
         })?;
-        apply_op(&mut section, &op)
+        apply_op(&mut section, &op, &base)
             .map_err(|message| invalid(MUTATE_METHOD, format!("`ops[{index}]`: {message}")))?;
     }
     store_section(store, revisions, bus, MUTATE_METHOD, &ns, &section)
@@ -658,7 +636,7 @@ fn mutate(
 ///
 /// The walk is recursive rather than a loop of `&mut` cursors, because each step hands the rest of
 /// the path to a narrower borrow: a loop would need to reborrow the cursor it is assigning to.
-fn apply_op(section: &mut Value, op: &PathOp) -> Result<(), String> {
+fn apply_op(section: &mut Value, op: &PathOp, base: &Value) -> Result<(), String> {
     match op {
         PathOp::Set { path, value } => {
             validate_path(path)?;
@@ -666,9 +644,84 @@ fn apply_op(section: &mut Value, op: &PathOp) -> Result<(), String> {
         }
         PathOp::Unset { path } => {
             validate_path(path)?;
+            // An array index is spliced. Any other unset copies the inherited value back when the
+            // base still has one, which is how a form clears a user override without erasing the
+            // default underneath it.
+            if !parent_is_array(section, path)
+                && let Some(inherited) = value_at(base, path)
+            {
+                return set_at(section, path, inherited);
+            }
             unset_at(section, path)
         }
     }
+}
+
+/// Whether the container that holds the last path segment is an array.
+///
+/// An empty path addresses the section itself, so the section's own type is the answer.
+fn parent_is_array(section: &Value, path: &[String]) -> bool {
+    let Some((_, parent)) = path.split_last() else {
+        return section.is_array();
+    };
+    value_at(section, parent).is_some_and(|node| node.is_array())
+}
+
+/// The value at `path`, when every segment exists.
+///
+/// An empty path is the node itself. A missing object key or an index past the end is absent,
+/// which is the `undefined` upstream's `member` returns.
+fn value_at(node: &Value, path: &[String]) -> Option<Value> {
+    let mut current = node;
+    for segment in path {
+        current = if let Some(map) = current.as_object() {
+            map.get(segment)?
+        } else if let Some(items) = current.as_array() {
+            let index = canonical_index(segment)?;
+            items.get(index)?
+        } else {
+            return None;
+        };
+    }
+    Some(current.clone())
+}
+
+/// Layer `over` onto `under` the way upstream `mergeLayers` does.
+///
+/// Two objects merge key by key, and a key present on both sides is merged again. An array, a
+/// scalar, or `null` replaces whatever was underneath, including an object.
+fn merge_layers(under: &Value, over: &Value) -> Value {
+    let (Some(under_map), Some(over_map)) = (under.as_object(), over.as_object()) else {
+        return over.clone();
+    };
+    let mut merged = under_map.clone();
+    for (key, value) in over_map {
+        let next = match merged.get(key) {
+            Some(existing) => merge_layers(existing, value),
+            None => value.clone(),
+        };
+        merged.insert(key.clone(), next);
+    }
+    Value::Object(merged)
+}
+
+/// A canonical array index: `0` or a decimal without a leading zero.
+///
+/// Upstream rejects `"01"` and `"+1"` the same way it rejects an index past the end. A leading zero
+/// would otherwise be a second spelling of an index the form already has.
+fn canonical_index(segment: &str) -> Option<usize> {
+    if segment == "0" {
+        return Some(0);
+    }
+    if segment.is_empty() || segment.starts_with('0') || !segment.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    segment.parse().ok()
+}
+
+fn array_index_error(head: &str) -> String {
+    format!("Config array index \"{head}\" is out of range")
 }
 
 /// Writes `value` at `path`, creating intermediate objects.
@@ -678,6 +731,20 @@ fn set_at(target: &mut Value, path: &[String], value: Value) -> Result<(), Strin
         *target = value;
         return Ok(());
     };
+    if target.is_array() {
+        let items = target.as_array_mut().expect("array");
+        let index = canonical_index(head).ok_or_else(|| array_index_error(head))?;
+        // Appending is `index == len` with nothing after the index. A nested write or an index past
+        // the end is the same refusal upstream raises.
+        if index > items.len() || (index == items.len() && !rest.is_empty()) {
+            return Err(array_index_error(head));
+        }
+        if index == items.len() {
+            items.push(value);
+            return Ok(());
+        }
+        return set_at(&mut items[index], rest, value);
+    }
     let Some(map) = target.as_object_mut() else {
         return Err(format!(
             "`{}` is not an object, so `{head}` cannot be written into it",
@@ -700,6 +767,20 @@ fn unset_at(target: &mut Value, path: &[String]) -> Result<(), String> {
         *target = Value::Object(Map::new());
         return Ok(());
     };
+    if target.is_array() {
+        let items = target.as_array_mut().expect("array");
+        let index = canonical_index(head).ok_or_else(|| array_index_error(head))?;
+        // `index == len` is an append for `set` and out of range for `unset`: there is no element
+        // there to splice.
+        if index >= items.len() {
+            return Err(array_index_error(head));
+        }
+        if rest.is_empty() {
+            items.remove(index);
+            return Ok(());
+        }
+        return unset_at(&mut items[index], rest);
+    }
     let Some(map) = target.as_object_mut() else {
         return Err(format!(
             "`{}` is not an object, so `{head}` cannot be removed from it",
@@ -767,6 +848,11 @@ where
 /// Validates a namespace, which is a key in this store.
 fn require_namespace(raw: Option<&str>, method: &str) -> Result<String, RemoteError> {
     match raw {
+        // Present but empty is the controller's zod `ns.min(1)` failure. A missing field is the
+        // gateway's missing-argument refusal, which stays `InvalidArguments`.
+        Some(ns) if ns.is_empty() => Err(RemoteError::Failed(format!(
+            "gateway/bad-request: invalid payload for settings.{method}"
+        ))),
         Some(ns) if !ns.trim().is_empty() => {
             validate_key(ns).map(str::to_owned).map_err(|message| {
                 invalid(method, format!("`ns` is not a usable namespace: {message}"))
@@ -776,10 +862,6 @@ fn require_namespace(raw: Option<&str>, method: &str) -> Result<String, RemoteEr
     }
 }
 
-/// Refuses a supplied `expectedRevision`.
-///
-/// Ignoring it would be the one failure a client cannot see: it would believe a stale write was
-/// detected when the last writer simply won.
 /// Monotonic per-namespace revisions. A namespace that has never been written is revision 0, which
 /// is the value `settings.describe` reports and the value a client sends back on its first write.
 #[derive(Debug, Default)]
@@ -1205,8 +1287,11 @@ fn check_against_schema(method: &str, ns: &str, value: &Value) -> Result<(), Rem
             "`{NAMESPACE}.{method}` could not read the schema published for `{ns}`: {error}"
         ))
     })?;
-    config_schema::resolve(value, &schema)
-        .map_err(|error| invalid(method, format!("`{ns}` does not match its schema: {error}")))?;
+    config_schema::resolve(value, &schema).map_err(|error| {
+        RemoteError::Failed(format!(
+            "settings/rejected: `{ns}` does not match its schema: {error}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -1249,60 +1334,258 @@ fn is_secret_field_name(name: &str) -> bool {
     )
 }
 
-fn redact_secret_values(
-    schema: Option<&Value>,
-    value: &mut Value,
-    prefix: &mut Vec<String>,
-    secrets: &mut std::collections::BTreeSet<String>,
-) {
-    let Some(map) = value.as_object_mut() else {
-        return;
+fn schema_refs(schema: &Value) -> Option<&Map<String, Value>> {
+    schema.get("refs").and_then(Value::as_object)
+}
+
+fn resolve_schema<'a>(node: &'a Value, refs: Option<&'a Map<String, Value>>) -> &'a Value {
+    let Some(refs) = refs else {
+        return node;
     };
-    let props = schema
-        .and_then(|s| s.get("properties"))
-        .and_then(Value::as_object);
-    for (key, entry) in map.iter_mut() {
-        let field_schema = props.and_then(|p| p.get(key));
-        let marked_secret = field_schema
-            .and_then(|s| s.get("secret"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || is_secret_field_name(key);
-        prefix.push(key.clone());
-        if marked_secret {
-            if let Value::String(text) = entry
-                && !text.is_empty()
-            {
-                secrets.insert(prefix.join("."));
-                *entry = Value::String("********".to_owned());
-            }
-        } else if entry.is_object() {
-            redact_secret_values(field_schema, entry, prefix, secrets);
-        }
-        prefix.pop();
+    let key = match node {
+        Value::Number(number) => number.as_u64().map(|value| value.to_string()),
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    };
+    key.as_ref().and_then(|key| refs.get(key)).unwrap_or(node)
+}
+
+fn role_is_secret(node: &Value) -> bool {
+    node.get("meta")
+        .and_then(|meta| meta.get("role"))
+        .and_then(Value::as_str)
+        == Some("secret")
+}
+
+fn walk_schema(
+    node: &Value,
+    refs: Option<&Map<String, Value>>,
+    value: &Value,
+    present: bool,
+    path: &mut Vec<String>,
+    secrets: &mut Vec<(Vec<String>, bool)>,
+    depth: u8,
+) -> Option<Value> {
+    if depth > 32 {
+        return present.then(|| value.clone());
     }
+    let node = resolve_schema(node, refs);
+    if role_is_secret(node) {
+        secrets.push((path.clone(), present));
+        return None;
+    }
+    match node.get("type").and_then(Value::as_str) {
+        Some("object") => walk_object(node, refs, value, present, path, secrets, depth),
+        Some("dict") => walk_dict(node, refs, value, present, path, secrets, depth),
+        Some("array") => walk_array(node, refs, value, present, path, secrets, depth),
+        Some("union") | Some("intersect") => {
+            let Some(list) = node.get("list").and_then(Value::as_array) else {
+                return present.then(|| value.clone());
+            };
+            let mut current = present.then(|| value.clone());
+            let mut current_present = present;
+            for child in list {
+                match walk_schema(
+                    child,
+                    refs,
+                    current.as_ref().unwrap_or(&Value::Null),
+                    current_present,
+                    path,
+                    secrets,
+                    depth.saturating_add(1),
+                ) {
+                    Some(next) => {
+                        current = Some(next);
+                        current_present = true;
+                    }
+                    None => {
+                        current = None;
+                        current_present = false;
+                    }
+                }
+            }
+            current
+        }
+        Some("transform") => {
+            let Some(inner) = node.get("inner") else {
+                return present.then(|| value.clone());
+            };
+            walk_schema(
+                inner,
+                refs,
+                value,
+                present,
+                path,
+                secrets,
+                depth.saturating_add(1),
+            )
+        }
+        _ => present.then(|| value.clone()),
+    }
+}
+
+fn walk_object(
+    node: &Value,
+    refs: Option<&Map<String, Value>>,
+    value: &Value,
+    present: bool,
+    path: &mut Vec<String>,
+    secrets: &mut Vec<(Vec<String>, bool)>,
+    depth: u8,
+) -> Option<Value> {
+    let properties = node.get("dict").and_then(Value::as_object);
+    // A schema that names properties is a form: upstream `projectForm` keeps only those keys.
+    // An empty `dict` is this build's open envelope for a namespace with no form, and undeclared
+    // keys stay, with secret-shaped names omitted because that envelope declares no `role`.
+    let declared = properties.is_some_and(|props| !props.is_empty());
+    let source = present.then(|| value.as_object()).flatten();
+    let mut rebuilt = Map::new();
+    if !declared && let Some(map) = source {
+        for (key, entry) in map.iter() {
+            path.push(key.clone());
+            if is_secret_field_name(key) {
+                secrets.push((path.clone(), !entry.is_null()));
+            } else {
+                rebuilt.insert(key.clone(), entry.clone());
+            }
+            path.pop();
+        }
+    }
+    if let Some(properties) = properties {
+        for (key, child) in properties {
+            path.push(key.clone());
+            let (child_value, child_present) = source
+                .and_then(|map| map.get(key))
+                .map(|entry| (entry, true))
+                .unwrap_or((&Value::Null, false));
+            if let Some(stripped) = walk_schema(
+                child,
+                refs,
+                child_value,
+                child_present,
+                path,
+                secrets,
+                depth.saturating_add(1),
+            ) {
+                rebuilt.insert(key.clone(), stripped);
+            }
+            path.pop();
+        }
+    }
+    if source.is_none() && rebuilt.is_empty() {
+        return present.then(|| value.clone());
+    }
+    Some(Value::Object(rebuilt))
+}
+
+fn walk_dict(
+    node: &Value,
+    refs: Option<&Map<String, Value>>,
+    value: &Value,
+    present: bool,
+    path: &mut Vec<String>,
+    secrets: &mut Vec<(Vec<String>, bool)>,
+    depth: u8,
+) -> Option<Value> {
+    let Some(source) = present.then(|| value.as_object()).flatten() else {
+        return present.then(|| value.clone());
+    };
+    let inner = node.get("inner").cloned().unwrap_or(Value::Null);
+    let mut rebuilt = Map::new();
+    for (key, entry) in source {
+        path.push(key.clone());
+        if let Some(stripped) = walk_schema(
+            &inner,
+            refs,
+            entry,
+            true,
+            path,
+            secrets,
+            depth.saturating_add(1),
+        ) {
+            rebuilt.insert(key.clone(), stripped);
+        }
+        path.pop();
+    }
+    Some(Value::Object(rebuilt))
+}
+
+fn walk_array(
+    node: &Value,
+    refs: Option<&Map<String, Value>>,
+    value: &Value,
+    present: bool,
+    path: &mut Vec<String>,
+    secrets: &mut Vec<(Vec<String>, bool)>,
+    depth: u8,
+) -> Option<Value> {
+    let Some(items) = present.then(|| value.as_array()).flatten() else {
+        return present.then(|| value.clone());
+    };
+    let inner = node.get("inner").cloned().unwrap_or(Value::Null);
+    let mut rebuilt = Vec::new();
+    for (index, entry) in items.iter().enumerate() {
+        path.push(index.to_string());
+        match walk_schema(
+            &inner,
+            refs,
+            entry,
+            true,
+            path,
+            secrets,
+            depth.saturating_add(1),
+        ) {
+            Some(stripped) => rebuilt.push(stripped),
+            None => rebuilt.push(Value::Null),
+        }
+        path.pop();
+    }
+    Some(Value::Array(rebuilt))
+}
+
+fn redact_section(schema: &Value, value: &Value) -> (Value, Vec<(Vec<String>, bool)>) {
+    let refs = schema_refs(schema);
+    let root = schema.get("uid").unwrap_or(schema);
+    let mut path = Vec::new();
+    let mut secrets = Vec::new();
+    let stripped = walk_schema(root, refs, value, true, &mut path, &mut secrets, 0)
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    (stripped, secrets)
+}
+
+fn secret_views(secrets: Vec<(Vec<String>, bool)>) -> Vec<Value> {
+    let mut merged: Vec<(Vec<String>, bool)> = Vec::new();
+    for (path, flagged) in secrets {
+        if let Some(existing) = merged.iter_mut().find(|(seen, _)| seen == &path) {
+            existing.1 |= flagged;
+        } else {
+            merged.push((path, flagged));
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(path, set)| json!({ "path": path, "set": set }))
+        .collect()
 }
 
 fn namespace_view(ns: &str, user_value: &Value, revision: u64) -> Value {
     let schema = schema_for_namespace(ns);
     let base = base_for_namespace(ns);
-    let mut value = effective_namespace_value(&base, user_value);
-    let mut redacted_user = user_value.clone();
-    let mut secrets = std::collections::BTreeSet::new();
-    let mut prefix = Vec::new();
-    redact_secret_values(Some(&schema), &mut value, &mut prefix, &mut secrets);
-    prefix.clear();
-    redact_secret_values(Some(&schema), &mut redacted_user, &mut prefix, &mut secrets);
-    let secret_paths: Vec<Value> = secrets.into_iter().map(Value::String).collect();
+    let value = effective_namespace_value(&base, user_value);
+    // Secrets are the resolved value's slots only. Base and user are redacted for display, and
+    // their own secret lists are discarded: upstream's descriptor records `redactSecrets(value)`.
+    let (value, secrets) = redact_section(&schema, &value);
+    let (redacted_user, _) = redact_section(&schema, user_value);
+    let (base, _) = redact_section(&schema, &base);
     json!({
-        "autoGenerate": false,
+        "autoGenerate": true,
         "ns": ns,
         "schema": schema,
         "value": value,
         "base": base,
         "user": redacted_user,
         "applies": "live",
-        "secrets": secret_paths,
+        "secrets": secret_views(secrets),
         "revision": revision,
     })
 }
@@ -1311,16 +1594,14 @@ fn check_revision(
     revisions: &Revisions,
     ns: &str,
     expected: Option<u64>,
-    method: &str,
+    _method: &str,
 ) -> Result<u64, RemoteError> {
     let current = revisions.current(ns);
     match expected {
-        Some(expected) if expected != current => Err(invalid(
-            method,
-            format!(
-                "`expectedRevision` ({expected}) does not match the current revision ({current})"
-            ),
-        )),
+        Some(expected) if expected != current => Err(RemoteError::Failed(format!(
+            "settings/conflict: settings namespace \"{ns}\" changed since it was read (expected \
+             revision {expected}, now {current})"
+        ))),
         _ => Ok(current),
     }
 }
@@ -1402,9 +1683,9 @@ fn store_failure(method: &str, key: &str, error: &str) -> RemoteError {
 
 /// One view per namespace the store holds.
 ///
-/// Upstream's `namespaceView`, reduced to what this store can answer: a key and the value it holds.
-/// Secrets are not redacted because this store has no notion of a secret field -- a deployment that
-/// stored one under a key would see it here, which is stated rather than silently assumed safe.
+/// Each row is the `SettingsNamespaceView` projection: schema, redacted layers, `{path, set}`
+/// secret slots, and the revision. A `role('secret')` field is absent from `value`, `base`, and
+/// `user`.
 fn describe_namespaces(store: &Arc<dyn SettingsStore>, revisions: &Revisions) -> Vec<Value> {
     let mut rows: BTreeMap<String, Value> = store
         .list()
@@ -1418,4 +1699,48 @@ fn describe_namespaces(store: &Arc<dyn SettingsStore>, revisions: &Revisions) ->
     rows.into_iter()
         .map(|(namespace, value)| namespace_view(&namespace, &value, revisions.current(&namespace)))
         .collect()
+}
+
+#[cfg(test)]
+mod secret_projection_tests {
+    use super::redact_section;
+    use serde_json::json;
+
+    #[test]
+    fn role_secret_fields_are_omitted_and_recorded_as_path_set() {
+        let schema = json!({
+            "uid": 1,
+            "refs": {
+                "1": {"type": "object", "meta": {}, "dict": {"token": 2, "name": 3}},
+                "2": {"type": "string", "meta": {"role": "secret"}},
+                "3": {"type": "string", "meta": {}}
+            }
+        });
+        let (stripped, secrets) = redact_section(
+            &schema,
+            &json!({"token": "s3cret", "name": "ada", "apiKey": "leak"}),
+        );
+        assert!(stripped.get("token").is_none());
+        assert!(stripped.get("apiKey").is_none(), "undeclared keys are not projected");
+        assert_eq!(stripped["name"], "ada");
+        assert!(
+            secrets
+                .iter()
+                .any(|(path, set)| path == &vec!["token".to_owned()] && *set)
+        );
+        assert!(
+            secrets
+                .iter()
+                .all(|(path, _)| path != &vec!["apiKey".to_owned()]),
+            "a name that is not role('secret') is not a secret slot"
+        );
+
+        let (empty, unset) = redact_section(&schema, &json!({"name": "ada"}));
+        assert_eq!(empty["name"], "ada");
+        assert!(
+            unset
+                .iter()
+                .any(|(path, set)| path == &vec!["token".to_owned()] && !*set)
+        );
+    }
 }

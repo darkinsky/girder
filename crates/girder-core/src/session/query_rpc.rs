@@ -13,10 +13,11 @@
 //!
 //! # Why the response is a projection
 //!
-//! A hit's event is not returned as the event. The response carries the session, the position, the
-//! type tag, and a bounded snippet: what a caller needs to decide whether to open the session. Sending
-//! whole events would make a search a way to read a transcript in one call, which is a different
-//! method with a different cost.
+//! A hit's event is not returned as the event. The wire shape matches upstream `SessionSearchValue`:
+//! `{ items, hasMore }`. Each item is one session's best summary, `{ sessionId, snippet }`, ranked
+//! the way the sqlite provider orders a session page: more matches, then a shorter document, then a
+//! later timestamp, then session id. `hasMore` is whether more sessions matched than the page holds.
+//! Sending one row per event would make a busy session crowd out every other conversation.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,17 +34,17 @@ const NAMESPACE: &str = "session";
 /// The method name within [`NAMESPACE`].
 const METHOD: &str = "search";
 
-/// How many hits a call returns when the client does not say.
+/// How many session summaries a call returns when the client does not say.
 ///
-/// The same bound the `session_search` tool uses, so a client and a model that ask one question get
-/// answers of the same size.
-pub const DEFAULT_LIMIT: usize = 50;
+/// Upstream's `SESSION_SEARCH_RESULT_LIMIT`. A client `limit` can ask for fewer, and cannot raise
+/// the page above this: the Host search method does not take a caller-chosen page size.
+pub const DEFAULT_LIMIT: usize = super::top::SESSION_SEARCH_RESULT_LIMIT;
 
-/// How much of a hit's text the response carries.
+/// How much of a hit's text the response carries, in Unicode code points.
 ///
-/// A snippet rather than the whole event: a tool result can be an entire file, and a search whose
-/// payload was the log itself would be a worse way to read a session than reading the session.
-pub const MAX_TEXT_CHARS: usize = 200;
+/// Upstream's `SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS`. The snippet is a window around the match,
+/// not the whole event: a tool result can be an entire file.
+pub const MAX_TEXT_CHARS: usize = super::top::SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS;
 
 /// The arguments of `session.search`.
 ///
@@ -55,9 +56,11 @@ pub const MAX_TEXT_CHARS: usize = 200;
 struct SearchRequest {
     /// Case-insensitive text to look for; empty matches everything.
     ///
+    /// Upstream names this `query`. `text` stays accepted so existing callers keep working.
     /// Optional-and-nullable because a client that serialises every field sends `null` for the ones
     /// it is not using, and rejecting that would make the method unusable from a generated client.
-    text: Option<String>,
+    #[serde(alias = "text")]
+    query: Option<String>,
     /// Restrict the search to one session id.
     session: Option<String>,
     /// One of `messages`, `tools`, or `boundaries`.
@@ -86,15 +89,165 @@ fn parse_kind(kind: Option<&str>) -> Result<Option<Kind>, RemoteError> {
         })
 }
 
-/// A hit's text, bounded and cut on a character boundary.
+/// Refuses a query the Host search method would refuse before it touches an index.
+fn bad_request(message: impl std::fmt::Display) -> RemoteError {
+    RemoteError::Failed(format!("gateway/bad-request: {message}"))
+}
+
+/// The trimmed query, or an empty string when a caller asked only for a kind filter.
 ///
-/// The cut position is found by walking `char_indices` to the limit, so it always lands between
-/// characters. Slicing at a fixed byte offset would split a multi-byte character and put U+FFFD in
-/// the response, which a reader sees as corrupt log data rather than as a truncated snippet — and
-/// this search exists to be pointed at non-ASCII conversations.
-fn snippet(text: &str) -> String {
-    // A client renders each hit as a block, so a newline is retained: it is the message's shape, not a row separator.
-    crate::session::query::excerpt(text, MAX_TEXT_CHARS, false)
+/// A missing query is `gateway/bad-request`, which is what upstream `normalizeSearchQuery` raises
+/// for `""` and whitespace. An explicit `kind` without text stays a scan of that kind: the Host
+/// method has no kind field, and dropping the filter would make `boundaries` search nothing.
+fn resolve_text(request: &SearchRequest) -> Result<String, RemoteError> {
+    match &request.query {
+        Some(text) => super::top::normalize_search_query(text).map_err(bad_request),
+        None if request.kind.is_some() => Ok(String::new()),
+        None => Err(bad_request(super::top::SearchError::Empty)),
+    }
+}
+
+/// How many session summaries this call may return.
+///
+/// Omitted means the Host page of 20. Zero is raised to one so `hasMore` is not the only thing a
+/// caller receives. A larger request is capped at that page: the Host does not page past it.
+fn session_page_limit(requested: Option<u64>) -> usize {
+    match requested {
+        None => DEFAULT_LIMIT,
+        Some(value) => usize::try_from(value)
+            .unwrap_or(usize::MAX)
+            .max(1)
+            .min(DEFAULT_LIMIT),
+    }
+}
+
+/// Whitespace collapsed the way upstream `normalizeMarkedText` prepares a snippet.
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    let mut spaced = false;
+    for character in text.chars() {
+        if character.is_whitespace() {
+            if !out.is_empty() {
+                spaced = true;
+            }
+        } else {
+            if spaced {
+                out.push(' ');
+                spaced = false;
+            }
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// Index of the first case-insensitive match, in Unicode scalar values.
+fn match_char_index(chars: &[char], query: &str) -> usize {
+    let query: Vec<char> = query
+        .chars()
+        .map(|character| character.to_lowercase().next().unwrap_or(character))
+        .collect();
+    if query.is_empty() || query.len() > chars.len() {
+        return 0;
+    }
+    let folded: Vec<char> = chars
+        .iter()
+        .copied()
+        .map(|character| character.to_lowercase().next().unwrap_or(character))
+        .collect();
+    folded
+        .windows(query.len())
+        .position(|window| window == query.as_slice())
+        .unwrap_or(0)
+}
+
+/// A snippet windowed around the match and bounded in Unicode scalar values.
+///
+/// Upstream `makeSnippet` then `truncateUnicodeCodePoints`. The window is what makes a match in the
+/// middle of a long message visible; a prefix cut would show the greeting and hide the word.
+fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    let clean = collapse_whitespace(text);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        return clean;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let matched = match_char_index(&chars, query).min(chars.len() - 1);
+    let mut start = matched.saturating_sub(max_chars / 3);
+    let prefix = if start > 0 { "…" } else { "" };
+    let mut suffix = "…";
+    let mut content_length = max_chars - prefix.chars().count() - suffix.chars().count();
+    if content_length < 1 {
+        start = matched;
+        suffix = "";
+        content_length = max_chars.saturating_sub(prefix.chars().count());
+    } else if matched >= start + content_length {
+        start = matched + 1 - content_length;
+    }
+    let mut end = (start + content_length).min(chars.len());
+    if end == chars.len() {
+        suffix = "";
+        content_length = max_chars.saturating_sub(prefix.chars().count());
+        start = end.saturating_sub(content_length);
+    }
+    end = (start + content_length).min(chars.len());
+    let body: String = chars[start..end].iter().collect();
+    let window = format!("{prefix}{body}{suffix}");
+    super::top::truncate_unicode_code_points(&window, max_chars)
+}
+
+/// How many times `needle` occurs in `haystack`, case-insensitively, without overlap.
+///
+/// The sqlite provider's `match_count`: the session whose best event mentions the query more often
+/// ranks first. An empty needle matches every event and must not invent a count.
+fn occurrence_count(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let haystack = haystack.to_lowercase();
+    let needle = needle.to_lowercase();
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(found) = haystack[start..].find(&needle) {
+        count += 1;
+        let next = start + found + needle.len();
+        if next <= start {
+            break;
+        }
+        start = next;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    count
+}
+
+/// One event that may become its session's summary.
+struct RankedHit {
+    session: String,
+    snippet: String,
+    match_count: usize,
+    length: usize,
+    time: u64,
+    seq: u64,
+}
+
+/// Whether `candidate` should replace `current` as the session's best event.
+///
+/// Upstream's window: `match_count DESC, document_length ASC, time DESC, seq DESC`.
+fn better_event(candidate: &RankedHit, current: &RankedHit) -> bool {
+    (candidate.match_count, std::cmp::Reverse(candidate.length), candidate.time, candidate.seq)
+        > (
+            current.match_count,
+            std::cmp::Reverse(current.length),
+            current.time,
+            current.seq,
+        )
 }
 
 /// Registers `session.search` over a session catalog.
@@ -106,14 +259,18 @@ pub fn register_session_query_catalog(
     registry: &mut RemoteRegistry,
     catalog: Arc<dyn crate::api::remote::SessionCatalog>,
 ) {
+    let policy = registry.access_policy_slot();
     registry.register(NAMESPACE, METHOD, move |call: RemoteCall| {
         let catalog = Arc::clone(&catalog);
+        let policy = std::sync::Arc::clone(&policy);
         Box::pin(async move {
-            let query = search_query(&call.args)?;
+            let (query, limit, messages_only) = prepared_search(&call.args)?;
             let catalogue: Arc<dyn crate::session::query::Catalogue> =
                 Arc::new(crate::session::query::CatalogCatalogue::new(catalog));
             let results = crate::session::query::query(&catalogue, &query).await;
-            Ok(search_response(&results))
+            let mut value = search_response(&results, &query.text, limit, messages_only);
+            retain_visible_hits(&mut value, &policy, &call.peer);
+            Ok(value)
         })
     });
 }
@@ -124,41 +281,21 @@ pub fn register_session_query_catalog(
 /// which capabilities exist, and a module that registered itself would make that decision for it.
 pub fn register_session_query_methods(registry: &mut RemoteRegistry, root: &Path) {
     let root: PathBuf = root.to_path_buf();
+    let policy = registry.access_policy_slot();
     registry.register(NAMESPACE, METHOD, move |call: RemoteCall| {
         let root = root.clone();
-        Box::pin(async move { search(&call.args, &root) })
+        let policy = std::sync::Arc::clone(&policy);
+        Box::pin(async move {
+            let mut value = search(&call.args, &root)?;
+            retain_visible_hits(&mut value, &policy, &call.peer);
+            Ok(value)
+        })
     });
 }
 
 /// Runs one `session.search` call.
 fn search(args: &Value, root: &Path) -> Result<Value, RemoteError> {
-    let request: SearchRequest =
-        serde_json::from_value(args.clone()).map_err(|error| RemoteError::InvalidArguments {
-            namespace: NAMESPACE.to_owned(),
-            method: METHOD.to_owned(),
-            message: error.to_string(),
-        })?;
-
-    let limit = request
-        .limit
-        .map_or(DEFAULT_LIMIT, |value| {
-            // Saturating rather than truncating: a limit too large for this target means "every hit
-            // that exists", and a wrapped value would silently bound a request that asked for none.
-            usize::try_from(value).unwrap_or(usize::MAX)
-        })
-        // Zero hits is not a useful answer to any question a caller asks, and `truncated` would be
-        // true for it, which reads as "there were matches but I stopped" — a claim the search never
-        // established.
-        .max(1);
-
-    let query = Query::parse(request.text.unwrap_or_default());
-    let query = Query {
-        kind: parse_kind(request.kind.as_deref())?,
-        session: request.session,
-        limit: Some(limit),
-        session_filters: parse_session_filters(args)?,
-        ..query
-    };
+    let (query, limit, messages_only) = prepared_search(args)?;
 
     // `search_files` is synchronous — it lists a directory and decompresses every session log it
     // finds — and blocking file work does not become non-blocking by being awaited. It is called
@@ -172,9 +309,8 @@ fn search(args: &Value, root: &Path) -> Result<Value, RemoteError> {
     let blocked = crate::session::query::unevaluable_filters(&query);
     if !blocked.is_empty() {
         return Ok(json!({
-            "hits": [],
-            "sessionsScanned": 0,
-            "truncated": false,
+            "items": [],
+            "hasMore": false,
             "code": "filter_unavailable",
             "message": format!(
                 "this build cannot evaluate these session filters: {}; it records no session \
@@ -185,49 +321,107 @@ fn search(args: &Value, root: &Path) -> Result<Value, RemoteError> {
         }));
     }
     let results: Results = crate::session::query::search_files(root, &query);
-    Ok(search_response(&results))
+    Ok(search_response(&results, &query.text, limit, messages_only))
 }
 
-fn search_query(args: &Value) -> Result<Query, RemoteError> {
+/// The scan, the session-page size, and whether only conversation messages may become summaries.
+///
+/// The scan itself is unbounded. A per-event cap applied first would let one session's twentieth
+/// message hide a better session that had not been opened yet, which is the opposite of a page of
+/// session summaries.
+fn prepared_search(args: &Value) -> Result<(Query, usize, bool), RemoteError> {
     let request: SearchRequest =
         serde_json::from_value(args.clone()).map_err(|error| RemoteError::InvalidArguments {
             namespace: NAMESPACE.to_owned(),
             method: METHOD.to_owned(),
             message: error.to_string(),
         })?;
-    let limit = request
-        .limit
-        .map_or(DEFAULT_LIMIT, |value| {
-            usize::try_from(value).unwrap_or(usize::MAX)
-        })
-        .max(1);
-    let query = Query::parse(request.text.unwrap_or_default());
-    Ok(Query {
-        kind: parse_kind(request.kind.as_deref())?,
+    let text = resolve_text(&request)?;
+    let kind = parse_kind(request.kind.as_deref())?;
+    // The Host search only admits `user/message` and `assistant/message`. An explicit kind is this
+    // build's narrower filter and is honoured instead.
+    let messages_only = matches!(kind, None | Some(crate::session::query::Kind::Messages));
+    let query = Query {
+        text,
+        kind: if messages_only {
+            Some(crate::session::query::Kind::Messages)
+        } else {
+            kind
+        },
         session: request.session,
-        limit: Some(limit),
+        limit: None,
         session_filters: parse_session_filters(args)?,
-        ..query
-    })
+    };
+    Ok((query, session_page_limit(request.limit), messages_only))
 }
 
-fn search_response(results: &Results) -> Value {
-    let hits: Vec<Value> = results
-        .hits
-        .iter()
+fn retain_visible_hits(
+    value: &mut Value,
+    policy: &std::sync::RwLock<Option<std::sync::Arc<dyn crate::guard::access::Policy>>>,
+    peer: &str,
+) {
+    let Some(hits) = value.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    hits.retain(|hit| {
+        let Some(id) = hit
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .or_else(|| hit.get("session").and_then(Value::as_str))
+        else {
+            return true;
+        };
+        id.is_empty() || crate::api::remote::session_row_visible(policy, peer, "session/search", id)
+    });
+}
+
+fn search_response(results: &Results, query: &str, limit: usize, messages_only: bool) -> Value {
+    let mut best: Vec<RankedHit> = Vec::new();
+    for hit in &results.hits {
+        if messages_only && !matches!(hit.kind.as_str(), "user/message" | "assistant/message") {
+            continue;
+        }
+        let text = crate::session::query::searchable_text(&hit.event);
+        let ranked = RankedHit {
+            session: hit.session.clone(),
+            snippet: make_snippet(&text, query, MAX_TEXT_CHARS),
+            match_count: occurrence_count(&text, query),
+            length: text.chars().count(),
+            time: hit.time,
+            seq: hit.seq,
+        };
+        if let Some(existing) = best.iter_mut().find(|item| item.session == ranked.session) {
+            if better_event(&ranked, existing) {
+                *existing = ranked;
+            }
+        } else {
+            best.push(ranked);
+        }
+    }
+    // `session_id ASC` is the provider's last key, after the best event's own rank.
+    best.sort_by(|left, right| {
+        right
+            .match_count
+            .cmp(&left.match_count)
+            .then(left.length.cmp(&right.length))
+            .then(right.time.cmp(&left.time))
+            .then(left.session.cmp(&right.session))
+            .then(right.seq.cmp(&left.seq))
+    });
+    let has_more = best.len() > limit;
+    let items: Vec<Value> = best
+        .into_iter()
+        .take(limit)
         .map(|hit| {
             json!({
-                "session": hit.session,
-                "seq": hit.seq,
-                "kind": hit.kind,
-                "text": snippet(&crate::session::query::searchable_text(&hit.event)),
+                "sessionId": hit.session,
+                "snippet": hit.snippet,
             })
         })
         .collect();
     json!({
-        "hits": hits,
-        "sessionsScanned": results.sessions_scanned,
-        "truncated": results.truncated,
+        "items": items,
+        "hasMore": has_more,
     })
 }
 

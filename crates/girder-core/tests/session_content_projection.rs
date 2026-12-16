@@ -78,7 +78,7 @@ fn text(value: &str) -> ContentBlock {
 
 fn image(id: &str) -> ContentBlock {
     ContentBlock::Image {
-        attachment: id.to_owned(),
+        attachment: id.to_owned().into(),
     }
 }
 

@@ -8,19 +8,17 @@
 //!
 //! | upstream method | local state | why |
 //! |---|---|---|
-//! | `settings.describe` | declared gap, **not missing** | `settings_rpc` registers it through `RemoteRegistry::declare_unimplemented`, and `crate::settings::config_edit::SchemaRegistry::describe` already renders the answer it needs |
-//! | `terminal.rename` | declared gap, **not missing** | `terminal_rpc`'s `UNIMPLEMENTED` names it; `crate::terminal::meta::Store::rename` already validates and stores the title |
+//! | `settings.describe` | served | `settings::rpc` returns one redacted `SettingsNamespaceView` per namespace |
+//! | `terminal.rename` | served | `terminal::rpc` renames a live terminal |
 //! | `terminal.watch` | served as a stream | `register_terminal_methods` pushes the roster, then another frame after add, remove, or rename |
-//! | `settings.openSettingsDocument` | declared gap, **not missing** | `crate::settings::rpc::UNIMPLEMENTED` names it; unportable (native text editor) |
-//! | `session.control`, `session.wait` | absent, and correctly so | both are `stream` methods, and [`RemoteRegistry`](girder_core::RemoteRegistry) has no stream mode; `session_state_rpc` implements the single-shot `state` half that `wait` would settle against |
-//! | `remoteAccess.follow` | absent, and deliberately so | a `stream` method, **and** its semantics are already ported: [`remote_access_gap`](crate::api::remote_access) covers per-call resolution and names `AccessFollower` in its own coverage table |
-//! | `skills.list` | absent, but nearly covered | [`skill_catalog`](crate::skill::catalog) discovers and [`skill_gap`](crate::skill::policy) parses the invocation policy; only the wire projection is missing |
-//! | `fileReferences.list` | **absent, with no local counterpart at all** | `context_gap`'s own coverage table says so for the whole `file-reference` + `file-reference-local` pair |
+//! | `settings.openSettingsDocument` | served | `settings::rpc` opens the configured document |
+//! | `session.control`, `session.wait` | served | `session::state_rpc` registers both, including the stream openers |
+//! | `remoteAccess.follow` | served as a stream | `api::remote_follow` pushes the caller's grant snapshot |
+//! | `skills.list` | served | `skill::skill_final` lists discovered skills |
+//! | `fileReferences.list` | served | this module answers the `@` completion list |
 //!
-//! So six of the nine are *not* missing: four are declared gaps with a local half already built,
-//! and two are stream methods whose semantics live elsewhere. What follows implements the one that
-//! is genuinely absent end to end — and the one whose port is pure decision logic rather than
-//! plumbing.
+//! The nine methods in that old gap list are registered. What follows is the `@` completion grammar
+//! `fileReferences.list` answers with.
 //!
 //! # What upstream has
 //!

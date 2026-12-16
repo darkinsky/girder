@@ -47,9 +47,9 @@
 //!    that prefix, and replaying the block then makes the endpoint reject the *whole* request. The
 //!    digest chain is what stands between a pruned history and a hard `400`.
 //!
-//! The remaining parts of the three files are impure by construction: `toStreamChunks` is an async
-//! generator, and the image path of `toPiContext` reads attachment bytes through a durable store.
-//! Those are deliberately not ported here — see the last section.
+//! The remaining impure part of the three files is `toStreamChunks`, an async generator. The image
+//! path of `toPiContext` is [`to_pi_context_with_images`]: it reads attachment bytes through the
+//! request-image pipeline rather than sending a pixel budget alone.
 //!
 //! # What is ported
 //!
@@ -63,6 +63,8 @@
 //!   [`crate::llm::image_tokens::request_dimensions`]'s patch grid.
 //! - [`to_pi_context`] — the synchronous, text-only conversion, refusing images exactly where
 //!   upstream's synchronous overload refuses them.
+//! - [`to_pi_context_with_images`] — the store-backed overload. Each image is fetched with
+//!   `readImageRequest` under the route pixel budget, the same pipeline DeepSeek uses for bytes.
 //! - [`foreign_assistant`] — the provider-neutral assistant message a request replays when its
 //!   durable replay state is unusable.
 //! - [`chain_digest`], [`open_tool_round_assistant`], [`bind_thinking_to_prefix`] — the prefix chain.
@@ -1143,6 +1145,43 @@ pub enum PiMessage {
         /// Unix milliseconds.
         timestamp: u64,
     },
+    /// A user turn that carries request-image bytes.
+    ///
+    /// Text-only turns stay [`Self::User`], whose content is a string. This is pi-ai's array form:
+    /// the handle sentence, then the base64 image.
+    UserContent {
+        /// Text and image blocks, in source order.
+        blocks: Vec<PiContent>,
+        /// Unix milliseconds.
+        timestamp: u64,
+    },
+    /// A tool result that carries request-image bytes.
+    ToolResultContent {
+        /// The call this answers.
+        tool_call_id: String,
+        /// The tool's name, recovered from the preceding assistant turn when possible.
+        tool_name: String,
+        /// Text and image blocks.
+        blocks: Vec<PiContent>,
+        /// Whether the tool failed.
+        is_error: bool,
+        /// Unix milliseconds.
+        timestamp: u64,
+    },
+}
+
+/// One block in a pi-ai user or tool message that may contain an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PiContent {
+    /// Visible text, including the request-image handle sentence.
+    Text(String),
+    /// Base64 image bytes already passed through `readImageRequest`.
+    Image {
+        /// Media type of `data` after decoding.
+        media_type: String,
+        /// Standard base64, padded.
+        data: String,
+    },
 }
 
 impl PiMessage {
@@ -1151,9 +1190,9 @@ impl PiMessage {
     pub fn role_tag(&self) -> &'static str {
         match self {
             Self::System { .. } => "system",
-            Self::User { .. } => "user",
+            Self::User { .. } | Self::UserContent { .. } => "user",
             Self::Assistant(_) => "assistant",
-            Self::ToolResult { .. } => "toolResult",
+            Self::ToolResult { .. } | Self::ToolResultContent { .. } => "toolResult",
         }
     }
 }
@@ -1590,6 +1629,268 @@ pub fn to_pi_context(
     })
 }
 
+/// Pixel and byte budget for one pi-ai request image.
+///
+/// `max_image_bytes` is both the hard cap and the preferred target, matching upstream
+/// `requestImageTarget`. Optional side caps are applied by `requestImageDimensions` before the
+/// bytes are encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PiImageBudget {
+    /// Total-pixel budget. Larger sources are scaled down; smaller ones are not enlarged.
+    pub max_pixels: u64,
+    /// Maximum width. `None` leaves that axis uncapped.
+    pub max_width: Option<u64>,
+    /// Maximum height. `None` leaves that axis uncapped.
+    pub max_height: Option<u64>,
+    /// Hard encoded-byte cap, also used as the preferred byte target.
+    pub max_image_bytes: u64,
+}
+
+impl Default for PiImageBudget {
+    fn default() -> Self {
+        Self {
+            max_pixels: 2048 * 2048,
+            max_width: None,
+            max_height: None,
+            max_image_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Converts history that contains images, fetching each one through `readImageRequest`.
+///
+/// The synchronous [`to_pi_context`] still refuses images. This is the overload that has a store:
+/// geometry comes from the route budget, and the bytes are the cached request-image encoding, not
+/// a pixel-only resize of the stored file.
+///
+/// # Errors
+///
+/// [`UNSUPPORTED_CONTENT`] for the same history [`assert_supported_history`] refuses.
+/// [`INVALID_REQUEST`] when an image cannot be resolved, with the attachment code in the message.
+/// [`ABORTED`] when `cancelled` becomes true.
+pub fn to_pi_context_with_images(
+    request: &PiRequest,
+    store: &girder_core::AttachmentFileStore,
+    budget: &PiImageBudget,
+    cancelled: &dyn Fn() -> bool,
+    supports_mid_convo_system_messages: bool,
+) -> Result<PiContext, ContextError> {
+    assert_supported_history(&request.messages)?;
+    if cancelled() {
+        return Err(ContextError::new(ABORTED, "Attachment request cancelled."));
+    }
+    let split = split_system_prompt(request);
+    let versions = resolve_pi_images(
+        store,
+        &request.messages[split.history_start..],
+        budget,
+        cancelled,
+    )?;
+    let mut tool_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut messages: Vec<PiMessage> = Vec::new();
+    for message in request.messages.iter().skip(split.history_start) {
+        match message.role {
+            PiRequestRole::Developer => {
+                if let Some(system) = developer_message(message, request)? {
+                    messages.push(system);
+                }
+            }
+            PiRequestRole::System => {
+                if let Some(system) = system_message(message, supports_mid_convo_system_messages) {
+                    messages.push(system);
+                }
+            }
+            PiRequestRole::Assistant => {
+                let assistant = foreign_assistant(&message.content, "", "")?;
+                for block in &assistant.content {
+                    if let PiAssistantBlock::ToolCall { id, name, .. } = block {
+                        tool_names.insert(id.clone(), name.clone());
+                    }
+                }
+                messages.push(PiMessage::Assistant(assistant));
+            }
+            PiRequestRole::Tool => {
+                messages.push(tool_message_with_images(message, &tool_names, &versions));
+            }
+            PiRequestRole::User => {
+                messages.push(user_message_with_images(&message.content, &versions));
+            }
+        }
+    }
+    Ok(PiContext {
+        system_prompt: split.system_prompt,
+        messages,
+        tools: sent_tools(request),
+    })
+}
+
+fn resolve_pi_images(
+    store: &girder_core::AttachmentFileStore,
+    messages: &[PiRequestMessage],
+    budget: &PiImageBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BTreeMap<String, girder_core::attachment::request::RequestImage>, ContextError> {
+    let mut versions = BTreeMap::new();
+    for message in messages {
+        if message.role != PiRequestRole::User && message.role != PiRequestRole::Tool {
+            continue;
+        }
+        for block in &message.content {
+            let ContentBlock::Image { attachment } = block else {
+                continue;
+            };
+            if versions.contains_key(attachment.as_str()) {
+                continue;
+            }
+            if cancelled() {
+                return Err(ContextError::new(ABORTED, "Attachment request cancelled."));
+            }
+            let version = load_pi_request_image(store, attachment, budget, cancelled)?;
+            versions.insert(attachment.id_string(), version);
+        }
+    }
+    Ok(versions)
+}
+
+fn load_pi_request_image(
+    store: &girder_core::AttachmentFileStore,
+    attachment_id: &str,
+    budget: &PiImageBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<girder_core::attachment::request::RequestImage, ContextError> {
+    let stored = girder_core::ImageShelf::fetch(store, attachment_id).ok_or_else(|| {
+        ContextError::new(
+            INVALID_REQUEST,
+            format!("ATTACHMENT_NOT_FOUND: attachment `{attachment_id}` is not in the store"),
+        )
+    })?;
+    let Some((width, height)) = stored
+        .width
+        .zip(stored.height)
+        .or_else(|| girder_core::image_dimensions(&stored.media_type, &stored.data))
+    else {
+        return Err(ContextError::new(
+            INVALID_REQUEST,
+            format!("INVALID_IMAGE: attachment `{attachment_id}` has no readable dimensions"),
+        ));
+    };
+    if budget.max_pixels == 0 || budget.max_image_bytes == 0 || width == 0 || height == 0 {
+        return Err(ContextError::new(
+            INVALID_REQUEST,
+            "INVALID_ATTACHMENT_REF: pi-ai image budget must be positive",
+        ));
+    }
+    let (target_width, target_height) =
+        girder_core::attachment::normalize::request_image_dimensions_box(
+            width,
+            height,
+            Some(budget.max_pixels),
+            budget.max_width,
+            budget.max_height,
+        );
+    if target_width == 0 || target_height == 0 {
+        return Err(ContextError::new(
+            INVALID_REQUEST,
+            "INVALID_ATTACHMENT_REF: pi-ai image target is empty",
+        ));
+    }
+    let target = girder_core::attachment::request::ImageRequestTarget {
+        width: target_width,
+        height: target_height,
+        max_image_bytes: budget.max_image_bytes,
+        image_target_bytes: budget.max_image_bytes,
+    };
+    store
+        .read_image_request_with_cancel(attachment_id, &stored, &target, cancelled)
+        .map_err(|error| {
+            if error.code() == "ATTACHMENT_READ_FAILED" && error.to_string().contains("cancelled") {
+                ContextError::new(ABORTED, "Attachment request cancelled.")
+            } else {
+                ContextError::new(INVALID_REQUEST, format!("{}: {error}", error.code()))
+            }
+        })
+}
+
+fn user_message_with_images(
+    blocks: &[ContentBlock],
+    versions: &BTreeMap<String, girder_core::attachment::request::RequestImage>,
+) -> PiMessage {
+    if !girder_core::session::content_projection::content_has_image(blocks) {
+        return PiMessage::User {
+            text: flatten_text(blocks),
+            timestamp: 0,
+        };
+    }
+    PiMessage::UserContent {
+        blocks: pi_turn_blocks(blocks, versions),
+        timestamp: 0,
+    }
+}
+
+fn tool_message_with_images(
+    message: &PiRequestMessage,
+    tool_names: &BTreeMap<String, String>,
+    versions: &BTreeMap<String, girder_core::attachment::request::RequestImage>,
+) -> PiMessage {
+    let call_id = message.tool_call_id.clone().unwrap_or_default();
+    let tool_name = tool_names
+        .get(&call_id)
+        .cloned()
+        .unwrap_or_else(|| UNKNOWN_TOOL_NAME.to_owned());
+    if !girder_core::session::content_projection::content_has_image(&message.content) {
+        return tool_result_message(message, tool_names);
+    }
+    let mut blocks = pi_turn_blocks(&message.content, versions);
+    if blocks.is_empty() {
+        blocks.push(PiContent::Text(EMPTY_TOOL_OUTPUT.to_owned()));
+    }
+    PiMessage::ToolResultContent {
+        tool_call_id: call_id,
+        tool_name,
+        blocks,
+        is_error: message.is_error,
+        timestamp: 0,
+    }
+}
+
+fn pi_turn_blocks(
+    blocks: &[ContentBlock],
+    versions: &BTreeMap<String, girder_core::attachment::request::RequestImage>,
+) -> Vec<PiContent> {
+    let mut content = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                content.push(PiContent::Text(text.clone()));
+            }
+            ContentBlock::Image { attachment } => {
+                let Some(version) = versions.get(attachment.as_str()) else {
+                    continue;
+                };
+                let reference = girder_core::session::content_projection::ImageAttachmentRef::new(
+                    attachment.id_string(),
+                    version.media_type.clone(),
+                    u64::try_from(version.data.len()).unwrap_or(u64::MAX),
+                    version.width,
+                    version.height,
+                );
+                let handle = girder_core::session::content_projection::request_image_handle_text(
+                    &reference,
+                    (version.width, version.height),
+                    None,
+                );
+                content.push(PiContent::Text(handle));
+                content.push(PiContent::Image {
+                    media_type: version.media_type.clone(),
+                    data: girder_core::encode_base64(&version.data),
+                });
+            }
+            _ => {}
+        }
+    }
+    content
+}
+
 /// Builds the system message a developer update becomes, or nothing when it carries no change.
 fn developer_message(
     message: &PiRequestMessage,
@@ -1934,7 +2235,7 @@ pub fn open_tool_round_assistant(messages: &[PiMessage]) -> Option<usize> {
             PiMessage::Assistant(_) => {
                 return if results > 0 { Some(index) } else { None };
             }
-            PiMessage::ToolResult { .. } => results += 1,
+            PiMessage::ToolResult { .. } | PiMessage::ToolResultContent { .. } => results += 1,
             _ => return None,
         }
     }
@@ -2123,6 +2424,11 @@ pub fn message_json(message: &PiMessage) -> Value {
             members.insert("content".to_owned(), Value::String(text.clone()));
             members.insert("timestamp".to_owned(), Value::from(*timestamp));
         }
+        PiMessage::UserContent { blocks, timestamp } => {
+            members.insert("role".to_owned(), Value::String("user".to_owned()));
+            members.insert("content".to_owned(), pi_content_json(blocks));
+            members.insert("timestamp".to_owned(), Value::from(*timestamp));
+        }
         PiMessage::Assistant(assistant) => return assistant_json(assistant),
         PiMessage::ToolResult {
             tool_call_id,
@@ -2141,8 +2447,45 @@ pub fn message_json(message: &PiMessage) -> Value {
             members.insert("isError".to_owned(), Value::Bool(*is_error));
             members.insert("timestamp".to_owned(), Value::from(*timestamp));
         }
+        PiMessage::ToolResultContent {
+            tool_call_id,
+            tool_name,
+            blocks,
+            is_error,
+            timestamp,
+        } => {
+            members.insert("role".to_owned(), Value::String("toolResult".to_owned()));
+            members.insert("toolCallId".to_owned(), Value::String(tool_call_id.clone()));
+            members.insert("toolName".to_owned(), Value::String(tool_name.clone()));
+            members.insert("content".to_owned(), pi_content_json(blocks));
+            members.insert("isError".to_owned(), Value::Bool(*is_error));
+            members.insert("timestamp".to_owned(), Value::from(*timestamp));
+        }
     }
     Value::Object(members)
+}
+
+fn pi_content_json(blocks: &[PiContent]) -> Value {
+    Value::Array(
+        blocks
+            .iter()
+            .map(|block| {
+                let mut members = Map::new();
+                match block {
+                    PiContent::Text(text) => {
+                        members.insert("type".to_owned(), Value::String("text".to_owned()));
+                        members.insert("text".to_owned(), Value::String(text.clone()));
+                    }
+                    PiContent::Image { media_type, data } => {
+                        members.insert("type".to_owned(), Value::String("image".to_owned()));
+                        members.insert("mimeType".to_owned(), Value::String(media_type.clone()));
+                        members.insert("data".to_owned(), Value::String(data.clone()));
+                    }
+                }
+                Value::Object(members)
+            })
+            .collect(),
+    )
 }
 
 /// Renders one assistant message.

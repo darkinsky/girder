@@ -208,7 +208,7 @@ fn assemble_message_agrees_with_from_chunks() {
         end(
             0,
             ContentBlock::Image {
-                attachment: "att_1".to_owned(),
+                attachment: "att_1".to_owned().into(),
             },
         ),
         start(1, "file"),

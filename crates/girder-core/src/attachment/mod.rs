@@ -27,6 +27,7 @@
 
 pub mod file;
 pub mod normalize;
+pub mod request;
 pub mod rpc;
 
 pub use file::{
@@ -50,14 +51,14 @@ use crate::core::scope::BoxFut;
 /// decoder is a stored blob nothing can display.
 pub const ACCEPTED_IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-/// The default cap on one decoded image.
-pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// The default cap on one decoded image. Upstream `DEFAULT_MAX_IMAGE_BYTES` is 50 MiB.
+pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The default cap on one upload batch, by count.
 pub const DEFAULT_MAX_IMAGES_PER_BATCH: usize = 20;
 
-/// The default cap on one upload batch, by total decoded bytes.
-pub const DEFAULT_MAX_BATCH_BYTES: u64 = 80 * 1024 * 1024;
+/// The default cap on one upload batch, by total decoded bytes. Upstream is 200 MiB.
+pub const DEFAULT_MAX_BATCH_BYTES: u64 = 200 * 1024 * 1024;
 
 /// The default cap on source pixels (width * height) for one image.
 pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 64_000_000;
@@ -79,6 +80,14 @@ pub struct ImageRef {
     pub bytes: u64,
     /// The display name the caller supplied, never interpreted as a path.
     pub name: Option<String>,
+    /// Encoded width when the reference recorded it.
+    pub width: Option<u64>,
+    /// Encoded height when the reference recorded it.
+    pub height: Option<u64>,
+    /// Orientation-applied input width when normalization reduced the raster.
+    pub original_width: Option<u64>,
+    /// Orientation-applied input height when normalization reduced the raster.
+    pub original_height: Option<u64>,
 }
 
 /// An upload as it arrives on the wire.
@@ -101,10 +110,18 @@ pub struct DecodedImage {
     pub media_type: String,
     /// The display name, if any.
     pub name: Option<String>,
+    /// Encoded width when known.
+    pub width: Option<u64>,
+    /// Encoded height when known.
+    pub height: Option<u64>,
+    /// Orientation-applied input width when normalization reduced the raster.
+    pub original_width: Option<u64>,
+    /// Orientation-applied input height when normalization reduced the raster.
+    pub original_height: Option<u64>,
 }
 
 /// A failure the attachment layer reports.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AttachmentError {
     /// The payload is not canonical base64.
     #[error("upload is not canonical base64")]
@@ -174,6 +191,110 @@ pub enum AttachmentError {
         /// What the filesystem reported.
         reason: String,
     },
+
+    /// The raster exceeds the decoded-pixel cap (`IMAGE_TOO_MANY_PIXELS`).
+    #[error("Image exceeds the configured decoded-pixel limit.")]
+    TooManyPixels,
+
+    /// One side exceeds the per-side cap (`IMAGE_DIMENSION_TOO_LARGE`).
+    #[error("Image exceeds the configured per-side pixel limit.")]
+    DimensionTooLarge,
+
+    /// Stored bytes do not match the reference (`ATTACHMENT_CORRUPT`).
+    #[error("Stored attachment failed integrity verification.")]
+    Corrupt,
+
+    /// The object is not on disk (`ATTACHMENT_NOT_FOUND`).
+    #[error("Attachment object is missing.")]
+    NotFound,
+
+    /// The object could not be read (`ATTACHMENT_READ_FAILED`).
+    #[error("Unable to read attachment: {reason}")]
+    ReadFailed {
+        /// What the filesystem or decoder reported.
+        reason: String,
+    },
+
+    /// This backend cannot build a model-request image (`ATTACHMENT_PROJECTION_UNSUPPORTED`).
+    #[error("The mounted attachment provider cannot derive model-request images.")]
+    ProjectionUnsupported,
+
+    /// Shrinking to 1×1 still exceeds the hard byte cap (`IMAGE_REQUEST_TOO_LARGE`).
+    #[error(
+        "Image still exceeds the {limit}-byte request limit at 1x1 pixels. Increase the image byte limit."
+    )]
+    RequestTooLarge {
+        /// The hard byte cap the 1×1 encoding missed.
+        limit: u64,
+    },
+
+    /// This backend cannot store verbatim files (`ATTACHMENT_FILES_UNSUPPORTED`).
+    #[error("The mounted attachment provider cannot store verbatim files.")]
+    FilesUnsupported,
+
+    /// A file upload is not canonical base64 (`INVALID_FILE_BASE64`).
+    #[error("File upload is not canonical base64.")]
+    InvalidFileBase64,
+
+    /// Normalization or publication could not finish (`ATTACHMENT_WRITE_FAILED`).
+    #[error("Unable to persist attachment: {reason}")]
+    WriteFailed {
+        /// The encoder or filesystem failure, without paths or raw bytes.
+        reason: String,
+    },
+}
+
+impl AttachmentError {
+    /// The stable upstream code a host RPC maps onto `reason`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotCanonicalBase64 | Self::InvalidBase64 => "INVALID_IMAGE_BASE64",
+            Self::UnsupportedMediaType { .. } => "UNSUPPORTED_IMAGE_TYPE",
+            Self::MediaTypeMismatch { .. } => "IMAGE_TYPE_MISMATCH",
+            Self::NotAnImage => "INVALID_IMAGE",
+            Self::ImageTooLarge { .. } => "IMAGE_TOO_LARGE",
+            Self::TooManyImages { .. } => "TOO_MANY_IMAGES",
+            Self::BatchTooLarge { .. } => "IMAGES_TOO_LARGE",
+            Self::InvalidStorageId { .. } => "INVALID_ATTACHMENT_REF",
+            Self::Store { .. } | Self::WriteFailed { .. } => "ATTACHMENT_WRITE_FAILED",
+            Self::TooManyPixels => "IMAGE_TOO_MANY_PIXELS",
+            Self::DimensionTooLarge => "IMAGE_DIMENSION_TOO_LARGE",
+            Self::Corrupt => "ATTACHMENT_CORRUPT",
+            Self::NotFound => "ATTACHMENT_NOT_FOUND",
+            Self::ReadFailed { .. } => "ATTACHMENT_READ_FAILED",
+            Self::ProjectionUnsupported => "ATTACHMENT_PROJECTION_UNSUPPORTED",
+            Self::RequestTooLarge { .. } => "IMAGE_REQUEST_TOO_LARGE",
+            Self::FilesUnsupported => "ATTACHMENT_FILES_UNSUPPORTED",
+            Self::InvalidFileBase64 => "INVALID_FILE_BASE64",
+        }
+    }
+
+    /// Whether `code` is one of the upstream attachment failure codes.
+    #[must_use]
+    pub fn is_attachment_code(code: &str) -> bool {
+        matches!(
+            code,
+            "TOO_MANY_IMAGES"
+                | "IMAGES_TOO_LARGE"
+                | "UNSUPPORTED_IMAGE_TYPE"
+                | "INVALID_IMAGE_BASE64"
+                | "INVALID_IMAGE"
+                | "IMAGE_TYPE_MISMATCH"
+                | "IMAGE_TOO_LARGE"
+                | "IMAGE_TOO_MANY_PIXELS"
+                | "IMAGE_DIMENSION_TOO_LARGE"
+                | "INVALID_FILE_BASE64"
+                | "INVALID_ATTACHMENT_REF"
+                | "ATTACHMENT_CORRUPT"
+                | "ATTACHMENT_WRITE_FAILED"
+                | "ATTACHMENT_NOT_FOUND"
+                | "ATTACHMENT_READ_FAILED"
+                | "ATTACHMENT_PROJECTION_UNSUPPORTED"
+                | "IMAGE_REQUEST_TOO_LARGE"
+                | "ATTACHMENT_FILES_UNSUPPORTED"
+        )
+    }
 }
 
 /// The bounds one batch is admitted under.
@@ -185,6 +306,10 @@ pub struct Limits {
     pub max_images: usize,
     /// Cap on batch total bytes.
     pub max_batch_bytes: u64,
+    /// Cap on width times height for one source image.
+    pub max_image_pixels: u64,
+    /// Cap on each side of one source image.
+    pub max_image_dimension: u64,
 }
 
 impl Default for Limits {
@@ -193,6 +318,8 @@ impl Default for Limits {
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             max_images: DEFAULT_MAX_IMAGES_PER_BATCH,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
+            max_image_pixels: DEFAULT_MAX_IMAGE_PIXELS,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
         }
     }
 }
@@ -352,6 +479,11 @@ pub fn admit_image(image: &EncodedImage, limits: &Limits) -> Result<DecodedImage
         });
     }
 
+    // An empty image payload is rejected even though its base64 spelling is canonical.
+    // An empty file is a valid zero-byte upload and stays on the file decoder.
+    if image.data.is_empty() {
+        return Err(AttachmentError::InvalidBase64);
+    }
     let data = decode_base64_canonical(&image.data)?;
     let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
     if bytes > limits.max_image_bytes {
@@ -377,7 +509,101 @@ pub fn admit_image(image: &EncodedImage, limits: &Limits) -> Result<DecodedImage
         data,
         media_type: detected.to_owned(),
         name: image.name.clone(),
+        width: None,
+        height: None,
+        original_width: None,
+        original_height: None,
     })
+}
+
+/// Decodes canonical file base64. An empty string is a valid zero-byte file.
+///
+/// # Errors
+///
+/// Returns [`AttachmentError::InvalidFileBase64`] when the spelling is not canonical.
+pub fn decode_file_base64(data: &str) -> Result<Vec<u8>, AttachmentError> {
+    decode_base64_canonical(data).map_err(|error| match error {
+        AttachmentError::InvalidBase64 | AttachmentError::NotCanonicalBase64 => {
+            AttachmentError::InvalidFileBase64
+        }
+        other => other,
+    })
+}
+
+/// Validates and normalizes one ordered image batch without writing.
+///
+/// Base64 is checked for every member before any raster is prepared. A later failure therefore
+/// leaves no published object.
+///
+/// # Errors
+///
+/// Returns the first admission or normalization failure.
+pub fn prepare_encoded_images(
+    images: &[EncodedImage],
+    limits: &Limits,
+    policy: &normalize::NormalizationPolicy,
+) -> Result<Vec<DecodedImage>, AttachmentError> {
+    prepare_prompt_images(images, 0, 0, limits, policy)
+}
+
+/// Validates inline uploads together with images already stored for this message.
+///
+/// Stored images contribute `stored_bytes` (the upload size, not the normalized size) and
+/// `stored_count`. When that combined batch is legal, every inline image is normalized before the
+/// caller publishes any of them.
+///
+/// # Errors
+///
+/// Returns the first limit, base64, or normalization failure. No image has been published.
+pub fn prepare_prompt_images(
+    images: &[EncodedImage],
+    stored_count: usize,
+    stored_bytes: u64,
+    limits: &Limits,
+    policy: &normalize::NormalizationPolicy,
+) -> Result<Vec<DecodedImage>, AttachmentError> {
+    let count = stored_count.saturating_add(images.len());
+    if count > limits.max_images {
+        return Err(AttachmentError::TooManyImages {
+            count,
+            limit: limits.max_images,
+        });
+    }
+    let mut decoded = Vec::with_capacity(images.len());
+    let mut total = stored_bytes;
+    for image in images {
+        if image.data.is_empty() {
+            return Err(AttachmentError::InvalidBase64);
+        }
+        if !ACCEPTED_IMAGE_TYPES.contains(&image.media_type.as_str()) {
+            return Err(AttachmentError::UnsupportedMediaType {
+                declared: image.media_type.clone(),
+            });
+        }
+        let data = decode_base64_canonical(&image.data)?;
+        total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        decoded.push((data, image.media_type.clone(), image.name.clone()));
+    }
+    if total > limits.max_batch_bytes {
+        return Err(AttachmentError::BatchTooLarge {
+            bytes: total,
+            limit: limits.max_batch_bytes,
+        });
+    }
+    let mut prepared = Vec::with_capacity(decoded.len());
+    for (data, media_type, name) in decoded {
+        let admitted = normalize::admit_raster(&data, &media_type, limits, policy)?;
+        prepared.push(DecodedImage {
+            data: admitted.data,
+            media_type: admitted.media_type,
+            name: file::image_display_name(name.as_deref()),
+            width: Some(admitted.width),
+            height: Some(admitted.height),
+            original_width: admitted.original.map(|(width, _)| width),
+            original_height: admitted.original.map(|(_, height)| height),
+        });
+    }
+    Ok(prepared)
 }
 
 /// Admits a whole batch, checking count and total size before storing anything.
@@ -500,6 +726,10 @@ impl MemoryStore {
             media_type: image.media_type.clone(),
             bytes: u64::try_from(image.data.len()).unwrap_or(u64::MAX),
             name: image.name.clone(),
+            width: image.width,
+            height: image.height,
+            original_width: image.original_width,
+            original_height: image.original_height,
         };
         let mut images = self
             .images

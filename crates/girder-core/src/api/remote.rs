@@ -508,6 +508,17 @@ pub struct RemoteRegistry {
         String,
         std::collections::BTreeSet<crate::api::access_follow::Capability>,
     >,
+    /// The policy list and search handlers re-read per row.
+    ///
+    /// `set_policy` runs after methods are registered, so a closure that captured `self.policy` at
+    /// register time would keep `None`. The slot is the same `Arc` for the life of the registry.
+    policy_slot:
+        std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn crate::guard::access::Policy>>>>,
+    /// Host-observable `prepareInvocation` checks, mounted per method.
+    ///
+    /// Absent means the handler accepts its own arguments. A mounted contract is what admitted
+    /// calls fail with: binding, exact fields, context, and lookup.
+    invocations: BTreeMap<(String, String), crate::api::gateway::InvocationContract>,
 }
 
 impl Default for RemoteRegistry {
@@ -533,6 +544,8 @@ impl Default for RemoteRegistry {
             enforce_resolved_resources: false,
             capability_graph: None,
             peer_capabilities: BTreeMap::new(),
+            policy_slot: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            invocations: BTreeMap::new(),
         }
     }
 }
@@ -556,7 +569,58 @@ impl RemoteRegistry {
 
     /// Replaces the mounted access policy.
     pub fn set_policy(&mut self, policy: std::sync::Arc<dyn crate::guard::access::Policy>) {
+        *self
+            .policy_slot
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(std::sync::Arc::clone(&policy));
         self.policy = Some(policy);
+    }
+
+    /// The policy list and search re-read for each row.
+    #[must_use]
+    pub(crate) fn access_policy_slot(
+        &self,
+    ) -> std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn crate::guard::access::Policy>>>>
+    {
+        std::sync::Arc::clone(&self.policy_slot)
+    }
+
+    /// Mounts the Host validation a WebUI peer observes for one admitted method.
+    ///
+    /// Methods without a contract keep their handler's own argument checks. A global exact-args
+    /// pass would refuse clients that send extra fields the handler accepts.
+    pub fn mount_invocation(
+        &mut self,
+        namespace: &str,
+        method: &str,
+        contract: crate::api::gateway::InvocationContract,
+    ) {
+        self.invocations
+            .insert((namespace.to_owned(), method.to_owned()), contract);
+    }
+
+    fn install_webui_contract(&mut self, namespace: &str, method: &str) {
+        let Some(contract) = crate::api::gateway::webui_contract(namespace, method) else {
+            return;
+        };
+        self.invocations
+            .entry((namespace.to_owned(), method.to_owned()))
+            .or_insert(contract);
+    }
+
+    fn prepare_admitted(
+        &self,
+        namespace: &str,
+        method: &str,
+        args: &Value,
+    ) -> Result<(), RemoteError> {
+        let Some(contract) = self
+            .invocations
+            .get(&(namespace.to_owned(), method.to_owned()))
+        else {
+            return Ok(());
+        };
+        crate::api::gateway::prepare_invocation(&format!("{namespace}/{method}"), contract, args)
     }
 
     /// Mounts a capability graph consulted by [`Self::authorise`].
@@ -724,6 +788,7 @@ impl RemoteRegistry {
     {
         self.methods
             .insert((namespace.to_owned(), method.to_owned()), Arc::new(handler));
+        self.install_webui_contract(namespace, method);
     }
 
     /// Registers a unary method whose result may contain raw byte attachments.
@@ -736,6 +801,7 @@ impl RemoteRegistry {
     {
         self.binary_methods
             .insert((namespace.to_owned(), method.to_owned()), Arc::new(handler));
+        self.install_webui_contract(namespace, method);
     }
 
     /// Registers a unary method whose `None` result means TypeScript `undefined` on the wire.
@@ -745,6 +811,7 @@ impl RemoteRegistry {
     {
         self.optional_methods
             .insert((namespace.to_owned(), method.to_owned()), Arc::new(handler));
+        self.install_webui_contract(namespace, method);
     }
 
     /// Registers a method whose result is a series of items on the stream mux.
@@ -754,6 +821,7 @@ impl RemoteRegistry {
     {
         self.streams
             .insert((namespace.to_owned(), method.to_owned()), Arc::new(handler));
+        self.install_webui_contract(namespace, method);
     }
 
     /// Whether `namespace.method` was registered with [`Self::register_stream`].
@@ -776,6 +844,7 @@ impl RemoteRegistry {
         call: &RemoteCall,
     ) -> Result<RemoteStreamMethod, RemoteError> {
         self.authorise(namespace, method, call)?;
+        self.prepare_admitted(namespace, method, &call.args)?;
         let key = (namespace.to_owned(), method.to_owned());
         self.streams
             .get(&key)
@@ -840,6 +909,7 @@ impl RemoteRegistry {
     ) -> Result<Option<BinaryRemoteResult>, RemoteError> {
         let key = (namespace.to_owned(), method.to_owned());
         self.authorise(namespace, method, &call)?;
+        self.prepare_admitted(namespace, method, &call.args)?;
         if self.streams.contains_key(&key) {
             return Err(RemoteError::Failed(format!(
                 "gateway/signature-invalid: {namespace}/{method} is a stream and must be opened on the mux"
@@ -881,6 +951,7 @@ impl RemoteRegistry {
     ) -> Result<BinaryRemoteResult, RemoteError> {
         let key = (namespace.to_owned(), method.to_owned());
         self.authorise(namespace, method, &call)?;
+        self.prepare_admitted(namespace, method, &call.args)?;
         if self.streams.contains_key(&key) {
             return Err(RemoteError::Failed(format!(
                 "gateway/signature-invalid: {namespace}/{method} is a stream and must be opened on the mux"
@@ -960,6 +1031,7 @@ impl RemoteRegistry {
         // peer the policy refuses. A handler-local check would encode the rule once per method and the first one
         // somebody forgot would be the hole.
         self.authorise(namespace, method, &call)?;
+        self.prepare_admitted(namespace, method, &call.args)?;
 
         if self.streams.contains_key(&key) {
             return Err(RemoteError::Failed(format!(
@@ -1741,12 +1813,9 @@ impl SessionCatalog for DirectoryCatalog {
                 });
             }
             if !log.is_file() {
-                return Err(RemoteError::UnknownMethod {
-                    // A missing session is not an unknown method, but the error enum has no NotFound;
-                    // the message names the id so a reader can tell which one was missing.
-                    namespace: "session".to_owned(),
-                    method: format!("rename `{id}`"),
-                });
+                return Err(RemoteError::Failed(format!(
+                    "session/not-found: session \"{id}\" not found"
+                )));
             }
             std::fs::write(&path, title.as_bytes())
                 .map_err(|error| RemoteError::Failed(error.to_string()))?;
@@ -1771,11 +1840,9 @@ impl SessionCatalog for DirectoryCatalog {
         let source_cwd = self.working_directory(&id);
         Box::pin(async move {
             let Ok(events) = crate::session::read_session_file(&source) else {
-                return Err(RemoteError::InvalidArguments {
-                    namespace: "session".to_owned(),
-                    method: "fork".to_owned(),
-                    message: format!("no session `{id}`"),
-                });
+                return Err(RemoteError::Failed(format!(
+                    "session/not-found: session \"{id}\" not found"
+                )));
             };
 
             let cut = if events.is_empty() {
@@ -2079,6 +2146,31 @@ fn register_session_core(
     register_command_methods(registry, &commands);
 }
 
+/// Whether one list or search row may be returned to `peer`.
+///
+/// No mounted policy means every row is visible: upstream `allows` is true when the call has no
+/// invocation. A mounted policy is asked for this session id alone. Kind-wide grants still cover a
+/// concrete id; a grant for one id does not cover another. Per-binding `condition` scripts are not
+/// modeled — [`crate::api::remote_follow::DirectoryPolicy`] grant match is the equivalent.
+pub(crate) fn session_row_visible(
+    slot: &std::sync::RwLock<Option<std::sync::Arc<dyn crate::guard::access::Policy>>>,
+    peer: &str,
+    action: &str,
+    session_id: &str,
+) -> bool {
+    let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+    let Some(policy) = guard.as_ref() else {
+        return true;
+    };
+    let request = crate::guard::access::Request {
+        peer: peer.to_owned(),
+        method: action.replace('/', "."),
+        access: crate::guard::access::Access::Read,
+        resources: vec![crate::guard::access::Resource::new("session", session_id)],
+    };
+    policy.decide(&request).is_allowed()
+}
+
 /// Registers `session.list`.
 fn register_list(
     registry: &mut RemoteRegistry,
@@ -2101,12 +2193,14 @@ fn register_list_with_archive(
     let places = Arc::clone(places);
     let archive = archive.cloned();
     let projections = crate::session::projection_setup::assemble().ok();
+    let policy = registry.access_policy_slot();
     registry.register("session", "list", move |call| {
         let catalog: Arc<dyn SessionCatalog> = Arc::clone(&shared);
         let runtime = runtime.clone();
         let places = Arc::clone(&places);
         let projections = projections.clone();
         let archive = archive.clone();
+        let policy = std::sync::Arc::clone(&policy);
         Box::pin(async move {
             // `session.list` takes an empty request upstream; a null or missing body is the common
             // case, so it is accepted rather than rejected as invalid arguments.
@@ -2122,18 +2216,21 @@ fn register_list_with_archive(
             }
             let mut items = Vec::with_capacity(records.len());
             for record in records {
+                if !session_row_visible(&policy, &call.peer, "session/list", &record.id) {
+                    continue;
+                }
                 // `from_record`, not `from_events`: `list` deliberately leaves `events` empty, so reading them here
                 // reported every session as blank -- a conversation with seven messages listed as unused. The
                 // constructor written for this case existed and had no caller.
                 let mut summary = SessionSummary::from_record(&record);
-                // Girder attaches an agent for the turn that is in flight. Upstream separates an idle
-                // attached agent from a running one; this build has the agent only while the turn runs.
-                if runtime
+                // Upstream: `agentAvailable` is a live agent on this session; `running` is that
+                // agent's status. An attached agent can be idle or in maintenance without a turn.
+                if let Some(agent) = runtime
                     .as_ref()
-                    .is_some_and(|runtime| runtime.is_running(&record.id))
+                    .and_then(|runtime| runtime.live_agent(&record.id))
                 {
-                    summary.running = true;
                     summary.agent_available = true;
+                    summary.running = agent.phase() == crate::AgentPhase::Running;
                 }
                 if let Some(header) = catalog.session_header(&record.id) {
                     summary.cwd = header.cwd.clone();
@@ -2981,6 +3078,85 @@ fn follow_session_id(args: &Value) -> Option<String> {
 /// compact event enum does not store a timestamp, so the wire time is the wall clock at
 /// serialization: a client that subtracts `time` from now otherwise shows a 1970 start and a
 /// multi-century tool timer. Returns `None` when the event cannot be serialized.
+/// Fills an image block's attachment object.
+///
+/// A string id is the old log shape: the sidecar supplies every field. An object already on the
+/// log keeps its fields, and the sidecar fills only the ones the log omitted. A missing sidecar
+/// leaves a logged object untouched and a bare id as a string.
+fn hydrate_image_attachment(
+    block: &mut serde_json::Map<String, Value>,
+    store: &crate::attachment::FileStore,
+) {
+    let Some(attachment) = block.get("attachment").cloned() else {
+        return;
+    };
+    let (id, mut logged) = match attachment {
+        Value::String(id) => (id, serde_json::Map::new()),
+        Value::Object(record) => {
+            let id = record
+                .get("attachmentId")
+                .or_else(|| record.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            (id, record)
+        }
+        _ => return,
+    };
+    if id.is_empty() {
+        return;
+    }
+    let Some(meta) = store.image_meta(&id) else {
+        if !logged.is_empty() {
+            if !logged.contains_key("attachmentId") {
+                logged.insert("attachmentId".to_owned(), Value::String(id));
+            }
+            block.insert("attachment".to_owned(), Value::Object(logged));
+        }
+        return;
+    };
+    let fill = |record: &mut serde_json::Map<String, Value>, key: &str, value: Value| {
+        let missing = match record.get(key) {
+            None | Some(Value::Null) => true,
+            _ => false,
+        };
+        if missing {
+            record.insert(key.to_owned(), value);
+        }
+    };
+    fill(&mut logged, "attachmentId", Value::String(meta.id));
+    fill(
+        &mut logged,
+        "mediaType",
+        Value::String(meta.media_type),
+    );
+    fill(&mut logged, "bytes", Value::from(meta.bytes));
+    fill(
+        &mut logged,
+        "width",
+        Value::from(meta.width.unwrap_or(1)),
+    );
+    fill(
+        &mut logged,
+        "height",
+        Value::from(meta.height.unwrap_or(1)),
+    );
+    if !logged.contains_key("originalDimensions")
+        && let (Some(width), Some(height)) = (meta.original_width, meta.original_height)
+    {
+        logged.insert(
+            "originalDimensions".to_owned(),
+            serde_json::json!({ "width": width, "height": height }),
+        );
+    }
+    if !logged.contains_key("name")
+        && let Some(name) = meta.name
+    {
+        logged.insert("name".to_owned(), Value::String(name));
+    }
+    block.insert("attachment".to_owned(), Value::Object(logged));
+}
+
 pub fn hydrate_wire_blocks(content: &mut Value, store: &crate::attachment::FileStore) {
     let Some(blocks) = content.as_array_mut() else {
         return;
@@ -2990,23 +3166,8 @@ pub fn hydrate_wire_blocks(content: &mut Value, store: &crate::attachment::FileS
             continue;
         };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "image"
-            && let Some(id) = obj
-                .get("attachment")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            && let Some(meta) = store.image_meta(&id)
-        {
-            let mut att = serde_json::Map::new();
-            att.insert("attachmentId".to_owned(), Value::String(meta.id));
-            att.insert("mediaType".to_owned(), Value::String(meta.media_type));
-            att.insert("bytes".to_owned(), Value::from(meta.bytes));
-            att.insert("width".to_owned(), Value::from(meta.width.unwrap_or(1)));
-            att.insert("height".to_owned(), Value::from(meta.height.unwrap_or(1)));
-            if let Some(name) = meta.name {
-                att.insert("name".to_owned(), Value::String(name));
-            }
-            obj.insert("attachment".to_owned(), Value::Object(att));
+        if kind == "image" {
+            hydrate_image_attachment(obj, store);
         } else if kind == "file"
             && let Some(id) = obj
                 .get("attachment")
@@ -4041,11 +4202,19 @@ async fn dispatch_live_prompt(
                 }
             }
 
+            // Inline images are normalized together and published only after every member is
+            // valid, so a later refusal does not leave a partial prompt.
+            enum PlannedPart {
+                Text(String),
+                File(String),
+                StoredImage(crate::ImageContentRef),
+                Inline,
+            }
+            let mut planned = Vec::with_capacity(parts.len());
+            let mut inline_images = Vec::new();
             for part in parts {
                 match part {
-                    PromptPartInput::Text(text) => {
-                        blocks.push(crate::ContentBlock::Text { text });
-                    }
+                    PromptPartInput::Text(text) => planned.push(PlannedPart::Text(text)),
                     PromptPartInput::FileReceipt(receipt_id) => {
                         let staged = staged.ok_or_else(|| {
                             RemoteError::Failed(
@@ -4062,9 +4231,7 @@ async fn dispatch_live_prompt(
                         if !receipt_ids.contains(&receipt_id) {
                             receipt_ids.push(receipt_id);
                         }
-                        blocks.push(crate::ContentBlock::File {
-                            attachment: file.id,
-                        });
+                        planned.push(PlannedPart::File(file.id));
                     }
                     PromptPartInput::ImageReceipt(receipt_id) => {
                         let staged = staged.ok_or_else(|| {
@@ -4083,62 +4250,68 @@ async fn dispatch_live_prompt(
                         };
                         image_count += 1;
                         total_image_bytes = total_image_bytes.saturating_add(encoded_bytes);
-                        if image_count > limits.max_images
-                            || total_image_bytes > limits.max_batch_bytes
-                        {
-                            return Err(RemoteError::Failed(
-                                "session/attachment-invalid: Prompt images exceed the per-message limit.".to_owned(),
-                            ));
-                        }
                         if !receipt_ids.contains(&receipt_id) {
-                            receipt_ids.push(receipt_id);
+                            receipt_ids.push(receipt_id.clone());
                         }
-                        blocks.push(crate::ContentBlock::Image {
-                            attachment: attachment.id,
-                        });
+                        planned.push(PlannedPart::StoredImage(
+                            crate::ImageContentRef::from_stored_meta(&attachment),
+                        ));
                     }
                     PromptPartInput::InlineImage {
                         media_type,
                         data,
                         name,
                     } => {
-                        let encoded = crate::EncodedImage {
+                        inline_images.push(crate::EncodedImage {
                             data,
                             media_type,
                             name,
-                        };
-                        let decoded = crate::admit_image(&encoded, &limits).map_err(|error| {
-                            RemoteError::Failed(format!("session/attachment-invalid: {error}"))
+                        });
+                        planned.push(PlannedPart::Inline);
+                    }
+                }
+            }
+            let prepared = crate::attachment::prepare_prompt_images(
+                &inline_images,
+                image_count,
+                total_image_bytes,
+                &limits,
+                &crate::NormalizationPolicy::default(),
+            )
+            .map_err(|error| {
+                RemoteError::Failed(format!(
+                    "session/attachment-invalid: {}: {error}",
+                    error.code()
+                ))
+            })?;
+            let published = if prepared.is_empty() {
+                Vec::new()
+            } else {
+                store.save_prepared_images(&prepared).map_err(|error| {
+                    RemoteError::Failed(format!(
+                        "session/attachment-invalid: {}: {error}",
+                        error.code()
+                    ))
+                })?
+            };
+            let mut published = published.into_iter();
+            for part in planned {
+                match part {
+                    PlannedPart::Text(text) => blocks.push(crate::ContentBlock::Text { text }),
+                    PlannedPart::File(attachment) => {
+                        blocks.push(crate::ContentBlock::File { attachment });
+                    }
+                    PlannedPart::StoredImage(attachment) => {
+                        blocks.push(crate::ContentBlock::Image { attachment });
+                    }
+                    PlannedPart::Inline => {
+                        let reference = published.next().ok_or_else(|| {
+                            RemoteError::Failed(
+                                "gateway/internal: prepared image batch was short".to_owned(),
+                            )
                         })?;
-                        if let Some((width, height)) =
-                            crate::image_dimensions(&decoded.media_type, &decoded.data)
-                        {
-                            let pixels = width.saturating_mul(height);
-                            if width > crate::DEFAULT_MAX_IMAGE_DIMENSION
-                                || height > crate::DEFAULT_MAX_IMAGE_DIMENSION
-                                || pixels > crate::DEFAULT_MAX_IMAGE_PIXELS
-                            {
-                                return Err(RemoteError::Failed(
-                                    "session/attachment-invalid: Image dimensions exceed the configured limit.".to_owned(),
-                                ));
-                            }
-                        }
-                        image_count += 1;
-                        total_image_bytes = total_image_bytes
-                            .saturating_add(u64::try_from(decoded.data.len()).unwrap_or(u64::MAX));
-                        if image_count > limits.max_images
-                            || total_image_bytes > limits.max_batch_bytes
-                        {
-                            return Err(RemoteError::Failed(
-                                "session/attachment-invalid: Prompt images exceed the per-message limit.".to_owned(),
-                            ));
-                        }
-                        let reference = crate::ImageShelf::insert(store.as_ref(), "", decoded)
-                            .map_err(|error| {
-                                RemoteError::Failed(format!("gateway/internal: {error}"))
-                            })?;
                         blocks.push(crate::ContentBlock::Image {
-                            attachment: reference.id,
+                            attachment: crate::ImageContentRef::from_image_ref(&reference),
                         });
                     }
                 }
@@ -4815,11 +4988,9 @@ fn register_rename(registry: &mut RemoteRegistry, catalog: &Arc<dyn SessionCatal
             } else {
                 {
                     let Some(record) = catalog.read(&session_id).await else {
-                        return Err(RemoteError::InvalidArguments {
-                            namespace: "session".to_owned(),
-                            method: "rename".to_owned(),
-                            message: format!("no session `{session_id}`"),
-                        });
+                        return Err(RemoteError::Failed(format!(
+                            "session/not-found: session \"{session_id}\" not found"
+                        )));
                     };
                     // Whether a model title is even appropriate is decided before deriving one.
                     // `schedule` is upstream's rule: a seeded session (one that started from an
@@ -5094,19 +5265,15 @@ pub fn register_select_model_with_sessions(
             if let Some(session_id) = session_id {
                 if let Some(catalog) = &catalog {
                     let Some(session) = catalog.open(&session_id) else {
-                        return Err(RemoteError::InvalidArguments {
-                            namespace: "session".to_owned(),
-                            method: "selectModel".to_owned(),
-                            message: format!("no session `{session_id}`"),
-                        });
+                        return Err(RemoteError::Failed(format!(
+                            "session/not-found: session \"{session_id}\" not found"
+                        )));
                     };
                     // Confirm session exists before appending.
                     if catalog.read(&session_id).await.is_none() {
-                        return Err(RemoteError::InvalidArguments {
-                            namespace: "session".to_owned(),
-                            method: "selectModel".to_owned(),
-                            message: format!("no session `{session_id}`"),
-                        });
+                        return Err(RemoteError::Failed(format!(
+                            "session/not-found: session \"{session_id}\" not found"
+                        )));
                     }
                     session
                         .append(SessionEvent::ModelSelection {
@@ -5228,6 +5395,55 @@ fn register_fork_with_workspaces_inner(
     });
 }
 
+fn verify_attachment_claim(
+    id: &str,
+    image: &crate::DecodedImage,
+    claim: &Value,
+) -> Result<(), crate::AttachmentError> {
+    if let Some(media_type) = claim.get("mediaType").and_then(Value::as_str) {
+        if media_type != image.media_type {
+            return Err(crate::AttachmentError::Corrupt);
+        }
+    }
+    if let Some(bytes) = claim.get("bytes").and_then(Value::as_u64) {
+        if bytes != u64::try_from(image.data.len()).unwrap_or(u64::MAX) {
+            return Err(crate::AttachmentError::Corrupt);
+        }
+    }
+    if let (Some(width), Some(height)) = (
+        claim.get("width").and_then(Value::as_u64),
+        claim.get("height").and_then(Value::as_u64),
+    ) {
+        match crate::attachment::image_dimensions(&image.media_type, &image.data) {
+            Some((probed_width, probed_height))
+                if probed_width == width && probed_height == height => {}
+            Some(_) => return Err(crate::AttachmentError::Corrupt),
+            None => return Err(crate::AttachmentError::NotAnImage),
+        }
+    }
+    if let Some(hex) = id.strip_prefix("sha256:") {
+        let well_formed = hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+        if !well_formed {
+            return Err(crate::AttachmentError::InvalidStorageId { id: id.to_owned() });
+        }
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(&image.data);
+        let mut actual = String::with_capacity(64);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in digest {
+            actual.push(HEX[(byte >> 4) as usize] as char);
+            actual.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        if actual != hex {
+            return Err(crate::AttachmentError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
 /// Registers `session.attachment`.
 ///
 /// Reads one stored image back by reference. The reference is the client's, so this is a lookup and not
@@ -5261,25 +5477,71 @@ pub fn register_attachment_method<S: crate::attachment::ImageShelf + 'static>(
                 })?;
 
             let Some(image) = store.fetch(id) else {
-                return Err(RemoteError::InvalidArguments {
-                    namespace: "session".to_owned(),
-                    method: "attachment".to_owned(),
-                    message: format!("no attachment `{id}`"),
-                });
+                return Err(RemoteError::Failed(format!(
+                    "session/attachment-invalid: {}: no attachment `{id}`",
+                    crate::AttachmentError::NotFound.code()
+                )));
             };
+            if let Err(error) = verify_attachment_claim(id, &image, attachment) {
+                return Err(RemoteError::Failed(format!(
+                    "session/attachment-invalid: {}: {error}",
+                    error.code()
+                )));
+            }
 
-            let dims = crate::attachment::image_dimensions(&image.media_type, &image.data);
+            let probed = crate::attachment::image_dimensions(&image.media_type, &image.data);
+            // Logged or request fields win. The sidecar and the byte probe fill anything the log
+            // left out. `verify_attachment_claim` already rejected a claim that disagrees with the
+            // bytes, so a present field matches the object.
+            let media_type = attachment
+                .get("mediaType")
+                .and_then(Value::as_str)
+                .unwrap_or(&image.media_type);
+            let bytes = attachment.get("bytes").and_then(Value::as_u64).unwrap_or(
+                u64::try_from(image.data.len()).unwrap_or(u64::MAX),
+            );
+            let width = attachment
+                .get("width")
+                .and_then(Value::as_u64)
+                .or(image.width)
+                .or_else(|| probed.map(|(width, _)| width));
+            let height = attachment
+                .get("height")
+                .and_then(Value::as_u64)
+                .or(image.height)
+                .or_else(|| probed.map(|(_, height)| height));
+            let original_width = attachment
+                .get("originalDimensions")
+                .and_then(|value| value.get("width"))
+                .and_then(Value::as_u64)
+                .or(image.original_width);
+            let original_height = attachment
+                .get("originalDimensions")
+                .and_then(|value| value.get("height"))
+                .and_then(Value::as_u64)
+                .or(image.original_height);
             let mut att = serde_json::Map::new();
             att.insert("attachmentId".to_owned(), serde_json::json!(id));
-            // The verified type, not the caller's claim: the store already refused anything
-            // whose bytes disagreed with its declared type.
-            att.insert("mediaType".to_owned(), serde_json::json!(image.media_type));
-            att.insert("bytes".to_owned(), serde_json::json!(image.data.len()));
-            if let Some((width, height)) = dims {
+            att.insert("mediaType".to_owned(), serde_json::json!(media_type));
+            att.insert("bytes".to_owned(), serde_json::json!(bytes));
+            if let Some(width) = width {
                 att.insert("width".to_owned(), serde_json::json!(width));
+            }
+            if let Some(height) = height {
                 att.insert("height".to_owned(), serde_json::json!(height));
             }
-            if let Some(name) = image.name {
+            if let (Some(width), Some(height)) = (original_width, original_height) {
+                att.insert(
+                    "originalDimensions".to_owned(),
+                    serde_json::json!({ "width": width, "height": height }),
+                );
+            }
+            let name = attachment
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(image.name);
+            if let Some(name) = name {
                 att.insert("name".to_owned(), serde_json::json!(name));
             }
             Ok(serde_json::json!({
@@ -5384,7 +5646,7 @@ pub fn register_command_methods(
 mod resource_admission_tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{RemoteCall, RemoteError, RemoteRegistry};
+    use super::{RemoteCall, RemoteError, RemoteRegistry, SessionCatalog};
     use crate::guard::access::{Decision, Policy, Request, Resource};
 
     struct Recording {
@@ -5433,9 +5695,10 @@ mod resource_admission_tests {
             .dispatch("session", "delete", call(""))
             .await
             .expect_err("an empty id is resource-invalid once enforcement is on");
+        assert_eq!(refused.wire_code(), "remote-access/denied");
         assert!(matches!(
             refused,
-            RemoteError::Refused { reason, .. } if reason == "resource-invalid"
+            RemoteError::Refused { ref reason, .. } if reason == "resource-invalid"
         ));
         assert_eq!(policy.seen.lock().expect("seen").len(), 1);
 
@@ -5474,6 +5737,7 @@ mod resource_admission_tests {
             matches!(refused, RemoteError::Refused { .. }),
             "expected Refused, got {refused:?}"
         );
+        assert_eq!(refused.wire_code(), "remote-access/denied");
 
         registry.set_peer_capabilities(
             "peer-1",
@@ -5489,5 +5753,281 @@ mod resource_admission_tests {
             .dispatch("session", "list", call("session-a"))
             .await
             .expect("undeclared method is not gated by the graph");
+    }
+
+    struct OnlyKeep;
+
+    impl Policy for OnlyKeep {
+        fn decide(&self, request: &Request) -> Decision {
+            let concrete: Vec<_> = request
+                .resources
+                .iter()
+                .filter(|resource| !resource.id.is_empty())
+                .collect();
+            if concrete.is_empty()
+                || concrete
+                    .iter()
+                    .all(|resource| resource.kind == "session" && resource.id == "keep")
+            {
+                return Decision::Allow;
+            }
+            Decision::Refuse {
+                reason: "no-allow".to_owned(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_and_search_drop_sessions_the_policy_does_not_allow() {
+        let dir = std::env::temp_dir().join(format!(
+            "girder-list-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let catalog = std::sync::Arc::new(super::DirectoryCatalog::new(&dir));
+        catalog.create("keep").await.expect("keep");
+        catalog.create("hide").await.expect("hide");
+        for id in ["keep", "hide"] {
+            crate::SessionStore::new(dir.join(format!("{id}.jsonl.zst")))
+                .append(&crate::SessionEvent::user_text("m", "hello filter"))
+                .expect("appended");
+        }
+
+        let mut registry = RemoteRegistry::new();
+        let shared: std::sync::Arc<dyn super::SessionCatalog> = catalog.clone();
+        super::register_session_methods(&mut registry, &shared);
+        crate::register_session_query_catalog(&mut registry, shared);
+        registry.set_policy(Arc::new(OnlyKeep));
+
+        let listed = registry
+            .dispatch(
+                "session",
+                "list",
+                RemoteCall {
+                    args: serde_json::json!({}),
+                    peer: "guest".to_owned(),
+                },
+            )
+            .await
+            .expect("list");
+        let ids: Vec<_> = listed["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|item| item["sessionId"].as_str())
+            .collect();
+        assert_eq!(ids, ["keep"]);
+
+        let found = registry
+            .dispatch(
+                "session",
+                "search",
+                RemoteCall {
+                    args: serde_json::json!({ "text": "hello" }),
+                    peer: "guest".to_owned(),
+                },
+            )
+            .await
+            .expect("search");
+        let sessions: Vec<_> = found["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|hit| hit["sessionId"].as_str())
+            .collect();
+        assert!(
+            sessions.iter().all(|id| *id == "keep"),
+            "hidden sessions stay out of search: {sessions:?}"
+        );
+        assert!(!sessions.is_empty(), "the allowed session is still a hit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_mounted_invocation_reports_binding_lookup_and_argument_codes() {
+        use crate::api::gateway::{BindingState, InvocationContract, LookupCheck};
+
+        let mut registry = RemoteRegistry::new();
+        registry.register("demo", "bound", |call: RemoteCall| {
+            Box::pin(async move { Ok(call.args) })
+        });
+        registry.register("demo", "args", |call: RemoteCall| {
+            Box::pin(async move { Ok(call.args) })
+        });
+        registry.register("demo", "lookup", |call: RemoteCall| {
+            Box::pin(async move { Ok(call.args) })
+        });
+        registry.mount_invocation(
+            "demo",
+            "bound",
+            InvocationContract {
+                required: vec!["id".to_owned()],
+                optional: Vec::new(),
+                strings: Vec::new(),
+                lookups: Vec::new(),
+                context: None,
+                binding: BindingState::Inconsistent,
+                service: "demo".to_owned(),
+                reject_extra: true,
+                lenient: false,
+            },
+        );
+        registry.mount_invocation(
+            "demo",
+            "args",
+            InvocationContract {
+                required: vec!["id".to_owned()],
+                optional: Vec::new(),
+                strings: Vec::new(),
+                lookups: Vec::new(),
+                context: None,
+                binding: BindingState::Valid,
+                service: "demo".to_owned(),
+                reject_extra: true,
+                lenient: false,
+            },
+        );
+        registry.mount_invocation(
+            "demo",
+            "lookup",
+            InvocationContract {
+                required: vec!["id".to_owned()],
+                optional: Vec::new(),
+                strings: Vec::new(),
+                lookups: vec![LookupCheck {
+                    key: "session".to_owned(),
+                    parameter_wire: "id".to_owned(),
+                    provider_wire: "id".to_owned(),
+                    resolve: Arc::new(|_| Err("down".to_owned())),
+                }],
+                context: None,
+                binding: BindingState::Valid,
+                service: "demo".to_owned(),
+                reject_extra: true,
+                lenient: false,
+            },
+        );
+
+        let bound = registry
+            .dispatch("demo", "bound", call("x"))
+            .await
+            .expect_err("binding");
+        assert_eq!(bound.wire_code(), "gateway/binding-invalid");
+        assert!(
+            bound
+                .to_string()
+                .contains("inconsistent typertRemote binding")
+        );
+
+        let args = registry
+            .dispatch(
+                "demo",
+                "args",
+                RemoteCall {
+                    args: serde_json::json!({ "extra": 1 }),
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("arguments");
+        assert_eq!(args.wire_code(), "gateway/arguments-invalid");
+        assert!(args.to_string().contains("missing \"id\""));
+        assert!(args.to_string().contains("unexpected \"extra\""));
+
+        let lookup = registry
+            .dispatch(
+                "demo",
+                "lookup",
+                RemoteCall {
+                    args: serde_json::json!({ "id": "x" }),
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("lookup");
+        assert_eq!(lookup.wire_code(), "gateway/lookup-failed");
+    }
+
+    #[tokio::test]
+    async fn a_webui_contract_checks_shape_and_keeps_extra_fields() {
+        let mut registry = RemoteRegistry::new();
+        registry.register("session", "state", |call: RemoteCall| {
+            Box::pin(async move { Ok(call.args) })
+        });
+        registry.register("session", "list", |call: RemoteCall| {
+            Box::pin(async move { Ok(call.args) })
+        });
+
+        let kept = registry
+            .dispatch(
+                "session",
+                "state",
+                RemoteCall {
+                    args: serde_json::json!({ "sessionId": "s", "clientHint": true }),
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect("extra field");
+        assert_eq!(kept["clientHint"], true);
+
+        let missing = registry
+            .dispatch(
+                "session",
+                "state",
+                RemoteCall {
+                    args: serde_json::json!({}),
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("missing session");
+        assert_eq!(missing.wire_code(), "gateway/arguments-invalid");
+        assert_eq!(missing.code(), "INVALID_ARGUMENTS");
+        assert!(missing.to_string().contains("sessionId"));
+
+        let typed = registry
+            .dispatch(
+                "session",
+                "state",
+                RemoteCall {
+                    args: serde_json::json!({ "sessionId": 1 }),
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("session id type");
+        assert_eq!(typed.wire_code(), "gateway/arguments-invalid");
+
+        let listed = registry
+            .dispatch(
+                "session",
+                "list",
+                RemoteCall {
+                    args: serde_json::Value::Null,
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect("null body");
+        assert!(listed.is_null());
+
+        let body = registry
+            .dispatch(
+                "session",
+                "list",
+                RemoteCall {
+                    args: serde_json::json!([1]),
+                    peer: "peer-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("array body");
+        assert_eq!(body.wire_code(), "gateway/arguments-invalid");
     }
 }

@@ -1,8 +1,10 @@
 //! Windows ConPTY backend (cfg-gated).
 //!
 //! On Unix this module is a documentation stub: PTY I/O already lives in [`super::pty_io`].
-//! On Windows, `open` creates a ConPTY pair via the Win32 console APIs under a local
-//! `allow(unsafe_code)` — the same exemption pattern as Unix `pty_io`.
+//! Linux and other non-Windows hosts stay fail-closed (`conpty/unsupported`). Column shrink does
+//! not invent a reflow; [`super::controller::Screen::resize`] truncates. On Windows, `open`
+//! creates a ConPTY pair via the Win32 console APIs under a local `allow(unsafe_code)` — the same
+//! exemption pattern as Unix `pty_io`.
 
 /// Why ConPTY could not be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]

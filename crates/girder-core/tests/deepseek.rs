@@ -837,7 +837,7 @@ fn an_image_becomes_an_image_block_not_a_filename() {
                 text: "what is this?".to_owned(),
             },
             ContentBlock::Image {
-                attachment: "sha256:abc".to_owned(),
+                attachment: "sha256:abc".to_owned().into(),
             },
         ],
     )];

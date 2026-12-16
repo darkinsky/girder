@@ -3004,7 +3004,7 @@ fn content_block(value: &Value) -> Result<ContentBlock, Failure> {
             })
         }
         "image" => Ok(ContentBlock::Image {
-            attachment: attachment_id(record.get("attachment")),
+            attachment: image_content_ref(record.get("attachment")),
         }),
         "file" => Ok(ContentBlock::File {
             attachment: attachment_id(record.get("attachment")),
@@ -3012,6 +3012,14 @@ fn content_block(value: &Value) -> Result<ContentBlock, Failure> {
         _ => Ok(ContentBlock::Text {
             text: serde_json::to_string(value).unwrap_or_else(|_| type_.to_owned()),
         }),
+    }
+}
+
+fn image_content_ref(value: Option<&Value>) -> crate::llm::ImageContentRef {
+    match value {
+        Some(value @ (Value::String(_) | Value::Object(_))) => serde_json::from_value(value.clone())
+            .unwrap_or_else(|_| crate::llm::ImageContentRef::id_only(attachment_id(Some(value)))),
+        other => crate::llm::ImageContentRef::id_only(attachment_id(other)),
     }
 }
 

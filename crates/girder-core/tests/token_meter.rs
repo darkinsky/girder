@@ -140,7 +140,7 @@ fn estimate_blocks_prices_by_block_type() {
     );
 
     let image = ContentBlock::Image {
-        attachment: "att_0123456789".to_owned(),
+        attachment: "att_0123456789".to_owned().into(),
     };
     let file = ContentBlock::File {
         attachment: "att_0123456789".to_owned(),

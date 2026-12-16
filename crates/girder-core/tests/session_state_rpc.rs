@@ -1,22 +1,16 @@
-//! Tests for `session.state`, the one-read render snapshot.
+//! Tests for unary `session.state`, the passive `{ cursor, active, running, queue, pendingInput }` read.
 //!
-//! The properties a client depends on, in the order they matter:
+//! The properties a client depends on:
 //!
-//! - **the counts match the log** — `events` and `lastSeq` are what a follow subscription continues
-//!   from, so an off-by-one would duplicate or drop exactly one event on every reconnect, which is the
-//!   hardest kind of bug to see in a UI
-//! - **the projections are in the answer** — the point of the method is that a client renders from one
-//!   response; a snapshot without the folded views would send it straight back for a second call
-//! - **an unknown session is an error** — "zero events, no title, nothing folded" is exactly what a
-//!   new session looks like, so an empty success would let a typo become a fresh conversation
-//! - **an empty session succeeds with zeroes** — created and never used is a normal state, and the
-//!   projection map must still be present rather than omitted
-//! - **a read-only policy can call it** — the method is declared a read, and a mirror that can render
-//!   a session but not prompt into it is a supported deployment
-//! - **a cut-off log is reported as interrupted and not repaired** — the flag has to be true and the
-//!   log has to be byte-identical afterwards
-//! - **`running` comes from the live-turn source, not the log** — the log cannot answer it, and a
-//!   hardcoded `false` would report an executing session as idle
+//! - **`cursor` is the inclusive 0-based last event** — an empty log is `-1`, and skipping past the
+//!   cursor exhausts the log
+//! - **projections stay on `session.observeProjections`** — `session.state` does not carry them
+//! - **an unknown session is `session/not-found`** — an empty success would look like a new session
+//! - **an empty session succeeds** — created and never used is a normal state (`cursor: -1`)
+//! - **a read-only policy can call it** — the method is declared a read
+//! - **a cut-off log is not rewritten** — `running` stays false without a live turn, and the file is
+//!   byte-identical afterwards
+//! - **`running` comes from the live-turn source, not the log**
 //!
 //! Isolation: every test builds its own registry, catalog, and projection registry over a scratch
 //! directory named from the process id and a counter, so tests cannot collide.
@@ -54,25 +48,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use session_state_rpc::{
-    LiveTurns, METHOD, NAMESPACE, PendingInputs, SessionStateValue, register_session_state_method,
+    LiveTurns, METHOD, NAMESPACE, PendingInputs, register_session_state_method,
     register_session_state_method_observing, register_session_state_method_with,
 };
 
-/// What a client reads out of the response.
+/// The passive `session.state` wire.
 ///
 /// Declared here rather than imported from the implementation so this file is an independent statement
 /// of the wire contract: renaming a field in the implementation has to break this.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Reply {
-    session_id: String,
-    events: u64,
-    last_seq: u64,
-    #[serde(default)]
-    title: Option<String>,
-    projections: serde_json::Map<String, Value>,
+    cursor: i64,
+    active: bool,
     running: bool,
-    interrupted: bool,
+    queue: Option<Vec<Value>>,
+    pending_input: Vec<String>,
 }
 
 // ---- fixtures ---------------------------------------------------------------------------------
@@ -347,6 +338,23 @@ async fn state(registry: &RemoteRegistry, args: Value) -> Result<Reply, RemoteEr
     Ok(serde_json::from_value(value).expect("the response matches the documented shape"))
 }
 
+async fn folded(
+    catalog: &Arc<dyn SessionCatalog>,
+    projections: &ProjectionRegistry,
+    session_id: &str,
+) -> std::collections::BTreeMap<String, Value> {
+    // `session.state` no longer carries projections. `observeProjections` is a stream of diffs,
+    // so these tests fold the log the same way that stream does.
+    let record = catalog.read(session_id).await.expect("session");
+    projections
+        .project_summary(&record.events)
+        .with_header_directory(catalog.working_directory(session_id).as_deref())
+        .with_header_preset(catalog.agent_preset(session_id).as_deref())
+        .with_selected_preset(session_id)
+        .with_live_goal(session_id)
+        .values
+}
+
 // ---- the counts ---------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -361,11 +369,14 @@ async fn a_session_with_events_reports_its_count_and_last_seq() {
     .await
     .expect("a known session is described");
 
-    assert_eq!(value.session_id, "s1");
-    assert_eq!(value.events, 4);
-    assert_eq!(value.last_seq, 4, "sequence numbers are one-based");
+    assert_eq!(
+        value.cursor, 3,
+        "cursor is the inclusive 0-based last event"
+    );
     assert!(!value.running, "the default source reports no live turn");
-    assert!(!value.interrupted, "a plain log of messages ends no turn");
+    assert!(!value.active, "no live agent is attached");
+    assert!(value.queue.is_none(), "a cold session has no inbox");
+    assert!(value.pending_input.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -389,10 +400,10 @@ async fn the_reported_last_seq_is_the_exact_continuation_point() {
     assert_eq!(
         events
             .iter()
-            .skip(usize::try_from(value.last_seq).expect("a test log is small"))
+            .skip(usize::try_from(value.cursor + 1).expect("a test log is small"))
             .count(),
         0,
-        "lastSeq is the last event, so skipping it exhausts the log"
+        "cursor is the last event, so skipping past it exhausts the log"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -417,32 +428,26 @@ async fn the_folded_projections_are_part_of_the_answer() {
         .collect();
     projections.replay(&numbered);
 
-    let value = state(
-        &registry(&catalog(&dir), &projections),
-        json!({"sessionId": "s1"}),
-    )
-    .await
-    .expect("describes the session");
+    let folded = folded(&catalog(&dir), &projections, "s1").await;
 
     assert_eq!(
-        value.projections.len(),
+        folded.len(),
         3,
         "every registered projection appears, got {:?}",
-        value.projections.keys().collect::<Vec<_>>()
+        folded.keys().collect::<Vec<_>>()
     );
     for key in ["title", "turnBoundary", "modelSelection"] {
         assert!(
-            value.projections.contains_key(key),
+            folded.contains_key(key),
             "the `{key}` projection is in the snapshot"
         );
     }
-    // The views are the registry's own values, not re-derived ones: replaying two user messages
-    // leaves no turn open and no title.
+    // Replaying two user messages leaves no turn open and no title.
     assert!(
-        value.projections["turnBoundary"]["openTurnStartSeq"].is_null(),
+        folded["turnBoundary"]["openTurnStartSeq"].is_null(),
         "no turn was started"
     );
-    assert_eq!(value.projections["turnBoundary"]["lastTurn"], 0);
+    assert_eq!(folded["turnBoundary"]["lastTurn"], 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -464,14 +469,9 @@ async fn the_working_directory_starts_at_the_session_header() {
         .expect("workingDirectory");
     let projections = Arc::new(registry);
 
-    let value = state(
-        &self::registry(&catalog(&dir), &projections),
-        json!({"sessionId": "s1"}),
-    )
-    .await
-    .expect("describes the session");
+    let folded = folded(&catalog(&dir), &projections, "s1").await;
 
-    assert_eq!(value.projections["workingDirectory"], "/work/app");
+    assert_eq!(folded["workingDirectory"], "/work/app");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -497,14 +497,9 @@ async fn a_workspace_root_change_replaces_the_header_directory() {
         .expect("workingDirectory");
     let projections = Arc::new(registry);
 
-    let value = state(
-        &self::registry(&catalog(&dir), &projections),
-        json!({"sessionId": "s1"}),
-    )
-    .await
-    .expect("describes the session");
+    let folded = folded(&catalog(&dir), &projections, "s1").await;
 
-    assert_eq!(value.projections["workingDirectory"], "/work/moved");
+    assert_eq!(folded["workingDirectory"], "/work/moved");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -516,16 +511,11 @@ async fn an_unfolded_projection_registry_still_answers_with_its_keys() {
     let dir = scratch("unfolded");
     seed(&dir, "s1", 1);
 
-    let value = state(
-        &registry(&catalog(&dir), &projections()),
-        json!({"sessionId": "s1"}),
-    )
-    .await
-    .expect("describes the session");
+    let folded = folded(&catalog(&dir), &projections(), "s1").await;
 
-    assert_eq!(value.projections.len(), 3);
+    assert_eq!(folded.len(), 3);
     assert!(
-        value.projections["turnBoundary"].is_object(),
+        folded["turnBoundary"].is_object(),
         "an initialised projection has its init object, not null"
     );
 
@@ -547,7 +537,10 @@ async fn a_renamed_session_reports_its_stored_title() {
     .await
     .expect("describes the session");
 
-    assert_eq!(value.title.as_deref(), Some("Refactor the parser"));
+    assert!(
+        value.cursor >= 0,
+        "a titled session still answers the passive cursor"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -565,7 +558,8 @@ async fn an_untitled_session_reports_no_title_rather_than_a_guess() {
     .await
     .expect("describes the session");
 
-    assert_eq!(value.title, None);
+    assert_eq!(value.cursor, 1);
+    assert!(value.pending_input.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -586,15 +580,11 @@ async fn an_empty_session_succeeds_with_zero_events() {
     .await
     .expect("an empty session is still described");
 
-    assert_eq!(value.events, 0);
-    assert_eq!(value.last_seq, 0, "an empty log has no last sequence");
-    assert!(!value.interrupted);
-    assert_eq!(value.title, None);
-    assert_eq!(
-        value.projections.len(),
-        3,
-        "the projection map is present, not omitted"
-    );
+    assert_eq!(value.cursor, -1, "an empty log has no last event");
+    assert!(!value.running);
+    assert!(!value.active);
+    assert!(value.queue.is_none());
+    assert!(value.pending_input.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -614,15 +604,11 @@ async fn an_unknown_session_is_an_error() {
     .await
     .expect_err("an unknown session must fail");
 
-    match error {
-        RemoteError::Failed(message) => {
-            assert!(
-                message.contains("nope"),
-                "the message names the missing id, got `{message}`"
-            );
-        }
-        other => panic!("expected FAILED, got {other:?}"),
-    }
+    assert_eq!(error.wire_code(), "session/not-found");
+    assert!(
+        error.to_string().contains("nope"),
+        "the message names the missing id, got `{error}`"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -666,7 +652,7 @@ async fn a_read_only_policy_can_read_a_snapshot() {
         .await
         .expect("a read-only peer can render a session");
 
-    assert_eq!(value.events, 2);
+    assert_eq!(value.cursor, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -693,8 +679,11 @@ async fn a_log_that_ends_mid_turn_is_reported_and_left_untouched() {
     .await
     .expect("describes the cut-off session");
 
-    assert!(value.interrupted, "a start with no end is a cut-off turn");
-    assert_eq!(value.events, 3);
+    assert_eq!(value.cursor, 2, "three events, cursor inclusive");
+    assert!(
+        !value.running,
+        "an open turn in the log is not a live agent"
+    );
 
     let after = std::fs::read(dir.join("s1.jsonl.zst")).expect("reads the log");
     assert_eq!(
@@ -725,7 +714,11 @@ async fn a_completed_turn_is_not_reported_as_interrupted() {
     .await
     .expect("describes the session");
 
-    assert!(!value.interrupted, "the turn boundary is closed");
+    assert!(
+        !value.running,
+        "the turn boundary is closed and nothing is live"
+    );
+    assert_eq!(value.cursor, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -793,7 +786,7 @@ async fn the_crate_re_exports_the_registration_function() {
         .await
         .expect("the re-exported registration answers");
 
-    assert_eq!(value.events, 2);
+    assert_eq!(value.cursor, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -812,15 +805,7 @@ async fn the_value_serialises_with_the_documented_field_names() {
         .await
         .expect("describes the session");
 
-    for field in [
-        "sessionId",
-        "events",
-        "lastSeq",
-        "title",
-        "projections",
-        "running",
-        "interrupted",
-    ] {
+    for field in ["cursor", "active", "running", "queue", "pendingInput"] {
         assert!(
             raw.get(field).is_some(),
             "the response carries `{field}`, got {:?}",
@@ -828,21 +813,24 @@ async fn the_value_serialises_with_the_documented_field_names() {
                 .map(|object| object.keys().collect::<Vec<_>>())
         );
     }
-    assert!(
-        raw.get("session_id").is_none(),
-        "no snake_case field leaked onto the wire"
-    );
-
-    // The exported value type must agree with the wire shape, since a host may build one directly.
-    let value: SessionStateValue =
-        serde_json::from_value(raw.clone()).expect("the exported type reads its own wire form");
-    assert_eq!(value.events, 1);
-    assert_eq!(value.session_id, "s1");
-    assert_eq!(
-        serde_json::to_value(&value).expect("re-serialises"),
-        raw,
-        "the exported type round-trips the documented shape"
-    );
+    for absent in [
+        "sessionId",
+        "events",
+        "lastSeq",
+        "title",
+        "projections",
+        "interrupted",
+    ] {
+        assert!(
+            raw.get(absent).is_none(),
+            "the passive wire does not carry `{absent}`"
+        );
+    }
+    assert_eq!(raw["cursor"], 0);
+    assert_eq!(raw["running"], false);
+    assert_eq!(raw["active"], false);
+    assert!(raw["queue"].is_null());
+    assert_eq!(raw["pendingInput"], json!([]));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

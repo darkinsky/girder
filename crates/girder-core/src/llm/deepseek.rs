@@ -233,10 +233,15 @@ impl DeepSeekProvider {
         self
     }
 
-    fn stored_image(&self, id: &str) -> Option<crate::llm::deepseek_serialize::SerializeImage> {
+    fn stored_image(
+        &self,
+        id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<crate::llm::deepseek_serialize::SerializeImage> {
         let root = self.attachments.as_ref()?;
         let store = crate::attachment::FileStore::open(root).ok()?;
         let image = crate::attachment::ImageShelf::fetch(&store, id)?;
+        let image = model_request_image(&store, id, image, cancelled);
         let identity = match image.name.as_deref() {
             Some(name) => format!("{name} ({id})"),
             None => id.to_owned(),
@@ -296,6 +301,15 @@ impl DeepSeekProvider {
     /// Falls back to the local shape only when serialization refuses, so a caller sees a body rather
     /// than a panic; the refusal itself is surfaced by [`Self::body_result`].
     pub fn body(&self, request: &LlmRequest) -> serde_json::Value {
+        self.body_observing(request, &|| false)
+    }
+
+    /// [`Self::body`] that stops request-image encoding when `cancelled` becomes true.
+    fn body_observing(
+        &self,
+        request: &LlmRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> serde_json::Value {
         // The serializer refuses a conversation it cannot express and *drops* turns it cannot pair --
         // an orphan tool result, for instance. Dropping is right for the wire, but a body with no
         // messages is a request about nothing, so a non-empty input that serialized to nothing falls
@@ -307,9 +321,9 @@ impl DeepSeekProvider {
         // `tool_result` is dropped rather than sent -- so a single-message probe legitimately
         // produces nothing. Falling back then keeps this method's contract: it returns a body for
         // whatever it is given, and the provider's refusal names the defect precisely.
-        match self.body_result(request) {
+        match self.body_result_observing(request, cancelled) {
             Ok(body) if !body["messages"].as_array().is_some_and(Vec::is_empty) => body,
-            _ => self.body_fallback(request),
+            _ => self.body_fallback(request, cancelled),
         }
     }
 
@@ -322,6 +336,14 @@ impl DeepSeekProvider {
     pub fn body_result(
         &self,
         request: &LlmRequest,
+    ) -> Result<serde_json::Value, crate::llm::deepseek_serialize::SerializeError> {
+        self.body_result_observing(request, &|| false)
+    }
+
+    fn body_result_observing(
+        &self,
+        request: &LlmRequest,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<serde_json::Value, crate::llm::deepseek_serialize::SerializeError> {
         let route = crate::llm::deepseek_serialize::SerializeRoute::new(
             self.request_model(request),
@@ -345,14 +367,18 @@ impl DeepSeekProvider {
             .as_deref()
             .is_some_and(|effort| effort != "off");
         let route = route.with_thinking_enabled(carries_reasoning || asks_reasoning);
-        let images = |id: &str| self.stored_image(id);
+        let images = |id: &str| self.stored_image(id, cancelled);
         crate::llm::deepseek_serialize::serialize_llm_request_with_images(route, request, &images)
     }
 
     /// The pre-serializer body, kept for the one caller that must not fail: a request this build
     /// cannot express still has to reach the provider, and the provider's refusal names the field
     /// more precisely than a local error would.
-    fn body_fallback(&self, request: &LlmRequest) -> serde_json::Value {
+    fn body_fallback(
+        &self,
+        request: &LlmRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> serde_json::Value {
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
@@ -386,7 +412,7 @@ impl DeepSeekProvider {
                         .iter()
                         // A conversation the serializer refused can still carry images the store has.
                         // A miss stays the handle sentence, which is a block the API will accept.
-                        .map(|block| block_to_wire(block, &|id| self.stored_image(id)))
+                        .map(|block| block_to_wire(block, &|id| self.stored_image(id, cancelled)))
                         .collect::<Vec<_>>()
                 };
                 serde_json::json!({ "role": role, "content": content })
@@ -494,7 +520,7 @@ impl DeepSeekProvider {
                 })?;
                 let variant = image_variant_id(attachment, &prepared.media_type, &prepared.data);
                 let request_image = crate::llm::deepseek_files::RequestImage {
-                    attachment_id: attachment.clone(),
+                    attachment_id: attachment.id_string(),
                     variant_id: variant.clone(),
                     bytes: u64::try_from(prepared.data.len()).unwrap_or(u64::MAX),
                     media_type: prepared.media_type.clone(),
@@ -509,7 +535,7 @@ impl DeepSeekProvider {
                 plans.push(ImageUploadPlan {
                     message: message_index + 1,
                     image,
-                    attachment: attachment.clone(),
+                    attachment: attachment.id_string(),
                     variant,
                     decision,
                 });
@@ -520,8 +546,8 @@ impl DeepSeekProvider {
 
     /// Plans image uploads for a request whose prepared bytes the caller cannot supply.
     ///
-    /// [`ContentBlock::Image`] carries an attachment reference and nothing else: no media type, no
-    /// byte count, no prepared version. Without those three the Files layer cannot answer —
+    /// [`ContentBlock::Image`] may record media type and dimensions, but this path has no prepared
+    /// request bytes. Without that version the Files layer cannot answer —
     /// [`crate::llm::deepseek_files::plan_upload`] refuses on size, expiry, and media type, and all
     /// three are unanswerable from a bare reference. This method therefore reports each image as
     /// [`UploadDecision::MissingPreparation`] rather than inventing a media type and a size, which
@@ -544,13 +570,13 @@ impl DeepSeekProvider {
                 plans.push(ImageUploadPlan {
                     message: message_index + 1,
                     image,
-                    attachment: attachment.clone(),
+                    attachment: attachment.id_string(),
                     // No version exists yet, so none can be named. An empty variant is the honest
                     // value: the mapping this plan would key is created by preparation, which has
                     // not run.
                     variant: String::new(),
                     decision: UploadDecision::MissingPreparation {
-                        attachment: attachment.clone(),
+                        attachment: attachment.id_string(),
                     },
                 });
             }
@@ -735,6 +761,43 @@ fn decision_of(plan: crate::llm::deepseek_files::UploadPlan) -> UploadDecision {
 /// media type, and its length. That is coarser than upstream — two encodings of one attachment that
 /// differ in content but agree on all three would collide — so a caller that owns the pipeline
 /// should pass its own id rather than relying on this one.
+fn model_request_image(
+    store: &crate::attachment::FileStore,
+    id: &str,
+    image: crate::attachment::DecodedImage,
+    cancelled: &dyn Fn() -> bool,
+) -> crate::attachment::DecodedImage {
+    let Some((width, height)) = image
+        .width
+        .zip(image.height)
+        .or_else(|| crate::attachment::image_dimensions(&image.media_type, &image.data))
+    else {
+        return image;
+    };
+    let (target_width, target_height) =
+        crate::long_edge_dimensions(width, height, crate::DEFAULT_REQUEST_LONG_EDGE);
+    let target = crate::attachment::request::ImageRequestTarget {
+        width: target_width.max(1),
+        height: target_height.max(1),
+        max_image_bytes: 20 * 1024 * 1024,
+        image_target_bytes: (4 * 1024 * 1024).min(20 * 1024 * 1024),
+    };
+    match store.read_image_request_with_cancel(id, &image, &target, cancelled) {
+        Ok(version) => crate::attachment::DecodedImage {
+            data: version.data,
+            media_type: version.media_type,
+            name: image.name,
+            width: Some(version.width),
+            height: Some(version.height),
+            original_width: image.original_width,
+            original_height: image.original_height,
+        },
+        // A fixture that is not a raster stays inline. A request that cannot be derived also
+        // keeps the stored bytes so the provider still has something to send.
+        Err(_) => image,
+    }
+}
+
 fn image_variant_id(attachment_id: &str, media_type: &str, data: &[u8]) -> String {
     let mut input = Vec::with_capacity(attachment_id.len() + media_type.len() + 24);
     input.extend_from_slice(attachment_id.as_bytes());
@@ -813,12 +876,9 @@ fn block_to_wire(
                 None => serde_json::json!({
                     "type": "text",
                     "text": crate::session::content_projection::text_only_image_text(
-                        &crate::session::content_projection::ImageAttachmentRef::new(
-                            attachment.clone(),
-                            "application/octet-stream",
-                            0,
-                            0,
-                            0,
+                        &crate::session::content_projection::ImageAttachmentRef::from_logged(
+                            attachment,
+                            None,
                         ),
                     ),
                 }),
@@ -848,7 +908,10 @@ impl LlmProvider for DeepSeekProvider {
     ) -> BoxFut<Result<ChunkStream, LlmError>> {
         // `body` resolves the model's limits itself, so nothing is read here. A second read would be a second place for
         // the resolution to disagree with what the body actually sent.
-        let mut body = self.body(&request);
+        let mut body = self.body_observing(&request, &|| cancel.is_cancelled());
+        if cancel.is_cancelled() {
+            return Box::pin(async { Err(LlmError::Cancelled) });
+        }
         let log = log.filter(|_| self.session_log_enabled && request.purpose.is_none());
         let url = self.config.endpoint();
         let key = self.config.api_key.clone();
@@ -1322,6 +1385,10 @@ mod attachment_wire_tests {
                     data: b"png-bytes".to_vec(),
                     media_type: "image/png".to_owned(),
                     name: Some("diagram.png".to_owned()),
+                    width: None,
+                    height: None,
+                    original_width: None,
+                    original_height: None,
                 },
             )
             .expect("save");
@@ -1333,7 +1400,7 @@ mod attachment_wire_tests {
             vec![Message::new(
                 Role::User,
                 vec![ContentBlock::Image {
-                    attachment: saved.id.clone(),
+                    attachment: saved.id.clone().into(),
                 }],
             )],
         );
@@ -1352,7 +1419,7 @@ mod attachment_wire_tests {
                 vec![ContentBlock::Image {
                     attachment:
                         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                            .to_owned(),
+                            .to_owned().into(),
                 }],
             )],
         );

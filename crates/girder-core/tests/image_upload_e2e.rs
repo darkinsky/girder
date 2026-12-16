@@ -38,7 +38,7 @@ fn provider() -> DeepSeekProvider {
 
 fn image(id: &str) -> ContentBlock {
     ContentBlock::Image {
-        attachment: id.to_owned(),
+        attachment: id.to_owned().into(),
     }
 }
 

@@ -31,29 +31,21 @@
 //! | `InvokeRemoteRequest { peer }`, `SubscribeRequest { peer }` | `girder-rpc` (10 peer lines) | Deserialized straight from the request body |
 //! | `invoke` handler | `girder-rpc/src/server.rs` (line 324) | Copies `request.peer` into `RemoteCall` unchanged |
 //!
-//! So of the six families above, **access decisions** are covered as a policy layer over a peer
-//! *name*, and everything that makes the name trustworthy is absent. A workspace-wide grep finds
-//! **zero** occurrences of `interactions`, of a peer lifetime / `peer-disposed` failure, of an owner
-//! bypass, of event-stream ownership binding, and of any Host/Origin fence in `girder-rpc`.
+//! Access decisions are a policy over a peer name. Peer liveness (`gateway/peer-disposed`), the
+//! owner bypass, and per-call resource resolution live in this module and in
+//! `RemoteRegistry::authorise`. Turning on `set_enforce_resolved_resources` refuses an unresolved
+//! id as `remote-access/denied` with reason `resource-invalid`.
 //!
-//! # The gaps, largest first
+//! `prepare_invocation` is the Host-observable slice of upstream `prepareInvocation`. A method with
+//! a mounted [`InvocationContract`] fails admitted calls with `gateway/binding-invalid`,
+//! `gateway/arguments-invalid`, `gateway/context-failed`, `gateway/lookup-failed`,
+//! `gateway/provider-mismatch`, and the not-found siblings. High-traffic WebUI methods install a
+//! lenient contract on registration: missing required names and a non-object body fail, and extra
+//! fields the handler already accepts are kept. A strict exact-args pass stays opt-in. This is not
+//! a Cordis typert runtime — there is no prototype walk and no codec graph.
 //!
-//! 1. **The peer is a wire field with no principal, no lifetime, and no admission** (this module).
-//!    A client writes `{"peer": "..."}` into the JSON body and the server dispatches for that name; it
-//!    cannot be a different peer than it says, it cannot be dead, and every call it makes is
-//!    indistinguishable from the local owner's. Upstream makes `principal` immutable at Peer
-//!    construction (`PeerScope.principal`: "no wire field can set it"), refuses a disposed Peer before
-//!    reading its payload, reserves waterfall answering to the owner, and binds each event stream to
-//!    the Peer that opened it.
-//! 2. **Per-call resource resolution** (`access.ts`, 179 lines). [`Declaration`](girder_core::Declaration)
-//!    names static resources, so a policy sees `session:any` for every call; upstream derives the
-//!    touched ids from validated arguments, treats a malformed reader as `resource-invalid`, and
-//!    decides before any lookup activates.
-//! 3. **Forwarded-event delivery admission**. `eventResources` plus the per-client `decide` in
-//!    `broadcastRemoteEvent` and the revocation of buffered events for a Peer that lost its rights
-//!    have no local counterpart at all: `api_remotes_gap` forwards frames and stops there.
-//!
-//! This module ports gap 1. Gaps 2 and 3 stay recorded here as the remaining work.
+//! Forwarded-event revocation for a peer that lost its rights is the directory grant table, not a
+//! sweep of buffered frames.
 //!
 //! # What "verify" means when the field is a string
 //!
@@ -1387,6 +1379,360 @@ fn assert_only_empty_args(endpoint: &str, payload: &Value) -> Result<(), Gateway
             field: "args".to_owned(),
         }),
     }
+}
+
+/// How a mounted service binding compares with the descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingState {
+    /// The binding matches the service.
+    Valid,
+    /// The service exposes no `typertRemote` binding.
+    Missing,
+    /// The binding names a different service, key, or namespace.
+    Inconsistent,
+}
+
+/// A lookup the contract resolves after the argument check.
+pub struct LookupCheck {
+    /// Provider key, as upstream quotes it.
+    pub key: String,
+    /// The parameter's declared wire name.
+    pub parameter_wire: String,
+    /// The provider's wire name. A mismatch is `gateway/provider-mismatch` before resolve.
+    pub provider_wire: String,
+    /// Resolves the argument. `Err` is `gateway/lookup-failed`. `Ok(None)` is `gateway/lookup-not-found`.
+    pub resolve: std::sync::Arc<dyn Fn(&Value) -> Result<Option<Value>, String> + Send + Sync>,
+}
+
+/// A context provider the contract resolves for a context receiver.
+pub struct ContextCheck {
+    /// Provider key, as upstream quotes it.
+    pub key: String,
+    /// The context parameter's declared wire name.
+    pub parameter_wire: String,
+    /// The provider's wire name.
+    pub provider_wire: String,
+    /// Resolves the identity. `Err` is `gateway/context-failed`. `Ok(None)` is `gateway/context-not-found`.
+    pub resolve: std::sync::Arc<dyn Fn(&Value) -> Result<Option<Value>, String> + Send + Sync>,
+}
+
+/// The prepareInvocation checks one admitted method runs.
+///
+/// Mount it with [`girder_core::RemoteRegistry::mount_invocation`]. Unmounted methods skip this.
+/// [`webui_contract`] is installed automatically for the high-traffic namespaces.
+pub struct InvocationContract {
+    /// Argument names that must be present. JSON `null` counts as absent.
+    pub required: Vec<String>,
+    /// Argument names that may be absent. Used only when [`Self::reject_extra`] is set.
+    pub optional: Vec<String>,
+    /// Names that, when present and not null, must be JSON strings.
+    pub strings: Vec<String>,
+    /// Lookups, checked after the argument names.
+    pub lookups: Vec<LookupCheck>,
+    /// Context receiver, when the method is not a direct call.
+    pub context: Option<ContextCheck>,
+    /// Binding check. [`BindingState::Valid`] skips it.
+    pub binding: BindingState,
+    /// Service key quoted in `gateway/binding-invalid`.
+    pub service: String,
+    /// When set, a key outside `required` and `optional` is `gateway/arguments-invalid`.
+    ///
+    /// WebUI contracts leave this off. Upstream SRC clients and Girder handlers accept fields the
+    /// weak signature does not name; rejecting them would fail calls the handler can answer.
+    pub reject_extra: bool,
+    /// Null args count as `{}`, and argument failures stay [`girder_core::RemoteError::InvalidArguments`].
+    ///
+    /// The wire code is still `gateway/arguments-invalid`. Strict contracts report the same failure
+    /// as a `Failed` message that begins with that code, which is what the demo binding test locks.
+    pub lenient: bool,
+}
+
+/// Argument check installed for one high-traffic method.
+struct WebuiSpec {
+    required: &'static [&'static str],
+    strings: &'static [&'static str],
+}
+
+/// The lenient contract for a method the WebUI calls, when this namespace has one.
+///
+/// Required names are only those every successful caller already sends. Identity fields are
+/// type-checked when present. Extra keys are allowed. Lookup and context providers are not
+/// invented here: a missing session is still the handler's `session/not-found`, and an unknown
+/// workspace stays the handler's own refusal. Mount a contract with a resolver when a real
+/// lookup can fail.
+#[must_use]
+pub fn webui_contract(namespace: &str, method: &str) -> Option<InvocationContract> {
+    let spec = match (namespace, method) {
+        (
+            "session",
+            "state" | "wait" | "observeState" | "prompt" | "cancel" | "rename" | "delete",
+        ) => WebuiSpec {
+            required: &["sessionId"],
+            strings: &["sessionId"],
+        },
+        (
+            "session",
+            "list" | "search" | "create" | "fork" | "modelCatalog" | "projections" | "page"
+            | "events" | "follow" | "attachment" | "selectModel",
+        ) => WebuiSpec {
+            required: &[],
+            strings: &["sessionId"],
+        },
+        ("workspaceFiles", "stat" | "read" | "readBytes") => WebuiSpec {
+            required: &["path"],
+            strings: &["path", "workspaceId", "sessionId", "workspaceFileScopeId"],
+        },
+        ("workspaceFiles", "list" | "changes" | "search") => WebuiSpec {
+            required: &[],
+            strings: &[
+                "path",
+                "workspaceId",
+                "sessionId",
+                "workspaceFileScopeId",
+                "query",
+            ],
+        },
+        (
+            "workspace",
+            "follow"
+            | "rename"
+            | "delete"
+            | "create"
+            | "initializeDefault"
+            | "insertBefore"
+            | "insertSessionBefore"
+            | "archiveSession"
+            | "unarchiveSession"
+            | "pinSession"
+            | "unpinSession",
+        ) => WebuiSpec {
+            required: &[],
+            strings: &["workspaceId", "sessionId", "path", "id"],
+        },
+        ("job", "follow" | "kill") => WebuiSpec {
+            required: &["jobId"],
+            strings: &["jobId", "sessionId"],
+        },
+        ("job", "list") => WebuiSpec {
+            required: &[],
+            strings: &["jobId", "sessionId"],
+        },
+        ("terminal", "watch") => WebuiSpec {
+            required: &["sessionId"],
+            strings: &["sessionId"],
+        },
+        (
+            "terminal",
+            "list" | "create" | "close" | "attach" | "rename" | "retain" | "environment" | "shells",
+        ) => WebuiSpec {
+            required: &[],
+            strings: &["sessionId", "id", "cwd"],
+        },
+        ("settings", "describe" | "openSettingsDocument" | "update" | "replace" | "mutate") => {
+            WebuiSpec {
+                required: &[],
+                strings: &["path"],
+            }
+        }
+        _ => return None,
+    };
+    Some(InvocationContract {
+        required: spec
+            .required
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        optional: Vec::new(),
+        strings: spec.strings.iter().map(|name| (*name).to_owned()).collect(),
+        lookups: Vec::new(),
+        context: None,
+        binding: BindingState::Valid,
+        service: namespace.to_owned(),
+        reject_extra: false,
+        lenient: true,
+    })
+}
+
+fn gateway_failed(code: &str, message: impl std::fmt::Display) -> girder_core::RemoteError {
+    girder_core::RemoteError::Failed(format!("{code}: {message}"))
+}
+
+fn field_present(object: &serde_json::Map<String, Value>, name: &str) -> bool {
+    !matches!(object.get(name), None | Some(Value::Null))
+}
+
+fn argument_error(
+    endpoint: &str,
+    contract: &InvocationContract,
+    message: String,
+) -> girder_core::RemoteError {
+    if contract.lenient {
+        let (namespace, method) = endpoint.split_once('/').unwrap_or((endpoint, ""));
+        girder_core::RemoteError::InvalidArguments {
+            namespace: namespace.to_owned(),
+            method: method.to_owned(),
+            message,
+        }
+    } else {
+        gateway_failed("gateway/arguments-invalid", message)
+    }
+}
+
+/// Runs the mounted contract. The endpoint is the `namespace/method` upstream puts on the error.
+///
+/// # Errors
+///
+/// Binding, argument, context, and lookup failures use the upstream gateway codes.
+pub fn prepare_invocation(
+    _endpoint: &str,
+    contract: &InvocationContract,
+    args: &Value,
+) -> Result<(), girder_core::RemoteError> {
+    match contract.binding {
+        BindingState::Missing => {
+            return Err(gateway_failed(
+                "gateway/binding-invalid",
+                format!(
+                    "Service \"{}\" has no visible typertRemote binding",
+                    contract.service
+                ),
+            ));
+        }
+        BindingState::Inconsistent => {
+            return Err(gateway_failed(
+                "gateway/binding-invalid",
+                format!(
+                    "Service \"{}\" has an inconsistent typertRemote binding",
+                    contract.service
+                ),
+            ));
+        }
+        BindingState::Valid => {}
+    }
+
+    let empty = serde_json::Map::new();
+    let Some(object) = (if contract.lenient && args.is_null() {
+        Some(&empty)
+    } else {
+        args.as_object()
+    }) else {
+        return Err(argument_error(
+            _endpoint,
+            contract,
+            "args must be a plain object".to_owned(),
+        ));
+    };
+
+    let mut allowed = std::collections::BTreeSet::new();
+    for name in contract.required.iter().chain(contract.optional.iter()) {
+        allowed.insert(name.as_str());
+    }
+    let missing: Vec<String> = contract
+        .required
+        .iter()
+        .filter(|name| !field_present(object, name))
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    let unexpected: Vec<String> = if contract.reject_extra {
+        object
+            .keys()
+            .filter(|key| !allowed.contains(key.as_str()))
+            .map(|key| format!("\"{key}\""))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !missing.is_empty() || !unexpected.is_empty() {
+        let mut clauses = Vec::new();
+        if !missing.is_empty() {
+            clauses.push(format!("missing {}", missing.join(", ")));
+        }
+        if !unexpected.is_empty() {
+            clauses.push(format!("unexpected {}", unexpected.join(", ")));
+        }
+        return Err(argument_error(
+            _endpoint,
+            contract,
+            format!(
+                "args fields do not match the descriptor: {}",
+                clauses.join("; ")
+            ),
+        ));
+    }
+
+    for name in &contract.strings {
+        if let Some(value) = object.get(name)
+            && !value.is_null()
+            && !value.is_string()
+        {
+            return Err(argument_error(
+                _endpoint,
+                contract,
+                format!("args fields do not match the descriptor: \"{name}\" must be a string"),
+            ));
+        }
+    }
+
+    if let Some(context) = &contract.context {
+        if context.provider_wire != context.parameter_wire {
+            return Err(gateway_failed(
+                "gateway/provider-mismatch",
+                format!(
+                    "Context provider \"{}\" does not match its strict definition",
+                    context.key
+                ),
+            ));
+        }
+        match (context.resolve)(args) {
+            Err(_) => {
+                return Err(gateway_failed(
+                    "gateway/context-failed",
+                    format!("Context provider \"{}\" failed", context.key),
+                ));
+            }
+            Ok(None) => {
+                return Err(gateway_failed(
+                    "gateway/context-not-found",
+                    format!(
+                        "Context provider \"{}\" did not resolve the requested identity",
+                        context.key
+                    ),
+                ));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+
+    for lookup in &contract.lookups {
+        if lookup.provider_wire != lookup.parameter_wire {
+            return Err(gateway_failed(
+                "gateway/provider-mismatch",
+                format!(
+                    "lookup provider \"{}\" does not match its strict definition",
+                    lookup.key
+                ),
+            ));
+        }
+        match (lookup.resolve)(args) {
+            Err(_) => {
+                return Err(gateway_failed(
+                    "gateway/lookup-failed",
+                    format!("lookup provider \"{}\" failed", lookup.key),
+                ));
+            }
+            Ok(None) => {
+                return Err(gateway_failed(
+                    "gateway/lookup-not-found",
+                    format!(
+                        "lookup provider \"{}\" did not resolve the requested identity",
+                        lookup.key
+                    ),
+                ));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

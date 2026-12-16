@@ -535,9 +535,9 @@ async fn a_second_prompt_advances_the_turn_number_in_the_log() {
         .await
         .expect("state reads");
     assert_eq!(state["running"], false);
-    assert_eq!(state["interrupted"], false);
+    assert_eq!(state["active"], false);
     assert!(
-        state["events"].as_u64().unwrap_or(0) >= 2,
-        "state reports recorded events for both turns: {state}"
+        state["cursor"].as_i64().unwrap_or(-2) >= 1,
+        "state reports a cursor covering both turns: {state}"
     );
 }

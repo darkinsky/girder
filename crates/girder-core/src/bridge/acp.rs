@@ -1742,7 +1742,7 @@ fn admit_prompt_blocks(
                     return Err(AdmitError::Cancelled);
                 }
                 output.push(crate::ContentBlock::Image {
-                    attachment: reference.id,
+                    attachment: crate::ImageContentRef::from_image_ref(&reference),
                 });
             }
             _ => {}
@@ -3601,7 +3601,7 @@ mod tests {
         let (sink, received) = mpsc::channel();
         let step = crate::LoopStep::AssistantMessage(crate::AssistantMessage {
             content: vec![crate::ContentBlock::Image {
-                attachment: reference.id,
+                attachment: reference.id.into(),
             }],
             usage: Some(crate::TokenUsage {
                 input: 3,

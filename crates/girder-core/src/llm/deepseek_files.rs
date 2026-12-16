@@ -1887,19 +1887,19 @@ pub fn prepare_file_ids(
                 continue;
             };
             image += 1;
-            let Some(variant_id) = versions.get(attachment) else {
+            let Some(variant_id) = versions.get(attachment.as_str()) else {
                 continue;
             };
             let position = FileIdRequest {
                 variant_id: variant_id.clone(),
-                attachment_id: attachment.clone(),
+                attachment_id: attachment.id_string(),
                 message: message_index + 1,
                 image,
             };
-            if let Some(existing) = index_of.get(attachment) {
+            if let Some(existing) = index_of.get(attachment.as_str()) {
                 ordered[*existing] = position;
             } else {
-                index_of.insert(attachment.clone(), ordered.len());
+                index_of.insert(attachment.id_string(), ordered.len());
                 ordered.push(position);
             }
         }

@@ -846,7 +846,7 @@ pub async fn list(args: &Value, host: &dyn Host) -> Result<Value, RemoteError> {
     let cwd = match host.scope(&session_id).await {
         SessionScope::Missing => {
             return Err(RemoteError::Failed(format!(
-                "no session `{session_id}` is known to this deployment"
+                "session/not-found: no session `{session_id}` is known to this deployment"
             )));
         }
         // A blank recorded directory is treated as none, which is the same reading

@@ -195,20 +195,104 @@ async fn read_refuses_a_file_that_contains_a_nul() {
 }
 
 #[tokio::test]
-async fn a_path_outside_the_workspace_is_refused() {
+async fn a_relative_read_may_leave_the_workspace() {
     let (dir, registry) = fixture("escape");
+    let note = dir.join("../girder-rel-note.txt");
+    std::fs::write(&note, "rel-ok").expect("written");
 
-    let error = registry
+    let stat = registry
         .dispatch(
             "workspaceFiles",
             "stat",
-            call(json!({"workspaceId": id_of(&registry), "path": "../../etc/passwd"})),
+            call(json!({"workspaceId": id_of(&registry), "path": "../girder-rel-note.txt"})),
         )
         .await
-        .expect_err("refused");
+        .expect("relative stat");
+    assert_eq!(stat["bytes"], 6);
 
-    assert!(matches!(error, RemoteError::Refused { .. }), "{error:?}");
+    let read = registry
+        .dispatch(
+            "workspaceFiles",
+            "read",
+            call(json!({"workspaceId": id_of(&registry), "path": "../girder-rel-note.txt"})),
+        )
+        .await
+        .expect("relative read");
+    assert_eq!(read["text"], "rel-ok");
+
+    let listed = registry
+        .dispatch(
+            "workspaceFiles",
+            "list",
+            call(json!({"workspaceId": id_of(&registry), "path": ".."})),
+        )
+        .await
+        .expect_err("list stays inside the workspace");
+    assert!(
+        listed
+            .to_string()
+            .starts_with("workspace-file/outside-workspace:"),
+        "{listed}"
+    );
+    let _ = std::fs::remove_file(&note);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_absolute_read_may_leave_the_workspace_and_list_may_not() {
+    let dir = scratch("abs-read");
+    let outside = scratch("abs-outside");
+    let file = outside.join("note.txt");
+    std::fs::write(&file, "outside-ok").expect("written");
+    let workspaces = Arc::new(WorkspaceRegistry::new());
+    workspaces
+        .register("ws-1", &dir, Some("test".to_owned()), 0)
+        .expect("workspace");
+    let fs: Arc<dyn girder_core::FileSystem> = Arc::new(LocalFileSystem);
+    let mut registry = RemoteRegistry::new();
+    girder_core::register_workspace_file_extras(&mut registry, &fs, &workspaces);
+    girder_core::register_workspace_file_methods(&mut registry, &fs, &workspaces);
+
+    let path = file.to_string_lossy().to_string();
+    let read = registry
+        .dispatch(
+            "workspaceFiles",
+            "read",
+            call(json!({"workspaceId": "ws-1", "path": path})),
+        )
+        .await
+        .expect("absolute read");
+    assert_eq!(read["text"], "outside-ok");
+
+    let bytes = registry
+        .dispatch_binary(
+            "workspaceFiles",
+            "readBytes",
+            call(json!({"workspaceId": "ws-1", "path": path})),
+        )
+        .await
+        .expect("absolute readBytes");
+    assert_eq!(bytes.attachments[0].bytes, b"outside-ok");
+
+    let listed = registry
+        .dispatch(
+            "workspaceFiles",
+            "list",
+            call(json!({
+                "workspaceId": "ws-1",
+                "path": outside.to_string_lossy().to_string(),
+            })),
+        )
+        .await
+        .expect_err("list stays inside the workspace");
+    assert!(
+        listed
+            .to_string()
+            .starts_with("workspace-file/outside-workspace:"),
+        "{listed}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
 }
 
 #[tokio::test]
@@ -388,7 +472,7 @@ async fn an_unknown_workspace_is_refused() {
         .await
         .expect_err("unknown workspace");
 
-    assert!(matches!(error, RemoteError::InvalidArguments { .. }));
+    assert_eq!(error.wire_code(), "workspace/not-found", "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

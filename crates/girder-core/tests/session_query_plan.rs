@@ -393,7 +393,7 @@ fn a_message_extracts_visible_text_and_nested_tool_calls_but_not_reasoning() {
                 text: "nested".to_owned(),
             },
             ContentBlock::Image {
-                attachment: "sha256:abc".to_owned(),
+                attachment: "sha256:abc".to_owned().into(),
             },
         ],
     );
@@ -445,7 +445,7 @@ fn a_tool_result_extracts_only_its_text_content() {
                 text: "failed".to_owned(),
             },
             ContentBlock::Image {
-                attachment: "sha256:abc".to_owned(),
+                attachment: "sha256:abc".to_owned().into(),
             },
         ],
         is_error: true,

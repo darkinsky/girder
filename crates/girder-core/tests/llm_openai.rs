@@ -217,7 +217,7 @@ fn image_and_file_blocks_survive_as_handle_text() {
         Role::User,
         vec![
             ContentBlock::Image {
-                attachment: "img-1".to_owned(),
+                attachment: "img-1".to_owned().into(),
             },
             ContentBlock::File {
                 attachment: "f-1".to_owned(),

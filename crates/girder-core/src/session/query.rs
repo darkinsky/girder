@@ -172,6 +172,11 @@ pub struct Hit {
     pub session: String,
     /// Its 1-based position in that session's log.
     pub seq: u64,
+    /// Durable millisecond timestamp, or `0` when the log did not record one.
+    ///
+    /// Session ranking uses this the way upstream orders `time DESC` after match quality. A missing
+    /// timestamp sorts as the oldest instant, so a later event with a real time still wins.
+    pub time: u64,
     /// The event's type tag, so a caller can render without matching the payload.
     pub kind: String,
     /// The event itself.
@@ -270,6 +275,8 @@ pub struct Candidate {
     pub id: String,
     /// Its events.
     pub events: Vec<SessionEvent>,
+    /// Durable timestamps aligned with [`Self::events`]. A short or empty vec means `0`.
+    pub times: Vec<u64>,
 }
 
 /// The seam a store implements to be searchable.
@@ -305,6 +312,7 @@ pub fn run(query: &Query, candidates: Vec<Candidate>) -> Results {
                 return results;
             }
             let seq = u64::try_from(index).unwrap_or(0) + 1;
+            let time = candidate.times.get(index).copied().unwrap_or(0);
             // **No surface filter here, and the reason is structural.** Upstream's `isSurfaceEvent`
             // is `SURFACE_EVENT_TYPES.has(type) && event.surfaceOp !== undefined`: only an event that
             // *carries* an op participates in the fold. This build's [`SessionEvent`] is a closed
@@ -321,6 +329,7 @@ pub fn run(query: &Query, candidates: Vec<Candidate>) -> Results {
             results.hits.push(Hit {
                 session: candidate.id.clone(),
                 seq,
+                time,
                 kind: event.type_name().to_owned(),
                 event: event.clone(),
             });
@@ -351,6 +360,18 @@ pub fn unevaluable_filters(query: &Query) -> Vec<&'static str> {
         }
     }
     blocked
+}
+
+/// One session log, with the durable timestamp of each event when the file recorded one.
+fn candidate_from_log(id: String, path: &std::path::Path) -> Option<Candidate> {
+    let restored = crate::session::migration_chain::read_session_artifact(path).ok()?;
+    let mut events = Vec::with_capacity(restored.events.len());
+    let mut times = Vec::with_capacity(restored.events.len());
+    for (event, time) in restored.events {
+        events.push(event);
+        times.push(time.unwrap_or(0));
+    }
+    Some(Candidate { id, events, times })
 }
 
 /// Runs a query over session files in a directory.
@@ -393,10 +414,10 @@ pub fn search_files(root: &std::path::Path, query: &Query) -> Results {
         }) {
             continue;
         }
-        let Ok(events) = crate::session::read_session_file(&path) else {
+        let Some(candidate) = candidate_from_log(id, &path) else {
             continue;
         };
-        candidates.push(Candidate { id, events });
+        candidates.push(candidate);
     }
     // Sorted so two runs of one query return the same order.
     candidates.sort_by(|a, b| a.id.cmp(&b.id));
@@ -439,8 +460,8 @@ impl Catalogue for FileCatalogue {
                 {
                     continue;
                 }
-                if let Ok(events) = crate::session::read_session_file(&path) {
-                    candidates.push(Candidate { id, events });
+                if let Some(candidate) = candidate_from_log(id, &path) {
+                    candidates.push(candidate);
                 }
             }
             candidates.sort_by(|a, b| a.id.cmp(&b.id));
@@ -509,6 +530,7 @@ impl Catalogue for CatalogCatalogue {
                             candidates.push(Candidate {
                                 id,
                                 events: full.events,
+                                times: Vec::new(),
                             });
                         }
                         candidates.sort_by(|left, right| left.id.cmp(&right.id));
@@ -538,6 +560,7 @@ impl Catalogue for CatalogCatalogue {
                 candidates.push(Candidate {
                     id: record.id,
                     events: full.events,
+                    times: Vec::new(),
                 });
             }
             candidates.sort_by(|left, right| left.id.cmp(&right.id));

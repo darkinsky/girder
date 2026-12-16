@@ -289,6 +289,9 @@ impl QueueError {
                 method: METHOD.to_owned(),
                 message: self.to_string(),
             },
+            Self::UnknownSession { .. } => {
+                RemoteError::Failed(format!("session/not-found: {self}"))
+            }
             other => RemoteError::Failed(other.to_string()),
         }
     }

@@ -896,7 +896,7 @@ fn a_response_is_built_from_crate_content_blocks_and_finish_reasons() {
             text: "thinking".to_owned(),
         },
         ContentBlock::Image {
-            attachment: "a1".to_owned(),
+            attachment: "a1".to_owned().into(),
         },
         ContentBlock::File {
             attachment: "f1".to_owned(),

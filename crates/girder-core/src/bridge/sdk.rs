@@ -3011,15 +3011,15 @@ fn admit_sdk_blocks(
     blocks: Option<&Value>,
     store: Option<&crate::attachment::FileStore>,
 ) -> Result<Vec<crate::ContentBlock>, Fault> {
-    use crate::attachment::ImageShelf as _;
-
     let Some(blocks) = blocks.and_then(Value::as_array) else {
         return Err(Fault::internal("contentBlocks must be an array"));
     };
     if blocks.is_empty() {
         return Err(Fault::internal("contentBlocks must not be empty"));
     }
-    let mut admitted = Vec::new();
+    let mut admitted_parts: Vec<Result<crate::ContentBlock, crate::attachment::EncodedImage>> =
+        Vec::new();
+    let mut inline_images = Vec::new();
     let mut saw_content = false;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
@@ -3028,16 +3028,16 @@ fn admit_sdk_blocks(
                 if !text.trim().is_empty() {
                     saw_content = true;
                 }
-                admitted.push(crate::ContentBlock::Text {
+                admitted_parts.push(Ok(crate::ContentBlock::Text {
                     text: text.to_owned(),
-                });
+                }));
             }
             Some("image") => {
-                let Some(store) = store else {
+                if store.is_none() {
                     return Err(Fault::internal(
                         "SDK image prompt requires an attachment store",
                     ));
-                };
+                }
                 let data = block
                     .get("data")
                     .and_then(Value::as_str)
@@ -3046,23 +3046,45 @@ fn admit_sdk_blocks(
                     .get("mimeType")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Fault::internal("image mimeType must be a string"))?;
-                let image = crate::attachment::EncodedImage {
+                inline_images.push(crate::attachment::EncodedImage {
                     data: data.to_owned(),
                     media_type: media_type.to_owned(),
                     name: block.get("name").and_then(Value::as_str).map(str::to_owned),
-                };
-                let decoded =
-                    crate::attachment::admit_image(&image, &crate::attachment::Limits::default())
-                        .map_err(|error| Fault::internal(error.to_string()))?;
-                let reference = store.insert("", decoded).map_err(|error| {
-                    Fault::internal(format!("image persistence failed: {error}"))
-                })?;
-                admitted.push(crate::ContentBlock::Image {
-                    attachment: reference.id,
                 });
+                admitted_parts.push(Err(inline_images.last().expect("just pushed").clone()));
                 saw_content = true;
             }
             _ => return Err(Fault::internal("unsupported content block")),
+        }
+    }
+    let store = store.filter(|_| !inline_images.is_empty());
+    let published = if inline_images.is_empty() {
+        Vec::new()
+    } else {
+        let store = store.ok_or_else(|| Fault::internal("SDK image prompt requires an attachment store"))?;
+        let prepared = crate::attachment::prepare_encoded_images(
+            &inline_images,
+            &crate::attachment::Limits::default(),
+            &crate::attachment::normalize::NormalizationPolicy::default(),
+        )
+        .map_err(|error| Fault::internal(format!("{}: {error}", error.code())))?;
+        store
+            .save_prepared_images(&prepared)
+            .map_err(|error| Fault::internal(format!("image persistence failed: {error}")))?
+    };
+    let mut published = published.into_iter();
+    let mut admitted = Vec::with_capacity(admitted_parts.len());
+    for part in admitted_parts {
+        match part {
+            Ok(block) => admitted.push(block),
+            Err(_) => {
+                let reference = published
+                    .next()
+                    .ok_or_else(|| Fault::internal("prepared image batch was short"))?;
+                admitted.push(crate::ContentBlock::Image {
+                    attachment: crate::ImageContentRef::from_image_ref(&reference),
+                });
+            }
         }
     }
     if !saw_content {

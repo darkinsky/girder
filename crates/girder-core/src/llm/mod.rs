@@ -65,6 +65,293 @@ use crate::util::brand::ToolCallId;
 /// §1.3 constraint three for what that forces on providers.
 pub type ChunkStream = Pin<Box<dyn Stream<Item = StreamChunk> + Send>>;
 
+/// Pixel size of an image before normalization scaled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageOriginalDimensions {
+    /// Width in pixels.
+    pub width: u64,
+    /// Height in pixels.
+    pub height: u64,
+}
+
+/// Durable image reference stored on a session-log content block.
+///
+/// Upstream logs the whole [`ImageAttachmentRef`]: id, media type, byte length, dimensions, an
+/// optional name, and `originalDimensions` when normalization scaled the raster. Older Girder logs
+/// stored only the id string. Both shapes deserialize; a value that knows any of the extra fields
+/// serializes as the object, and an id-only value stays a string so existing logs round-trip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageContentRef {
+    /// Opaque storage identifier, `sha256:<64 hex>` by convention.
+    id: String,
+    /// Media type verified from the stored bytes, when the log recorded it.
+    media_type: Option<String>,
+    /// Exact encoded byte length, when the log recorded it.
+    bytes: Option<u64>,
+    /// Encoded width in pixels, when the log recorded it.
+    width: Option<u64>,
+    /// Encoded height in pixels, when the log recorded it.
+    height: Option<u64>,
+    /// Display name stripped of local path information.
+    name: Option<String>,
+    /// Input dimensions after orientation and before normalization scaling.
+    original_dimensions: Option<ImageOriginalDimensions>,
+}
+
+impl ImageContentRef {
+    /// A reference that names an id and nothing else.
+    ///
+    /// Old logs and callers that have not loaded the sidecar use this. Hydration fills the rest
+    /// from the attachment store.
+    #[must_use]
+    pub fn id_only(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            media_type: None,
+            bytes: None,
+            width: None,
+            height: None,
+            name: None,
+            original_dimensions: None,
+        }
+    }
+
+    /// Copies the fields a stored image reference already proved.
+    #[must_use]
+    pub fn from_image_ref(reference: &crate::attachment::ImageRef) -> Self {
+        Self {
+            id: reference.id.clone(),
+            media_type: Some(reference.media_type.clone()),
+            bytes: Some(reference.bytes),
+            width: reference.width,
+            height: reference.height,
+            name: reference.name.clone(),
+            original_dimensions: original_pair(reference.original_width, reference.original_height),
+        }
+    }
+
+    /// Copies sidecar metadata, including dimensions recorded beside the object.
+    #[must_use]
+    pub fn from_stored_meta(meta: &crate::attachment::StoredImageMeta) -> Self {
+        Self {
+            id: meta.id.clone(),
+            media_type: Some(meta.media_type.clone()),
+            bytes: Some(meta.bytes),
+            width: meta.width,
+            height: meta.height,
+            name: meta.name.clone(),
+            original_dimensions: original_pair(meta.original_width, meta.original_height),
+        }
+    }
+
+    /// The storage id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The storage id, named so map lookups and string APIs can take it directly.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.id
+    }
+
+    /// Owned storage id, for maps keyed by the string form.
+    #[must_use]
+    pub fn id_string(&self) -> String {
+        self.id.clone()
+    }
+
+    /// Recorded media type.
+    #[must_use]
+    pub fn media_type(&self) -> Option<&str> {
+        self.media_type.as_deref()
+    }
+
+    /// Recorded encoded length.
+    #[must_use]
+    pub const fn bytes(&self) -> Option<u64> {
+        self.bytes
+    }
+
+    /// Recorded width.
+    #[must_use]
+    pub const fn width(&self) -> Option<u64> {
+        self.width
+    }
+
+    /// Recorded height.
+    #[must_use]
+    pub const fn height(&self) -> Option<u64> {
+        self.height
+    }
+
+    /// Recorded display name.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Dimensions before normalization scaling.
+    #[must_use]
+    pub const fn original_dimensions(&self) -> Option<ImageOriginalDimensions> {
+        self.original_dimensions
+    }
+
+    fn has_metadata(&self) -> bool {
+        self.media_type.is_some()
+            || self.bytes.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.name.is_some()
+            || self.original_dimensions.is_some()
+    }
+}
+
+fn original_pair(width: Option<u64>, height: Option<u64>) -> Option<ImageOriginalDimensions> {
+    match (width, height) {
+        (Some(width), Some(height)) => Some(ImageOriginalDimensions { width, height }),
+        _ => None,
+    }
+}
+
+impl From<String> for ImageContentRef {
+    fn from(id: String) -> Self {
+        Self::id_only(id)
+    }
+}
+
+impl From<&str> for ImageContentRef {
+    fn from(id: &str) -> Self {
+        Self::id_only(id)
+    }
+}
+
+impl std::fmt::Display for ImageContentRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.id)
+    }
+}
+
+impl PartialEq<str> for ImageContentRef {
+    fn eq(&self, other: &str) -> bool {
+        self.id == other
+    }
+}
+
+impl PartialEq<String> for ImageContentRef {
+    fn eq(&self, other: &String) -> bool {
+        self.id == *other
+    }
+}
+
+impl AsRef<str> for ImageContentRef {
+    fn as_ref(&self) -> &str {
+        &self.id
+    }
+}
+
+impl std::borrow::Borrow<str> for ImageContentRef {
+    fn borrow(&self) -> &str {
+        &self.id
+    }
+}
+
+impl std::ops::Deref for ImageContentRef {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Serialize for ImageContentRef {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if !self.has_metadata() {
+            return serializer.serialize_str(&self.id);
+        }
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("attachmentId", &self.id)?;
+        if let Some(media_type) = &self.media_type {
+            map.serialize_entry("mediaType", media_type)?;
+        }
+        if let Some(bytes) = self.bytes {
+            map.serialize_entry("bytes", &bytes)?;
+        }
+        if let Some(width) = self.width {
+            map.serialize_entry("width", &width)?;
+        }
+        if let Some(height) = self.height {
+            map.serialize_entry("height", &height)?;
+        }
+        if let Some(name) = &self.name {
+            map.serialize_entry("name", name)?;
+        }
+        if let Some(dimensions) = self.original_dimensions {
+            map.serialize_entry(
+                "originalDimensions",
+                &serde_json::json!({
+                    "width": dimensions.width,
+                    "height": dimensions.height,
+                }),
+            )?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageContentRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(id) => Ok(Self::id_only(id)),
+            serde_json::Value::Object(record) => {
+                let id = record
+                    .get("attachmentId")
+                    .or_else(|| record.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "image attachment object requires attachmentId",
+                        )
+                    })?
+                    .to_owned();
+                let number = |key: &str| record.get(key).and_then(serde_json::Value::as_u64);
+                let original = record.get("originalDimensions").and_then(|value| {
+                    let width = value.get("width").and_then(serde_json::Value::as_u64)?;
+                    let height = value.get("height").and_then(serde_json::Value::as_u64)?;
+                    Some(ImageOriginalDimensions { width, height })
+                });
+                Ok(Self {
+                    id,
+                    media_type: record
+                        .get("mediaType")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    bytes: number("bytes"),
+                    width: number("width"),
+                    height: number("height"),
+                    name: record
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    original_dimensions: original,
+                })
+            }
+            _ => Err(serde::de::Error::custom(
+                "image attachment must be an id string or an object",
+            )),
+        }
+    }
+}
+
 /// One block of message or tool content.
 ///
 /// Mirrors upstream's `ContentBlockMap` minus the merge-extensibility: a plugin cannot add a block
@@ -100,9 +387,13 @@ pub enum ContentBlock {
     },
 
     /// An image reference. The bytes live in the attachment service, not in the log.
+    ///
+    /// `attachment` carries the full reference when admission knew it, and only the id when the
+    /// log was written before those fields were stored. Readers prefer the logged fields and fall
+    /// back to the sidecar for anything missing.
     Image {
-        /// Opaque attachment reference.
-        attachment: String,
+        /// Durable image reference.
+        attachment: ImageContentRef,
     },
 
     /// A file reference. Providers see deterministic handle text, never the bytes.
@@ -587,4 +878,66 @@ pub struct LlmKey;
 impl crate::ServiceKey for LlmKey {
     type Service = dyn LlmProvider;
     const ID: &'static str = "llm";
+}
+
+#[cfg(test)]
+mod image_ref_tests {
+    use super::{ContentBlock, ImageContentRef, ImageOriginalDimensions};
+
+    #[test]
+    fn an_id_only_image_round_trips_as_a_string_and_a_full_ref_as_an_object() {
+        let legacy = ContentBlock::Image {
+            attachment: ImageContentRef::id_only("sha256:abc"),
+        };
+        let legacy_json = serde_json::to_value(&legacy).expect("legacy");
+        assert_eq!(legacy_json["attachment"], "sha256:abc");
+        let restored: ContentBlock = serde_json::from_value(legacy_json).expect("restore legacy");
+        assert_eq!(restored, legacy);
+
+        let full = ImageContentRef::from_image_ref(&crate::attachment::ImageRef {
+            id: "sha256:abc".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: 69,
+            name: Some("red.png".to_owned()),
+            width: Some(1),
+            height: Some(1),
+            original_width: Some(4),
+            original_height: Some(2),
+        });
+        let block = ContentBlock::Image {
+            attachment: full.clone(),
+        };
+        let json = serde_json::to_value(&block).expect("full");
+        assert_eq!(json["attachment"]["attachmentId"], "sha256:abc");
+        assert_eq!(json["attachment"]["mediaType"], "image/png");
+        assert_eq!(json["attachment"]["bytes"], 69);
+        assert_eq!(json["attachment"]["width"], 1);
+        assert_eq!(json["attachment"]["height"], 1);
+        assert_eq!(json["attachment"]["name"], "red.png");
+        assert_eq!(json["attachment"]["originalDimensions"]["width"], 4);
+        assert_eq!(json["attachment"]["originalDimensions"]["height"], 2);
+        let restored: ContentBlock = serde_json::from_value(json).expect("restore full");
+        assert_eq!(restored, block);
+        assert_eq!(
+            full.original_dimensions(),
+            Some(ImageOriginalDimensions {
+                width: 4,
+                height: 2
+            })
+        );
+    }
+
+    #[test]
+    fn an_old_log_object_without_extra_fields_still_yields_the_id() {
+        let block: ContentBlock = serde_json::from_value(serde_json::json!({
+            "type": "image",
+            "attachment": { "attachmentId": "sha256:old" }
+        }))
+        .expect("object id");
+        let ContentBlock::Image { attachment } = block else {
+            panic!("image");
+        };
+        assert_eq!(attachment.id(), "sha256:old");
+        assert!(attachment.media_type().is_none());
+    }
 }

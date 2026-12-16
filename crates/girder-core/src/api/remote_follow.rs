@@ -166,6 +166,12 @@ pub fn snapshot_for_directory(
 /// Owners and the shared browser peer may call every method. A non-owner may call
 /// `remoteAccess.follow` so it can learn its grants, and every other call only when each declared
 /// resource is covered by a grant whose actions include that endpoint.
+///
+/// Upstream can attach a JavaScript `condition` to a binding. The function sees the decoded
+/// arguments and may refuse with its own reason, or throw `remote-access/policy-failed`. Girder
+/// does not evaluate Cordis scripts. The Host-equivalent that does not need an interpreter is the
+/// grant match in [`grant_covers`]: kind, id, and action. A condition that would refuse a binding
+/// the grant otherwise allows, and a throwing condition, stay a residual.
 #[derive(Clone, Debug)]
 pub struct DirectoryPolicy {
     directory: crate::api::gateway::PeerDirectory,
@@ -198,6 +204,21 @@ impl crate::guard::access::Policy for DirectoryPolicy {
         }
         let action = request.method.replace('.', "/");
         let grants = self.directory.grants(&id);
+        // `session.list` / `session.search` declare no concrete id. A grant for one session must
+        // admit the call; the handler then drops rows that grant does not cover. Refusing the
+        // call here would hide the one session the peer is allowed to see.
+        if matches!(request.method.as_str(), "session.list" | "session.search")
+            && request
+                .resources
+                .iter()
+                .all(|resource| resource.id.is_empty())
+            && grants.iter().any(|grant| {
+                grant.kind == "session"
+                    && grant.actions.iter().any(|candidate| candidate == &action)
+            })
+        {
+            return crate::guard::access::Decision::Allow;
+        }
         if request
             .resources
             .iter()

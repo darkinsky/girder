@@ -318,9 +318,8 @@ pub fn message_cost(message: &ChatMessage) -> usize {
             ContentBlock::ToolCall {
                 name, arguments, ..
             } => name.len() + arguments.len(),
-            ContentBlock::Image { attachment } | ContentBlock::File { attachment } => {
-                attachment.len()
-            }
+            ContentBlock::Image { attachment } => attachment.len(),
+            ContentBlock::File { attachment } => attachment.len(),
         })
         .sum()
 }

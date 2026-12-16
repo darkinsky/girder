@@ -287,10 +287,9 @@ async fn select(
         ));
     };
     let Some(record) = catalog.read(session_id).await else {
-        return Err(invalid(
-            "select",
-            format!("no session named `{session_id}`"),
-        ));
+        return Err(RemoteError::Failed(format!(
+            "session/not-found: no session named `{session_id}`"
+        )));
     };
     if record
         .events

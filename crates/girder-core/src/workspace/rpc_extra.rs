@@ -1010,10 +1010,7 @@ async fn archive_session(
     }
 
     if sessions.read(&session_id).await.is_none() {
-        return Err(invalid(
-            ARCHIVE_SESSION_METHOD,
-            format!("no session `{session_id}`, so there is nothing to archive"),
-        ));
+        return Err(unknown_session("archive", &session_id));
     }
 
     if !stop_activity {
@@ -1093,10 +1090,7 @@ async fn pin_session(
         ));
     }
     if sessions.read(&session_id).await.is_none() {
-        return Err(invalid(
-            PIN_SESSION_METHOD,
-            format!("no session `{session_id}`, so there is nothing to pin"),
-        ));
+        return Err(unknown_session("pin", &session_id));
     }
 
     preferences
@@ -1214,11 +1208,21 @@ fn optional_str<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
 }
 
 /// A refusal for a workspace id no registration holds.
-fn unknown_workspace(method: &str, workspace_id: &str) -> RemoteError {
-    invalid(
-        method,
-        format!("unknown workspace `{workspace_id}`; it is not registered"),
-    )
+///
+/// Upstream `workspace/not-found`, including the message a client matches on.
+fn unknown_workspace(_method: &str, workspace_id: &str) -> RemoteError {
+    RemoteError::Failed(format!(
+        "workspace/not-found: Workspace \"{workspace_id}\" not found"
+    ))
+}
+
+/// A refusal for a session the archive or pin set does not know.
+///
+/// Upstream `WorkspaceUnknownSessionError`, carried as `session/not-found`.
+fn unknown_session(verb: &str, session_id: &str) -> RemoteError {
+    RemoteError::Failed(format!(
+        "session/not-found: cannot {verb} session '{session_id}': live sessions and session persistence hold no such session"
+    ))
 }
 
 /// A refusal for a request the caller can fix.

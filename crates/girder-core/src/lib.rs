@@ -423,8 +423,9 @@ pub use llm::token_meter::{
     Price, cost as token_cost, estimate_blocks, estimate_message, estimate_text, price_for,
 };
 pub use llm::{
-    AssembleError, AssistantMessage, ChunkStream, ContentBlock, FinishReason, LlmError, LlmKey,
-    LlmProvider, LlmRequest, Message, Role, StreamChunk, TokenUsage, ToolSchema,
+    AssembleError, AssistantMessage, ChunkStream, ContentBlock, FinishReason, ImageContentRef,
+    ImageOriginalDimensions, LlmError, LlmKey, LlmProvider, LlmRequest, Message, Role, StreamChunk,
+    TokenUsage, ToolSchema,
 };
 pub use lsp::stdio::{
     commands_present as lsp_commands_present, discover_registry as discover_lsp_registry,

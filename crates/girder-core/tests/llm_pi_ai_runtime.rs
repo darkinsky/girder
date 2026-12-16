@@ -676,7 +676,7 @@ fn a_tool_change_outside_a_developer_message_is_refused() {
 #[test]
 fn an_image_outside_a_user_or_tool_message_is_refused() {
     let image = ContentBlock::Image {
-        attachment: "sha256:abc".to_owned(),
+        attachment: "sha256:abc".to_owned().into(),
     };
     let assistant = PiRequestMessage::new(PiRequestRole::Assistant, vec![image.clone()]);
     let error = assert_supported_history(&[assistant]).unwrap_err();
@@ -911,7 +911,7 @@ fn the_synchronous_conversion_refuses_any_image() {
     let request = PiRequest::new(vec![PiRequestMessage::new(
         PiRequestRole::User,
         vec![ContentBlock::Image {
-            attachment: "sha256:abc".to_owned(),
+            attachment: "sha256:abc".to_owned().into(),
         }],
     )]);
     let error = to_pi_context(&request, false).unwrap_err();
@@ -1032,7 +1032,7 @@ fn reasoning_becomes_thinking_and_images_are_refused() {
 
     let error = foreign_assistant(
         &[ContentBlock::Image {
-            attachment: "sha256:abc".to_owned(),
+            attachment: "sha256:abc".to_owned().into(),
         }],
         "p",
         "m",
@@ -1681,6 +1681,88 @@ fn the_role_tag_names_each_message_kind() {
     for (message, tag) in cases {
         assert_eq!(message.role_tag(), tag);
     }
+}
+
+#[test]
+fn pi_ai_image_bytes_come_from_the_request_pipeline() {
+    let root = std::env::temp_dir().join(format!("girder-pi-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+    let mut image = image::RgbImage::new(64, 48);
+    for (index, pixel) in image.pixels_mut().enumerate() {
+        let value = u8::try_from(index % 180).unwrap_or(1);
+        *pixel = image::Rgb([value, value.wrapping_mul(2), 40]);
+    }
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("png");
+    let store = girder_core::AttachmentFileStore::open(&root).expect("store");
+    let prepared = girder_core::attachment::prepare_encoded_images(
+        &[girder_core::EncodedImage {
+            data: girder_core::encode_base64(&bytes),
+            media_type: "image/png".to_owned(),
+            name: Some("diagram.png".to_owned()),
+        }],
+        &girder_core::AttachmentLimits::default(),
+        &girder_core::NormalizationPolicy::default(),
+    )
+    .expect("prepare");
+    let saved = store.save_prepared_images(&prepared).expect("save");
+    let stored = girder_core::ImageShelf::fetch(&store, &saved[0].id).expect("fetch");
+    let budget = pi_ai_runtime_gap::PiImageBudget {
+        max_pixels: 100,
+        max_width: None,
+        max_height: None,
+        max_image_bytes: 1024 * 1024,
+    };
+    let (target_width, target_height) =
+        girder_core::attachment::normalize::request_image_dimensions_box(
+            stored.width.expect("width"),
+            stored.height.expect("height"),
+            Some(budget.max_pixels),
+            None,
+            None,
+        );
+    let direct = store
+        .read_image_request(
+            &saved[0].id,
+            &stored,
+            &girder_core::attachment::request::ImageRequestTarget {
+                width: target_width,
+                height: target_height,
+                max_image_bytes: budget.max_image_bytes,
+                image_target_bytes: budget.max_image_bytes,
+            },
+        )
+        .expect("direct request image");
+    let request = PiRequest::new(vec![PiRequestMessage::new(
+        PiRequestRole::User,
+        vec![
+            ContentBlock::Text {
+                text: "look".to_owned(),
+            },
+            ContentBlock::Image {
+                attachment: saved[0].id.clone().into(),
+            },
+        ],
+    )]);
+    let context =
+        pi_ai_runtime_gap::to_pi_context_with_images(&request, &store, &budget, &|| false, false)
+            .expect("context");
+    let pi_ai_runtime_gap::PiMessage::UserContent { blocks, .. } = &context.messages[0] else {
+        panic!("expected request-image blocks, got {:?}", context.messages);
+    };
+    let pi_ai_runtime_gap::PiContent::Image { data, media_type } = &blocks[2] else {
+        panic!("expected an image block after the handle, got {blocks:?}");
+    };
+    assert_eq!(media_type, &direct.media_type);
+    assert_eq!(girder_core::encode_base64(&direct.data), *data);
+    assert!(direct.width.saturating_mul(direct.height) <= budget.max_pixels);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.

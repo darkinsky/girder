@@ -1057,7 +1057,7 @@ fn collect_images(blocks: &[ContentBlock], out: &mut Vec<ImageOccurrence>) {
     for block in blocks {
         if let ContentBlock::Image { attachment } = block {
             out.push(ImageOccurrence {
-                reference: attachment.clone(),
+                reference: attachment.id_string(),
                 structural_tokens: estimate_blocks(std::slice::from_ref(block)),
             });
         }

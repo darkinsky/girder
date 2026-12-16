@@ -98,17 +98,14 @@ pub fn wait_action(facts: WaitFacts) -> WaitAction {
     WaitAction::CheckIdle
 }
 
-/// Reads the three facts from a session state the way `session.state` renders it.
+/// Reads the three facts from a render snapshot.
 ///
-/// `active` is derived rather than read: upstream's `SessionState.active` is true while the session
-/// has a live driver, and this build's state carries the same information as the absence of an
-/// `interrupted` flag on a session that has events. A session with no events has never run, so it is
-/// not active.
+/// Unary `session.state` already carries `active`, `running`, and `pendingInput`. This helper is for
+/// a [`crate::session::state_rpc::SessionStateValue`] a caller folded itself: `interrupted` stands in
+/// for pending input, and a log with events counts as active.
 #[must_use]
 pub fn facts_of(state: &crate::session::state_rpc::SessionStateValue) -> WaitFacts {
     WaitFacts {
-        // This build's state has no `pendingInput` field yet; a state that reports `interrupted` is
-        // waiting for the person to decide whether to continue, which is the same requirement.
         pending_input: state.interrupted,
         running: state.running,
         active: state.events > 0,

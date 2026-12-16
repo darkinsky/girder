@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use girder_core::{
-    AttachmentLimits, EncodedImage, ImageShelf, RemoteError, RemoteRegistry, admit_image,
-};
+use girder_core::{AttachmentLimits, EncodedImage, RemoteError, RemoteRegistry};
 
 async fn ensure_ordinary_session(
     catalog: &dyn girder_core::SessionCatalog,
@@ -96,12 +94,6 @@ pub async fn upload_image_binary(
         )));
     }
     let limits = AttachmentLimits::default();
-    let max_bytes = limits.max_image_bytes.min(limits.max_batch_bytes);
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(RemoteError::Failed(
-            "session/attachment-invalid: Image exceeds the configured byte limit.".to_owned(),
-        ));
-    }
     let clean_name = name
         .map(str::trim)
         .filter(|n| !n.is_empty())
@@ -109,44 +101,40 @@ pub async fn upload_image_binary(
     let encoded = EncodedImage {
         data: girder_core::encode_base64(bytes),
         media_type: media_type.to_owned(),
-        name: clean_name.clone(),
+        name: clean_name,
     };
-    let decoded = admit_image(&encoded, &limits)
-        .map_err(|error| RemoteError::Failed(format!("session/attachment-invalid: {error}")))?;
-    let Some((width, height)) = girder_core::image_dimensions(&decoded.media_type, &decoded.data)
-    else {
-        return Err(RemoteError::Failed(
-            "session/attachment-invalid: Image header does not contain valid dimensions."
-                .to_owned(),
-        ));
-    };
-    let pixels = width.saturating_mul(height);
-    if width > girder_core::DEFAULT_MAX_IMAGE_DIMENSION
-        || height > girder_core::DEFAULT_MAX_IMAGE_DIMENSION
-        || pixels > girder_core::DEFAULT_MAX_IMAGE_PIXELS
-    {
-        return Err(RemoteError::Failed(
-            "session/attachment-invalid: Image dimensions exceed the configured limit.".to_owned(),
-        ));
-    }
-    let policy = girder_core::NormalizationPolicy::default();
-    let normalized =
-        girder_core::normalize_image(&decoded.data, &decoded.media_type, width, height, &policy)
-            .map_err(|error| RemoteError::Failed(format!("session/attachment-invalid: {error}")))?;
-    let stored = girder_core::DecodedImage {
-        data: normalized.data.clone(),
-        media_type: normalized.media_type.clone(),
-        name: clean_name.or(decoded.name),
-    };
+    let prepared = girder_core::attachment::prepare_encoded_images(
+        std::slice::from_ref(&encoded),
+        &limits,
+        &girder_core::NormalizationPolicy::default(),
+    )
+    .map_err(|error| {
+        RemoteError::Failed(format!(
+            "session/attachment-invalid: {}: {error}",
+            error.code()
+        ))
+    })?;
     let reference = store
-        .insert("", stored)
-        .map_err(|error| RemoteError::Failed(format!("gateway/internal: {error}")))?;
+        .save_prepared_images(&prepared)
+        .map_err(|error| {
+            RemoteError::Failed(format!(
+                "session/attachment-invalid: {}: {error}",
+                error.code()
+            ))
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            RemoteError::Failed("gateway/internal: prepared image batch was empty".to_owned())
+        })?;
     let meta = girder_core::StoredImageMeta {
         id: reference.id.clone(),
         media_type: reference.media_type.clone(),
         bytes: reference.bytes,
-        width: Some(normalized.width),
-        height: Some(normalized.height),
+        width: reference.width,
+        height: reference.height,
+        original_width: reference.original_width,
+        original_height: reference.original_height,
         name: reference.name.clone(),
     };
     let encoded_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -155,13 +143,23 @@ pub async fn upload_image_binary(
     image_obj.insert("attachmentId".to_owned(), json!(reference.id));
     image_obj.insert("mediaType".to_owned(), json!(reference.media_type));
     image_obj.insert("bytes".to_owned(), json!(reference.bytes));
+    let width = reference.width.unwrap_or(1);
+    let height = reference.height.unwrap_or(1);
     let (proj_w, proj_h) = normalize_image_dimensions(
-        normalized.width,
-        normalized.height,
+        width,
+        height,
         girder_core::DEFAULT_REQUEST_LONG_EDGE,
     );
-    image_obj.insert("width".to_owned(), json!(normalized.width));
-    image_obj.insert("height".to_owned(), json!(normalized.height));
+    image_obj.insert("width".to_owned(), json!(width));
+    image_obj.insert("height".to_owned(), json!(height));
+    if let (Some(original_width), Some(original_height)) =
+        (reference.original_width, reference.original_height)
+    {
+        image_obj.insert(
+            "originalDimensions".to_owned(),
+            json!({ "width": original_width, "height": original_height }),
+        );
+    }
     image_obj.insert(
         "normalizedDimensions".to_owned(),
         json!({ "width": proj_w, "height": proj_h }),
@@ -221,10 +219,11 @@ pub fn register_file_uploads_method(
                     });
                 }
             };
-            let bytes = girder_core::decode_base64_canonical(data).map_err(|_| {
-                RemoteError::Failed(
-                    "session/attachment-invalid: File upload is not canonical base64.".to_owned(),
-                )
+            let bytes = girder_core::attachment::decode_file_base64(data).map_err(|error| {
+                RemoteError::Failed(format!(
+                    "session/attachment-invalid: {}: {error}",
+                    error.code()
+                ))
             })?;
             upload_file_binary(catalog.as_ref(), &store, &staged, session_id, &bytes, name).await
         })

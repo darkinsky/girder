@@ -76,7 +76,7 @@ fn call(id: &str) -> ContentBlock {
 
 fn image(attachment: &str) -> ContentBlock {
     ContentBlock::Image {
-        attachment: attachment.to_owned(),
+        attachment: attachment.to_owned().into(),
     }
 }
 

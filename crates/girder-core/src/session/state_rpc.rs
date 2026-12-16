@@ -1,56 +1,24 @@
-//! The `session.state` Remote method: one read that returns everything a client renders.
+//! The `session.state` Remote method: upstream's passive control read.
 //!
-//! Opening a session costs several round trips today — `session.page` for the cursor, the catalog for
-//! the label, `session.projections` for the folded views — and a client that issues them one after
-//! another renders a screen stitched together from several moments. Those moments can disagree: a turn
-//! that ends between the page read and the projection read leaves the counts and the folded state
-//! describing different logs, and the mismatch shows up as a UI that briefly shows a turn as open
-//! after it closed.
+//! Unary `session.state`, unary `session.observeState`, the `observeState` stream, and `session.wait`
+//! all answer `{ cursor, active, running, queue, pendingInput }`. `cursor` is the inclusive 0-based
+//! index of the last durable event, and an empty log is `-1`. `active` is true while a turn is
+//! running or a live agent still holds the inbox. `running` is the live-turn source. `queue` is that
+//! inbox (null when nothing is live). `pendingInput` is the kinds [`PendingInputs`] reports.
 //!
-//! This method answers once, from one read of the log, so every field in the answer describes the same
-//! snapshot and a client can render without a second request.
-//!
-//! # What upstream's `state` returns, and where this answer differs
-//!
-//! Upstream's `session.state` (in `session-controller`) is a *passive control* read, not a render
-//! snapshot. Its `SessionState` is `{ cursor, active, running, queue, pendingInput }`: where the log
-//! ends, whether an agent is attached, whether it is executing, what the inbox holds, and which
-//! replies a pending Remote request waits for. It carries no title, no projection view, and no event
-//! count, because upstream's client gets those from a separate `follow` opening snapshot.
-//!
-//! This build has no registry mapping a session id to a live [`crate::Agent`], and no gateway of
-//! pending Remote events, so three of upstream's five fields cannot be answered honestly here. The
-//! field set below is the union this build *can* answer: the cursor and `running` from upstream, plus
-//! the event count, title, and projection view that upstream's clients read from elsewhere.
-//!
-//! What is deliberately absent, rather than sent as a placeholder:
-//!
-//! - **`active`** — "an agent is attached". Nothing here maps a session id to a live agent
-//!   ([`crate::AgentRuntime`] tracks cancellation tokens, not handles), so every answer would be
-//!   `false`, including for a session whose turn is running in this very process. A client that
-//!   branched on it would take the cold path while output streamed.
-//! - **`queue` / `pendingInput`** — pending input lives in a live agent's in-memory inbox
-//!   ([`crate::api::inbox`]), which a cold read cannot reconstruct; [`crate::session::queue_rpc`] documents
-//!   the same gap for `updateQueue`. This build also has no gateway tracking pending Remote requests.
-//!
-//! One name differs from upstream. Upstream calls the cursor `cursor`; this build calls it `lastSeq`,
-//! which is what [`crate::session::resume_rpc`] and `session.follow` already report. A client comparing
-//! this snapshot against its follow cursor therefore does so without translating between two names for
-//! one number — and the whole point of this method is that those numbers agree.
+//! Title, projections, and the event count are other methods (`session.list`, `session.observeProjections`,
+//! `session.follow`). [`SessionStateValue`] remains the render snapshot [`crate::session::wait::facts_of`]
+//! reads; it is not the unary wire.
 //!
 //! # Why an unknown session is an error
 //!
-//! A snapshot answering zero events, no title, and an empty projection view is exactly what a *new*
-//! session looks like. A caller that mistyped an id — or whose session was deleted on another host —
-//! would render a fresh blank conversation instead of a failure, and the next prompt would land in it.
-//! Upstream refuses this with `session/not-found`; [`RemoteError`] here has no not-found variant, so
-//! the answer is `Failed` with the id in the message, as [`crate::session::resume_rpc`] does.
+//! An empty log is what a brand-new session looks like. A misspelled id must not render as one.
+//! The wire code is `session/not-found` (a `Failed` message prefixed `session/not-found:`). A blank
+//! `sessionId` is `gateway/arguments-invalid`, because the caller never named a session.
 //!
 //! # Why the declaration is a read
 //!
-//! The method writes nothing: it reads the log, the catalog's stored title, and the projection map. It
-//! must stay callable under a read-only policy — a mirror that can show a session but not prompt into
-//! it is a supported deployment, and declaring a write would refuse it the one call it exists for.
+//! The method writes nothing. A read-only mirror must still be able to render a session.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -91,11 +59,11 @@ struct StateRequest {
     session_id: String,
 }
 
-/// The complete state of one session at the moment it was read.
+/// A render snapshot of one session.
 ///
-/// Every field comes from one read of the log, which is what makes the snapshot consistent: a count
-/// that disagrees with the view it is sent beside is worse than a stale count, because a client
-/// renders the two together and cannot tell which one is wrong.
+/// Unary `session.state` does not return this struct. The wire is the passive object
+/// [`passive_state`] builds. This type is what [`crate::session::wait::facts_of`] still reads when a
+/// caller has already folded a log into counts, a title, and projections.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStateValue {
@@ -307,8 +275,10 @@ pub fn register_session_state_method_with_attachments(
     // Named by endpoint rather than by index: five handlers read these and a `_2` suffix would not
     // say which one it belonged to.
     let state_catalog = Arc::clone(catalog);
-    let state_projections = Arc::clone(projections);
     let state_turns: Arc<dyn LiveTurns> = Arc::clone(turns);
+    let state_pending = Arc::clone(pending);
+    let state_queues = Arc::clone(queues);
+    let state_attachments = attachments.cloned();
     let wait_catalog = Arc::clone(catalog);
     let wait_turns: Arc<dyn LiveTurns> = Arc::clone(turns);
     let wait_pending = Arc::clone(pending);
@@ -319,8 +289,10 @@ pub fn register_session_state_method_with_attachments(
     let projection_registry = Arc::clone(projections);
     let projection_catalog = Arc::clone(catalog);
     let observe_state_catalog = Arc::clone(catalog);
-    let observe_state_projections = Arc::clone(projections);
     let observe_state_turns: Arc<dyn LiveTurns> = Arc::clone(turns);
+    let observe_state_pending = Arc::clone(pending);
+    let observe_state_queues = Arc::clone(queues);
+    let observe_state_attachments = attachments.cloned();
 
     // Declared beside the handler and before it, so the policy judges the call the handler would take.
     // A read: nothing below writes, and a read-only mirror must still be able to render a session.
@@ -328,9 +300,21 @@ pub fn register_session_state_method_with_attachments(
 
     registry.register(NAMESPACE, METHOD, move |call: RemoteCall| {
         let catalog = Arc::clone(&state_catalog);
-        let projections = Arc::clone(&state_projections);
         let turns = Arc::clone(&state_turns);
-        Box::pin(async move { state(&call.args, &catalog, &projections, &turns).await })
+        let pending = Arc::clone(&state_pending);
+        let queues = Arc::clone(&state_queues);
+        let attachments = state_attachments.clone();
+        Box::pin(async move {
+            passive_unary(
+                &call.args,
+                &catalog,
+                &turns,
+                &pending,
+                &queues,
+                attachments.as_deref(),
+            )
+            .await
+        })
     });
 
     // `session.wait` observes until the session is idle, needs input, or the deadline lands.
@@ -400,10 +384,20 @@ pub fn register_session_state_method_with_attachments(
 
     registry.register(NAMESPACE, "observeState", move |call: RemoteCall| {
         let catalog = Arc::clone(&observe_state_catalog);
-        let projections = Arc::clone(&observe_state_projections);
         let turns = Arc::clone(&observe_state_turns);
+        let pending = Arc::clone(&observe_state_pending);
+        let queues = Arc::clone(&observe_state_queues);
+        let attachments = observe_state_attachments.clone();
         Box::pin(async move {
-            let state = state(&call.args, &catalog, &projections, &turns).await?;
+            let state = passive_unary(
+                &call.args,
+                &catalog,
+                &turns,
+                &pending,
+                &queues,
+                attachments.as_deref(),
+            )
+            .await?;
             Ok(girder_core::session::observe::observe_state(&state))
         })
     });
@@ -1292,7 +1286,7 @@ async fn finish_wait(
     let through = state.get("cursor").and_then(Value::as_i64).unwrap_or(-1);
     let Some(record) = catalog.read(&bounds.session_id).await else {
         return Err(RemoteError::Failed(format!(
-            "no session `{}` is known to this deployment",
+            "session/not-found: no session named `{}`",
             bounds.session_id
         )));
     };
@@ -1365,13 +1359,31 @@ fn assistant_output(
     }))
 }
 
-/// The passive state a client reads from `session.observeState`.
+/// Unary `session.state` / `session.observeState`: validate `sessionId`, then the passive shape.
+async fn passive_unary(
+    args: &Value,
+    catalog: &Arc<dyn SessionCatalog>,
+    turns: &Arc<dyn LiveTurns>,
+    pending: &Arc<dyn PendingInputs>,
+    queues: &Arc<dyn girder_core::QueueAgentSource>,
+    attachments: Option<&girder_core::AttachmentFileStore>,
+) -> Result<Value, RemoteError> {
+    let request: StateRequest =
+        serde_json::from_value(args.clone()).map_err(|error| invalid(error.to_string()))?;
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err(invalid("`sessionId` is required".to_owned()));
+    }
+    passive_state(session_id, catalog, turns, pending, queues, attachments).await
+}
+
+/// The passive state a client reads from `session.state` and `session.observeState`.
 ///
 /// `cursor` is the inclusive 0-based last event sequence, and an empty log is `-1`.
 /// `active` is true while a turn is running or a live agent still holds the inbox. `queue` is
 /// that inbox — next-turn items as `queued`, next-step user input as `steering`, anything else
-/// as `context` — an empty list while a turn is running with nothing queued, and null when the
-/// session is idle. `pendingInput` lists the kinds [`PendingInputs`] reports for this session.
+/// as `context` — an array (possibly empty) while an agent is attached or a turn is running, and
+/// null when the session is cold. `pendingInput` lists the kinds [`PendingInputs`] reports.
 async fn passive_state(
     session_id: &str,
     catalog: &Arc<dyn SessionCatalog>,
@@ -1382,7 +1394,7 @@ async fn passive_state(
 ) -> Result<Value, RemoteError> {
     let Some(record) = catalog.read(session_id).await else {
         return Err(RemoteError::Failed(format!(
-            "no session `{session_id}` is known to this deployment"
+            "session/not-found: no session named `{session_id}`"
         )));
     };
     let cursor = i64::try_from(record.events.len())
@@ -1419,13 +1431,6 @@ fn queue_snapshot(
         };
     };
     let inbox = agent.inbox_state();
-    if inbox.is_empty() {
-        return if running {
-            Value::Array(Vec::new())
-        } else {
-            Value::Null
-        };
-    }
     let mut items = Vec::new();
     for message in inbox.next_turn() {
         items.push(queue_item(message, "queued", attachments));
@@ -1473,82 +1478,6 @@ fn changed_projection_keys(
         .collect()
 }
 
-/// Runs one `session.state` call.
-async fn state(
-    args: &Value,
-    catalog: &Arc<dyn SessionCatalog>,
-    projections: &Arc<ProjectionRegistry>,
-    turns: &Arc<dyn LiveTurns>,
-) -> Result<Value, RemoteError> {
-    let request: StateRequest =
-        serde_json::from_value(args.clone()).map_err(|error| invalid(error.to_string()))?;
-
-    let session_id = request.session_id.trim();
-    if session_id.is_empty() {
-        // A blank id is a client bug, not a missing session: answering "no such session ``" would
-        // blame the deployment for a request that never named one.
-        return Err(invalid("`sessionId` is required".to_owned()));
-    }
-
-    let Some(record) = catalog.read(session_id).await else {
-        // Not an empty success: see the module docs — a snapshot of a session that does not exist is
-        // indistinguishable from a snapshot of a brand-new one, and a caller would prompt into it.
-        return Err(RemoteError::Failed(format!(
-            "no session `{session_id}` is known to this deployment"
-        )));
-    };
-
-    // Read after the log, and the failure mode is stated rather than hidden: a rename that lands
-    // between the two reads leaves a label from the moment after the events, which is a smaller
-    // inconsistency than the one this method exists to remove (several round trips, several moments),
-    // and a title sidecar is not part of the log so there is no single read that covers both.
-    let title = catalog.title(session_id).await;
-
-    // One count, used for both fields, so they cannot disagree. `try_from` rather than a cast: a log
-    // longer than `u64::MAX` events cannot exist, and saturating is still the honest answer if the
-    // arithmetic ever runs on a narrower platform.
-    let events = u64::try_from(record.events.len()).unwrap_or(u64::MAX);
-
-    // Folded from this session's log, not from the registry's stored map. The registry holds the
-    // definitions; its stored map is whatever the last caller wrote, which is another session when
-    // two are open. The sequence matches `last_seq`: one-based, empty is 0.
-    let times = catalog.read_times(session_id).await;
-    // The catalog header has no inherited cut, so the cache identity uses 0. A cache that
-    // disagrees with the host fold is ignored; the overlays below still run on the served value.
-    let facts = girder_core::api::remote::session_projection_facts(catalog.as_ref(), session_id);
-    let projected = girder_core::session::projection_setup::project_with_times_cached(
-        projections,
-        &facts,
-        0,
-        &record.events,
-        &times,
-    )
-    .with_header_directory(catalog.working_directory(session_id).as_deref())
-    .with_header_preset(catalog.agent_preset(session_id).as_deref())
-    .with_selected_preset(session_id)
-    .with_live_goal(session_id);
-    let mut folded = serde_json::Map::new();
-    for (key, value) in projected.values {
-        folded.insert(key, value);
-    }
-
-    let value = SessionStateValue {
-        session_id: session_id.to_owned(),
-        events,
-        // One-based: the event at index `i` has seq `i + 1`, so the last seq of `events` events is
-        // `events`, and an empty log has `0`.
-        last_seq: events,
-        title,
-        projections: folded,
-        running: turns.is_running(session_id),
-        interrupted: ends_mid_turn(&record.events),
-        request_header: girder_core::llm::request_header::request_header_of(&record.events)
-            .and_then(|header| serde_json::to_value(&header).ok()),
-    };
-
-    serde_json::to_value(value).map_err(|error| RemoteError::Failed(error.to_string()))
-}
-
 /// Builds an `INVALID_ARGUMENTS` error for this method.
 fn invalid(message: String) -> RemoteError {
     RemoteError::InvalidArguments {
@@ -1556,17 +1485,4 @@ fn invalid(message: String) -> RemoteError {
         method: METHOD.to_owned(),
         message,
     }
-}
-
-/// Whether the log's last turn boundary is a start with no matching end.
-fn ends_mid_turn(events: &[SessionEvent]) -> bool {
-    let mut open_turn: Option<u64> = None;
-    for event in events {
-        match event {
-            SessionEvent::TurnStart { turn } => open_turn = Some(*turn),
-            SessionEvent::TurnEnd { turn, .. } if open_turn == Some(*turn) => open_turn = None,
-            _ => {}
-        }
-    }
-    open_turn.is_some()
 }

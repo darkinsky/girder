@@ -16,6 +16,7 @@ fn candidate(id: &str, events: Vec<SessionEvent>) -> Candidate {
     Candidate {
         id: id.to_owned(),
         events,
+        times: Vec::new(),
     }
 }
 

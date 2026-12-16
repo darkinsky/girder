@@ -263,7 +263,9 @@ impl SqliteSessionCatalog {
             )
             .map_err(|error| RemoteError::Failed(error.to_string()))?;
         if changed == 0 {
-            return Err(RemoteError::Failed(format!("no session `{id}`")));
+            return Err(RemoteError::Failed(format!(
+                "session/not-found: session \"{id}\" not found"
+            )));
         }
         Ok(())
     }
@@ -651,11 +653,9 @@ impl SessionCatalog for SqliteSessionCatalog {
         let id = id.to_owned();
         Box::pin(async move {
             let Some(source) = catalog.read_record_sync(&id)? else {
-                return Err(RemoteError::InvalidArguments {
-                    namespace: "session".to_owned(),
-                    method: "fork".to_owned(),
-                    message: format!("no session `{id}`"),
-                });
+                return Err(RemoteError::Failed(format!(
+                    "session/not-found: session \"{id}\" not found"
+                )));
             };
             let events = source.events;
             let cut = if events.is_empty() {

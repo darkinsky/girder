@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::attachment::{DecodedImage, FileStore, ImageShelf, detect_media_type, image_dimensions};
+use crate::attachment::{DecodedImage, FileStore, detect_media_type};
 use crate::core::tools::{ToolBody, ToolDefinition, ToolRegistry, ToolResult, ToolRunContext};
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -70,6 +70,9 @@ async fn read_image(
         Ok(path) => path,
         Err(error) => return Ok(ToolResult::error(error)),
     };
+    if context.cancel.is_cancelled() {
+        return Ok(ToolResult::error("cancelled before the image was read"));
+    }
     let data = match tokio::fs::read(&path).await {
         Ok(data) => data,
         Err(error) => {
@@ -92,12 +95,27 @@ async fn read_image(
             path.display()
         )));
     };
-    let (width, height) = image_dimensions(media_type, &data).unwrap_or((0, 0));
+    let (source_width, source_height) =
+        match crate::attachment::normalize::oriented_dimensions(&data, media_type) {
+            Ok(size) => size,
+            Err(error) => {
+                return Ok(ToolResult::error(format!(
+                    "cannot read `{}`: {error}",
+                    path.display()
+                )));
+            }
+        };
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
     let policy = crate::NormalizationPolicy::default();
-    let normalized = match crate::normalize_image(&data, media_type, width, height, &policy) {
+    let normalized = match crate::normalize_image(
+        &data,
+        media_type,
+        source_width,
+        source_height,
+        &policy,
+    ) {
         Ok(normalized) => normalized,
         Err(error) => {
             return Ok(ToolResult::error(format!(
@@ -108,15 +126,29 @@ async fn read_image(
     let data_len = normalized.data.len();
     let width = normalized.width;
     let height = normalized.height;
-    let reference = match images.insert(
-        "read-image",
-        DecodedImage {
-            data: normalized.data,
-            media_type: normalized.media_type,
-            name: name.clone(),
+    let scaled = source_width != width || source_height != height;
+    let mut stored = DecodedImage {
+        data: normalized.data,
+        media_type: normalized.media_type,
+        name: name.clone(),
+        width: Some(width),
+        height: Some(height),
+        original_width: scaled.then_some(source_width),
+        original_height: scaled.then_some(source_height),
+    };
+    stored.name = crate::attachment::file::image_display_name(stored.name.as_deref());
+    let reference = match images
+        .save_prepared_images_with_cancel(std::slice::from_ref(&stored), &|| {
+            context.cancel.is_cancelled()
+        }) {
+        Ok(saved) => match saved.into_iter().next() {
+            Some(reference) => reference,
+            None => {
+                return Ok(ToolResult::error(
+                    "cannot store image: prepared image batch was empty",
+                ));
+            }
         },
-    ) {
-        Ok(reference) => reference,
         Err(error) => return Ok(ToolResult::error(format!("cannot store image: {error}"))),
     };
     context.observe(
@@ -126,15 +158,22 @@ async fn read_image(
         )),
     );
     let display_path = path.display().to_string();
+    let logged = crate::llm::ImageContentRef::from_image_ref(&reference);
     let mut image_obj = json!({
-        "attachmentId": reference.id,
+        "attachmentId": logged.id(),
         "mediaType": reference.media_type,
         "bytes": reference.bytes,
         "width": width,
         "height": height,
     });
-    if let Some(name) = name {
+    if let Some(name) = logged.name() {
         image_obj["name"] = json!(name);
+    }
+    if let Some(dimensions) = logged.original_dimensions() {
+        image_obj["originalDimensions"] = json!({
+            "width": dimensions.width,
+            "height": dimensions.height,
+        });
     }
     let value = json!({
         "path": display_path,
@@ -150,10 +189,7 @@ async fn read_image(
                 text: text_envelope,
             },
             crate::llm::ContentBlock::Image {
-                attachment: value["image"]["attachmentId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
+                attachment: logged,
             },
         ],
         value: Some(crate::core::tools::ToolValue::Json(value)),

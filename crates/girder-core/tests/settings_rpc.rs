@@ -16,10 +16,10 @@
 //!   hidden behind an in-memory map the next call could not confirm
 //! - **the upstream gaps are declared, not faked** — `describe` and `openSettingsDocument` answer
 //!   `NOT_IMPLEMENTED` naming the method, rather than a transport-level miss
-//! - **the three write modes behave as upstream describes them** — `update` merges shallowly,
-//!   `replace` replaces wholesale, `mutate` applies path edits in order and creates intermediates
-//! - **an `expectedRevision` is refused rather than ignored** — this store keeps no revisions, and
-//!   silently accepting one would let a client believe a conflict was detected
+//! - **the three write modes behave as upstream describes them** — `update` deep-merges objects,
+//!   `replace` layers the section over the inherited base, `mutate` applies path edits in order
+//! - **an `expectedRevision` that is not current is `settings/conflict`** — a stale writer does not
+//!   land, and the refusal names both revisions
 //!
 //! Isolation: every test builds its own store and registry, so tests in one binary cannot see each
 //! other's keys.
@@ -171,13 +171,13 @@ async fn update_creates_the_namespace_when_it_is_absent() {
 }
 
 #[tokio::test]
-async fn update_is_shallow_so_a_nested_patch_replaces_the_nested_object() {
+async fn update_merges_nested_objects_and_replaces_arrays() {
     let (registry, _store) = registry();
 
     dispatch(
         &registry,
         REPLACE_METHOD,
-        json!({"ns": "n", "section": {"outer": {"keep": 1, "drop": 2}}}),
+        json!({"ns": "n", "section": {"outer": {"keep": 1, "drop": 2}, "tags": [1]}}),
     )
     .await
     .expect("replace seeds the section");
@@ -185,14 +185,17 @@ async fn update_is_shallow_so_a_nested_patch_replaces_the_nested_object() {
     let updated = dispatch(
         &registry,
         UPDATE_METHOD,
-        json!({"ns": "n", "patch": {"outer": {"fresh": 3}}}),
+        json!({"ns": "n", "patch": {"outer": {"fresh": 3}, "tags": [2]}}),
     )
     .await
-    .expect("a nested patch merges one level");
+    .expect("a nested patch deep-merges");
 
-    // Upstream's `update` merges the patch into the section; a deep merge would be a second,
-    // unstated rule about arrays and nulls.
-    assert_eq!(updated["value"], json!({"outer": {"fresh": 3}}));
+    // Objects merge recursively, so `keep` and `drop` survive a patch that only names `fresh`.
+    // Arrays replace wholesale.
+    assert_eq!(
+        updated["value"],
+        json!({"outer": {"keep": 1, "drop": 2, "fresh": 3}, "tags": [2]})
+    );
 }
 
 #[tokio::test]
@@ -249,6 +252,63 @@ async fn mutate_applies_path_edits_in_order_and_creates_intermediates() {
     .expect("path edits apply");
 
     assert_eq!(mutated["value"], json!({"deep": {"nested": {"value": 8}}}));
+}
+
+#[tokio::test]
+async fn mutate_splices_an_array_index_and_appends_at_the_end() {
+    let (registry, _store) = registry();
+    dispatch(
+        &registry,
+        REPLACE_METHOD,
+        json!({"ns": "rows", "section": {"items": ["a", "b", "c"]}}),
+    )
+    .await
+    .expect("seeded");
+
+    let mutated = dispatch(
+        &registry,
+        MUTATE_METHOD,
+        json!({
+            "ns": "rows",
+            "ops": [
+                {"op": "unset", "path": ["items", "1"]},
+                {"op": "set", "path": ["items", "2"], "value": "d"},
+            ],
+        }),
+    )
+    .await
+    .expect("array edits apply");
+
+    assert_eq!(mutated["value"]["items"], json!(["a", "c", "d"]));
+}
+
+#[tokio::test]
+async fn mutate_unset_restores_an_inherited_field() {
+    let (registry, _store) = registry();
+    dispatch(
+        &registry,
+        REPLACE_METHOD,
+        json!({
+            "ns": "llm-deepseek",
+            "section": deepseek_section(),
+        }),
+    )
+    .await
+    .expect("a schema-valid section is stored");
+
+    let mutated = dispatch(
+        &registry,
+        MUTATE_METHOD,
+        json!({
+            "ns": "llm-deepseek",
+            "ops": [{"op": "unset", "path": ["apiKeyEnv"]}],
+        }),
+    )
+    .await
+    .expect("unsetting an override restores the base");
+
+    assert_eq!(mutated["user"]["apiKeyEnv"], json!("DEEPSEEK_API_KEY"));
+    assert_eq!(mutated["value"]["apiKeyEnv"], json!("DEEPSEEK_API_KEY"));
 }
 
 #[tokio::test]
@@ -329,6 +389,15 @@ async fn a_write_mode_requires_a_namespace_and_validates_it() {
         other => panic!("reported {other:?} instead of invalid arguments"),
     }
 
+    let empty = dispatch(
+        &registry,
+        REPLACE_METHOD,
+        json!({"ns": "", "section": {"a": 1}}),
+    )
+    .await
+    .expect_err("an empty ns is a bad request");
+    assert_eq!(empty.wire_code(), "gateway/bad-request", "{empty}");
+
     // The namespace becomes a key, so it obeys the same rules as one.
     let error = dispatch(
         &registry,
@@ -355,15 +424,12 @@ async fn a_supplied_expected_revision_is_refused_rather_than_ignored() {
         let error = dispatch(&registry, method, body)
             .await
             .expect_err("an unhonourable revision is refused");
-        match error {
-            RemoteError::InvalidArguments { message, .. } => {
-                assert!(
-                    message.contains("expectedRevision") && message.contains('3'),
-                    "`{method}` names the field and the value: {message}"
-                );
-            }
-            other => panic!("`{method}` reported {other:?}"),
-        }
+        assert_eq!(error.wire_code(), "settings/conflict", "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains('3') && message.contains('0'),
+            "`{method}` names the expected and actual revisions: {message}"
+        );
     }
 
     // Nothing was written by any of the three: a refusal that still wrote would be the one failure

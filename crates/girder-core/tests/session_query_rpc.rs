@@ -46,8 +46,8 @@ fn seed(dir: &std::path::Path, id: &str, messages: &[&str]) {
     }
 }
 
-fn hits(value: &Value) -> &Vec<Value> {
-    value["hits"].as_array().expect("an array")
+fn items(value: &Value) -> &Vec<Value> {
+    value["items"].as_array().expect("an array")
 }
 
 // ---- what a hit carries -----------------------------------------------------------------------
@@ -59,31 +59,61 @@ async fn a_match_reports_its_session_position_kind_and_text() {
 
     let value = search(&dir, json!({"text": "needle"})).await;
 
-    let hits = hits(&value);
+    let hits = items(&value);
     assert_eq!(hits.len(), 1, "{value}");
-    assert_eq!(hits[0]["session"], "s1");
-    // One-based, so a client can index the session log with it directly.
-    assert_eq!(hits[0]["seq"], 2);
-    assert_eq!(hits[0]["kind"], "user/message");
-    assert_eq!(hits[0]["text"], "the needle");
-    assert_eq!(value["sessionsScanned"], 1);
-    assert_eq!(value["truncated"], false);
+    assert_eq!(hits[0]["sessionId"], "s1");
+    assert_eq!(hits[0]["snippet"], "the needle");
+    assert!(hits[0].get("seq").is_none(), "a summary is not an event row");
+    assert_eq!(value["hasMore"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn an_empty_query_lists_every_event_of_every_session() {
-    // "Show me what happened" is the same read with no filter, and it must not need a second method.
+async fn an_empty_query_is_rejected() {
     let dir = scratch("all");
     seed(&dir, "a", &["one"]);
-    seed(&dir, "b", &["two"]);
 
-    let value = search(&dir, json!({})).await;
+    let error = registry(&dir)
+        .dispatch("session", "search", call(json!({})))
+        .await
+        .expect_err("a blank search is not a listing");
 
-    assert_eq!(hits(&value).len(), 2, "{value}");
-    assert_eq!(value["sessionsScanned"], 2);
-    assert_eq!(value["truncated"], false);
+    assert_eq!(error.wire_code(), "gateway/bad-request");
+    assert!(error.to_string().contains("must not be empty"), "{error}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn two_matches_in_one_session_are_one_summary() {
+    let dir = scratch("collapse");
+    seed(&dir, "s1", &["needle once", "needle needle"]);
+    seed(&dir, "s2", &["needle"]);
+
+    let value = search(&dir, json!({"text": "needle"})).await;
+
+    let hits = items(&value);
+    assert_eq!(hits.len(), 2, "{value}");
+    // Two mentions beat one, even though that document is longer.
+    assert_eq!(hits[0]["sessionId"], "s1");
+    assert_eq!(hits[0]["snippet"], "needle needle");
+    assert_eq!(hits[1]["sessionId"], "s2");
+    assert_eq!(value["hasMore"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn equal_matches_prefer_the_shorter_document() {
+    let dir = scratch("shorter");
+    seed(&dir, "long", &["needle and then a much longer sentence"]);
+    seed(&dir, "short", &["needle"]);
+
+    let value = search(&dir, json!({"text": "needle"})).await;
+
+    assert_eq!(items(&value)[0]["sessionId"], "short", "{value}");
+    assert_eq!(items(&value)[1]["sessionId"], "long");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -97,10 +127,8 @@ async fn no_match_is_an_empty_array_rather_than_an_error() {
 
     let value = search(&dir, json!({"text": "absent"})).await;
 
-    assert_eq!(hits(&value).len(), 0, "{value}");
-    // The scan count is what distinguishes "no such text" from "no sessions were read".
-    assert_eq!(value["sessionsScanned"], 1);
-    assert_eq!(value["truncated"], false);
+    assert_eq!(items(&value).len(), 0, "{value}");
+    assert_eq!(value["hasMore"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -113,8 +141,8 @@ async fn a_missing_root_is_no_matches_rather_than_an_error() {
 
     let value = search(&root, json!({"text": "anything"})).await;
 
-    assert_eq!(hits(&value).len(), 0, "{value}");
-    assert_eq!(value["sessionsScanned"], 0);
+    assert_eq!(items(&value).len(), 0, "{value}");
+    assert_eq!(value["hasMore"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -122,45 +150,65 @@ async fn a_missing_root_is_no_matches_rather_than_an_error() {
 // ---- the bound --------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_limit_bounds_the_hits_and_is_reported_as_truncation() {
+async fn a_limit_bounds_sessions_and_is_reported_as_truncation() {
     let dir = scratch("limit");
-    seed(&dir, "s1", &["needle one", "needle two", "needle three"]);
+    seed(&dir, "a", &["needle"]);
+    seed(&dir, "b", &["needle"]);
+    seed(&dir, "c", &["needle"]);
 
     let value = search(&dir, json!({"text": "needle", "limit": 2})).await;
 
-    assert_eq!(hits(&value).len(), 2, "{value}");
-    // Recorded by the search, not inferred from the count: two hits out of three is not a complete
-    // answer, and a client told otherwise would stop looking.
-    assert_eq!(value["truncated"], true);
+    assert_eq!(items(&value).len(), 2, "{value}");
+    assert_eq!(value["hasMore"], true);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn the_default_limit_is_fifty() {
+async fn the_default_page_is_twenty_sessions() {
     let dir = scratch("default");
+    for index in 0..25 {
+        seed(&dir, &format!("s{index:02}"), &["needle"]);
+    }
+
+    let value = search(&dir, json!({"text": "needle"})).await;
+
+    assert_eq!(items(&value).len(), 20, "{value}");
+    assert_eq!(value["hasMore"], true);
+    let ids: Vec<_> = items(&value)
+        .iter()
+        .map(|item| item["sessionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), ids.iter().collect::<std::collections::BTreeSet<_>>().len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn many_matches_in_one_session_are_still_one_summary() {
+    let dir = scratch("one-session");
     let messages: Vec<String> = (0..60).map(|index| format!("needle {index}")).collect();
     let borrowed: Vec<&str> = messages.iter().map(String::as_str).collect();
     seed(&dir, "s1", &borrowed);
 
     let value = search(&dir, json!({"text": "needle"})).await;
 
-    assert_eq!(hits(&value).len(), 50, "{value}");
-    assert_eq!(value["truncated"], true);
+    assert_eq!(items(&value).len(), 1, "{value}");
+    assert_eq!(value["hasMore"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn a_zero_limit_still_returns_one_hit() {
-    // Zero hits would report `truncated: true` with nothing shown, which claims matches exist that
+    // Zero hits would report `hasMore: true` with nothing shown, which claims matches exist that
     // the caller has no way to see.
     let dir = scratch("zero");
     seed(&dir, "s1", &["needle"]);
 
     let value = search(&dir, json!({"text": "needle", "limit": 0})).await;
 
-    assert_eq!(hits(&value).len(), 1, "{value}");
+    assert_eq!(items(&value).len(), 1, "{value}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -176,14 +224,13 @@ async fn a_long_chinese_message_is_cut_on_a_character_boundary() {
 
     let value = search(&dir, json!({"text": "会话"})).await;
 
-    let text = hits(&value)[0]["text"]
+    let text = items(&value)[0]["snippet"]
         .as_str()
         .expect("a string")
         .to_owned();
-    assert!(text.ends_with('…'), "the cut is marked: {text}");
-    assert_eq!(text.chars().count(), 201, "200 characters plus the marker");
+    assert!(text.chars().count() <= 240, "bounded in code points: {text}");
     assert!(!text.contains('\u{fffd}'), "no character was split: {text}");
-    assert!(long.starts_with(text.trim_end_matches('…')));
+    assert!(text.contains('会'), "the match stays visible: {text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -197,13 +244,13 @@ async fn a_long_emoji_message_is_cut_on_a_character_boundary() {
 
     let value = search(&dir, json!({"text": "🚀"})).await;
 
-    let text = hits(&value)[0]["text"]
+    let text = items(&value)[0]["snippet"]
         .as_str()
         .expect("a string")
         .to_owned();
-    assert!(text.ends_with('…'), "the cut is marked: {text}");
-    assert_eq!(text.chars().count(), 201);
+    assert!(text.chars().count() <= 240, "{text}");
     assert!(!text.contains('\u{fffd}'), "no character was split: {text}");
+    assert!(text.contains('🚀'), "the match stays visible: {text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -216,7 +263,7 @@ async fn a_short_message_is_returned_whole() {
     let value = search(&dir, json!({"text": "short"})).await;
 
     // No marker: an ellipsis on an uncut string would say the opposite of what happened.
-    assert_eq!(hits(&value)[0]["text"], "short enough");
+    assert_eq!(items(&value)[0]["snippet"], "short enough");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -236,12 +283,12 @@ async fn a_kind_filter_excludes_other_events() {
         .expect("appended");
 
     let messages = search(&dir, json!({"text": "needle", "kind": "messages"})).await;
-    assert_eq!(hits(&messages).len(), 1, "{messages}");
-    assert_eq!(hits(&messages)[0]["kind"], "user/message");
+    assert_eq!(items(&messages).len(), 1, "{messages}");
+    assert_eq!(items(&messages)[0]["snippet"], "needle in a message");
 
     let boundaries = search(&dir, json!({"kind": "boundaries"})).await;
-    assert_eq!(hits(&boundaries).len(), 1, "{boundaries}");
-    assert_eq!(hits(&boundaries)[0]["kind"], "turn/start");
+    assert_eq!(items(&boundaries).len(), 1, "{boundaries}");
+    assert_eq!(items(&boundaries)[0]["sessionId"], "s1");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -254,10 +301,8 @@ async fn a_session_filter_narrows_the_scan() {
 
     let value = search(&dir, json!({"text": "needle", "session": "b"})).await;
 
-    assert_eq!(hits(&value).len(), 1, "{value}");
-    assert_eq!(hits(&value)[0]["session"], "b");
-    // Only the named session was read: the count is of sessions examined, not sessions that exist.
-    assert_eq!(value["sessionsScanned"], 1);
+    assert_eq!(items(&value).len(), 1, "{value}");
+    assert_eq!(items(&value)[0]["sessionId"], "b");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -320,8 +365,22 @@ async fn null_fields_are_treated_as_absent() {
     )
     .await;
 
-    assert_eq!(hits(&value).len(), 1, "{value}");
-    assert_eq!(value["truncated"], false);
+    assert_eq!(items(&value).len(), 1, "{value}");
+    assert_eq!(value["hasMore"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_upstream_query_field_is_the_search_text() {
+    let dir = scratch("query");
+    seed(&dir, "s1", &["the needle"]);
+
+    let value = search(&dir, json!({"query": "needle"})).await;
+
+    assert_eq!(items(&value)[0]["sessionId"], "s1");
+    assert_eq!(items(&value)[0]["snippet"], "the needle");
+    assert_eq!(value["hasMore"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

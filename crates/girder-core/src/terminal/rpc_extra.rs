@@ -21,23 +21,13 @@
 //! generated client that sends `agentId` gets the same answer as one that sends nothing, which is
 //! the truth — the answer does not depend on which caller asked.
 //!
-//! # Why `environment` borrows upstream's field names but not all of its fields
+//! # `environment` matches `TerminalEnvironment`
 //!
-//! Upstream's `TerminalEnvironment` carries `cwd`, `maxInputBytes`, `maxBufferedBytes`, `maxCols`,
-//! `maxRows`, and `scrollback`. Three of those describe limits whose equivalent this build does not
-//! enforce, and inventing a number would be worse than omitting the key:
-//!
-//! - `maxInputBytes` / `maxBufferedBytes`: upstream refuses input by size and by unacknowledged
-//!   buffered bytes. [`girder_core::TerminalSession`] writes whatever string it is handed, and this
-//!   layer has no per-call bound, so any number reported here would be a promise no method keeps.
-//!   They are omitted, and their absence is the honest signal that a client may paste freely.
-//! - `scrollback`: upstream counts scrollback *lines*. The transcript here is bounded in *bytes*
-//!   ([`girder_core::DEFAULT_TRANSCRIPT_BYTES`]) and is read back whole rather than paged by line,
-//!   so a line count would be a unit conversion nothing here can perform. The byte bound is
-//!   reported under its own name, `maxTranscriptBytes`.
-//!
-//! A field is omitted rather than sent as `null` for the reason `terminal_rpc` gives: a client that
-//! formats a value renders a `null` as the string "null".
+//! The answer carries `cwd`, `maxInputBytes`, `maxBufferedBytes`, `maxCols`, `maxRows`, and
+//! `scrollback`. Those numbers are the limits `terminal.create` and the screen already enforce.
+//! Screen reflow on a column shrink is not part of this reply: on non-Windows hosts ConPTY is
+//! unavailable, and [`girder_core::terminal::controller::Screen::resize`] truncates columns instead
+//! of inventing wraps.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

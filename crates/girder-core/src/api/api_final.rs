@@ -55,11 +55,9 @@
 //!
 //! # What is deliberately not here
 //!
-//! - **`session.control`** — the Host-wide control stream. It baselines *every* session's
-//!   projections, and this crate has no host-wide projection snapshot to baseline from; a baseline
-//!   covering one session would be a different contract under the same name.
-//! - **`session.wait`** — a bounded wait over an in-memory inbox this build does not keep.
-//!   `crate::session::state_rpc` documents the same absence for `queue` and `pendingInput`.
+//! - **`session.control` and `session.wait`** are registered by `crate::session::state_rpc`,
+//!   including their streams. This module's observe helpers do not register them. `session.wait`
+//!   reads the passive `{ cursor, active, running, queue, pendingInput }` state.
 //! - **Assistant-stream frames** — `session.follow`'s opt-in `assistant-stream` frames come from a
 //!   live model-attempt buffer. These three read the durable log only, which is what makes them
 //!   correct against a cold session with no runtime at all.
@@ -842,11 +840,10 @@ async fn read_log(
     method: &str,
 ) -> Result<Sequenced, RemoteError> {
     let Some(record) = catalog.read(session_id).await else {
-        // An empty success would be indistinguishable from a brand new session, which is how a typo
-        // becomes a conversation. `RemoteError` has no not-found variant, so this is `Failed` naming the
-        // id — the choice `crate::session::resume_rpc` and `crate::session::state_rpc` already make.
+        // An empty success would be indistinguishable from a brand new session. `session.state`
+        // uses the `session/not-found:` prefix; these observe helpers name the method and the id.
         return Err(RemoteError::Failed(format!(
-            "`{method}`: no session `{session_id}` is known to this deployment"
+            "session/not-found: `{method}`: no session named `{session_id}`"
         )));
     };
     Ok(Sequenced::of(record.events))

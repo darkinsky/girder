@@ -365,7 +365,7 @@ async fn rename_of_an_unknown_workspace_is_refused() {
         .expect_err("the id is unknown");
 
     assert!(
-        error.to_string().contains("unknown workspace `nope`"),
+        error.wire_code() == "workspace/not-found" && error.to_string().contains("nope"),
         "{error}"
     );
 }
@@ -423,7 +423,7 @@ async fn insert_before_an_unknown_workspace_is_refused() {
         .expect_err("the moved id is unknown");
 
     assert!(
-        error.to_string().contains("unknown workspace `nope`"),
+        error.wire_code() == "workspace/not-found" && error.to_string().contains("nope"),
         "{error}"
     );
 }
@@ -444,7 +444,7 @@ async fn insert_before_an_unknown_anchor_is_refused_and_leaves_the_order_alone()
         .expect_err("the anchor is unknown");
 
     assert!(
-        error.to_string().contains("unknown workspace `nope`"),
+        error.wire_code() == "workspace/not-found" && error.to_string().contains("nope"),
         "{error}"
     );
     assert_eq!(harness.order(), vec!["a", "b", "c"], "nothing moved");
@@ -563,7 +563,7 @@ async fn insert_session_before_an_unknown_workspace_is_refused() {
         .expect_err("the workspace is unknown");
 
     assert!(
-        error.to_string().contains("unknown workspace `nope`"),
+        error.wire_code() == "workspace/not-found" && error.to_string().contains("nope"),
         "{error}"
     );
 }
@@ -641,7 +641,8 @@ async fn pinning_an_unknown_session_is_refused() {
         .await
         .expect_err("the session is unknown");
 
-    assert!(error.to_string().contains("no session `nope`"), "{error}");
+    assert_eq!(error.wire_code(), "session/not-found", "{error}");
+    assert!(error.to_string().contains("nope"), "{error}");
     assert!(
         harness.preferences.pinned_session_ids().is_empty(),
         "a refused pin writes nothing"
@@ -767,7 +768,8 @@ async fn archiving_an_unknown_session_is_refused() {
         .await
         .expect_err("the session is unknown");
 
-    assert!(error.to_string().contains("no session `nope`"), "{error}");
+    assert_eq!(error.wire_code(), "session/not-found", "{error}");
+    assert!(error.to_string().contains("nope"), "{error}");
     assert!(
         harness.preferences.archived_session_ids().is_empty(),
         "a refused archive writes nothing"

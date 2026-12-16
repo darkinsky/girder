@@ -182,10 +182,7 @@ async fn an_unknown_job_is_an_argument_error() {
         .await
         .expect_err("unknown job");
 
-    assert!(
-        matches!(error, RemoteError::InvalidArguments { .. }),
-        "{error:?}"
-    );
+    assert_eq!(error.wire_code(), "job/not-found", "{error}");
 }
 
 #[tokio::test]

@@ -97,7 +97,7 @@ fn message(role: Role, content: Vec<ContentBlock>) -> Message {
 
 fn image_block(id: &str) -> ContentBlock {
     ContentBlock::Image {
-        attachment: id.to_owned(),
+        attachment: id.to_owned().into(),
     }
 }
 
@@ -1305,7 +1305,7 @@ fn logged_offloads_project_without_a_vision_model() {
     let messages = vec![message(
         Role::Tool,
         vec![ContentBlock::Image {
-            attachment: ATTACHMENT.to_owned(),
+            attachment: ATTACHMENT.to_owned().into(),
         }],
     )];
     let projected = project_offloaded(

@@ -98,6 +98,10 @@ async fn the_media_type_comes_from_the_bytes_not_the_caller() {
             data: png(),
             media_type: "image/png".to_owned(),
             name: None,
+            width: None,
+            height: None,
+            original_width: None,
+            original_height: None,
         },
     );
 
@@ -122,10 +126,13 @@ async fn an_unknown_reference_is_refused() {
     .await
     .expect_err("unknown");
 
-    let girder_core::RemoteError::InvalidArguments { message, .. } = error else {
-        panic!("expected InvalidArguments");
+    let message = match error {
+        girder_core::RemoteError::Failed(message) => message,
+        girder_core::RemoteError::InvalidArguments { message, .. } => message,
+        other => panic!("expected a missing-attachment error, got {other}"),
     };
     assert!(message.contains("nope"), "{message}");
+    assert!(message.contains("ATTACHMENT_NOT_FOUND"), "{message}");
 }
 
 #[tokio::test]

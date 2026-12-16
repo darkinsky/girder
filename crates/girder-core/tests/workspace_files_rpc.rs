@@ -2,9 +2,8 @@
 //!
 //! The properties under test, in the order they matter:
 //!
-//! - **the workspace boundary holds** — `../`, an absolute path elsewhere, and a symlink that points
-//!   out are all refused, because a preview that leaks one file outside the project makes every path
-//!   it reports untrustworthy
+//! - **reads follow `locateFile`** — `readBytes` may use `../` or an absolute path outside the
+//!   workspace. A directory tree still refuses both, and a symlink is still not a regular file.
 //! - **a cut page says it was cut** — a caller cannot otherwise tell a truncated preview from a
 //!   complete one, and would read half a file as if it were all of it
 //! - **binary content is refused, not decoded** — bytes that are not UTF-8, or that carry a NUL, come
@@ -484,7 +483,7 @@ async fn read_file_returns_bytes_that_are_not_utf8() {
 // ---- the workspace boundary -------------------------------------------------------------------
 
 #[tokio::test]
-async fn read_file_refuses_a_relative_escape() {
+async fn read_file_allows_a_relative_escape() {
     let (base, root) = fixture("escape-relative");
     let registry = registry(&root);
 
@@ -493,19 +492,13 @@ async fn read_file_refuses_a_relative_escape() {
         "src/../../outside.txt",
         "./../outside.txt",
     ] {
-        // The fixture's outside file exists and the process can read it, so the containment check is
-        // the only thing between the caller and its contents.
-        let error = read_file(
+        let value = read_file(
             &registry,
             serde_json::json!({ "workspaceId": WORKSPACE, "path": path }),
         )
         .await
-        .expect_err("a relative escape must be refused");
-        let message = refusal(&error);
-        assert!(
-            message.contains("escapes the workspace"),
-            "`{path}` produced {message}"
-        );
+        .expect("a relative read may leave the workspace");
+        assert_eq!(value.attachments[0].bytes, b"outside secret", "{path}");
     }
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -603,11 +596,9 @@ async fn an_unknown_workspace_is_refused_by_both_methods() {
 
     // An empty listing for an unknown id would be indistinguishable from an empty directory, which
     // is exactly the wrong conclusion for a browser to draw.
-    for message in [refusal(&tree_error), refusal(&read_error)] {
-        assert!(
-            message.contains("unknown workspace"),
-            "message was {message}"
-        );
+    for error in [&tree_error, &read_error] {
+        assert_eq!(error.wire_code(), "workspace/not-found", "{error}");
+        assert!(error.to_string().contains("nope"), "{error}");
     }
     let _ = std::fs::remove_dir_all(&base);
 }

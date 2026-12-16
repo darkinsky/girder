@@ -158,6 +158,8 @@ pub struct ImageAttachmentRef {
     pub height: u64,
     /// Optional display name, stripped of local path information.
     pub name: Option<String>,
+    /// Input dimensions after orientation and before normalization scaling.
+    pub original_dimensions: Option<girder_core::ImageOriginalDimensions>,
 }
 
 impl ImageAttachmentRef {
@@ -177,6 +179,7 @@ impl ImageAttachmentRef {
             width,
             height,
             name: None,
+            original_dimensions: None,
         }
     }
 
@@ -185,6 +188,46 @@ impl ImageAttachmentRef {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
+    }
+
+    /// Overlays logged reference fields onto a sidecar lookup.
+    ///
+    /// Fields present on the log win. Missing fields keep the sidecar value, or the id-only
+    /// placeholder (`image/png`, zero size) when the sidecar has no record.
+    #[must_use]
+    pub fn from_logged(
+        attachment: &girder_core::ImageContentRef,
+        resolved: Option<Self>,
+    ) -> Self {
+        let mut reference = resolved.unwrap_or_else(|| {
+            Self::new(
+                attachment.id(),
+                attachment.media_type().unwrap_or("image/png"),
+                attachment.bytes().unwrap_or(0),
+                attachment.width().unwrap_or(0),
+                attachment.height().unwrap_or(0),
+            )
+        });
+        reference.attachment_id = attachment.id().to_owned();
+        if let Some(media_type) = attachment.media_type() {
+            reference.media_type = media_type.to_owned();
+        }
+        if let Some(bytes) = attachment.bytes() {
+            reference.bytes = bytes;
+        }
+        if let Some(width) = attachment.width() {
+            reference.width = width;
+        }
+        if let Some(height) = attachment.height() {
+            reference.height = height;
+        }
+        if let Some(name) = attachment.name() {
+            reference.name = Some(name.to_owned());
+        }
+        if let Some(dimensions) = attachment.original_dimensions() {
+            reference.original_dimensions = Some(dimensions);
+        }
+        reference
     }
 
     /// How prose identifies this attachment: `"name" (sha256:…)` or just the id.
@@ -528,7 +571,7 @@ pub fn project_images_for_text_model(messages: &[Message]) -> Vec<Message> {
     project_messages(messages, |content| {
         replace_blocks(content, |block| match block {
             ContentBlock::Image { attachment } => Some(text_only_image_text(
-                &ImageAttachmentRef::new(attachment.clone(), "image/png", 0, 0, 0),
+                &ImageAttachmentRef::from_logged(attachment, None),
             )),
             _ => None,
         })
@@ -550,11 +593,9 @@ pub fn project_image_blocks_for_text_model(
     }
     project_messages(messages, |content| {
         replace_blocks(content, |block| match block {
-            ContentBlock::Image { attachment } => {
-                Some(text_only_image_text(&resolve(attachment).unwrap_or_else(
-                    || ImageAttachmentRef::new(attachment.clone(), "image/png", 0, 0, 0),
-                )))
-            }
+            ContentBlock::Image { attachment } => Some(text_only_image_text(
+                &ImageAttachmentRef::from_logged(attachment, resolve(attachment.as_str())),
+            )),
             _ => None,
         })
     })
@@ -575,11 +616,13 @@ pub fn project_offloaded_images(
     project_messages(messages, |content| {
         replace_blocks(content, |block| match block {
             ContentBlock::Image { attachment } => {
-                let resolved = resolve(attachment)?;
+                let resolved = resolve(attachment.as_str())?;
                 if !resolved.offloaded {
                     return None;
                 }
-                Some(placeholder(&resolved.attachment))
+                let reference =
+                    ImageAttachmentRef::from_logged(attachment, Some(resolved.attachment));
+                Some(placeholder(&reference))
             }
             _ => None,
         })
@@ -607,7 +650,7 @@ pub fn offload_oldest_images(messages: &mut [Message], count: usize) -> Vec<Stri
         for block in std::mem::take(&mut message.content) {
             if ids.len() < count {
                 if let ContentBlock::Image { attachment } = &block {
-                    ids.push(attachment.clone());
+                    ids.push(attachment.id_string());
                     content.push(ContentBlock::Text {
                         text: offload_placeholder(attachment),
                     });
@@ -634,7 +677,7 @@ pub fn hide_offloaded_images(
     }
     project_messages(messages, |content| {
         replace_blocks(content, |block| match block {
-            ContentBlock::Image { attachment } if ids.contains(attachment) => {
+            ContentBlock::Image { attachment } if ids.contains(attachment.as_str()) => {
                 Some(offload_placeholder(attachment))
             }
             _ => None,
@@ -642,11 +685,8 @@ pub fn hide_offloaded_images(
     })
 }
 
-fn offload_placeholder(attachment: &str) -> String {
-    offloaded_image_text(
-        &ImageAttachmentRef::new(attachment, "image/png", 0, 0, 0),
-        None,
-    )
+fn offload_placeholder(attachment: &girder_core::ImageContentRef) -> String {
+    offloaded_image_text(&ImageAttachmentRef::from_logged(attachment, None), None)
 }
 
 /// Whether a route accounts an image's `raw` file bytes or its inline `base64` length.
@@ -811,13 +851,8 @@ pub fn required_image_offload(
             let ContentBlock::Image { attachment } = block else {
                 continue;
             };
-            let resolved = ImageBlock::retained(ImageAttachmentRef::new(
-                attachment.clone(),
-                "image/png",
-                0,
-                0,
-                0,
-            ));
+            let resolved =
+                ImageBlock::retained(ImageAttachmentRef::from_logged(attachment, None));
             lengths.push(budget.represent(version_bytes(&resolved)));
         }
     }
@@ -897,14 +932,16 @@ pub fn project_request(
     let after_offload = project_messages(messages, |content| {
         replace_blocks(content, |block| match block {
             ContentBlock::Image { attachment } => {
-                let resolved = image(attachment)?;
+                let resolved = image(attachment.as_str())?;
                 if !resolved.offloaded {
                     return None;
                 }
                 offloaded_images += 1;
+                let reference =
+                    ImageAttachmentRef::from_logged(attachment, Some(resolved.attachment));
                 Some(offloaded_image_text(
-                    &resolved.attachment,
-                    access(&resolved.attachment).as_ref(),
+                    &reference,
+                    access(&reference).as_ref(),
                 ))
             }
             _ => None,
@@ -918,12 +955,8 @@ pub fn project_request(
             replace_blocks(content, |block| match block {
                 ContentBlock::Image { attachment } => {
                     text_only_images += 1;
-                    Some(text_only_image_text(&ImageAttachmentRef::new(
-                        attachment.clone(),
-                        "image/png",
-                        0,
-                        0,
-                        0,
+                    Some(text_only_image_text(&ImageAttachmentRef::from_logged(
+                        attachment, None,
                     )))
                 }
                 _ => None,
@@ -1026,11 +1059,11 @@ mod offload_tests {
     use std::collections::HashSet;
 
     use super::{hide_offloaded_images, offload_oldest_images};
-    use crate::llm::{ContentBlock, Message, Role};
+    use girder_core::{ContentBlock, Message, Role};
 
     fn image(id: &str) -> ContentBlock {
         ContentBlock::Image {
-            attachment: id.to_owned(),
+            attachment: id.into(),
         }
     }
 

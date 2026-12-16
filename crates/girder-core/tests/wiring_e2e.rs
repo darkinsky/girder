@@ -102,7 +102,7 @@ fn a_text_only_route_is_told_the_image_was_omitted() {
     // Read the projection the loop now applies, at the same reachability a caller has.
     let message =
         girder_core::session::content_projection::user_message(vec![ContentBlock::Image {
-            attachment: "sha256:abc".to_owned(),
+            attachment: "sha256:abc".to_owned().into(),
         }]);
     let projected =
         girder_core::session::content_projection::project_images_for_text_model(&[message]);
@@ -130,7 +130,7 @@ fn an_image_accepting_route_leaves_the_message_alone() {
     // The loop's `accepts_images` branch: nothing is rewritten.
     let message =
         girder_core::session::content_projection::user_message(vec![ContentBlock::Image {
-            attachment: "sha256:abc".to_owned(),
+            attachment: "sha256:abc".to_owned().into(),
         }]);
     let messages = vec![message];
     let projected = if true {

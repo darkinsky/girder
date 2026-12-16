@@ -219,7 +219,7 @@ impl ActionCardLog {
         };
         let Some(record) = self.catalog.read(&session_id).await else {
             return Err(crate::api::remote::RemoteError::Failed(format!(
-                "no session `{session_id}` is known to this deployment"
+                "session/not-found: no session `{session_id}` is known to this deployment"
             )));
         };
         let state = crate::interaction::action_card_projection::fold(&record.events);

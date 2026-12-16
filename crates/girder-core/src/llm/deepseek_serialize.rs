@@ -732,11 +732,11 @@ fn input_blocks(
             ContentBlock::Reasoning { .. } | ContentBlock::ToolCall { .. } => {}
             ContentBlock::Image { attachment } => {
                 let image = images(attachment).ok_or_else(|| SerializeError::MissingImage {
-                    attachment: attachment.clone(),
+                    attachment: attachment.id_string(),
                 })?;
                 if require_file_ids && image.file_id.is_none() {
                     return Err(SerializeError::MissingFileId {
-                        attachment: attachment.clone(),
+                        attachment: attachment.id_string(),
                     });
                 }
                 wire.extend(image_to_wire(&image));

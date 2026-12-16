@@ -119,7 +119,7 @@ fn assistant_with_image(seq: u64, reference: &str) -> SurfaceEnvelope {
                 text: "look".to_owned(),
             },
             ContentBlock::Image {
-                attachment: reference.to_owned(),
+                attachment: reference.to_owned().into(),
             },
         ],
     );

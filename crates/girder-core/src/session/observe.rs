@@ -66,7 +66,7 @@ pub async fn observe_event(
         // A session this deployment does not know is a caller error, not an empty stream: answering
         // `done` would tell a client the log ended when it never existed.
         return Err(crate::api::remote::RemoteError::Failed(format!(
-            "no session `{session_id}` is known to this deployment"
+            "session/not-found: no session `{session_id}` is known to this deployment"
         )));
     };
 
@@ -111,7 +111,7 @@ pub async fn observe_projections(
     let session_id = required_str(args, "sessionId", "observeProjections")?;
     let Some(record) = catalog.read(&session_id).await else {
         return Err(crate::api::remote::RemoteError::Failed(format!(
-            "no session `{session_id}` is known to this deployment"
+            "session/not-found: no session `{session_id}` is known to this deployment"
         )));
     };
     let projected = projections

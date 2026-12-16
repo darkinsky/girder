@@ -117,7 +117,7 @@ fn block_kinds_pair_with_the_three_describable_content_types() {
     // does not have.
     assert_eq!(
         ReplayBlockKind::of(&ContentBlock::Image {
-            attachment: "att-1".to_owned()
+            attachment: "att-1".to_owned().into()
         }),
         None
     );

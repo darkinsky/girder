@@ -218,6 +218,7 @@ fn a_batch_above_the_total_budget_is_refused() {
         max_image_bytes: 1000,
         max_images: 10,
         max_batch_bytes: 20,
+        ..AttachmentLimits::default()
     };
     let images = vec![
         image(&png_bytes(), "image/png"),
@@ -281,6 +282,10 @@ fn an_unsafe_storage_id_is_refused() {
         data: vec![1],
         media_type: "image/png".to_owned(),
         name: None,
+        width: None,
+        height: None,
+        original_width: None,
+        original_height: None,
     };
 
     assert!(store.put("../escape", image.clone()).is_none());
@@ -309,6 +314,10 @@ fn decoded(bytes: &[u8]) -> girder_core::DecodedImage {
         data: bytes.to_vec(),
         media_type: "image/png".to_owned(),
         name: None,
+        width: None,
+        height: None,
+        original_width: None,
+        original_height: None,
     }
 }
 

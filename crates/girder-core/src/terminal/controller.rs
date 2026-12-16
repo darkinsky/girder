@@ -454,9 +454,8 @@ impl Screen {
     ///
     /// Growth adds blank rows below and blank columns to the right. Shrinking rows moves the rows cut
     /// off the top into scrollback, as a terminal does when its window gets shorter, so the content
-    /// a reader was looking at survives. Columns are truncated without reflow: this model keeps no
-    /// record of where a logical line was wrapped before, and guessing would re-break lines that
-    /// still fit.
+    /// a reader was looking at survives. Columns are truncated without reflow. ConPTY would reflow
+    /// on Windows; this host keeps no wrap map, and inventing one would re-break lines that still fit.
     pub fn resize(&mut self, cols: usize, rows: usize) -> Result<(), ScreenError> {
         if cols == 0 || rows == 0 || cols > MAX_COLS || rows > MAX_ROWS {
             return Err(ScreenError::Size { cols, rows });

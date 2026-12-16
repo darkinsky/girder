@@ -1,9 +1,10 @@
 //! The `workspaceFiles.tree` and `workspaceFiles.readBytes` Remote methods: browsing one registered workspace.
 //!
 //! `fs.*` answers questions about a path a client can already name, and it deliberately has no notion
-//! of a workspace: it will list `/` if asked. A file browser needs the opposite guarantee — every path
-//! it shows belongs to one project. This module adds that guarantee. The registry supplies the root,
-//! and every path handed to the filesystem is confined to it before the first syscall.
+//! of a workspace: it will list `/` if asked. A file browser needs the opposite guarantee for the
+//! tree it shows — every directory it walks belongs to one project. `readBytes` follows upstream
+//! `locateFile` instead: a relative `../` or an absolute path may name a file outside the workspace.
+//! Directory walks stay inside it.
 //!
 //! Upstream's `packages/api/workspace-files` is the reference for the semantics: a bounded directory
 //! listing, a page of text, and a raw-byte read with an explicit range and EOF marker. The byte
@@ -18,15 +19,13 @@
 //! important half of upstream's guarantee: a client names a *registration*, not a directory, and it
 //! cannot invent a root that was never registered.
 //!
-//! # Why containment is checked twice
+//! # Why containment is checked twice for a tree
 //!
-//! The lexical check on the normalized path is what refuses `../../etc/passwd`; it runs on the path
-//! the caller supplied, before anything touches the disk, and it is the same check the tool layer
-//! uses ([`workspace_contains`]). It cannot see a symlink: a link named `innocent.txt` inside the
-//! workspace whose target is `/etc/shadow` passes a lexical check and then reads outside. So the
-//! resolved (canonical) path is checked against the canonical root as well. Both checks are refusals,
-//! not warnings, because a preview that leaked one file outside the project would make the whole
-//! boundary untrustworthy.
+//! `tree` refuses `../` and a symlink whose target leaves the workspace. The lexical check runs
+//! before anything touches the disk ([`workspace_contains`]). It cannot see a symlink, so the
+//! canonical path is checked against the canonical root as well. `readBytes` does not use that
+//! gate: upstream allows the file read to leave the workspace, and a symlink is still
+//! `workspace-file/not-regular-file` rather than a followed target.
 //!
 //! # Why byte ranges are explicit
 //!
@@ -494,9 +493,11 @@ async fn read_file(
     })
 }
 
-/// Resolves a byte-read path. Absolute targets are allowed, while relative targets use the
-/// registered workspace. A `baseFile` is itself workspace-scoped and supplies the directory for
-/// a relative target.
+/// Resolves a byte-read path.
+///
+/// Absolute targets and relative targets that climb out of the workspace are both readable, matching
+/// upstream `locateFile`. A `baseFile` is resolved the same way and supplies the directory for a
+/// relative target. Symlinks are returned as the link path so the caller can refuse to follow them.
 async fn resolve_binary_target(
     root: &Path,
     requested: &str,
@@ -522,12 +523,6 @@ async fn resolve_binary_target(
         root.join(requested)
     };
     let normalized = normalize_path(&path);
-    if !Path::new(requested).is_absolute() && !workspace_contains(root, &normalized) {
-        return Err(invalid(
-            method,
-            format!("`{requested}` escapes the workspace root"),
-        ));
-    }
     let link_metadata = tokio::fs::symlink_metadata(&normalized)
         .await
         .map_err(|error| {
@@ -614,10 +609,10 @@ fn registered(
     method: &str,
 ) -> Result<Workspace, RemoteError> {
     workspaces.get(workspace_id).ok_or_else(|| {
-        invalid(
-            method,
-            format!("unknown workspace `{workspace_id}`; it is not registered"),
-        )
+        let _ = method;
+        RemoteError::Failed(format!(
+            "workspace/not-found: Workspace \"{workspace_id}\" not found"
+        ))
     })
 }
 

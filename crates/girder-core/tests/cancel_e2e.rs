@@ -811,9 +811,10 @@ async fn cancelling_a_finished_session_leaves_it_exactly_as_it_was() {
     let before_events = harness.events("s");
     let before_state = harness.state("s").await;
     assert_eq!(
-        before_state["interrupted"], false,
-        "the finished log ends at a boundary, or this test is not about a completed session"
+        before_state["running"], false,
+        "the finished session is idle, or this test is not about a completed session"
     );
+    assert!(before_state["cursor"].as_i64().is_some());
     assert!(
         is_finished(&before_events),
         "the conversation is recorded as finished before the cancel"
