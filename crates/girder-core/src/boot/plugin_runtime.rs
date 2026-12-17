@@ -17,8 +17,10 @@ use serde_json::Value;
 
 use crate::boot::hmr::{
     ChangeAction, ExportedPlugin, FiberRef, FileIdentity, Graph, ModuleFiles, PlanInput,
-    ReplacementPlan, WatchState, classify_change, file_url_to_path, identity_path,
-    path_to_file_url, plan_replacement, with_trailing_sep,
+    ReplacementPlan, WatchRootState, WatchState, analyze_changes, classify_change, file_url_to_path,
+    find_watch_root, hmr_ignored_dir, hmr_ignored_event, identity_path, path_to_file_url,
+    plan_replacement,
+    refresh_reaches, with_trailing_sep,
 };
 use crate::core::fiber::{Fiber, FiberState, PluginSpec};
 use crate::fs::file_watch::PollingWatcher;
@@ -130,6 +132,18 @@ pub struct LiveRuntime {
     host: BTreeSet<String>,
     unmanaged: BTreeSet<String>,
     watchers: BTreeMap<String, PollingWatcher>,
+    /// Canonical config files whose changes belong to the config watch, not module reload.
+    config_paths: BTreeSet<String>,
+    /// Watchers rooted at the nearest existing ancestor of each config file.
+    config_watches: Vec<ConfigWatch>,
+}
+
+/// One exact config path and the ancestor directory that can observe it being created.
+#[derive(Debug)]
+struct ConfigWatch {
+    filename: String,
+    root: String,
+    watcher: PollingWatcher,
 }
 
 impl Default for LiveRuntime {
@@ -143,6 +157,8 @@ impl Default for LiveRuntime {
             host: BTreeSet::new(),
             unmanaged: BTreeSet::new(),
             watchers: BTreeMap::new(),
+            config_paths: BTreeSet::new(),
+            config_watches: Vec::new(),
         }
     }
 }
@@ -297,21 +313,104 @@ impl LiveRuntime {
     ///
     /// The first scan of a directory is a baseline and reports nothing. A later scan uses size and
     /// modification time, which is what [`PollingWatcher`] can see.
+    /// Watch `path` from its nearest existing ancestor, and treat only that file as configuration.
+    ///
+    /// Sibling files under the ancestor are ignored. A module reload does not run for the config
+    /// file itself.
+    ///
+    /// # Errors
+    ///
+    /// No ancestor of `path` exists, or an ancestor exists and is not a directory.
+    pub fn watch_config_file(&mut self, path: &Path) -> Result<(), String> {
+        let filename = slash_path(path);
+        let stat = |candidate: &str| match std::fs::metadata(candidate) {
+            Ok(meta) if meta.is_dir() => WatchRootState::Directory,
+            Ok(_) => WatchRootState::NotADirectory,
+            Err(_) => WatchRootState::Missing,
+        };
+        let canonicalize = |candidate: &str| {
+            std::fs::canonicalize(candidate)
+                .ok()
+                .map(|resolved| slash_path(&resolved))
+        };
+        let planned = find_watch_root(&filename, &stat, &canonicalize).map_err(|error| error.message())?;
+        let mut watcher = PollingWatcher::with_skip(
+            PathBuf::from(&planned.root),
+            Duration::from_secs(1),
+            hmr_ignored_dir,
+        );
+        let _ = watcher.scan();
+        self.config_paths.insert(slash_path(path));
+        self.config_paths.insert(planned.filename.clone());
+        self.config_watches.push(ConfigWatch {
+            filename: planned.filename,
+            root: planned.root,
+            watcher,
+        });
+        Ok(())
+    }
+
     pub fn poll(&mut self) -> LoadOutcome {
         let names = self
             .plugins
             .iter()
             .map(|(name, plugin)| (name.clone(), plugin.directory.clone()))
             .collect::<Vec<_>>();
+        for watch in &mut self.config_watches {
+            for change in watch.watcher.scan() {
+                let event = if change.path.is_empty() {
+                    watch.root.clone()
+                } else {
+                    format!(
+                        "{}{}",
+                        with_trailing_sep(&watch.root),
+                        change.path.trim_start_matches('/')
+                    )
+                };
+                // Only the configured file, or a directory that contains it, belongs to this watch.
+                // A sibling under the same ancestor is not a config change and not a module reload.
+                if !refresh_reaches(&event, &watch.filename)
+                    && !refresh_reaches(&watch.filename, &event)
+                {
+                    continue;
+                }
+            }
+        }
+        let cached: BTreeSet<String> = self.modules.keys().cloned().collect();
+        let mut restart = false;
         let mut changed = false;
         for (name, directory) in names {
-            let watcher = self
-                .watchers
-                .entry(name)
-                .or_insert_with(|| PollingWatcher::new(directory, Duration::from_secs(1)));
-            if !watcher.scan().is_empty() {
-                changed = true;
+            let watcher = self.watchers.entry(name).or_insert_with(|| {
+                PollingWatcher::with_skip(directory.clone(), Duration::from_secs(1), hmr_ignored_dir)
+            });
+            let changes = watcher.scan();
+            let base = slash_path(watcher.workspace());
+            for change in changes {
+                if hmr_ignored_event(&change.path) {
+                    continue;
+                }
+                let state = WatchState {
+                    base_dir: &base,
+                    configured_base: &base,
+                    config_paths: &self.config_paths,
+                    externals: &self.host,
+                    cached: &cached,
+                    includes: &[],
+                    canonicalize: identity_path,
+                };
+                match classify_change(&state, &change.path).action {
+                    ChangeAction::Configured => {}
+                    ChangeAction::Reload => restart = true,
+                    _ => changed = true,
+                }
             }
+        }
+        if restart {
+            let mut outcome = LoadOutcome::restart("host-module");
+            outcome.generation = self.generation(None);
+            outcome.modules = self.module_urls(None);
+            outcome.loaded = !self.modules.is_empty();
+            return outcome;
         }
         if changed {
             self.reload(None)
@@ -362,6 +461,16 @@ impl LiveRuntime {
                 stale.push(url);
             }
         }
+        if stale.is_empty() {
+            let generation = self.generation(only);
+            return LoadOutcome::applied(generation, self.module_urls(only), true);
+        }
+        // `analyze_changes` is the hot-reload gate. Changed modules start accepted, so this keeps
+        // the set `plan_replacement` already walks; it does not add importers, because that walk
+        // follows `imported_by` itself. Node's ESM `loadCache` is not evicted here.
+        let stashed: BTreeSet<String> = stale.iter().cloned().collect();
+        let analysis = analyze_changes(&self.imports, &stashed, &self.host);
+        stale.retain(|url| analysis.accepted.contains(url) || self.host.contains(url));
         if stale.is_empty() {
             let generation = self.generation(only);
             return LoadOutcome::applied(generation, self.module_urls(only), true);
@@ -587,7 +696,8 @@ impl LiveRuntime {
         else {
             return;
         };
-        let mut watcher = PollingWatcher::new(directory, Duration::from_secs(1));
+        let mut watcher =
+            PollingWatcher::with_skip(directory, Duration::from_secs(1), hmr_ignored_dir);
         let _ = watcher.scan();
         self.watchers.insert(name.to_owned(), watcher);
     }
@@ -1107,6 +1217,10 @@ fn resolve_specifier(from: &Path, specifier: &str) -> Option<PathBuf> {
     .find(|candidate| candidate.is_file())
 }
 
+fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -1202,6 +1316,21 @@ mod tests {
         assert_eq!(reloaded.generation, 2);
         let lib = path_to_file_url(&dir.join("lib.mjs").display().to_string());
         assert_eq!(runtime.source(&lib), Some("export const value = 22\n"));
+        std::fs::create_dir_all(dir.join("node_modules").join("pkg")).expect("modules");
+        std::fs::write(
+            dir.join("node_modules").join("pkg").join("index.js"),
+            "export const ignored = 1\n",
+        )
+        .expect("ignored module");
+        std::fs::create_dir_all(dir.join("cache")).expect("cache");
+        std::fs::write(dir.join("cache").join("state"), "1").expect("cache file");
+        std::fs::write(dir.join(".hidden"), "secret").expect("dotfile");
+        runtime
+            .watch_config_file(&dir.join("girder.config.json"))
+            .expect("config watch");
+        std::fs::write(dir.join("girder.config.json"), "{}\n").expect("config");
+        let ignored = runtime.poll();
+        assert_eq!(ignored.generation, 2, "{ignored:?}");
         std::fs::write(dir.join("lib.mjs"), "export const value = 333\n").expect("watched edit");
         let polled = runtime.poll();
         assert_eq!(polled.application, "applied", "{polled:?}");

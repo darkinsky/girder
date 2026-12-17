@@ -176,7 +176,10 @@ enum Mode {
 #[tokio::main]
 async fn main() -> Result<()> {
     enter_landlock_launcher();
-    let mut cli = Cli::parse();
+    let mut cli = match launcher_cli() {
+        Some(cli) => cli,
+        None => Cli::parse(),
+    };
     // **Validated here rather than where the routes are used.** `run_prompt` sets them on the loop
     // context, but `serve` never builds one -- so a bad route would start a server that silently
     // ignores the flag, and the operator would learn nothing. A flag that cannot take effect is still
@@ -363,6 +366,80 @@ async fn main() -> Result<()> {
         // Handled above, before boot, so this arm is only reached if that return is removed.
         Mode::Acp | Mode::Sdk => Ok(()),
         Mode::Prompt(prompt) => run_prompt(cli, prompt).await,
+    }
+}
+
+/// `--profile`, `plugin --profile`, and the dump flags follow the `dsh` launcher split.
+/// `girder serve` and a positional prompt stay on clap.
+fn launcher_cli() -> Option<Cli> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match girder_core::boot::cmdline::girder_handoff(&argv, env!("CARGO_PKG_VERSION")) {
+        girder_core::boot::cmdline::Handoff::Passthrough => None,
+        girder_core::boot::cmdline::Handoff::Exit(report) => {
+            if !report.stdout.is_empty() {
+                print!("{}", report.stdout);
+            }
+            if !report.stderr.is_empty() {
+                eprint!("{}", report.stderr);
+            }
+            std::process::exit(report.code);
+        }
+        girder_core::boot::cmdline::Handoff::Run(
+            girder_core::boot::cmdline::Invocation::Profile {
+                profile,
+                from_default,
+                patches,
+                args,
+            },
+        ) => {
+            girder_core::boot::cmdline::record_launcher(
+                &profile,
+                &patches,
+                from_default.as_deref(),
+            );
+            let mut full = vec!["girder".to_owned()];
+            full.extend(args);
+            Some(Cli::parse_from(full))
+        }
+        girder_core::boot::cmdline::Handoff::Run(
+            girder_core::boot::cmdline::Invocation::DumpConfig {
+                profile,
+                from_default,
+                default_only,
+                patches,
+            },
+        ) => {
+            println!(
+                "{}",
+                girder_core::boot::cmdline::render_dump_config(
+                    &profile,
+                    from_default.as_deref(),
+                    default_only,
+                    &patches,
+                )
+            );
+            std::process::exit(0);
+        }
+        girder_core::boot::cmdline::Handoff::Run(
+            girder_core::boot::cmdline::Invocation::DumpSchema { .. },
+        ) => {
+            println!("{}", girder_core::boot::json_schema::host_boot_schema_pretty());
+            std::process::exit(0);
+        }
+        girder_core::boot::cmdline::Handoff::Run(
+            girder_core::boot::cmdline::Invocation::Plugin { profile, args },
+        ) => {
+            let dir = girder_core::boot::cmdline::profile_directory(&profile);
+            let command = girder_core::boot::pnpm_host::configured_command();
+            let run = girder_core::boot::pnpm_host::forward_plugin(&dir, &command, &args);
+            if run.cause_code.as_deref() == Some("ENOENT") {
+                eprintln!("code=pnpm-missing; pnpm is not installed");
+                std::process::exit(1);
+            }
+            print!("{}", run.stdout);
+            eprint!("{}", run.stderr);
+            std::process::exit(run.status.unwrap_or(1));
+        }
     }
 }
 
@@ -1873,6 +1950,7 @@ fn register_workspace_file_surface(
     // listing is annotated with the running version and the profile's exemptions, which is why it
     // takes the same entry registry `pluginManager` answers from.
     let market = Arc::new(girder_core::boot::plugin_market_rpc::MarketCatalog::new());
+    market.publish();
     girder_core::boot::plugin_market_rpc::register_market_methods(remote, &market, &plugin_entries);
     girder_core::boot::stable_tools::register_plugin_market_tool(
         &tools,

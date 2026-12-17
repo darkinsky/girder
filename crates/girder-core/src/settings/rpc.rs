@@ -1287,11 +1287,21 @@ fn check_against_schema(method: &str, ns: &str, value: &Value) -> Result<(), Rem
             "`{NAMESPACE}.{method}` could not read the schema published for `{ns}`: {error}"
         ))
     })?;
-    config_schema::resolve(value, &schema).map_err(|error| {
-        RemoteError::Failed(format!(
-            "settings/rejected: `{ns}` does not match its schema: {error}"
-        ))
-    })?;
+    let projected = config_schema::check_json_schema(value, &schema);
+    let resolved = config_schema::resolve(value, &schema);
+    match (projected, resolved) {
+        (_, Err(error)) => {
+            return Err(RemoteError::Failed(format!(
+                "settings/rejected: `{ns}` does not match its schema: {error}"
+            )));
+        }
+        (Err(error), Ok(_)) => {
+            return Err(RemoteError::Failed(format!(
+                "settings/rejected: `{ns}` does not match its schema: {error}"
+            )));
+        }
+        (Ok(()), Ok(_)) => {}
+    }
     Ok(())
 }
 

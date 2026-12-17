@@ -36,6 +36,8 @@ const QR_TOKEN_LEN: usize = 43;
 
 const FILE_CSP: &str = "sandbox; default-src 'none'";
 const DETAIL_CSP: &str = "sandbox";
+const PUBLISHED_DETAIL_CSP: &str =
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'";
 const QR_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const OAUTH_CALLBACK_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
@@ -652,6 +654,14 @@ pub(crate) async fn api_plugin_market_detail_file(
     else {
         return detail_not_found();
     };
+    if let Some(image) = girder_core::boot::plugin_market_rpc::MarketCatalog::published_detail_image(
+        document,
+        destination,
+    )
+    .await
+    {
+        return detail_http_response(image, PUBLISHED_DETAIL_CSP);
+    }
     let Some(resolved) = server
         .plugin_detail_files()
         .resolve_market(document, destination)
@@ -698,6 +708,11 @@ pub(crate) async fn api_plugin_manager_detail_file(
     else {
         return detail_not_found();
     };
+    if let Some(image) =
+        girder_core::boot::plugin_entries::published_bundle_image(bundle, document, destination)
+    {
+        return detail_http_response(image, PUBLISHED_DETAIL_CSP);
+    }
     let Some(resolved) = server
         .plugin_detail_files()
         .resolve_manager(bundle, document, destination)
@@ -705,6 +720,22 @@ pub(crate) async fn api_plugin_manager_detail_file(
         return detail_not_found();
     };
     serve_detail_image(&resolved, "no-store").await
+}
+
+fn detail_http_response(
+    image: girder_core::boot::market_net::DetailImageHttp,
+    csp: &str,
+) -> Response {
+    let status = StatusCode::from_u16(image.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, image.content_type)
+        .header(header::CONTENT_LENGTH, image.body.len().to_string())
+        .header(header::CACHE_CONTROL, image.cache_control)
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", csp)
+        .body(Body::from(image.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_detail_image(path: &Path, cache_control: &'static str) -> Response {

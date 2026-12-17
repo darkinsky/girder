@@ -30,16 +30,10 @@
 //!
 //! # What this build already covers
 //!
-//! `boot.rs` (387 lines) mounts *components* — provider, tools, sessions, event bus — and
-//! `boot_check.rs` (201) reports deployment findings; `boot_stages.rs` (336) traces stage order.
-//! Those answer "did the application come up", which upstream answers in `app-boot/src/index.ts`
-//! through Cordis. `plugin_lifecycle.rs`, `extensions.rs`, `fiber.rs` and `registry.rs` are the
-//! Cordis-shaped half. A symbol-by-symbol grep finds **no** local counterpart for
-//! `parseInstallSpec`, `pinnedGitOrigin`, `dependencySpec`, `newerVersions`,
-//! `evaluatePluginCompatibility`, `normalizeRegistry`, `registryPlan`, `classifyInstallFailure`,
-//! `readProfileCompatibility`, `isExactPluginVersion`, `assertBundlePlatform`,
-//! `officialBundleInstallTarget`, `normalizeIndexUrl`, `parseIndexBody`, `loadProfile` or
-//! `bundlePatchPaths`: zero hits, across the whole workspace.
+//! `boot` mounts components — provider, tools, sessions, event bus. The install-spec, registry,
+//! exemption, and failure decisions named below are implemented in this module; index URL parsing
+//! and market search live in [`crate::boot::plugin_market`], and profile composition lives in
+//! [`crate::boot::app`].
 //!
 //! # The gaps, largest first, split by Cordis
 //!
@@ -102,8 +96,9 @@
 //! | `assertBundlePlatform`, `UnsupportedBundlePlatformError`, `isWsl` | [`assert_bundle_platform`], [`UnsupportedPlatform`], [`is_wsl`] |
 //! | `newerVersions` (`versions.ts`) | [`newer_versions`] |
 //!
-//! What is *not* here from those same files is the part that is not a decision: `pnpm view`'s
-//! subprocess call, `git ls-remote` probing, file locking, and the atomic write a grant performs.
+//! What is *not* here from those same files is the part that is not a decision: `git ls-remote`
+//! probing and the file lock a grant performs. `pnpm view` and `pnpm add` run in
+//! [`crate::boot::pnpm_host`].
 //! [`update_profile_compatibility`] therefore returns the document to write and leaves writing it,
 //! under the profile's own lock, to the caller that owns the profile directory.
 //!

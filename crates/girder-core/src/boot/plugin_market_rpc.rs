@@ -16,10 +16,10 @@
 //! [`crate::boot::plugin_market`] (5,073 lines) holds the whole decision layer: index parsing, the
 //! NFKC fold, the BM25 scoring, and the query validation. What it never had was an endpoint.
 //!
-//! The `url` parameter is the index's address, and this module does not fetch: a network read is a
-//! deployment decision (which mirrors are reachable, whether to use a proxy), so the caller supplies
-//! the already-parsed document through `setIndexes`, and every other endpoint reads it back. That is
-//! the same split the settings loader uses: the pure decision here, the I/O above.
+//! The `url` parameter is the index's address. A caller may still pass an already-parsed `document`.
+//! When that field is absent, [`MarketCatalog::fetch_index`] reads it: HTTP(S) with no redirects,
+//! or a partial git clone for `git+` URLs. Detail bodies come from the same client. Parsing stays
+//! in [`crate::boot::plugin_market`].
 //!
 //! # Why `search` validates before it searches
 //!
@@ -28,7 +28,7 @@
 //! scoring pass.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Value, json};
 
@@ -76,7 +76,13 @@ pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct MarketCatalog {
     documents: Mutex<BTreeMap<String, MarketIndex>>,
     errors: Mutex<BTreeMap<String, String>>,
+    /// When set, index and detail reads use this instead of the network.
+    fetcher: Mutex<Option<crate::boot::market_net::BodyFetch>>,
+    /// Detail documents this catalog has actually read, keyed by document id.
+    details: Mutex<BTreeMap<String, crate::boot::market_net::StoredDetail>>,
 }
+
+static PUBLISHED: Mutex<Weak<MarketCatalog>> = Mutex::new(Weak::new());
 
 impl MarketCatalog {
     /// An empty catalogue.
@@ -162,9 +168,133 @@ impl MarketCatalog {
             .ok()
             .and_then(|held| held.get(url).cloned())
     }
+
+    /// Answers later index and detail reads. Tests pass a fixture; a deployment leaves this unset.
+    pub fn set_fetcher(&self, fetch: crate::boot::market_net::BodyFetch) {
+        if let Ok(mut held) = self.fetcher.lock() {
+            *held = Some(fetch);
+        }
+    }
+
+    fn fetcher(&self) -> Option<crate::boot::market_net::BodyFetch> {
+        self.fetcher.lock().ok().and_then(|held| held.clone())
+    }
+
+    fn note_error(&self, url: &str, message: &str) {
+        if let Ok(mut held) = self.errors.lock() {
+            held.insert(url.to_owned(), message.to_owned());
+        }
+    }
+
+    /// Read one index URL and parse it into this catalog.
+    ///
+    /// A credential, a non-canonical URL, or a transport failure is stored as that index's error.
+    /// No version list is invented.
+    pub async fn fetch_index(&self, url: &str) {
+        let canonical = match crate::boot::plugin_market::normalize_index_url(url) {
+            Ok(value) => value,
+            Err(error) => {
+                self.note_error(
+                    url,
+                    &crate::boot::market_net::scrub_listed_url(&error.to_string()),
+                );
+                return;
+            }
+        };
+        if canonical != url.trim() {
+            self.note_error(
+                url,
+                &format!("Index URL is not in canonical form; use {canonical}"),
+            );
+            return;
+        }
+        let fetcher = self.fetcher();
+        let body = crate::boot::market_net::load_url(
+            fetcher.as_ref(),
+            &canonical,
+            crate::boot::market_net::index_max_bytes(),
+        )
+        .await;
+        if body.status == 0 || !(200..300).contains(&body.status) {
+            let reason = if body.error.is_empty() {
+                format!("HTTP {}", body.status)
+            } else {
+                body.error
+            };
+            self.note_error(&canonical, &reason);
+            return;
+        }
+        let value = match serde_json::from_slice::<Value>(&body.bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                self.note_error(&canonical, &error.to_string());
+                return;
+            }
+        };
+        match crate::boot::plugin_market::parse_market_index(&value, &canonical) {
+            Ok(index) => {
+                if let Ok(mut held) = self.documents.lock() {
+                    held.insert(canonical.clone(), index);
+                }
+                if let Ok(mut held) = self.errors.lock() {
+                    held.remove(&canonical);
+                }
+            }
+            Err(error) => self.note_error(&canonical, &error.to_string()),
+        }
+    }
+
+    fn remember_detail(&self, stored: crate::boot::market_net::StoredDetail) {
+        let id = crate::boot::market_net::document_id(&stored.key, &stored.path);
+        if let Ok(mut held) = self.details.lock() {
+            held.insert(id, stored);
+        }
+    }
+
+    /// Publish this catalog as the one detail-image HTTP asks.
+    pub fn publish(self: &Arc<Self>) {
+        if let Ok(mut slot) = PUBLISHED.lock() {
+            *slot = Arc::downgrade(self);
+        }
+    }
+
+    /// An image for a document this process has read.
+    ///
+    /// `None` means no published catalog knows `document`. A known document with a missing image
+    /// is 404.
+    pub async fn published_detail_image(
+        document: &str,
+        destination: &str,
+    ) -> Option<crate::boot::market_net::DetailImageHttp> {
+        let catalog = PUBLISHED.lock().ok()?.upgrade()?;
+        let stored = catalog.details.lock().ok()?.get(document)?.clone();
+        let fetcher = catalog.fetcher();
+        crate::boot::market_net::stored_image(
+            fetcher.as_ref(),
+            &stored,
+            document,
+            destination,
+            "private, max-age=300",
+        )
+        .await
+    }
 }
 
 /// Translates a query error into the wire error upstream uses.
+fn catalog_document(catalog: &MarketCatalog, url: &str) -> Result<MarketIndex, RemoteError> {
+    if let Some(document) = catalog.document(url) {
+        return Ok(document);
+    }
+    if let Some(error) = catalog.error(url) {
+        return Err(RemoteError::Failed(format!(
+            "plugin-market/invalid-index: {error}"
+        )));
+    }
+    Err(RemoteError::Failed(format!(
+        "plugin-market/unknown-index: Not a configured index source: {url}"
+    )))
+}
+
 fn query_error(error: &QueryError) -> RemoteError {
     RemoteError::InvalidArguments {
         namespace: NAMESPACE.to_owned(),
@@ -244,21 +374,21 @@ pub fn register_market_methods(
                 .urls()
                 .into_iter()
                 .map(|url| {
-                    // A failed index reports its error and says nothing else: a title would be a
-                    // claim about a document that did not parse.
-                    if let Some(error) = catalog.error(&url) {
-                        return json!({ "url": url, "error": error });
+                    // Upstream `listIndexes` returns the title and description as `LocalizedText`,
+                    // and an error beside them when the last read failed. A document that never
+                    // parsed has no title to report.
+                    let mut row = serde_json::Map::new();
+                    row.insert("url".to_owned(), json!(url));
+                    if let Some(document) = catalog.document(&url) {
+                        row.insert("title".to_owned(), localized_json(&document.title));
+                        if let Some(description) = &document.description {
+                            row.insert("description".to_owned(), localized_json(description));
+                        }
                     }
-                    let document = catalog.document(&url);
-                    // `LocalizedText` is one string or a map per language; the summary carries the
-                    // first variant, which is what a one-line list shows. A client that needs every
-                    // language reads the detail endpoint.
-                    json!({
-                        "url": url,
-                        "title": document
-                            .as_ref()
-                            .and_then(|index| index.title.variants().first().copied()),
-                    })
+                    if let Some(error) = catalog.error(&url) {
+                        row.insert("error".to_owned(), json!(error));
+                    }
+                    Value::Object(row)
                 })
                 .collect();
             Ok(json!(rows))
@@ -279,6 +409,7 @@ pub fn register_market_methods(
                     message: "`indexes` must be an array of `{url, document}`".to_owned(),
                 })?;
             let mut parsed = Vec::new();
+            let mut fetches = Vec::new();
             for entry in entries {
                 let url = entry.get("url").and_then(Value::as_str).ok_or_else(|| {
                     RemoteError::InvalidArguments {
@@ -287,10 +418,16 @@ pub fn register_market_methods(
                         message: "each index needs a `url`".to_owned(),
                     }
                 })?;
-                let document = entry.get("document").cloned().unwrap_or(Value::Null);
-                parsed.push((url.to_owned(), document));
+                match entry.get("document") {
+                    None | Some(Value::Null) => fetches.push(url.to_owned()),
+                    Some(document) => parsed.push((url.to_owned(), document.clone())),
+                }
             }
             catalog.set_indices(&parsed);
+            for url in &fetches {
+                catalog.fetch_index(url).await;
+            }
+            parsed.extend(fetches.into_iter().map(|url| (url, Value::Null)));
             if let Some(bus) = crate::session::event_bus() {
                 bus.emit::<PluginMarketChanged>(());
             }
@@ -315,12 +452,12 @@ pub fn register_market_methods(
                 })?
                 .to_owned();
             let query = market_query(&call.args)?;
-            let Some(document) = catalog.document(&url) else {
-                return Err(RemoteError::InvalidArguments {
-                    namespace: NAMESPACE.to_owned(),
-                    method: "search".to_owned(),
-                    message: format!("no index at `{url}`; call `setIndexes` first"),
-                });
+            if call.args.get("refresh").and_then(Value::as_bool) == Some(true) {
+                catalog.fetch_index(&url).await;
+            }
+            let document = match catalog_document(&catalog, &url) {
+                Ok(document) => document,
+                Err(error) => return Err(error),
             };
             let page = SearchIndex::new(&document)
                 .select(&query)
@@ -344,6 +481,10 @@ pub fn register_market_methods(
             if let Some(description) = &document.description {
                 answer.insert("description".to_owned(), localized_json(description));
             }
+            answer.insert(
+                "metadata".to_owned(),
+                index_metadata_json(&document.metadata),
+            );
             answer.insert("entries".to_owned(), Value::Array(rows));
             answer.insert("total".to_owned(), json!(page.total));
             answer.insert("nextOffset".to_owned(), json!(page.next_offset));
@@ -365,18 +506,82 @@ pub fn register_market_methods(
                     message: "`url` is required".to_owned(),
                 })?
                 .to_owned();
-            let Some(document) = catalog.document(&url) else {
-                return Err(RemoteError::InvalidArguments {
+            let document = match catalog_document(&catalog, &url) {
+                Ok(document) => document,
+                Err(error) => return Err(error),
+            };
+            let name = call
+                .args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RemoteError::InvalidArguments {
                     namespace: NAMESPACE.to_owned(),
                     method: "readEntryDetail".to_owned(),
-                    message: format!("no index at `{url}`; call `setIndexes` first"),
-                });
+                    message: "`name` is required".to_owned(),
+                })?;
+            let version = call
+                .args
+                .get("version")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "readEntryDetail".to_owned(),
+                    message: "`version` is required".to_owned(),
+                })?;
+            let language = call
+                .args
+                .get("language")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "readEntryDetail".to_owned(),
+                    message: "`language` is required".to_owned(),
+                })?;
+            if crate::boot::plugin_entries::language_chain(language).is_err() {
+                return Err(RemoteError::Failed(format!(
+                    "plugin-market/invalid-query: Not a language id: {language}"
+                )));
+            }
+            if crate::boot::plugin_entries::language_chain(language).is_err() {
+                return Err(RemoteError::Failed(format!(
+                    "plugin-market/invalid-query: Not a language id: {language}"
+                )));
+            }
+            let plugin = document
+                .plugins
+                .iter()
+                .find(|plugin| plugin.name == name)
+                .cloned();
+            let Some(plugin) = plugin else {
+                return Err(RemoteError::Failed(format!(
+                    "plugin-market/unknown-plugin: {url} lists no {name}@{version}"
+                )));
             };
-            Ok(json!({
-                "plugins": document.plugins.len(),
-                "title": document.title.variants().first().copied(),
-                "titles": document.title.variants(),
-            }))
+            let Some(listed) = plugin
+                .versions
+                .iter()
+                .find(|listed| listed.version == version)
+                .cloned()
+            else {
+                return Err(RemoteError::Failed(format!(
+                    "plugin-market/unknown-plugin: {url} lists no {name}@{version}"
+                )));
+            };
+            let languages = crate::boot::plugin_entries::language_chain(language)
+                .map_err(RemoteError::Failed)?;
+            let fetcher = catalog.fetcher();
+            let loaded = crate::boot::market_net::load_entry_detail(
+                fetcher.as_ref(),
+                &plugin,
+                &listed,
+                &languages,
+            )
+            .await
+            .map_err(RemoteError::Failed)?;
+            if let Some(stored) = loaded.stored.clone() {
+                catalog.remember_detail(stored);
+            }
+            Ok(loaded.value)
         }) as BoxFut<_>
     });
 }
@@ -559,6 +764,40 @@ fn repository_json(repository: &MarketRepository) -> Value {
     Value::Object(object)
 }
 
+fn index_metadata_json(metadata: &crate::boot::plugin_market::MarketIndexMetadata) -> Value {
+    let declarations =
+        |entries: &BTreeMap<String, crate::boot::plugin_market::MarketDeclaration>| {
+            entries
+                .iter()
+                .map(|(id, declaration)| {
+                    (
+                        id.clone(),
+                        json!({ "title": localized_json(&declaration.title) }),
+                    )
+                })
+                .collect::<serde_json::Map<String, Value>>()
+        };
+    let sort_keys = metadata
+        .sort_keys
+        .iter()
+        .map(|(id, declaration)| {
+            let order = match declaration.order {
+                crate::boot::plugin_market::SortDirection::Asc => "asc",
+                crate::boot::plugin_market::SortDirection::Desc => "desc",
+            };
+            (
+                id.clone(),
+                json!({ "title": localized_json(&declaration.title), "order": order }),
+            )
+        })
+        .collect::<serde_json::Map<String, Value>>();
+    json!({
+        "categories": declarations(&metadata.categories),
+        "labels": declarations(&metadata.labels),
+        "sortKeys": sort_keys,
+    })
+}
+
 /// Upstream `LocalizedText`: one string, or one per language id. The union is the wire shape, so a
 /// plain title stays a string rather than becoming `{ en: … }` — a client that renders the value
 /// directly would otherwise print an object.
@@ -718,5 +957,161 @@ mod tests {
         assert_eq!(catalog.urls(), vec!["https://x/index.json".to_owned()]);
         assert!(catalog.error("https://x/index.json").is_some());
         assert!(catalog.document("https://x/index.json").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_indexes_returns_the_localized_title() {
+        let mut registry = RemoteRegistry::new();
+        let catalog = Arc::new(MarketCatalog::new());
+        catalog.set_indices(&[("https://market.example/i.json".to_owned(), index_document())]);
+        register_market_methods(
+            &mut registry,
+            &catalog,
+            &Arc::new(crate::boot::plugin_entries::Registry::new()),
+        );
+        let listed = registry
+            .dispatch(
+                NAMESPACE,
+                "listIndexes",
+                RemoteCall {
+                    args: json!({}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("list");
+        assert_eq!(listed[0]["url"], json!("https://market.example/i.json"));
+        assert_eq!(listed[0]["title"], json!({ "en": "Example Market" }));
+        assert!(listed[0].get("description").is_none());
+        assert_eq!(listed[0].get("error"), None, "a parsed index has no error");
+    }
+
+    #[tokio::test]
+    async fn read_entry_detail_is_none_without_a_document_source() {
+        let mut registry = RemoteRegistry::new();
+        let catalog = Arc::new(MarketCatalog::new());
+        catalog.set_indices(&[("https://market.example/i.json".to_owned(), index_document())]);
+        catalog.set_fetcher(Arc::new(|_url, _max| {
+            crate::boot::market_net::FetchedBody::status(404)
+        }));
+        register_market_methods(
+            &mut registry,
+            &catalog,
+            &Arc::new(crate::boot::plugin_entries::Registry::new()),
+        );
+        let detail = registry
+            .dispatch(
+                NAMESPACE,
+                "readEntryDetail",
+                RemoteCall {
+                    args: json!({
+                        "url": "https://market.example/i.json",
+                        "name": "@scope/dsh-foo",
+                        "version": "1.0.0",
+                        "language": "en",
+                    }),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("detail");
+        assert_eq!(detail, json!({ "status": "none" }));
+        let missing = registry
+            .dispatch(
+                NAMESPACE,
+                "readEntryDetail",
+                RemoteCall {
+                    args: json!({
+                        "url": "https://market.example/i.json",
+                        "name": "@scope/missing",
+                        "version": "1.0.0",
+                        "language": "en",
+                    }),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect_err("unknown plugin");
+        assert!(
+            missing.to_string().contains("plugin-market/unknown-plugin"),
+            "{missing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_entry_detail_uses_a_fetched_readme() {
+        let mut registry = RemoteRegistry::new();
+        let catalog = Arc::new(MarketCatalog::new());
+        catalog.set_fetcher(Arc::new(|url, _max| {
+            if url.contains("README.md") {
+                crate::boot::market_net::FetchedBody::ok(b"# fetched\n".to_vec())
+            } else {
+                crate::boot::market_net::FetchedBody::status(404)
+            }
+        }));
+        register_market_methods(
+            &mut registry,
+            &catalog,
+            &Arc::new(crate::boot::plugin_entries::Registry::new()),
+        );
+        let set = registry
+            .dispatch(
+                NAMESPACE,
+                "setIndexes",
+                RemoteCall {
+                    args: json!({
+                        "indexes": [{ "url": "https://market.example/i.json" }]
+                    }),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await;
+        // The index body is not a README. Point the fetcher at the index document first.
+        let _ = set;
+        catalog.set_fetcher(Arc::new(|url, _max| {
+            if url == "https://market.example/i.json" {
+                crate::boot::market_net::FetchedBody::ok(
+                    serde_json::to_vec(&index_document()).expect("json"),
+                )
+            } else if url.contains("README.md") {
+                crate::boot::market_net::FetchedBody::ok(b"# fetched\n".to_vec())
+            } else {
+                crate::boot::market_net::FetchedBody::status(404)
+            }
+        }));
+        let set = registry
+            .dispatch(
+                NAMESPACE,
+                "setIndexes",
+                RemoteCall {
+                    args: json!({
+                        "indexes": [{ "url": "https://market.example/i.json" }]
+                    }),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("set");
+        assert_eq!(set["indexes"], json!(1));
+        let detail = registry
+            .dispatch(
+                NAMESPACE,
+                "readEntryDetail",
+                RemoteCall {
+                    args: json!({
+                        "url": "https://market.example/i.json",
+                        "name": "@scope/dsh-foo",
+                        "version": "1.0.0",
+                        "language": "en",
+                    }),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("detail");
+        assert_eq!(detail["status"], "found");
+        assert_eq!(detail["origin"], "readme");
+        assert_eq!(detail["markdown"], "# fetched\n");
+        assert!(detail["document"].as_str().is_some_and(|id| !id.is_empty()));
     }
 }

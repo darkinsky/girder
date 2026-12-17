@@ -890,3 +890,272 @@ impl SettingsSchemaRegistry {
         Ok(out)
     }
 }
+
+/// Project `schema` into a JSON Schema document.
+///
+/// Open objects stay open. A required null is still missing, so the caller also runs [`resolve`].
+#[must_use]
+pub fn project_json_schema(schema: &Schema) -> Value {
+    project_json(schema)
+}
+
+/// Refuse `value` when the projected schema does.
+///
+/// # Errors
+///
+/// The value fails a type, bound, required key, or composition the projection states.
+pub fn check_json_schema(value: &Value, schema: &Schema) -> Result<(), String> {
+    validate_json_schema(&project_json(schema), value, "$")
+}
+
+/// Validate `value` against a JSON Schema this crate knows how to read.
+///
+/// # Errors
+///
+/// A keyword this function implements is not satisfied.
+pub fn validate_json_schema(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if value.is_null() {
+        if schema.get("const").is_some() && schema.get("const") != Some(&Value::Null) {
+            return Err(format!(
+                "{path} must be {}, got null",
+                schema.get("const").unwrap_or(&Value::Null)
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) {
+        if branches
+            .iter()
+            .any(|branch| validate_json_schema(branch, value, path).is_ok())
+        {
+            return Ok(());
+        }
+        return Err(format!("{path} matches no alternative"));
+    }
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            validate_json_schema(branch, value, path)?;
+        }
+    }
+    if let Some(expected) = schema.get("const")
+        && expected != value
+    {
+        return Err(format!("{path} must be {expected}, got {value}"));
+    }
+    if let Some(kind) = schema.get("type").and_then(Value::as_str) {
+        match kind {
+            "string" => {
+                let Some(text) = value.as_str() else {
+                    return Err(format!("{path} must be a string"));
+                };
+                let length = text.chars().count() as f64;
+                check_json_number(schema, "minLength", "maxLength", length, path, "string length")?;
+            }
+            "number" => {
+                let Some(number) = value.as_f64() else {
+                    return Err(format!("{path} must be a number"));
+                };
+                check_json_number(schema, "minimum", "maximum", number, path, "number")?;
+            }
+            "integer" => {
+                let Some(number) = value.as_f64() else {
+                    return Err(format!("{path} must be a number"));
+                };
+                if number < 0.0 || number.fract() != 0.0 {
+                    return Err(format!(
+                        "{path} must be a non-negative integer, got {number}"
+                    ));
+                }
+                check_json_number(schema, "minimum", "maximum", number, path, "number")?;
+            }
+            "boolean" => {
+                if !value.is_boolean() {
+                    return Err(format!("{path} must be a boolean"));
+                }
+            }
+            "array" => {
+                let Some(items) = value.as_array() else {
+                    return Err(format!("{path} must be an array"));
+                };
+                if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+                    && (items.len() as u64) < min
+                {
+                    return Err(format!("{path} must contain at least {min} items"));
+                }
+                if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+                    && (items.len() as u64) > max
+                {
+                    return Err(format!("{path} must contain at most {max} items"));
+                }
+                if let Some(item_schema) = schema.get("items") {
+                    for (index, item) in items.iter().enumerate() {
+                        validate_json_schema(item_schema, item, &format!("{path}[{index}]"))?;
+                    }
+                }
+                if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+                    if items.len() != prefix.len() {
+                        return Err(format!(
+                            "{path} must contain {} items, got {}",
+                            prefix.len(),
+                            items.len()
+                        ));
+                    }
+                    for (index, item_schema) in prefix.iter().enumerate() {
+                        validate_json_schema(
+                            item_schema,
+                            &items[index],
+                            &format!("{path}[{index}]"),
+                        )?;
+                    }
+                }
+            }
+            "object" => {
+                let Some(object) = value.as_object() else {
+                    return Err(format!("{path} must be an object"));
+                };
+                let properties = schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                    for name in required.iter().filter_map(Value::as_str) {
+                        match object.get(name) {
+                            None | Some(Value::Null) => {
+                                return Err(format!("{path}.{name} is required"));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                let additional = schema.get("additionalProperties").unwrap_or(&Value::Bool(true));
+                for (key, item) in object {
+                    if let Some(property) = properties.get(key) {
+                        validate_json_schema(property, item, &json_path(path, key))?;
+                    } else if additional == &Value::Bool(false) {
+                        return Err(format!("{path}.{key} is not allowed"));
+                    } else if additional.is_object() {
+                        validate_json_schema(additional, item, &json_path(path, key))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_json_number(
+    schema: &Value,
+    min_key: &str,
+    max_key: &str,
+    measured: f64,
+    path: &str,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(min) = schema.get(min_key).and_then(Value::as_f64)
+        && measured < min
+    {
+        return Err(format!(
+            "{path} {label} must be at least {min}, got {measured}"
+        ));
+    }
+    if let Some(max) = schema.get(max_key).and_then(Value::as_f64)
+        && measured > max
+    {
+        return Err(format!(
+            "{path} {label} must be at most {max}, got {measured}"
+        ));
+    }
+    Ok(())
+}
+
+fn json_path(path: &str, key: &str) -> String {
+    if path == "$" {
+        format!("$.{key}")
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn project_json(schema: &Schema) -> Value {
+    let mut document = match &schema.kind {
+        Kind::Any => serde_json::json!({}),
+        Kind::Never => serde_json::json!({ "not": {} }),
+        Kind::String => serde_json::json!({ "type": "string" }),
+        Kind::Number => serde_json::json!({ "type": "number" }),
+        Kind::Natural => serde_json::json!({ "type": "integer", "minimum": 0 }),
+        Kind::Percent => serde_json::json!({ "type": "number", "minimum": 0, "maximum": 1 }),
+        Kind::Boolean => serde_json::json!({ "type": "boolean" }),
+        Kind::Const(value) => serde_json::json!({ "const": value }),
+        Kind::List => serde_json::json!({ "type": "array" }),
+        Kind::Array(inner) => serde_json::json!({ "type": "array", "items": project_json(inner) }),
+        Kind::Tuple(items) => serde_json::json!({
+            "type": "array",
+            "prefixItems": items.iter().map(project_json).collect::<Vec<_>>(),
+            "minItems": items.len(),
+            "maxItems": items.len(),
+        }),
+        Kind::Union(parts) => {
+            serde_json::json!({ "anyOf": parts.iter().map(project_json).collect::<Vec<_>>() })
+        }
+        Kind::Intersect(parts) => {
+            serde_json::json!({ "allOf": parts.iter().map(project_json).collect::<Vec<_>>() })
+        }
+        Kind::Record(inner) => serde_json::json!({
+            "type": "object",
+            "additionalProperties": project_json(inner),
+        }),
+        Kind::Dict { entries, closed } => {
+            let mut properties = Map::new();
+            let mut required = Vec::new();
+            for (name, entry) in entries {
+                if entry.required {
+                    required.push(Value::String(name.clone()));
+                }
+                properties.insert(name.clone(), project_json(entry));
+            }
+            let mut object = Map::new();
+            object.insert("type".to_owned(), serde_json::json!("object"));
+            object.insert("properties".to_owned(), Value::Object(properties));
+            object.insert("additionalProperties".to_owned(), serde_json::json!(!closed));
+            if !required.is_empty() {
+                object.insert("required".to_owned(), Value::Array(required));
+            }
+            Value::Object(object)
+        }
+    };
+    if let Some(object) = document.as_object_mut() {
+        match &schema.kind {
+            Kind::String => {
+                if let Some(min) = schema.min {
+                    object.insert("minLength".to_owned(), serde_json::json!(min));
+                }
+                if let Some(max) = schema.max {
+                    object.insert("maxLength".to_owned(), serde_json::json!(max));
+                }
+            }
+            Kind::Number | Kind::Natural | Kind::Percent => {
+                if let Some(min) = schema.min {
+                    let current = object.get("minimum").and_then(Value::as_f64);
+                    if current.is_none_or(|current| min > current) {
+                        object.insert("minimum".to_owned(), serde_json::json!(min));
+                    }
+                }
+                if let Some(max) = schema.max {
+                    object.insert("maximum".to_owned(), serde_json::json!(max));
+                }
+            }
+            Kind::Array(_) | Kind::List => {
+                if let Some(min) = schema.min {
+                    object.insert("minItems".to_owned(), serde_json::json!(min));
+                }
+                if let Some(max) = schema.max {
+                    object.insert("maxItems".to_owned(), serde_json::json!(max));
+                }
+            }
+            _ => {}
+        }
+    }
+    document
+}

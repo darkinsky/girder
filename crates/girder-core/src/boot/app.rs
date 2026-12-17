@@ -24,18 +24,10 @@
 //!
 //! # What this workspace already covers, and where the holes are
 //!
-//! [`crate::boot::install`] (2,102 lines) ports the *admission* family: install specs, registries,
-//! failure classification, the exemption file (`readProfileCompatibility`,
-//! `validatePluginVersionExemption`, `isExactPluginVersion`), semver precedence, and
-//! `assertBundlePlatform`/`isWsl`. [`crate::boot::loader`] (1,908) ports the *loader* family:
-//! entry trees, patch overlays (`applyPatches`, `PatchIndex`, `routeJournal`), the change journal,
-//! `reconcile`, `assignIds`, and the config-file write plan. [`crate::settings::config`] composes layered
-//! entry lists. A symbol grep across the workspace finds **no** counterpart for `parseEnv`,
-//! `loadLayeredEnv`, `isBootstrapOnly`, `loadOptionalPatches`/`loadOverlayPatches`,
-//! `bundlePatchFiles`, `resolveProfileDir`, `initProfile`, `PROFILE_PATCH_FILENAME`,
-//! `RETIRED_BUNDLES`/`PROFILE_TEMPLATES`, `resolveTelemetryPatch`, `readProfilePlugins`,
-//! `reconcileProfilePlugins`, `auditStartupEntries`, `requiredStartupEntryIds`,
-//! `evaluatePluginCompatibility`, `captureStartupComposition`, or for `config-editor`'s edit plan.
+//! [`crate::boot::install`] ports the admission family: install specs, registries, failure
+//! classification, the exemption file, semver precedence, and bundle-platform checks.
+//! [`crate::boot::loader`] ports entry trees, patch overlays, the change journal, and the
+//! config-file write plan. The portable decisions from this package live in the table below.
 //!
 //! The largest hole is not a gap in size but in *kind*: `app-boot`'s 5,449 lines are 1,265 lines of
 //! Node module interception (`resolver.ts` and its service — patching `Module._resolveFilename`
@@ -75,11 +67,11 @@
 //!   `Module._resolveFilename`; it is the Node host, not a decision about data. Same for
 //!   `installRuntimeInterception`, `loader.resolveSync` in `package-meta.ts`, and the `import()`
 //!   pipeline in `collect.ts`.
-//! - **`config-schema/*`.** `projector.ts` (455 lines) is a Schemastery-graph walker whose every
-//!   interesting branch asks `ajv` whether a default validates (`validator.validate(core,
-//!   fallback.value)`), and `pattern.ts` asks `@eslint-community/regexpp` for an AST. Porting the
-//!   walker without either dependency would not be the same walker; [`crate::settings::config_schema`]
-//!   already owns validation semantics, which is the part a backend needs.
+//! - **`config-schema/*`.** `projector.ts` (455 lines) is a Schemastery-graph walker, and
+//!   `pattern.ts` asks `@eslint-community/regexpp` for an AST. Host-visible rejection of an invalid
+//!   config document is [`crate::boot::json_schema`]: it projects the schemastery schema this crate
+//!   already builds and rejects a value `ajv` would reject on those paths. The Cordis graph walk
+//!   stays with the service host.
 //! - **Everything that touches `Context`/`Fiber`.** `boot`, `mountRootInclude`,
 //!   `installFailLoud`, `prepareProfileEntries`, `captureStartupComposition`, `reconcile`.
 //!   [`crate::boot`] and [`crate::boot::stages`] are this build's own answer to the same problem in
@@ -120,7 +112,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 // ============================================================================================
 // `.env` name policy — upstream `index.ts`

@@ -137,13 +137,31 @@ pub fn is_skipped_dir(name: &str) -> bool {
 /// and iterate deterministically.
 #[must_use]
 pub fn snapshot(root: &Path) -> BTreeMap<String, (u64, u64)> {
+    snapshot_filtered(root, is_skipped_dir)
+}
+
+/// [`snapshot`] with a caller-chosen directory filter.
+///
+/// The workspace watcher keeps [`is_skipped_dir`]. HMR passes its own predicate so `cache`, `data`,
+/// and dot directories are ignored without changing what a workspace scan reports.
+#[must_use]
+pub fn snapshot_filtered(
+    root: &Path,
+    skip_dir: fn(&str) -> bool,
+) -> BTreeMap<String, (u64, u64)> {
     let mut entries = BTreeMap::new();
-    walk(root, root, 0, &mut entries);
+    walk(root, root, 0, skip_dir, &mut entries);
     entries
 }
 
 /// Depth-first walk that fills `entries` with `root`-relative keys.
-fn walk(root: &Path, dir: &Path, depth: usize, entries: &mut BTreeMap<String, (u64, u64)>) {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    skip_dir: fn(&str) -> bool,
+    entries: &mut BTreeMap<String, (u64, u64)>,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -159,13 +177,13 @@ fn walk(root: &Path, dir: &Path, depth: usize, entries: &mut BTreeMap<String, (u
             continue;
         };
         if metadata.is_dir() {
-            if is_skipped_dir(&entry.file_name().to_string_lossy()) {
+            if skip_dir(&entry.file_name().to_string_lossy()) {
                 continue;
             }
             // A zero stamp, deliberately: see the note on this function about parent-directory
             // mtime churn producing duplicate reports for a change already covered by its child.
             entries.insert(key, (0, 0));
-            walk(root, &path, depth + 1, entries);
+            walk(root, &path, depth + 1, skip_dir, entries);
         } else if metadata.is_file() {
             entries.insert(key, (mtime_millis(&metadata), metadata.len()));
         }
@@ -226,6 +244,8 @@ pub struct PollingWatcher {
     workspace: PathBuf,
     /// Advisory interval between scans; see the module docs for what it does and does not control.
     interval: Duration,
+    /// Directories this watcher does not descend into.
+    skip_dir: fn(&str) -> bool,
     /// The snapshot the next [`scan`](Self::scan) compares against.
     previous: Option<BTreeMap<String, (u64, u64)>>,
 }
@@ -247,9 +267,19 @@ impl PollingWatcher {
     /// pre-existing file would be announced as `Created`. Call it once at startup.
     #[must_use]
     pub fn new(workspace: PathBuf, interval: Duration) -> Self {
+        Self::with_skip(workspace, interval, is_skipped_dir)
+    }
+
+    /// A watcher that prunes directories `skip_dir` names.
+    ///
+    /// [`new`](Self::new) uses [`is_skipped_dir`]. A hot-reload watch passes the HMR ignore policy
+    /// instead, so the two observers do not share a skip list.
+    #[must_use]
+    pub fn with_skip(workspace: PathBuf, interval: Duration, skip_dir: fn(&str) -> bool) -> Self {
         Self {
             workspace,
             interval,
+            skip_dir,
             previous: None,
         }
     }
@@ -284,7 +314,7 @@ impl PollingWatcher {
     /// [`ChangeKind::Created`], the reverse is [`ChangeKind::Removed`], and a path whose
     /// `(mtime, size)` pair differs is [`ChangeKind::Modified`].
     pub fn scan(&mut self) -> Vec<Change> {
-        let current = snapshot(&self.workspace);
+        let current = snapshot_filtered(&self.workspace, self.skip_dir);
         let changes = match self.previous.take() {
             None => Vec::new(),
             Some(previous) => diff(&previous, &current),

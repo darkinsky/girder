@@ -306,7 +306,7 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
                 .list_bundles()
                 .into_iter()
                 .find(|bundle| bundle.get("name").and_then(Value::as_str) == Some(name));
-            let Some(installed) = installed else {
+            let Some(_installed) = installed else {
                 return Ok(json!({
                     "status": "refused",
                     "problem": "not-updatable",
@@ -314,12 +314,11 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
                     "attempts": [],
                 }));
             };
-            Ok(json!({
-                "status": "accepted",
-                "version": installed.get("version").cloned().unwrap_or(Value::Null),
-                "versions": [installed.get("version").cloned().unwrap_or(Value::Null)],
-                "attempts": [],
-            }))
+            let owned = name.to_owned();
+            let joined = tokio::task::spawn_blocking(move || entries.list_published_versions(&owned))
+                .await
+                .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            Ok(joined)
         })
     });
     let details = Arc::clone(entries);
@@ -327,10 +326,10 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
         let entries = Arc::clone(&details);
         Box::pin(async move {
             let name = required_text(&call.args, "name", "readBundleDetail")?;
-            let _language = required_text(&call.args, "language", "readBundleDetail")?;
-            entries.bundle_detail(name).ok_or_else(|| {
-                crate::api::remote::RemoteError::Failed(format!("No such bundle: {name}"))
-            })
+            let language = required_text(&call.args, "language", "readBundleDetail")?;
+            entries
+                .bundle_detail(name, language)
+                .map_err(crate::api::remote::RemoteError::Failed)
         })
     });
     let inspecting = Arc::clone(entries);
@@ -409,8 +408,25 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let enabled = call.args.get("enabled").and_then(Value::as_bool);
+            let approved = call
+                .args
+                .get("approvedBuilds")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
             let joined = tokio::task::spawn_blocking(move || {
-                entries.install_request(&spec, request_id.as_deref(), registry.as_deref(), enabled)
+                entries.install_request_approved(
+                    &spec,
+                    request_id.as_deref(),
+                    registry.as_deref(),
+                    enabled,
+                    approved.as_deref(),
+                )
             })
             .await
             .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
@@ -422,15 +438,21 @@ pub fn register_plugin_manager_methods(registry: &mut RemoteRegistry, entries: &
         let entries = Arc::clone(&updating);
         Box::pin(async move {
             let name = required_text(&call.args, "name", "updateBundle")?.to_owned();
+            let version = call
+                .args
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let spec = call
                 .args
                 .get("spec")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let joined =
-                tokio::task::spawn_blocking(move || entries.update_bundle(&name, spec.as_deref()))
-                    .await
-                    .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
+            let joined = tokio::task::spawn_blocking(move || {
+                entries.update_bundle(&name, version.as_deref(), spec.as_deref())
+            })
+            .await
+            .map_err(|error| crate::api::remote::RemoteError::Failed(error.to_string()))?;
             Ok(joined)
         })
     });
@@ -732,6 +754,7 @@ mod tests {
             r#"{"name":"rpc-plugin","version":"1.0.0","dsh":{"bundle":{}}}"#,
         )
         .expect("manifest");
+        std::fs::write(package.join("README.md"), "# RPC plugin\n").expect("readme");
         let mut entries = Registry::new();
         entries.insert(crate::boot::plugin_entries::Entry {
             entry_id: "cli".to_owned(),
@@ -753,7 +776,7 @@ mod tests {
             )
             .await
             .expect("cancel");
-        assert_eq!(cancelled["code"], "no_install");
+        assert_eq!(cancelled["status"], "not-running");
         let installed = registry
             .dispatch(
                 NAMESPACE,
@@ -783,6 +806,39 @@ mod tests {
             .await
             .expect("wait");
         assert_eq!(waited["target"], "rpc-plugin", "{waited}");
+        let versions = registry
+            .dispatch(
+                NAMESPACE,
+                "listVersions",
+                RemoteCall {
+                    args: json!({"name": "rpc-plugin"}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("versions");
+        assert_eq!(versions["status"], "refused", "{versions}");
+        assert!(
+            versions["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("neither from a registry"),
+            "{versions}"
+        );
+        let detail = registry
+            .dispatch(
+                NAMESPACE,
+                "readBundleDetail",
+                RemoteCall {
+                    args: json!({"name": "rpc-plugin", "language": "en"}),
+                    peer: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("detail");
+        assert_eq!(detail["status"], "found", "{detail}");
+        assert_eq!(detail["origin"], "readme");
+        assert_eq!(detail["markdown"], "# RPC plugin\n");
         let exact = registry
             .dispatch(
                 NAMESPACE,

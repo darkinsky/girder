@@ -66,6 +66,18 @@ impl crate::Event for PluginUpdateState {
     type Args = serde_json::Value;
 }
 
+/// One manager invocation started or settled — upstream `plugin-manager/operation`.
+///
+/// Upstream delivers this with `parallel` so a slow subscriber cannot delay the management
+/// result. This bus emits it: listeners still see the same record, and a missing subscriber
+/// changes nothing about the result.
+pub struct PluginOperation;
+
+impl crate::Event for PluginOperation {
+    const NAME: &'static str = "plugin-manager/operation";
+    type Args = serde_json::Value;
+}
+
 /// One row in the profile a plugin entry may be addressed by.
 ///
 /// Upstream's `readProfilePatches` output, reduced to the fields the address check reads. A profile
@@ -230,9 +242,12 @@ pub struct Registry {
     owner: std::sync::Mutex<Option<String>>,
     enabled: std::sync::Mutex<Enablement>,
     jobs: std::sync::Mutex<InstallBook>,
+    operations: std::sync::atomic::AtomicU64,
     live: std::sync::Mutex<crate::boot::plugin_runtime::LiveRuntime>,
     model_tools: std::sync::Mutex<Option<std::sync::Arc<crate::core::tools::ToolRegistry>>>,
     published: std::sync::Mutex<Vec<String>>,
+    /// Empty means [`crate::boot::pnpm_host::configured_command`].
+    pnpm_command: std::sync::Mutex<String>,
 }
 
 /// Installs this process has started, newest last.
@@ -248,6 +263,10 @@ struct InstallJob {
     status: String,
     result: Option<serde_json::Value>,
     control: crate::boot::plugin_fetch::FetchControl,
+    /// The caller supplied a request id, so progress events name this job.
+    announce: bool,
+    /// The registry this attempt asks, when the caller named one.
+    registry: Option<String>,
 }
 
 impl Registry {
@@ -255,6 +274,29 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The `pnpm` executable later installs and version listings run.
+    ///
+    /// Tests pass a missing path or a fixture script. An empty command restores the process default.
+    pub fn set_pnpm_command(&self, command: impl Into<String>) {
+        *self
+            .pnpm_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = command.into();
+    }
+
+    fn pnpm_command(&self) -> String {
+        let command = self
+            .pnpm_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if command.is_empty() {
+            crate::boot::pnpm_host::configured_command()
+        } else {
+            command
+        }
     }
 
     /// Adds one installed plugin.
@@ -307,13 +349,12 @@ impl Registry {
         }
     }
 
-    /// Records whether `id` should run, and reports the outcome `setPluginEnabled` returns.
+    /// Records whether `id` should run, without announcing the change.
     ///
     /// A compiled entry has no module cache to replace, so a saved choice answers
     /// `restart-required`. A bundle this process loaded is started or stopped by
     /// [`Self::set_bundle_enabled`] instead, and [`Self::list`] reports that fiber.
-    #[must_use]
-    pub fn set_plugin_enabled(&self, id: &str, enabled: bool) -> serde_json::Value {
+    fn write_plugin_enabled(&self, id: &str, enabled: bool) -> serde_json::Value {
         let (entry, rows) = {
             let inventory = self
                 .inventory
@@ -352,9 +393,6 @@ impl Registry {
         }
         drop(state);
         let _ = self.persist_profile();
-        if changed {
-            self.notify_changed("enable", id);
-        }
         serde_json::json!({
             "changed": changed,
             "application": "restart-required",
@@ -363,6 +401,29 @@ impl Registry {
             "target": id,
             "enabled": enabled,
         })
+    }
+
+    /// Records whether `id` should run and announces `plugin-manager/operation`.
+    ///
+    /// A compiled entry has no module cache to replace, so a saved choice answers
+    /// `restart-required`.
+    #[must_use]
+    pub fn set_plugin_enabled(&self, id: &str, enabled: bool) -> serde_json::Value {
+        let result = self.write_plugin_enabled(id, enabled);
+        let known = result
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+            != Some("unknown-plugin");
+        let target = known.then(|| operation_target("plugin", id)).flatten();
+        self.publish_operation(
+            "plugin",
+            "enable",
+            target.as_deref(),
+            Some(enabled),
+            None,
+            &result,
+        );
+        result
     }
 
     /// The exemptions `listVersionExemptions` answers.
@@ -425,24 +486,56 @@ impl Registry {
         ) {
             Ok(next) => next,
             Err(error) => {
-                return failed_exemption(package_version, enabled, &error.to_string());
+                drop(state);
+                let failed = failed_exemption(package_version, enabled, &error.to_string());
+                let (target, version) = exemption_identity(package_version, runtime_version);
+                self.publish_operation(
+                    "bundle",
+                    "enable",
+                    target.as_deref(),
+                    Some(enabled),
+                    version.as_deref(),
+                    &failed,
+                );
+                return failed;
             }
         };
         let changed = next != before;
         if changed {
             if let Err(error) = store_compatibility(&mut state, &next) {
-                return failed_exemption(package_version, enabled, &error);
+                drop(state);
+                let failed = failed_exemption(package_version, enabled, &error);
+                let (target, version) = exemption_identity(package_version, runtime_version);
+                self.publish_operation(
+                    "bundle",
+                    "enable",
+                    target.as_deref(),
+                    Some(enabled),
+                    version.as_deref(),
+                    &failed,
+                );
+                return failed;
             }
-            self.notify_changed("version-exemption", package_version);
         }
-        serde_json::json!({
+        drop(state);
+        let result = serde_json::json!({
             "changed": changed,
             "application": "restart-required",
             "restartReason": "no-hmr",
             "stage": "enable",
             "target": package_version,
             "enabled": enabled,
-        })
+        });
+        let (target, version) = exemption_identity(package_version, runtime_version);
+        self.publish_operation(
+            "bundle",
+            "enable",
+            target.as_deref(),
+            Some(enabled),
+            version.as_deref(),
+            &result,
+        );
+        result
     }
 
     /// Names the entry that is asking, so it reports itself as management-required.
@@ -456,34 +549,92 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry_id.into());
     }
 
-    fn notify_changed(&self, reason: &str, target: &str) {
-        if let Some(bus) = crate::session::event_bus() {
-            bus.emit::<PluginManagerChanged>(serde_json::json!({
-                "reason": reason,
-                "target": target,
-            }));
-            // Install/update progress events share the same bus so UI surfaces that only listen for
-            // install-log / update-state still learn about profile mutations that advance those jobs.
-            if reason.contains("install") {
-                bus.emit::<PluginInstallState>(serde_json::json!({
-                    "reason": reason,
-                    "target": target,
-                    "state": "idle",
-                }));
-                bus.emit::<PluginInstallLog>(serde_json::json!({
-                    "reason": reason,
-                    "target": target,
-                    "line": format!("{reason}: {target}"),
-                }));
-            }
-            if reason.contains("update") || reason.contains("version") {
-                bus.emit::<PluginUpdateState>(serde_json::json!({
-                    "reason": reason,
-                    "target": target,
-                    "state": "idle",
-                }));
-            }
+    fn notify_changed(&self, reason: &str) {
+        if !matches!(reason, "plugin" | "bundle" | "install" | "remove") {
+            return;
         }
+        if let Some(bus) = crate::session::event_bus() {
+            // Upstream `PluginChange` is only `{ reason }`. Install and update progress travel on
+            // their own events, and only while a request id is live.
+            bus.emit::<PluginManagerChanged>(serde_json::json!({ "reason": reason }));
+        }
+    }
+
+    fn publish_operation(
+        &self,
+        reason: &str,
+        stage: &str,
+        target: Option<&str>,
+        enabled: Option<bool>,
+        version: Option<&str>,
+        result: &serde_json::Value,
+    ) {
+        self.notify_changed(reason);
+        let Some(bus) = crate::session::event_bus() else {
+            return;
+        };
+        let id = self
+            .operations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let mut facts = serde_json::json!({
+            "id": format!("op-{id}"),
+            "time": utc_now(),
+            "reason": reason,
+            "stage": stage,
+            "target": target,
+            "phase": "started",
+        });
+        if let Some(enabled) = enabled {
+            facts["enabled"] = serde_json::json!(enabled);
+        }
+        if let Some(version) = version.filter(|version| !version.is_empty() && version.len() <= 128)
+        {
+            facts["version"] = serde_json::json!(version);
+        }
+        bus.emit::<PluginOperation>(facts.clone());
+        facts["time"] = serde_json::json!(utc_now());
+        facts["phase"] = serde_json::json!("settled");
+        if let Some(stage) = result.get("stage").and_then(serde_json::Value::as_str) {
+            facts["stage"] = serde_json::json!(stage);
+        }
+        let settled_target = result
+            .get("bundle")
+            .and_then(serde_json::Value::as_str)
+            .map(|bundle| install_operation_target(bundle))
+            .unwrap_or_else(|| target.map(str::to_owned));
+        facts["target"] = match settled_target {
+            Some(value) => serde_json::Value::String(value),
+            None => serde_json::Value::Null,
+        };
+        facts["application"] = result
+            .get("application")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        facts["changed"] = result
+            .get("changed")
+            .cloned()
+            .unwrap_or(serde_json::Value::Bool(false));
+        if let Some(code) = result
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+        {
+            facts["errorCode"] = serde_json::json!(code);
+        }
+        if let Some(restart) = result
+            .get("restartReason")
+            .and_then(serde_json::Value::as_str)
+        {
+            facts["restartReason"] = serde_json::json!(restart);
+        }
+        if let Some(version) = result
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .filter(|version| !version.is_empty() && version.len() <= 128)
+        {
+            facts["version"] = serde_json::json!(version);
+        }
+        bus.emit::<PluginOperation>(facts);
     }
 
     /// Every entry, in id order so two runs agree.
@@ -634,6 +785,55 @@ impl Registry {
         self.install_request(spec, None, None, None)
     }
 
+    /// Published versions newer than an installed registry package.
+    ///
+    /// A path or git install is `not-updatable` and does not spawn `pnpm`. A registry install runs
+    /// `pnpm view`. A missing `pnpm` is `pnpm-missing` inside the refusal reason.
+    #[must_use]
+    pub fn list_published_versions(&self, name: &str) -> serde_json::Value {
+        let (version, spec, profile) = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match inventory.bundles.iter().find(|bundle| bundle.name == name) {
+                Some(bundle) => (
+                    bundle.version.clone(),
+                    bundle.spec.clone(),
+                    inventory.profile.clone(),
+                ),
+                None => {
+                    return serde_json::json!({
+                        "status": "refused",
+                        "problem": "not-updatable",
+                        "reason": crate::boot::pnpm_host::refusal_reason(name, "not-installed"),
+                        "attempts": [],
+                    });
+                }
+            }
+        };
+        match crate::boot::pnpm_host::version_target(name, &version, &spec) {
+            crate::boot::pnpm_host::VersionTarget::Refused(kind) => serde_json::json!({
+                "status": "refused",
+                "problem": "not-updatable",
+                "reason": crate::boot::pnpm_host::refusal_reason(name, kind),
+                "attempts": [],
+            }),
+            crate::boot::pnpm_host::VersionTarget::Registry { installed } => {
+                let cwd = profile.unwrap_or_else(std::env::temp_dir);
+                crate::boot::pnpm_host::list_versions(
+                    &self.pnpm_command(),
+                    &cwd,
+                    name,
+                    &installed,
+                    None,
+                    &self.version_exemption_table(),
+                    env!("CARGO_PKG_VERSION"),
+                )
+            }
+        }
+    }
+
     /// Installs `spec`, recording a job `waitForInstall` and `cancelInstall` can see.
     ///
     /// A path is copied. A tarball is extracted, a git spec is cloned, and a registry spec is
@@ -648,19 +848,36 @@ impl Registry {
         registry: Option<&str>,
         enabled: Option<bool>,
     ) -> serde_json::Value {
-        let control = match self.open_job(spec, request_id) {
+        self.install_request_approved(spec, request_id, registry, enabled, None)
+    }
+
+    /// [`install_request`](Self::install_request), and approve `approved` build scripts first.
+    ///
+    /// A name that is not still pending is `stale-approval` and `pnpm` does not run.
+    #[must_use]
+    pub fn install_request_approved(
+        &self,
+        spec: &str,
+        request_id: Option<&str>,
+        registry: Option<&str>,
+        enabled: Option<bool>,
+        approved: Option<&[String]>,
+    ) -> serde_json::Value {
+        let control = match self.open_job(spec, request_id, registry) {
             Ok(control) => control,
             Err(refusal) => return refusal,
         };
-        let outcome = self.perform_install(spec, registry, enabled, &control);
+        let outcome = self.perform_install(spec, registry, enabled, approved, &control);
         self.finish_job(&control.id, &outcome);
-        if outcome
-            .get("application")
-            .and_then(serde_json::Value::as_str)
-            != Some("failed")
-        {
-            self.notify_changed("install", spec);
-        }
+        let version = outcome.get("version").and_then(serde_json::Value::as_str);
+        self.publish_operation(
+            "install",
+            "install",
+            operation_target("install", spec).as_deref(),
+            Some(enabled != Some(false)),
+            version,
+            &outcome,
+        );
         outcome
     }
 
@@ -669,19 +886,49 @@ impl Registry {
         spec: &str,
         registry: Option<&str>,
         enabled: Option<bool>,
+        approved: Option<&[String]>,
         control: &crate::boot::plugin_fetch::FetchControl,
     ) -> serde_json::Value {
         let parsed = match crate::boot::install::parse_install_spec(spec) {
             Ok(parsed) => parsed,
             Err(error) => return failed_install(spec, &error.reason),
         };
-        self.set_stage(&control.id, "fetch");
-        let materialized = match crate::boot::plugin_fetch::materialize(&parsed, registry, control)
+        let profile = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .profile
+            .clone();
+        if let Some(names) = approved
+            && !names.is_empty()
         {
+            let Some(dir) = profile.as_ref() else {
+                return failed_coded(spec, "stale-approval");
+            };
+            if let Err(error) = crate::boot::pnpm_host::approve_builds(dir, names) {
+                return failed_coded(spec, &error);
+            }
+        }
+        self.set_stage(&control.id, "fetch");
+        let materialized = match materialize_for_install(
+            &parsed,
+            spec,
+            registry,
+            &profile,
+            &self.pnpm_command(),
+            control,
+        ) {
             Ok(materialized) => materialized,
             Err(error) => return failed_install(spec, &error),
         };
         let path = materialized.directory.display().to_string();
+        self.set_stage(&control.id, "applying");
+        if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(cleanup) = &materialized.cleanup {
+                let _ = std::fs::remove_dir_all(cleanup);
+            }
+            return failed_install(spec, "the install was cancelled");
+        }
         let manifest = match read_bundle_manifest(std::path::Path::new(&path)) {
             Ok(manifest) => manifest,
             Err(error) => {
@@ -773,7 +1020,7 @@ impl Registry {
         }
         drop(inventory);
         if enabled == Some(false) {
-            let _ = self.set_plugin_enabled(&entry_id, false);
+            let _ = self.write_plugin_enabled(&entry_id, false);
         }
         if let Some(cleanup) = &materialized.cleanup {
             let _ = std::fs::remove_dir_all(cleanup);
@@ -793,6 +1040,10 @@ impl Registry {
         };
         let application = outcome.application;
         let mut change = installed_change("install", &manifest.name, application, outcome.reason);
+        change["bundle"] = serde_json::json!(manifest.name);
+        if !manifest.version.is_empty() {
+            change["version"] = serde_json::json!(manifest.version);
+        }
         change["runtime"] = serde_json::json!(if outcome.loaded { "live" } else { "inventory" });
         change["hmr"] = serde_json::json!(outcome.application);
         change["generation"] = serde_json::json!(outcome.generation);
@@ -816,57 +1067,131 @@ impl Registry {
         if let Some(extension) = manifest.extension {
             change["loaded"] = extension;
         }
+        if let Some(names) = approved {
+            change["approvedBuilds"] = serde_json::json!(names);
+        }
         self.sync_tools();
         change["modelTools"] = serde_json::json!(self.published_names());
         change
     }
 
-    /// Replaces one installed bundle with another local package of the same name.
+    /// Replaces one installed bundle. The answer is upstream `PluginUpdateResult`.
+    ///
+    /// `version` is the exact version `updateBundle` names. `spec` is the Git or path spec, when
+    /// the caller has one; otherwise an exact `version` installs `name@version`. Without hot
+    /// reload, the installed copy is removed before the target is installed, and a failed target
+    /// is put back from the spec that was saved.
     #[must_use]
-    pub fn update_bundle(&self, name: &str, spec: Option<&str>) -> serde_json::Value {
-        let Some(spec) = spec.filter(|spec| !spec.trim().is_empty()) else {
-            return failed_change(
-                "install",
-                name,
-                "code=registry_fetch; an update needs a package spec",
+    pub fn update_bundle(
+        &self,
+        name: &str,
+        version: Option<&str>,
+        spec: Option<&str>,
+    ) -> serde_json::Value {
+        let (from, previous) = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match inventory.bundles.iter().find(|bundle| bundle.name == name) {
+                Some(bundle) => (bundle.version.clone(), Some(bundle.spec.clone())),
+                None => (String::new(), None),
+            }
+        };
+        let version = version.unwrap_or("").trim();
+        let spec = spec.map(str::trim).filter(|spec| !spec.is_empty());
+        let to = if !version.is_empty() {
+            version.to_owned()
+        } else {
+            spec.unwrap_or("").to_owned()
+        };
+        let refused = |step: &str, diagnostic: String| {
+            serde_json::json!({
+                "from": from,
+                "to": to,
+                "step": step,
+                "result": {
+                    "changed": false,
+                    "application": "failed",
+                    "stage": "install",
+                    "target": name,
+                    "error": { "code": "invalid-spec", "diagnostic": diagnostic },
+                },
+            })
+        };
+        if previous.is_none() {
+            return refused(
+                "check",
+                format!("{name} is not a third-party package installed in this profile"),
+            );
+        }
+        if !version.is_empty()
+            && let (Some(installed), Some(next)) = (
+                crate::boot::install::SemVer::parse(&from),
+                crate::boot::install::SemVer::parse(version),
+            )
+            && next <= installed
+        {
+            return refused(
+                "check",
+                format!("{version} is not a version newer than the installed {from}"),
+            );
+        }
+        let install_spec = if let Some(spec) = spec {
+            match crate::boot::install::parse_install_spec(spec) {
+                Ok(crate::boot::install::ParsedSpec::Path { path, .. }) => {
+                    match read_bundle_manifest(std::path::Path::new(&path)) {
+                        Ok(manifest) if manifest.name == name => {}
+                        Ok(_) => {
+                            return refused(
+                                "check",
+                                "the package directory names a different bundle".to_owned(),
+                            );
+                        }
+                        Err(error) => return refused("check", error),
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => return refused("check", error.reason),
+            }
+            spec.to_owned()
+        } else if crate::boot::install::is_exact_plugin_version(version) {
+            format!("{name}@{version}")
+        } else {
+            return refused(
+                "check",
+                "an update needs an exact version or a package spec".to_owned(),
             );
         };
-        let present = self
-            .inventory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bundles
-            .iter()
-            .any(|bundle| bundle.name == name);
-        if !present {
-            return failed_change(
-                "install",
-                name,
-                "code=not-installed; the profile has no such bundle",
-            );
-        }
-        match crate::boot::install::parse_install_spec(spec) {
-            Ok(crate::boot::install::ParsedSpec::Path { path, .. }) => {
-                let manifest = match read_bundle_manifest(std::path::Path::new(&path)) {
-                    Ok(manifest) => manifest,
-                    Err(error) => return failed_change("install", name, &error),
-                };
-                if manifest.name != name {
-                    return failed_change(
-                        "install",
-                        name,
-                        "code=wrong-package; the package directory names a different bundle",
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(error) => return failed_change("install", name, &error.reason),
-        }
         let removed = self.remove_bundle(name);
-        if removed["application"] == "failed" {
-            return removed;
+        if removed
+            .get("application")
+            .and_then(serde_json::Value::as_str)
+            == Some("failed")
+        {
+            return serde_json::json!({
+                "from": from,
+                "to": to,
+                "step": "remove",
+                "result": removed,
+            });
         }
-        self.install_bundle(spec)
+        let installed = self.install_bundle(&install_spec);
+        let mut answer = serde_json::json!({
+            "from": from,
+            "to": to,
+            "step": "install",
+            "result": installed,
+        });
+        if installed
+            .get("application")
+            .and_then(serde_json::Value::as_str)
+            == Some("failed")
+            && let Some(previous) = previous
+        {
+            answer["restore"] = self.install_bundle(&previous);
+        }
+        answer
     }
 
     /// Removes a bundle this profile installed. A compile-time entry is not one of those.
@@ -881,11 +1206,21 @@ impl Registry {
             .iter()
             .position(|bundle| bundle.name == name)
         else {
-            return failed_change(
+            drop(inventory);
+            let failed = failed_change(
                 "remove",
                 name,
                 "code=not-installed; the profile has no such bundle",
             );
+            self.publish_operation(
+                "remove",
+                "remove",
+                operation_target("remove", name).as_deref(),
+                None,
+                None,
+                &failed,
+            );
+            return failed;
         };
         let bundle = inventory.bundles.remove(index);
         inventory.entries.remove(&bundle.entry_id);
@@ -915,7 +1250,14 @@ impl Registry {
             .unmount(name);
         self.sync_tools();
         let change = installed_change("remove", name, "applied", None);
-        self.notify_changed("remove", name);
+        self.publish_operation(
+            "remove",
+            "remove",
+            operation_target("remove", name).as_deref(),
+            None,
+            diagnostic_version(&bundle.version).as_deref(),
+            &change,
+        );
         change
     }
 
@@ -934,7 +1276,7 @@ impl Registry {
                 .map(|bundle| bundle.entry_id.clone())
         };
         let Some(entry_id) = entry_id else {
-            return serde_json::json!({
+            let failed = serde_json::json!({
                 "changed": false,
                 "application": "failed",
                 "stage": "enable",
@@ -942,9 +1284,26 @@ impl Registry {
                 "enabled": enabled,
                 "error": { "code": "not-bundle" },
             });
+            self.publish_operation(
+                "bundle",
+                "enable",
+                operation_target("bundle", name).as_deref(),
+                Some(enabled),
+                None,
+                &failed,
+            );
+            return failed;
         };
-        let mut saved = self.set_plugin_enabled(&entry_id, enabled);
+        let mut saved = self.write_plugin_enabled(&entry_id, enabled);
         if saved["application"] == "failed" {
+            self.publish_operation(
+                "bundle",
+                "enable",
+                operation_target("bundle", name).as_deref(),
+                Some(enabled),
+                None,
+                &saved,
+            );
             return saved;
         }
         let outcome = self
@@ -962,9 +1321,25 @@ impl Registry {
             saved["generation"] = serde_json::json!(outcome.generation);
         }
         self.sync_tools();
-        if saved["changed"].as_bool().unwrap_or(false) {
-            self.notify_changed("enable", name);
-        }
+        let version = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inventory
+                .bundles
+                .iter()
+                .find(|bundle| bundle.name == name)
+                .map(|bundle| bundle.version.clone())
+        };
+        self.publish_operation(
+            "bundle",
+            "enable",
+            operation_target("bundle", name).as_deref(),
+            Some(enabled),
+            version.as_deref(),
+            &saved,
+        );
         saved
     }
 
@@ -1164,28 +1539,38 @@ impl Registry {
         }
     }
 
-    /// The manifest of one installed bundle, for `readBundleDetail`.
-    #[must_use]
-    pub fn bundle_detail(&self, name: &str) -> Option<serde_json::Value> {
-        let inventory = self
-            .inventory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bundle = inventory
-            .bundles
-            .iter()
-            .find(|bundle| bundle.name == name)?;
-        let text =
-            std::fs::read_to_string(std::path::Path::new(&bundle.directory).join("package.json"))
-                .ok()?;
-        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        Some(serde_json::json!({
-            "name": bundle.name,
-            "version": bundle.version,
-            "description": value.get("description").and_then(serde_json::Value::as_str).unwrap_or(""),
-            "source": bundle.spec,
-            "extension": bundle.extension.clone().unwrap_or(serde_json::Value::Null),
-        }))
+    /// A bundle's long description, as `readBundleDetail` answers.
+    ///
+    /// An installed bundle is read from its directory: the Markdown file its locale `meta.detail`
+    /// names, otherwise its README. A bundle with neither answers `{status: none}`. Official
+    /// bundles that are not installed are not fetched; this build has no npm file CDN client, so
+    /// they also answer `none` rather than a document this process did not read.
+    ///
+    /// # Errors
+    ///
+    /// `plugin-manager/unknown-bundle` when `name` is not installed here, `plugin-manager/invalid-language`
+    /// when `language` is not a language id, and `plugin-manager/detail-unavailable` when a named
+    /// detail file cannot be read.
+    pub fn bundle_detail(&self, name: &str, language: &str) -> Result<serde_json::Value, String> {
+        let directory = {
+            let inventory = self
+                .inventory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inventory
+                .bundles
+                .iter()
+                .find(|bundle| bundle.name == name)
+                .map(|bundle| bundle.directory.clone())
+        };
+        let Some(directory) = directory else {
+            return Err(format!(
+                "plugin-manager/unknown-bundle: No such bundle: {name}"
+            ));
+        };
+        let languages = language_chain(language)?;
+        let root = std::path::Path::new(&directory);
+        read_bundle_document(name, root, &languages)
     }
 
     /// The composed profile: built-in entries first, then bundles this profile installed.
@@ -1233,41 +1618,49 @@ impl Registry {
         }))
     }
 
-    /// Asks a running install to stop. An idle registry has nothing to cancel.
+    /// Asks one installation to stop. The answer is upstream `PluginInstallCancellation`.
+    ///
+    /// A missing id, a finished job, and an id this manager does not own are `not-running`. A job
+    /// that has already started applying the bundle is `too-late`.
     #[must_use]
     pub fn cancel_install(&self, id: Option<&str>) -> serde_json::Value {
-        let book = self
-            .jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(job) = (match id {
-            Some(id) => book.jobs.iter().find(|job| job.id == id),
-            None => book.jobs.iter().rev().find(|job| job.status == "running"),
-        }) else {
-            return serde_json::json!({
-                "ok": false,
-                "code": "no_install",
-                "message": "no install is in progress",
-            });
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return serde_json::json!({ "status": "not-running" });
         };
-        if job.status != "running" {
-            return serde_json::json!({ "status": job.status, "id": job.id });
-        }
-        job.control
-            .cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(pid) = job.control.pid.lock().ok().and_then(|mut slot| slot.take()) {
+        let pid = {
+            let book = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(job) = book.jobs.iter().find(|job| job.id == id) else {
+                return serde_json::json!({ "status": "not-running" });
+            };
+            if job.status != "running" {
+                return serde_json::json!({ "status": "not-running" });
+            }
+            if job.stage == "applying" {
+                return serde_json::json!({ "status": "too-late" });
+            }
+            job.control
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let pid = job.control.pid.lock().ok().and_then(|mut slot| slot.take());
+            pid
+        };
+        self.set_stage(id, "cancelling");
+        if let Some(pid) = pid {
             let _ = std::process::Command::new("kill")
                 .arg(pid.to_string())
                 .status();
         }
-        serde_json::json!({ "status": "cancelled", "id": job.id })
+        serde_json::json!({ "status": "cancelled" })
     }
 
     fn open_job(
         &self,
         spec: &str,
         request_id: Option<&str>,
+        registry: Option<&str>,
     ) -> Result<crate::boot::plugin_fetch::FetchControl, serde_json::Value> {
         let mut book = self
             .jobs
@@ -1279,9 +1672,9 @@ impl Registry {
                 &format!("an install is already running ({active})"),
             ));
         }
-        let id = request_id
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
+        let supplied = request_id.filter(|id| !id.is_empty()).map(str::to_owned);
+        let id = supplied
+            .clone()
             .unwrap_or_else(|| format!("install-{}", book.jobs.len() + 1));
         let control = crate::boot::plugin_fetch::FetchControl::idle(&id);
         book.active = Some(id.clone());
@@ -1291,6 +1684,8 @@ impl Registry {
             status: "running".to_owned(),
             result: None,
             control: control.clone(),
+            announce: supplied.is_some(),
+            registry: registry.map(str::to_owned),
         });
         if book.jobs.len() > 32 {
             let overflow = book.jobs.len() - 32;
@@ -1300,21 +1695,41 @@ impl Registry {
     }
 
     fn set_stage(&self, id: &str, stage: &str) {
-        let mut book = self
-            .jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(job) = book.jobs.iter_mut().find(|job| job.id == id) {
+        let announced = {
+            let mut book = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(job) = book.jobs.iter_mut().find(|job| job.id == id) else {
+                return;
+            };
             job.stage = stage.to_owned();
+            job.announce.then(|| job.registry.clone())
+        };
+        let Some(registry) = announced else {
+            return;
+        };
+        let Some(bus) = crate::session::event_bus() else {
+            return;
+        };
+        let (phase, attempt) = match stage {
+            "fetch" => (
+                "installing",
+                Some(serde_json::json!({
+                    "registry": registry,
+                    "index": 1,
+                    "total": 1,
+                })),
+            ),
+            "applying" => ("applying", None),
+            "cancelling" => ("cancelling", None),
+            _ => return,
+        };
+        let mut body = serde_json::json!({ "requestId": id, "phase": phase });
+        if let Some(attempt) = attempt {
+            body["attempt"] = attempt;
         }
-        drop(book);
-        if let Some(bus) = crate::session::event_bus() {
-            bus.emit::<PluginInstallState>(serde_json::json!({
-                "requestId": id,
-                "phase": stage,
-                "attempt": 1,
-            }));
-        }
+        bus.emit::<PluginInstallState>(body);
     }
 
     fn finish_job(&self, id: &str, outcome: &serde_json::Value) {
@@ -1537,6 +1952,90 @@ fn failed_install(target: &str, diagnostic: &str) -> serde_json::Value {
     failed_change("install", target, diagnostic)
 }
 
+fn failed_coded(target: &str, code: &str) -> serde_json::Value {
+    serde_json::json!({
+        "changed": false,
+        "application": "failed",
+        "stage": "install",
+        "target": target,
+        "error": { "code": code },
+    })
+}
+
+fn is_file_registry(registry: Option<&str>) -> bool {
+    registry.is_some_and(|url| url.starts_with("file:"))
+}
+
+fn materialize_for_install(
+    parsed: &crate::boot::install::ParsedSpec,
+    spec: &str,
+    registry: Option<&str>,
+    profile: &Option<std::path::PathBuf>,
+    command: &str,
+    control: &crate::boot::plugin_fetch::FetchControl,
+) -> Result<crate::boot::plugin_fetch::Materialized, String> {
+    if let crate::boot::install::ParsedSpec::Registry { name, .. } = parsed
+        && !is_file_registry(registry)
+    {
+        let cwd = profile.clone().unwrap_or_else(std::env::temp_dir);
+        let added = crate::boot::pnpm_host::add_package(command, &cwd, spec, name, registry)?;
+        return Ok(crate::boot::plugin_fetch::Materialized {
+            directory: added.directory,
+            cleanup: None,
+        });
+    }
+    crate::boot::plugin_fetch::materialize(parsed, registry, control)
+}
+
+#[derive(Clone)]
+struct InstalledDetail {
+    bundle: String,
+    root: std::path::PathBuf,
+    markdown: String,
+}
+
+fn bundle_documents() -> &'static std::sync::Mutex<BTreeMap<String, InstalledDetail>> {
+    static DOCS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, InstalledDetail>>> =
+        std::sync::OnceLock::new();
+    DOCS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+fn remember_bundle_document(bundle: &str, root: &std::path::Path, markdown: &str) -> String {
+    let id = crate::boot::market_net::document_id(&format!("bundle:{bundle}"), markdown);
+    if let Ok(mut docs) = bundle_documents().lock() {
+        docs.insert(
+            id.clone(),
+            InstalledDetail {
+                bundle: bundle.to_owned(),
+                root: root.to_path_buf(),
+                markdown: markdown.to_owned(),
+            },
+        );
+    }
+    id
+}
+
+/// An image beside an installed bundle's detail document.
+///
+/// `None` means this process has not read that document. A known document with a missing image is
+/// 404.
+#[must_use]
+pub fn published_bundle_image(
+    bundle: &str,
+    document: &str,
+    destination: &str,
+) -> Option<crate::boot::market_net::DetailImageHttp> {
+    let record = bundle_documents().lock().ok()?.get(document)?.clone();
+    if record.bundle != bundle {
+        return None;
+    }
+    Some(crate::boot::market_net::local_detail_image(
+        &record.root,
+        &record.markdown,
+        destination,
+    ))
+}
+
 fn failed_change(stage: &str, target: &str, diagnostic: &str) -> serde_json::Value {
     serde_json::json!({
         "changed": false,
@@ -1599,6 +2098,334 @@ fn write_private(path: &std::path::Path, body: &[u8]) -> Result<(), String> {
         file.sync_all().map_err(|error| error.to_string())?;
     }
     std::fs::rename(&temporary, path).map_err(|error| error.to_string())
+}
+
+fn operation_target(reason: &str, target: &str) -> Option<String> {
+    if reason == "plugin" {
+        return (target.len() <= 256).then(|| target.to_owned());
+    }
+    let name = install_operation_target(target)?;
+    if reason == "install" || name == target {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn install_operation_target(spec: &str) -> Option<String> {
+    match crate::boot::install::parse_install_spec(spec) {
+        Ok(crate::boot::install::ParsedSpec::Registry { name, .. }) => Some(name),
+        _ => None,
+    }
+}
+
+fn exemption_identity(
+    package_version: &str,
+    runtime_version: &str,
+) -> (Option<String>, Option<String>) {
+    if crate::boot::install::validate_plugin_version_exemption(package_version, runtime_version)
+        .is_err()
+    {
+        return (None, None);
+    }
+    let Some(separator) = package_version.rfind('@') else {
+        return (None, None);
+    };
+    (
+        install_operation_target(&package_version[..separator]),
+        diagnostic_version(&package_version[separator + 1..]),
+    )
+}
+
+fn diagnostic_version(value: &str) -> Option<String> {
+    (!value.is_empty() && value.len() <= 128).then(|| value.to_owned())
+}
+
+fn utc_now() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    utc_millis(millis)
+}
+
+pub(crate) fn utc_millis(millis: u64) -> String {
+    let secs = millis / 1000;
+    let ms = millis % 1000;
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let second = tod % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
+}
+
+const DETAIL_MAX_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn language_chain(language: &str) -> Result<Vec<String>, String> {
+    let id = language.to_ascii_lowercase();
+    if !is_language_id(&id) {
+        return Err(format!(
+            "plugin-manager/invalid-language: Not a language id: {language}"
+        ));
+    }
+    let parts: Vec<&str> = id.split('-').collect();
+    let mut chain = Vec::new();
+    for length in (1..=parts.len()).rev() {
+        let item = parts[..length].join("-");
+        if !chain.contains(&item) {
+            chain.push(item);
+        }
+    }
+    if !chain.iter().any(|item| item == "en") {
+        chain.push("en".to_owned());
+    }
+    Ok(chain)
+}
+
+fn is_language_id(id: &str) -> bool {
+    let mut segments = id.split('-');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    if !(2..=8).contains(&first.len()) || !first.chars().all(|ch| ch.is_ascii_lowercase()) {
+        return false;
+    }
+    segments.all(|segment| {
+        (1..=8).contains(&segment.len())
+            && segment
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+    })
+}
+
+fn read_bundle_document(
+    bundle: &str,
+    root: &std::path::Path,
+    languages: &[String],
+) -> Result<serde_json::Value, String> {
+    if let Some(path) = locale_detail(root, languages)? {
+        let bytes = read_inside(root, &path, DETAIL_MAX_BYTES)?.ok_or_else(|| {
+            format!(
+                "plugin-manager/detail-unavailable: {path}, named by meta.detail, does not exist"
+            )
+        })?;
+        return Ok(found_bundle_document(bundle, root, &path, "locale", &bytes));
+    }
+    if let Some((path, bytes)) = readme_of(root)? {
+        return Ok(found_bundle_document(bundle, root, &path, "readme", &bytes));
+    }
+    Ok(serde_json::json!({ "status": "none" }))
+}
+
+fn found_bundle_document(
+    bundle: &str,
+    root: &std::path::Path,
+    path: &str,
+    origin: &str,
+    bytes: &[u8],
+) -> serde_json::Value {
+    let document = remember_bundle_document(bundle, root, path);
+    serde_json::json!({
+        "status": "found",
+        "origin": origin,
+        "path": path,
+        "markdown": markdown_of(bytes),
+        "document": document,
+    })
+}
+
+fn locale_detail(root: &std::path::Path, languages: &[String]) -> Result<Option<String>, String> {
+    for language in languages {
+        let mut names = vec![language.clone()];
+        let parts: Vec<&str> = language.split('-').collect();
+        if parts.len() == 2
+            && (2..=3).contains(&parts[0].len())
+            && parts[1].len() == 2
+            && parts[1].chars().all(|ch| ch.is_ascii_lowercase())
+        {
+            names.push(format!("{}-{}", parts[0], parts[1].to_ascii_uppercase()));
+        }
+        names.dedup();
+        for name in names {
+            let relative = format!("locale/{name}.json");
+            let Some(bytes) = read_inside(root, &relative, DETAIL_MAX_BYTES)? else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+                format!("plugin-manager/detail-unavailable: {relative}: {error}")
+            })?;
+            let detail = value.get("meta").and_then(|meta| meta.get("detail"));
+            if detail.is_none() {
+                break;
+            }
+            return Ok(Some(detail_path(detail.unwrap(), &relative)?));
+        }
+    }
+    Ok(None)
+}
+
+fn detail_path(value: &serde_json::Value, label: &str) -> Result<String, String> {
+    let Some(path) = value.as_str().filter(|path| !path.trim().is_empty()) else {
+        return Err(format!(
+            "plugin-manager/detail-unavailable: {label}: meta.detail must be a non-empty string"
+        ));
+    };
+    let scheme = path.split_once(':').is_some_and(|(head, _)| {
+        !head.is_empty()
+            && head
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+            && head
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    });
+    if path.contains('\\')
+        || scheme
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        || !path.rsplit('.').next().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+        })
+    {
+        return Err(format!(
+            "plugin-manager/detail-unavailable: {label}: meta.detail must be a relative Markdown path inside the package"
+        ));
+    }
+    Ok(path.to_owned())
+}
+
+fn readme_of(root: &std::path::Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(None),
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file() || file_type.is_symlink() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let Some(name) = readme_name(&names) else {
+        return Ok(None);
+    };
+    Ok(read_inside(root, &name, DETAIL_MAX_BYTES)?.map(|bytes| (name, bytes)))
+}
+
+fn readme_name(names: &[String]) -> Option<String> {
+    const ORDER: [&str; 5] = [
+        "README.md",
+        "readme.md",
+        "Readme.md",
+        "README.markdown",
+        "README",
+    ];
+    let mut matches: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower == "readme" || lower == "readme.md" || lower == "readme.markdown"
+        })
+        .collect();
+    matches.sort_by(|left, right| {
+        let rank = |name: &str| {
+            ORDER
+                .iter()
+                .position(|item| *item == name)
+                .unwrap_or(ORDER.len())
+        };
+        rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
+    });
+    matches.first().map(|name| (*name).to_owned())
+}
+
+fn read_inside(
+    root: &std::path::Path,
+    relative: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    if relative.contains('\\') || relative.split('/').any(|segment| segment == "..") {
+        return Ok(None);
+    }
+    let path = root.join(relative);
+    let Ok(root_real) = root.canonicalize() else {
+        return Ok(None);
+    };
+    let Ok(file_real) = path.canonicalize() else {
+        return Ok(None);
+    };
+    if !file_real.starts_with(&root_real) {
+        return Ok(None);
+    }
+    let Ok(info) = std::fs::metadata(&file_real) else {
+        return Ok(None);
+    };
+    if !info.is_file() {
+        return Ok(None);
+    }
+    if info.len() > max_bytes {
+        return Err(format!(
+            "plugin-manager/detail-unavailable: {relative} exceeds {max_bytes} bytes"
+        ));
+    }
+    let bytes = std::fs::read(&file_real)
+        .map_err(|error| format!("plugin-manager/detail-unavailable: {relative}: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "plugin-manager/detail-unavailable: {relative} exceeds {max_bytes} bytes"
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn markdown_of(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Some(rest) = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))
+    else {
+        return text.to_owned();
+    };
+    let newline = if text.starts_with("---\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let marker = format!("{newline}---");
+    let Some(index) = rest.find(&marker) else {
+        return text.to_owned();
+    };
+    let mut after = &rest[index + marker.len()..];
+    let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
+    after = &after[spaces..];
+    if let Some(body) = after.strip_prefix("\r\n") {
+        return body.to_owned();
+    }
+    if let Some(body) = after.strip_prefix('\n') {
+        return body.to_owned();
+    }
+    if after.is_empty() {
+        return String::new();
+    }
+    text.to_owned()
 }
 
 fn failed_exemption(target: &str, enabled: bool, diagnostic: &str) -> serde_json::Value {
@@ -1918,12 +2745,13 @@ mod tests {
         let removed = restored.remove_bundle("local-plugin");
         assert_eq!(removed["application"], "applied", "{removed}");
         assert!(restored.list_bundles().is_empty());
+        registry.set_pnpm_command("/girder-no-such-pnpm");
         let refused = registry.install_bundle("local-plugin@1");
         assert!(
             refused["error"]["diagnostic"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("code=registry_fetch"),
+                .contains("code=pnpm-missing"),
             "{refused}"
         );
         let layers = restored.profile()["layers"]
@@ -2037,7 +2865,11 @@ mod tests {
             assert_eq!(registry.list_bundles()[0]["enabled"], false);
             let job = registry.install_job(Some("req-1")).expect("job");
             assert_eq!(job["status"], "done");
-            assert_eq!(registry.cancel_install(None)["code"], "no_install");
+            assert_eq!(registry.cancel_install(None)["status"], "not-running");
+            assert_eq!(
+                registry.cancel_install(Some("req-1"))["status"],
+                "not-running"
+            );
         }
         let native = dir.join("native");
         std::fs::create_dir_all(&native).expect("native");
@@ -2113,5 +2945,12 @@ mod tests {
         assert_eq!(row["fiberPhase"], "stopped");
         assert_eq!(row["enabled"], false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_millis_formats_the_unix_epoch() {
+        assert_eq!(utc_millis(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_millis(86_400_000), "1970-01-02T00:00:00.000Z");
+        assert_eq!(utc_millis(1_000), "1970-01-01T00:00:01.000Z");
     }
 }

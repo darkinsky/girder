@@ -1502,6 +1502,8 @@ pub enum IndexUrlReason {
     Scheme,
     /// The URL carries credentials or a fragment.
     CredentialsOrFragment,
+    /// A `git+` address is not a usable Git index source.
+    GitSource,
 }
 
 impl IndexUrlReason {
@@ -1512,6 +1514,7 @@ impl IndexUrlReason {
             Self::NotAbsolute => "not-absolute",
             Self::Scheme => "scheme",
             Self::CredentialsOrFragment => "credentials-or-fragment",
+            Self::GitSource => "git-source",
         }
     }
 }
@@ -1535,17 +1538,226 @@ impl std::fmt::Display for InvalidIndexUrl {
 
 impl std::error::Error for InvalidIndexUrl {}
 
+/// A Git index address after canonicalization — upstream `GitMarketIndexSource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitMarketIndexSource {
+    /// The canonical `git+` address, including `path` and `ref` when they are not defaults.
+    pub url: String,
+    /// The remote without index options.
+    pub repository: String,
+    /// The repository-relative index file.
+    pub path: String,
+    /// Branch or full commit, when the address names one.
+    pub git_ref: Option<String>,
+}
+
+/// Parse a `git+https` or `git+ssh` index address — upstream `parseGitMarketIndexSource`.
+///
+/// # Errors
+///
+/// The address is not a Git index URL, carries credentials or a fragment, names a GitHub path
+/// that is not `owner/repo`, or uses an option other than one `path` and one `ref`.
+pub fn parse_git_market_index(input: &str) -> Result<GitMarketIndexSource, String> {
+    let https = input.strip_prefix("git+https://");
+    let ssh = input.strip_prefix("git+ssh://");
+    let (scheme, rest) = if let Some(rest) = https {
+        ("https", rest)
+    } else if let Some(rest) = ssh {
+        ("ssh", rest)
+    } else {
+        return Err("Use a git+https or git+ssh index address".to_owned());
+    };
+    if input.chars().any(|ch| ch.is_whitespace() || ch == '\\') {
+        return Err("Use a Git repository address with a host and repository path".to_owned());
+    }
+    let Some(url) = Url::parse(&format!("{scheme}://{rest}")) else {
+        return Err("Use a Git repository address with a host and repository path".to_owned());
+    };
+    let ssh_user = url.scheme == "ssh";
+    if url.fragment.is_some()
+        || !url.password.is_empty()
+        || (if ssh_user {
+            !is_ssh_user(&url.username)
+        } else {
+            !url.username.is_empty()
+        })
+    {
+        return Err(
+            "Git index addresses cannot contain credentials or fragments; SSH addresses include an SSH user"
+                .to_owned(),
+        );
+    }
+    if url.host.is_empty() || url.path.is_empty() || url.path == "/" {
+        return Err("Use a Git repository address with a host and repository path".to_owned());
+    }
+    let mut path = url.path.clone();
+    if url.host == "github.com" {
+        if !is_github_repository(&path) {
+            return Err(
+                "Use the GitHub repository address and specify the index file separately"
+                    .to_owned(),
+            );
+        }
+        path = path.trim_end_matches('/').to_owned();
+        if !path.ends_with(".git") {
+            path.push_str(".git");
+        }
+    }
+    let pairs = query_pairs(url.query.as_deref().unwrap_or(""));
+    if pairs.iter().any(|(key, _)| key != "path" && key != "ref")
+        || pairs.iter().filter(|(key, _)| key == "path").count() > 1
+        || pairs.iter().filter(|(key, _)| key == "ref").count() > 1
+    {
+        return Err("A Git index address accepts one path and one ref option".to_owned());
+    }
+    let index_path = pairs
+        .iter()
+        .find(|(key, _)| key == "path")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("index.json");
+    if index_path
+        .chars()
+        .any(|ch| ch.is_control() || ch == '\\' || ch == '\u{7f}')
+        || index_path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("Use an index file path relative to the repository root".to_owned());
+    }
+    let requested_ref = pairs
+        .iter()
+        .find(|(key, _)| key == "ref")
+        .map(|(_, value)| value.clone());
+    if let Some(git_ref) = &requested_ref
+        && !is_git_ref(git_ref)
+    {
+        return Err("Use a Git branch name or a full commit SHA".to_owned());
+    }
+    let git_ref = requested_ref.map(|git_ref| {
+        if git_ref.len() == 40 && git_ref.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            git_ref.to_ascii_lowercase()
+        } else {
+            git_ref
+        }
+    });
+    let repository = git_remote_href(scheme, &url, &path);
+    let mut query = String::new();
+    if index_path != "index.json" {
+        query.push_str("path=");
+        query.push_str(index_path);
+    }
+    if let Some(git_ref) = &git_ref {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str("ref=");
+        query.push_str(git_ref);
+    }
+    let canonical = if query.is_empty() {
+        repository.clone()
+    } else {
+        format!("{repository}?{query}")
+    };
+    Ok(GitMarketIndexSource {
+        url: format!("git+{canonical}"),
+        repository,
+        path: index_path.to_owned(),
+        git_ref,
+    })
+}
+
+fn is_ssh_user(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+fn is_github_repository(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let parts: Vec<&str> = trimmed.trim_start_matches('/').split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        })
+}
+
+fn is_git_ref(git_ref: &str) -> bool {
+    if git_ref == "@"
+        || git_ref == "HEAD"
+        || git_ref.starts_with('-')
+        || git_ref.contains("..")
+        || git_ref.contains("@{")
+        || git_ref.ends_with('.')
+    {
+        return false;
+    }
+    if git_ref.chars().any(|ch| {
+        ch <= '\u{20}' || ch == '\u{7f}' || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    git_ref
+        .split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn query_pairs(query: &str) -> Vec<(String, String)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (key.to_owned(), value.to_owned()),
+            None => (pair.to_owned(), String::new()),
+        })
+        .collect()
+}
+
+fn git_remote_href(scheme: &str, url: &Url, path: &str) -> String {
+    let mut out = format!("{scheme}://");
+    if !url.username.is_empty() {
+        out.push_str(&url.username);
+        out.push('@');
+    }
+    out.push_str(&url.host);
+    if let Some(port) = url.port {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push_str(path);
+    out
+}
+
 /// Validate and normalize one index source URL — upstream `normalizeIndexUrl`.
 ///
-/// Only http(s) URLs are accepted, and they carry no credentials and no fragment: an index source
-/// is fetched by machine, and a URL with either would send a secret to a log or fetch something
-/// other than what it names.
+/// An http(s) URL carries no credentials and no fragment. A `git+https` or `git+ssh` address is
+/// canonicalized the same way the market stores a Git index source.
 ///
 /// # Errors
 ///
 /// [`InvalidIndexUrl`] with reason `not-absolute` for unparseable text, `scheme` for anything but
-/// http(s), and `credentials-or-fragment` for user information or a `#`.
+/// http(s), `credentials-or-fragment` for user information or a `#`, and `git-source` for a Git
+/// address the market cannot use.
 pub fn normalize_index_url(text: &str) -> Result<String, InvalidIndexUrl> {
+    let trimmed = text.trim();
+    if trimmed.starts_with("git+") {
+        return match parse_git_market_index(trimmed) {
+            Ok(source) => Ok(source.url),
+            Err(message) => Err(InvalidIndexUrl {
+                url: String::new(),
+                reason: IndexUrlReason::GitSource,
+                message,
+            }),
+        };
+    }
     let refuse = |reason: IndexUrlReason, message: String| InvalidIndexUrl {
         url: text.to_owned(),
         reason,

@@ -1388,6 +1388,28 @@ fn refuses_a_non_absolute_url() {
 }
 
 #[test]
+fn canonicalizes_a_git_index_address() {
+    assert_eq!(
+        normalize_index_url("git+https://github.com/acme/plugin"),
+        Ok("git+https://github.com/acme/plugin.git".to_owned())
+    );
+    assert_eq!(
+        normalize_index_url("git+ssh://git@github.com/acme/plugin.git"),
+        Ok("git+ssh://git@github.com/acme/plugin.git".to_owned())
+    );
+    assert_eq!(
+        normalize_index_url(
+            "git+https://github.com/acme/plugin.git?path=market/index.json&ref=main"
+        ),
+        Ok("git+https://github.com/acme/plugin.git?path=market/index.json&ref=main".to_owned())
+    );
+    let error = normalize_index_url("git+https://user@github.com/acme/plugin.git")
+        .expect_err("credentials");
+    assert_eq!(error.reason, IndexUrlReason::GitSource);
+    assert_eq!(error.reason.label(), "git-source");
+}
+
+#[test]
 fn refuses_a_scheme_that_is_not_http_or_https() {
     for text in ["ftp://market.example/i.json", "file:///srv/i.json"] {
         let error = normalize_index_url(text).expect_err("the scheme is refused");

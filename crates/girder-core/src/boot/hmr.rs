@@ -80,16 +80,18 @@
 //!
 //! # What is deliberately not here
 //!
-//! - **No watcher.** [`find_watch_root`] plans a watch; opening one is `crate::fs::file_watch`'s
-//!   polling loop or a platform facility. The two are composable: the plan says *which* root, at
-//!   *what* depth; the watcher reports paths.
+//! - **No Node ESM `loadCache` eviction.** Upstream deletes entries from Node's module load cache
+//!   and installs `package.json` hooks that need `--expose-internals`. Girder replaces the module
+//!   map [`crate::boot::plugin_runtime`] owns. Those Node hooks are not implemented and are not
+//!   faked.
+//! - **The watch itself lives next to the runtime.** [`find_watch_root`] still plans the root.
+//!   [`crate::boot::plugin_runtime`] opens the poll, with [`hmr_ignored_dir`] and exact config
+//!   paths. This module stays the decision.
 //! - **No `stat`.** Every identity is a parameter. That is what makes the staleness rules testable
 //!   without touching a clock or a file, and it is also the honest boundary: HMR's own
 //!   `now()` reads the *file* clock by creating a marker file precisely because the system clock and
 //!   the filesystem's timestamps disagree, so a port that called `SystemTime::now()` here would
 //!   inherit the bug upstream works around.
-//! - **No cache eviction.** [`crate::core::fiber`] already models fibers; a Rust cache is a map `remove`,
-//!   not a decision.
 //!
 //! # Wiring notes for the owner of `lib.rs`
 //!
@@ -124,6 +126,25 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 100;
 
 /// Cordis' default module-watch ignore globs, in declaration order.
 pub const DEFAULT_IGNORED: [&str; 4] = ["**/node_modules", "**/.*", "cache", "data"];
+
+/// Whether a directory name matches [`DEFAULT_IGNORED`].
+///
+/// `node_modules`, `cache`, `data`, and any dot directory are skipped wherever they sit. The
+/// workspace watcher keeps its own list; this one is only for a hot-reload poll.
+#[must_use]
+pub fn hmr_ignored_dir(name: &str) -> bool {
+    name == "node_modules" || name == "cache" || name == "data" || name.starts_with('.')
+}
+
+/// Whether a watch event sits under [`DEFAULT_IGNORED`].
+///
+/// Directory pruning already skips `node_modules`, `cache`, `data`, and dot directories. A dot
+/// *file* is still a directory entry, and `**/.*` ignores that too.
+#[must_use]
+pub fn hmr_ignored_event(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|part| !part.is_empty() && hmr_ignored_dir(part))
+}
 
 /// Node's error code for a `package.json` its reader refuses.
 pub const INVALID_PACKAGE_CONFIG: &str = "ERR_INVALID_PACKAGE_CONFIG";

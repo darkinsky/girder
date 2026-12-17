@@ -182,7 +182,7 @@ pub use attachment::{
     storage_key as attachment_storage_key, store_batch,
 };
 pub use boot::plugin_entries::{
-    PluginInstallLog, PluginInstallState, PluginManagerChanged, PluginUpdateState,
+    PluginInstallLog, PluginInstallState, PluginManagerChanged, PluginOperation, PluginUpdateState,
 };
 pub use boot::plugin_hot::{HotPlugin, PluginHotRegistry};
 pub use boot::plugin_market_rpc::PluginMarketChanged;
