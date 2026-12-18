@@ -2776,13 +2776,21 @@ fn session_permissions(mode: &str) -> std::sync::Arc<girder_core::PermissionStat
     std::sync::Arc::new(state)
 }
 
+/// Production compaction measures token pressure (threshold 0.8, retain 0.16, headroom 65536).
+///
+/// `GIRDER_COMPACT_AFTER` is the explicit message-count override. A value that does not parse
+/// falls back to 80 messages, the historical count. Unset, the loop uses the context window and
+/// does not compact by message count.
 fn compaction_policy() -> girder_core::CompactionPolicy {
-    girder_core::CompactionPolicy {
-        trigger_messages: std::env::var("GIRDER_COMPACT_AFTER")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(80),
-        ..girder_core::CompactionPolicy::default()
+    match std::env::var("GIRDER_COMPACT_AFTER") {
+        Ok(value) => {
+            let trigger = value.parse::<usize>().unwrap_or(80);
+            girder_core::CompactionPolicy::new(
+                trigger,
+                girder_core::CompactionPolicy::default().keep_recent,
+            )
+        }
+        Err(_) => girder_core::CompactionPolicy::token_pressure(),
     }
 }
 

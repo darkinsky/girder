@@ -39,7 +39,8 @@
 //! When the line carries a task or images, it queues that task rather than the slash
 //! text. `/compact` summarizes the session log when a compaction policy is mounted and reports the
 //! policy as missing otherwise. A mounted provider writes that summary from its reply to a request
-//! whose purpose is `compaction`; without a provider the summary stays deterministic. Each native command appends `command/run` before that work and
+//! whose purpose is `compaction`. Without a provider the attempt fails closed and the history stays.
+//! Each native command appends `command/run` before that work and
 //! `command/done` with the result the caller receives. `session.query.completed` uses that same
 //! result when the command does not queue a model turn. A queued `/plan` task sends it after the
 //! mounted provider finishes that turn, and does not send it when no provider is mounted. A turn
@@ -152,6 +153,8 @@ struct CallLimits {
     model: Option<String>,
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    /// Active context window from `initialize.contextWindow`. Token-pressure compaction needs it.
+    context_window: Option<u64>,
 }
 
 /// One SDK runtime.
@@ -414,6 +417,17 @@ impl Server {
             .route
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+        let context_window = match params.get("contextWindow") {
+            None => None,
+            Some(value) => {
+                let Some(parsed) = value.as_u64().filter(|parsed| *parsed > 0) else {
+                    return Err(Fault::internal(
+                        "initialize contextWindow must be a positive safe integer",
+                    ));
+                };
+                Some(parsed)
+            }
+        };
         *self
             .limits
             .lock()
@@ -421,6 +435,7 @@ impl Server {
             model: Some(model),
             reasoning_effort,
             max_tokens,
+            context_window,
         };
         self.initialized.store(true, Ordering::Relaxed);
         Ok(json!({ "serverInfo": { "name": "deepseek-harness-sdk-runtime", "version": "0.0.1" } }))
@@ -769,45 +784,79 @@ impl Server {
     }
 
     fn compact_session(&self, session_id: &str) -> Result<(&'static str, String), Fault> {
-        let Some(policy) = self.compaction.clone() else {
+        if self.compaction.is_none() {
             return Ok((
                 "error",
-                "Compaction is not configured for this session.".to_owned(),
+                crate::compaction::basic::NOT_CONFIGURED_TEXT.to_owned(),
             ));
-        };
-        let log = self.session_log(session_id)?;
-        let events = replay_log(&log)?;
-        match crate::core::commands::plan_compact(&events, &policy) {
-            crate::core::commands::CompactPlan::Nothing => {
-                Ok(("success", "No compactable history yet.".to_owned()))
-            }
-            crate::core::commands::CompactPlan::Refused(reason) => Ok(("error", reason)),
-            crate::core::commands::CompactPlan::Ready {
-                id,
-                text,
-                shadowed,
-                count,
-            } => {
-                let text = if let Some(runner) = &self.runner {
-                    match summarize_for_provider(
-                        Arc::clone(&runner.provider),
-                        runner.model.clone(),
-                        &events,
-                        &shadowed,
-                    ) {
-                        Ok(summary) => checkpoint_text(&summary),
-                        Err(error) => return Ok(("error", error)),
-                    }
-                } else {
-                    text
-                };
-                self.append_command(
-                    session_id,
-                    crate::SessionEvent::CompactionSummary { id, text, shadowed },
-                )?;
-                Ok(("success", format!("Compacted {count} history items.")))
-            }
         }
+        let log = self.session_log(session_id)?;
+        let busy = self.lane_busy(&log);
+        let (provider, provider_name, model) = if let Some(runner) = &self.runner {
+            let limits = self
+                .limits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let model = limits
+                .model
+                .clone()
+                .unwrap_or_else(|| runner.model.clone());
+            let provider_name = self
+                .route
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| "sdk".to_owned());
+            (Some(Arc::clone(&runner.provider)), provider_name, model)
+        } else {
+            (None, String::new(), String::new())
+        };
+        let bus = Arc::clone(&self.bus);
+        crate::compaction::basic::ensure_summary_image_offload(&bus);
+        let log = Arc::clone(&log);
+        let outcome = drive(async move {
+            let recovery = crate::compaction::basic::SummaryLink {
+                session: Arc::clone(&log),
+                bus,
+                scope: None,
+            };
+            crate::compaction::basic::run_manual_with(
+                log.as_ref(),
+                provider,
+                &provider_name,
+                &model,
+                Vec::new(),
+                CancellationToken::new(),
+                busy,
+                Some(recovery),
+            )
+            .await
+        })
+        .map_err(|error| Fault::internal(format!("compaction failed: {error}")))?;
+        match outcome {
+            crate::compaction::basic::ManualOutcome::Success { text } => Ok(("success", text)),
+            crate::compaction::basic::ManualOutcome::Failure { text, .. } => Ok(("error", text)),
+        }
+    }
+
+    /// A prompt lane is busy when it is running or still has queued turns.
+    ///
+    /// `/compact` is a maintenance transaction. It does not start while that lane is in a turn.
+    fn lane_busy(&self, log: &Arc<dyn crate::Session>) -> bool {
+        self.lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|lane| {
+                if !Arc::ptr_eq(&lane.log, log) {
+                    return false;
+                }
+                let gate = lane
+                    .gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                matches!(gate.phase, Phase::Running) || !gate.queue.is_empty()
+            })
     }
 
     fn switch_permission(
@@ -1669,6 +1718,7 @@ impl Server {
         let question_calls = Arc::clone(&self.question_calls);
         let call_limits = Arc::clone(&self.limits);
         let prompt_policy = self.prompt_policy.clone();
+        let compaction = self.compaction.clone();
         let worker = std::thread::Builder::new()
             .name(format!("sdk-{owned_session}"))
             .spawn(move || {
@@ -1693,6 +1743,7 @@ impl Server {
                     call_limits,
                     goal,
                     prompt_policy,
+                    compaction,
                 )
             })
             .ok();
@@ -1947,6 +1998,7 @@ fn drive_lane(
     call_limits: Arc<Mutex<CallLimits>>,
     goal: Arc<Mutex<crate::goal::GoalState>>,
     prompt_policy: crate::core::agent_loop::PromptPolicy,
+    compaction: Option<crate::CompactionPolicy>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2040,6 +2092,7 @@ fn drive_lane(
             goal_round,
             goal_mark,
             prompt_policy.clone(),
+            compaction.clone(),
         ));
         if lane.cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
             abandon_questions(&question_calls, &notifications, &session_id);
@@ -2153,6 +2206,7 @@ async fn run_sdk_prompt(
     goal_round: bool,
     goal_mark: Option<GoalAdmission>,
     prompt_policy: crate::core::agent_loop::PromptPolicy,
+    compaction: Option<crate::CompactionPolicy>,
 ) -> Result<TurnSettlement, String> {
     use futures::StreamExt as _;
 
@@ -2214,7 +2268,9 @@ async fn run_sdk_prompt(
     loop_context.accepts_images = attachments.is_some();
     loop_context.attachments = attachments;
     loop_context.prompt_policy = prompt_policy;
+    loop_context.compaction = compaction;
     loop_context.max_output_tokens = limits.max_tokens;
+    loop_context.context_window = limits.context_window;
     loop_context.reasoning_effort = limits.reasoning_effort.clone();
     loop_context.client_time_zone = client_time_zone;
     if let Some(mark) = goal_mark {
@@ -3034,30 +3090,6 @@ fn approval_notice_label(policy: &str) -> String {
     }
 }
 
-fn checkpoint_text(summary: &str) -> String {
-    crate::compaction::checkpoint_text(summary)
-}
-
-fn summarize_for_provider(
-    provider: Arc<dyn crate::LlmProvider>,
-    model: String,
-    events: &[crate::SessionEvent],
-    shadowed: &[String],
-) -> Result<String, String> {
-    let conversation = crate::session::visible_turns(events)
-        .into_iter()
-        .filter(|turn| shadowed.iter().any(|id| id == &turn.key))
-        .map(|turn| turn.message)
-        .collect();
-    drive(crate::compaction::collect_model_summary(
-        provider,
-        model,
-        conversation,
-        CancellationToken::new(),
-    ))
-    .and_then(|text| text)
-}
-
 fn append_log(log: Arc<dyn crate::Session>, event: crate::SessionEvent) -> Result<(), Fault> {
     drive(async move { log.append(event).await })
         .and_then(|written| written.map_err(|error| error.to_string()))
@@ -3598,19 +3630,22 @@ mod tests {
         })
         .expect("history");
         let compacted = query(&compacting, "history", "/compact");
-        assert_eq!(compacted["execution"]["result"]["kind"], "success");
-        assert!(
-            compacted["execution"]["result"]["text"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("Compacted ")
+        assert_eq!(compacted["execution"]["result"]["kind"], "error");
+        assert_eq!(
+            compacted["execution"]["result"]["text"],
+            crate::compaction::basic::SUMMARY_FAILED_TEXT
         );
+        let recorded = replay_log(&session_log(&compacting, "history")).expect("summary");
         assert!(
-            replay_log(&session_log(&compacting, "history"))
-                .expect("summary")
+            !recorded
                 .iter()
-                .any(|event| matches!(event, crate::SessionEvent::CompactionSummary { .. }))
+                .any(|event| matches!(event, crate::SessionEvent::CompactionSummary { .. })),
+            "a failed summary must not replace the surface"
         );
+        assert!(recorded.iter().any(|event| matches!(
+            event,
+            crate::SessionEvent::CompactionEnd { error: Some(_), .. }
+        )));
     }
 
     #[test]
@@ -4767,7 +4802,7 @@ mod tests {
             Arc::clone(&recorder) as Arc<dyn crate::LlmProvider>,
             "test-model",
         )
-        .compaction(crate::CompactionPolicy::new(1, 1));
+        .compaction(crate::CompactionPolicy::token_pressure());
         server
             .handle(
                 "initialize",
@@ -4777,9 +4812,9 @@ mod tests {
         let log = server.session_log("history").expect("log");
         drive(async move {
             for (id, text) in [
-                ("m1", "alpha-request"),
-                ("m2", "beta-request"),
-                ("m3", "gamma-request"),
+                ("m1", format!("alpha-request {}", "x".repeat(4_000))),
+                ("m2", "beta-request".to_owned()),
+                ("m3", "gamma-request".to_owned()),
             ] {
                 log.append(crate::SessionEvent::UserMessage {
                     message: crate::session::message::Message::user(
@@ -4856,7 +4891,7 @@ mod tests {
             }),
             "test-model",
         )
-        .compaction(crate::CompactionPolicy::new(1, 1));
+        .compaction(crate::CompactionPolicy::token_pressure());
         server
             .handle(
                 "initialize",
@@ -4865,7 +4900,10 @@ mod tests {
             .expect("init");
         let log = server.session_log("history").expect("log");
         drive(async move {
-            for (id, text) in [("m1", "alpha-request"), ("m2", "beta-request")] {
+            for (id, text) in [
+                ("m1", format!("alpha-request {}", "x".repeat(4_000))),
+                ("m2", "beta-request".to_owned()),
+            ] {
                 log.append(crate::SessionEvent::UserMessage {
                     message: crate::session::message::Message::user(
                         crate::MessageId::new(id).expect("id"),

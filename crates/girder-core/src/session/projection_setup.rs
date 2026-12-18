@@ -525,7 +525,9 @@ fn apply_surface_event(
             }));
             Some(tokens)
         }
-        SessionEvent::CompactionSummary { id, text, shadowed }
+        SessionEvent::CompactionSummary {
+            id, text, shadowed, ..
+        }
         | SessionEvent::CompactionCheckpoint {
             id,
             summary: text,

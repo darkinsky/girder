@@ -920,6 +920,7 @@ impl LoopContext {
         model: impl Into<String>,
         agent_id: crate::util::brand::AgentId,
     ) -> Self {
+        crate::compaction::basic::ensure_summary_image_offload(&bus);
         Self {
             provider,
             tools,
@@ -1120,216 +1121,171 @@ fn note_repeat(context: &LoopContext, name: &str, arguments: &str) -> Option<Str
         .observe(name, arguments)
 }
 
-/// Latest assistant `MessageSource::Model` route from the session log (DSH `compactionAnsweredRoute`).
-async fn answered_route_model(context: &LoopContext) -> Option<String> {
-    let events = context.session.replay().await.ok()?;
-    for event in events.into_iter().rev() {
-        if let SessionEvent::AssistantMessage { message } = event
-            && let crate::session::message::MessageSource::Model { model, .. } = message.source
-            && !model.is_empty()
-        {
-            return Some(model);
-        }
-    }
-    None
-}
-
-/// DSH `compaction-basic` defaults: pressure at 80% of the window (capped by headroom), retain 16%.
-const COMPACTION_THRESHOLD_RATIO_NUM: u64 = 80;
-const COMPACTION_THRESHOLD_RATIO_DEN: u64 = 100;
-const COMPACTION_RETAIN_RATIO_NUM: u64 = 16;
-const COMPACTION_RETAIN_RATIO_DEN: u64 = 100;
-const COMPACTION_HEADROOM_TOKENS: u64 = 65_536;
-/// Rough tokens-per-message used only to turn a retain-token budget into a keep floor.
-const COMPACTION_TOKENS_PER_MESSAGE: u64 = 200;
-
-/// Builds the auto-compaction policy from the active context window (DSH basic ratios).
-fn derived_compaction_policy(
-    window: u64,
-    max_output_tokens: Option<u32>,
-) -> Option<crate::compaction::hook::CompactionPolicy> {
-    if window == 0 {
-        return None;
-    }
-    let reserved = u64::from(max_output_tokens.unwrap_or(0));
-    let usable = window.saturating_sub(reserved);
-    let threshold_by_ratio =
-        window.saturating_mul(COMPACTION_THRESHOLD_RATIO_NUM) / COMPACTION_THRESHOLD_RATIO_DEN;
-    let threshold_by_headroom = usable.saturating_sub(COMPACTION_HEADROOM_TOKENS);
-    let trigger_tokens = threshold_by_ratio.min(threshold_by_headroom).max(1);
-    let trigger_bytes = usize::try_from(trigger_tokens.saturating_mul(4)).ok()?;
-    let retain_tokens =
-        usable.saturating_mul(COMPACTION_RETAIN_RATIO_NUM) / COMPACTION_RETAIN_RATIO_DEN;
-    let keep_recent = retain_tokens.div_ceil(COMPACTION_TOKENS_PER_MESSAGE).max(1) as usize;
-    Some(crate::compaction::hook::CompactionPolicy {
-        trigger_messages: usize::MAX,
-        trigger_bytes: Some(trigger_bytes),
-        keep_recent,
-        require_pairing: true,
-    })
-}
-
+/// Compacts before a step when the mounted policy says the history is too large.
+///
+/// Token pressure (`CompactionPolicy::token_pressure`) measures the request envelope against the
+/// active window. A message-count or byte policy is the `GIRDER_COMPACT_AFTER` override. A summary
+/// that fails leaves the messages unreplaced: the turn continues, and `compaction/end` carries the
+/// error. This is upstream's pre-step listener, which logs the failure and does not fail the turn.
 async fn compact_history(
     context: &LoopContext,
     messages: &mut Vec<Message>,
     cancel: CancellationToken,
+    turn: u64,
 ) {
-    compact_history_with(context, messages, cancel, None).await;
+    let Some(policy) = context.compaction.clone() else {
+        return;
+    };
+    let mode = if policy.is_token_pressure() {
+        crate::compaction::basic::CompactMode::Pressure
+    } else {
+        crate::compaction::basic::CompactMode::Messages(policy)
+    };
+    let selection = active_selection(context);
+    let (window, reserved) = pressure_budget(context, &selection);
+    let _ = compact_with_mode(
+        context,
+        messages,
+        cancel,
+        Some(turn),
+        mode,
+        false,
+        window,
+        reserved,
+        None,
+    )
+    .await;
 }
 
-/// Compacts under an optional forced policy (overflow recovery uses a minimal keep floor).
-async fn compact_history_with(
+/// Prices the window the next request will use.
+fn pressure_budget(
+    context: &LoopContext,
+    selection: &crate::core::agent::ModelSelection,
+) -> (Option<u64>, u64) {
+    let (window, max_out, _) = active_limits(context, selection);
+    (window, u64::from(max_out.unwrap_or(0)))
+}
+
+/// One automatic compaction. `summary_route` overrides the model that writes the checkpoint.
+///
+/// Model switch passes the previous answered route and `require_below`. Overflow passes
+/// [`CompactMode::Overflow`]. The returned status is how the caller decides whether to retry.
+async fn compact_with_mode(
     context: &LoopContext,
     messages: &mut Vec<Message>,
     cancel: CancellationToken,
-    forced: Option<crate::compaction::hook::CompactionPolicy>,
-) {
-    let derived_policy = context
-        .context_window
-        .and_then(|window| derived_compaction_policy(window, context.max_output_tokens));
-    let Some(policy) = forced
-        .as_ref()
-        .or(context.compaction.as_ref())
-        .or(derived_policy.as_ref())
-    else {
-        return;
+    turn: Option<u64>,
+    mode: crate::compaction::basic::CompactMode,
+    require_below: bool,
+    window: Option<u64>,
+    reserved: u64,
+    summary_route: Option<(String, String)>,
+) -> crate::compaction::basic::CompactStatus {
+    let events = context.session.replay().await.unwrap_or_default();
+    let (provider_name, model) = summary_route.unwrap_or_else(|| {
+        crate::compaction::basic::answered_route(&events).unwrap_or_else(|| {
+            (
+                context
+                    .provider_name
+                    .clone()
+                    .unwrap_or_else(|| context.model.clone()),
+                context.model.clone(),
+            )
+        })
+    });
+    let provider = context
+        .route_providers
+        .get(&provider_name)
+        .cloned()
+        .unwrap_or_else(|| Arc::clone(&context.provider));
+    let env = crate::compaction::basic::CompactEnv {
+        session: context.session.as_ref(),
+        session_handle: Some(Arc::clone(&context.session)),
+        bus: Some(Arc::clone(&context.bus)),
+        scope: Some(crate::core::events::agent_scope(context.agent_id.as_str())),
+        provider,
+        provider_name,
+        model,
+        tools: context.tools.schemas(),
+        system_prompt: crate::compaction::basic::latest_system_prompt(&events),
+        cancel,
+        turn,
+        window,
+        reserved_completion: reserved,
+        mode,
+        require_below,
     };
-    // Collect durable message IDs from the session log so `CompactionCheckpoint.shadowed`
-    // references the actual persisted IDs instead of synthetic `m0`, `m1` placeholders.
-    let durable_ids: Vec<String> = context
-        .session
-        .replay()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::UserMessage { message }
-            | SessionEvent::AssistantMessage { message }
-            | SessionEvent::SystemMessage { message, .. } => Some(message.id.as_str().to_owned()),
-            SessionEvent::ToolResult { id, .. } => Some(id.as_str().to_owned()),
-            SessionEvent::CompactionSummary { id, .. }
-            | SessionEvent::CompactionCheckpoint { id, .. } => Some(id),
-            _ => None,
-        })
-        .collect();
-    let offset = durable_ids.len().saturating_sub(messages.len());
-    let recorded: Vec<crate::session::message::Message> = messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            let raw_id = durable_ids
-                .get(offset + index)
-                .cloned()
-                .unwrap_or_else(|| format!("m{index}"));
-            crate::session::message::Message::new(
-                crate::util::brand::MessageId::new(raw_id).unwrap_or_else(|_| {
-                    crate::util::brand::MessageId::new("m0").expect("a literal id is valid")
-                }),
-                recorded_role(message.role),
-                crate::session::message::MessageSource::User {
-                    form: None,
-                    rpc_id: None,
-                    client_time_zone: None,
-                },
-                message.content.clone(),
-            )
-        })
-        .collect();
-
-    let plan = policy.plan(recorded.as_slice());
-    match plan {
-        crate::compaction::hook::Plan::KeepAll | crate::compaction::hook::Plan::Refuse { .. } => {}
-        crate::compaction::hook::Plan::Compact { keep, .. } => {
-            let dropped: Vec<crate::session::message::Message> = recorded
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !keep.contains(index))
-                .map(|(_, message)| message.clone())
-                .collect();
-            let dropped_llm: Vec<Message> = messages
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !keep.contains(index))
-                .map(|(_, message)| message.clone())
-                .collect();
-            let kept: Vec<Message> = keep
-                .into_iter()
-                .filter_map(|index| messages.get(index).cloned())
-                .collect();
-            if kept.is_empty() || dropped.is_empty() {
-                return;
-            }
-            let compaction_id = format!("compact-{}", crate::now_millis());
-            let _ = context
-                .session
-                .append(SessionEvent::CompactionStart {
-                    compaction_id: compaction_id.clone(),
-                    trigger: "auto".to_owned(),
-                })
-                .await;
-            // Prefer the route that produced the latest assistant message (DSH answered-route).
-            let summary_model = answered_route_model(context)
-                .await
-                .unwrap_or_else(|| context.model.clone());
-            let summary_text = match crate::compaction::collect_model_summary(
-                Arc::clone(&context.provider),
-                summary_model,
-                dropped_llm,
-                cancel,
-            )
-            .await
-            {
-                Ok(model_summary) => crate::compaction::checkpoint_text(&model_summary),
-                Err(_) => crate::compaction::summary::render(
-                    &crate::compaction::summary::summarize(&dropped),
-                ),
-            };
-            let shadowed: Vec<String> = dropped.iter().map(|m| m.id.as_str().to_owned()).collect();
-            if !summary_text.is_empty() {
-                let _ = context
-                    .session
-                    .append(SessionEvent::CompactionCheckpoint {
-                        id: compaction_id.clone(),
-                        summary: summary_text.clone(),
-                        shadowed,
-                        trigger: "auto".to_owned(),
-                    })
-                    .await;
-            }
-            let _ = context
-                .session
-                .append(SessionEvent::CompactionEnd {
-                    compaction_id,
-                    outcome: "compacted".to_owned(),
-                })
-                .await;
-
-            let mut next: Vec<Message> = (!summary_text.is_empty())
-                .then(|| Message {
-                    role: crate::llm::Role::User,
-                    content: vec![ContentBlock::Text { text: summary_text }],
-                    tool_call_id: None,
-                })
-                .into_iter()
-                .collect();
-            next.extend(kept);
-            *messages = next;
-        }
-    }
+    crate::compaction::basic::compact_messages(env, messages).await
 }
 
-/// Maps a wire role onto the recorded vocabulary.
+/// Before the new route is accepted, compact with the model that already answered.
 ///
-/// The two enums are not in bijection: the wire form has `Tool` where the recorded form distinguishes `Developer` from
-/// `User`, and it has no representation for a system prompt. Only the pairing rules matter for compaction, and for those
-/// the three wire roles are enough, so the lossy direction is the one taken here and the loss is confined to this
-/// adapter rather than to the recorded history.
-fn recorded_role(role: crate::llm::Role) -> crate::session::message::Role {
-    match role {
-        crate::llm::Role::User => crate::session::message::Role::User,
-        crate::llm::Role::Assistant => crate::session::message::Role::Assistant,
-        crate::llm::Role::Tool => crate::session::message::Role::Developer,
+/// Upstream `agent/request` prepend: the proposed window is what is measured, and the previous
+/// answered route writes the summary. Failure keeps the previous selection and surfaces
+/// `MODEL_SWITCH_COMPACTION_FAILED`.
+async fn ensure_model_switch(
+    context: &LoopContext,
+    messages: &mut Vec<Message>,
+    selection: &crate::core::agent::ModelSelection,
+    turn: u64,
+    cancel: &CancellationToken,
+) -> Result<(), LoopError> {
+    if context.compaction.is_none() {
+        return Ok(());
     }
+    let events = context.session.replay().await.unwrap_or_default();
+    let Some((previous_provider, previous_model)) =
+        crate::compaction::basic::previous_route(&events)
+    else {
+        return Ok(());
+    };
+    if selection.provider.is_empty()
+        || selection.model.is_empty()
+        || (selection.provider == previous_provider && selection.model == previous_model)
+    {
+        return Ok(());
+    }
+    let (window, reserved) = pressure_budget(context, selection);
+    let Some(window) = window else {
+        return Err(model_switch_error(
+            selection,
+            "compaction-basic: no context capacity; configure contextWindow",
+        ));
+    };
+    let summary_route = crate::compaction::basic::answered_route(&events)
+        .unwrap_or_else(|| (previous_provider.clone(), previous_model.clone()));
+    let status = compact_with_mode(
+        context,
+        messages,
+        cancel.clone(),
+        Some(turn),
+        crate::compaction::basic::CompactMode::Pressure,
+        true,
+        Some(window),
+        reserved,
+        Some(summary_route),
+    )
+    .await;
+    if let crate::compaction::basic::CompactKind::Stopped { error } = status.kind {
+        preserve_previous_route(context, &previous_provider, &previous_model);
+        return Err(model_switch_error(selection, &error));
+    }
+    Ok(())
+}
+
+fn preserve_previous_route(context: &LoopContext, provider: &str, model: &str) {
+    let Some(agent) = &context.agent else {
+        return;
+    };
+    let _ = agent.select_model(crate::core::agent::ModelSelection::new(provider, model));
+}
+
+fn model_switch_error(selection: &crate::core::agent::ModelSelection, message: &str) -> LoopError {
+    LoopError::Llm(crate::llm::LlmError::ModelSwitchCompactionFailed {
+        provider: selection.provider.clone(),
+        model: selection.model.clone(),
+        message: message.to_owned(),
+    })
 }
 
 /// Builds and records a goal-continuation prompt, when the goal says to keep going.
@@ -1609,7 +1565,7 @@ pub fn run_blocks(
             // Compacted before the step, not after: a step that ran on an oversized history would pay for the
             // window it was about to exceed, and the provider would refuse the request rather than the loop
             // shrinking it.
-            compact_history(&context, &mut messages, cancel.clone()).await;
+            compact_history(&context, &mut messages, cancel.clone(), turn).await;
 
             // Each step is forwarded as it is produced. `run_steps` used to return the whole
             // step, so a tool call that never finished hid the deltas that had already arrived.
@@ -1832,6 +1788,9 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
         LoopError::Stalled => "TIMEOUT".to_owned(),
         LoopError::Llm(crate::llm::LlmError::Provider(msg)) => {
             classify_provider_error(msg).unwrap_or_else(|| "UNKNOWN".to_owned())
+        }
+        LoopError::Llm(llm @ crate::llm::LlmError::ModelSwitchCompactionFailed { .. }) => {
+            llm.code().to_owned()
         }
         _ => "UNKNOWN".to_owned(),
     };
@@ -2195,7 +2154,7 @@ fn recorded_offloads(events: &[SessionEvent]) -> std::collections::HashSet<Strin
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::ImageOffload { attachments } => Some(attachments.iter().cloned()),
+            SessionEvent::ImageOffload { attachments, .. } => Some(attachments.iter().cloned()),
             _ => None,
         })
         .flatten()
@@ -2204,31 +2163,13 @@ fn recorded_offloads(events: &[SessionEvent]) -> std::collections::HashSet<Strin
 
 /// How many oldest images a provider failure asked to drop.
 ///
-/// The code is upstream's `IMAGE_OFFLOAD_REQUIRED`. A count rides along as `offload_images=N` when
-/// the provider named one; a bare code still drops the oldest image so the retry can make progress.
+/// The code is upstream's `IMAGE_OFFLOAD_REQUIRED`. Recovery runs only when `offloadImages` is a
+/// positive count. A bare code does not drop an image.
 fn image_offload_count(error: &crate::llm::LlmError) -> Option<usize> {
     let crate::llm::LlmError::Provider(message) = error else {
         return None;
     };
-    if !message.contains(crate::llm::extra::IMAGE_OFFLOAD_REQUIRED) {
-        return None;
-    }
-    for marker in ["offload_images=", "offload_images:"] {
-        let Some(rest) = message.split(marker).nth(1) else {
-            continue;
-        };
-        let digits: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|char| char.is_ascii_digit())
-            .collect();
-        if let Ok(count) = digits.parse::<usize>() {
-            if count > 0 {
-                return Some(count);
-            }
-        }
-    }
-    Some(1)
+    crate::compaction::basic::image_offload_request(message)
 }
 
 fn active_selection(context: &LoopContext) -> crate::core::agent::ModelSelection {
@@ -2467,10 +2408,18 @@ fn turn_stream<'a>(
 
         let tool_schemas = context.tools.schemas();
 
-        // A recorded offload stays in force for every later request. A provider that answers
-        // `IMAGE_OFFLOAD_REQUIRED` drops the oldest remaining images once and is asked again.
-        let mut offload_attempted = false;
-        let mut overflow_compacted = false;
+        if let Err(error) =
+            ensure_model_switch(context, messages, &selection, turn, &cancel).await
+        {
+            yield Err(error);
+            return;
+        }
+
+        // A recorded offload stays in force for every later request. `IMAGE_OFFLOAD_REQUIRED`
+        // with an explicit count drops that many oldest images and retries without spending the
+        // provider retry budget. Overflow recovery prunes, then tries one retain-0 summary, and
+        // retries only when that durable generation advanced.
+        let mut overflow_retries = 0_u32;
         let mut request_failures = 0u32;
         let mut retry_draws = 0u64;
         let (stream, request_prompt, request_events, admitted_reminder) = loop {
@@ -2758,18 +2707,28 @@ fn turn_stream<'a>(
                     return;
                 }
                 Err(error) => {
-                    if !offload_attempted
-                        && let Some(count) = image_offload_count(&error)
-                    {
-                        offload_attempted = true;
-                        let removed = crate::session::content_projection::offload_oldest_images(
-                            messages, count,
+                    if let Some(count) = image_offload_count(&error) {
+                        let targets = crate::session::content_projection::offload_oldest_image_targets(
+                            messages,
+                            count,
                         );
-                        if !removed.is_empty() {
+                        if !targets.is_empty() {
+                            let attachments = targets
+                                .iter()
+                                .flat_map(|target| target.attachments.clone())
+                                .collect();
+                            let indexed = targets
+                                .into_iter()
+                                .map(|target| crate::session::ImageOffloadTarget {
+                                    seq: target.seq,
+                                    image_indexes: target.image_indexes,
+                                })
+                                .collect();
                             if let Err(error) = context
                                 .session
                                 .append(SessionEvent::ImageOffload {
-                                    attachments: removed,
+                                    attachments,
+                                    targets: indexed,
                                 })
                                 .await
                             {
@@ -2779,27 +2738,36 @@ fn turn_stream<'a>(
                             continue;
                         }
                     }
-                    // DSH context-overflow path: compact once with a minimal keep floor, then retry
-                    // only when the history actually shrank.
-                    if !overflow_compacted
+                    // Upstream context-overflow: durable prune first, then one retain-0 summary.
+                    // Retry when the surface generation advanced, including when the summary itself
+                    // failed after the prune landed. `maxOverflowRetries` bounds the attempts.
+                    if context.compaction.is_some()
                         && crate::llm::retrying_provider::retry_code(&error)
                             == crate::llm::extra::CONTEXT_WINDOW_EXCEEDED
+                        && overflow_retries
+                            < crate::compaction::basic::DEFAULT_MAX_OVERFLOW_RETRIES
+                        && !cancel.is_cancelled()
                     {
-                        overflow_compacted = true;
-                        let before = messages.len();
-                        compact_history_with(
+                        let before = crate::compaction::basic::surface_generation(
+                            &context.session.replay().await.unwrap_or_default(),
+                        );
+                        let _ = compact_with_mode(
                             context,
                             messages,
                             cancel.clone(),
-                            Some(crate::compaction::hook::CompactionPolicy {
-                                trigger_messages: usize::MAX,
-                                trigger_bytes: Some(0),
-                                keep_recent: 1,
-                                require_pairing: true,
-                            }),
+                            Some(turn),
+                            crate::compaction::basic::CompactMode::Overflow,
+                            false,
+                            active_window,
+                            u64::from(active_max_output.unwrap_or(0)),
+                            None,
                         )
                         .await;
-                        if messages.len() < before {
+                        overflow_retries = overflow_retries.saturating_add(1);
+                        let after = crate::compaction::basic::surface_generation(
+                            &context.session.replay().await.unwrap_or_default(),
+                        );
+                        if after > before {
                             continue;
                         }
                     }
@@ -3017,9 +2985,9 @@ async fn settle_one(
         Vec::new()
     };
     let blocks = spill_if_needed(context, rendered).await;
-    // The log and the person keep the full result. The model sees the same head-and-tail
-    // cut a replay applies, so a later step and a later turn agree.
-    let shown = crate::core::tool_result_pruning::prune_blocks(&blocks);
+    // The log and the live request both keep the full result. A head-and-tail cut is a durable
+    // `compaction/prune` written only after token pressure or overflow has already qualified.
+    let shown = blocks.clone();
     Ok(SettledCall {
         blocks,
         shown,

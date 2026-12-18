@@ -2678,14 +2678,15 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
         },
         "compaction/summary" => {
             let seqs = number_list(row.data.get("shadowedSeqs"))?;
-            return Ok(vec![SessionEvent::CompactionSummary {
-                id: text_field(&row.data, "compactionId"),
-                text: content_text(row.data.get("summary")),
-                shadowed: shadowed_ids(rows, &seqs),
-            }]);
+            return Ok(vec![SessionEvent::compaction_summary(
+                text_field(&row.data, "compactionId"),
+                content_text(row.data.get("summary")),
+                shadowed_ids(rows, &seqs),
+            )]);
         }
         "image/offload" => SessionEvent::ImageOffload {
             attachments: offloaded_attachments(row, rows),
+            targets: Vec::new(),
         },
         "subagent/descriptor" => {
             // Credible v3 payloads fold; anything else still emits a non-credible one-shot so

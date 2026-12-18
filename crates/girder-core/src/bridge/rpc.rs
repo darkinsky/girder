@@ -205,7 +205,7 @@ pub fn serve_sdk_stdio_with_provider_persistent_and_attachments(
 fn sdk_server() -> SdkServer {
     apply_sdk_bundle(
         SdkServer::new()
-            .compaction(crate::CompactionPolicy::default())
+            .compaction(crate::CompactionPolicy::token_pressure())
             .with_permission_presets(
                 crate::credentials::permission_presets_rpc::default_catalogue(),
             ),
@@ -215,7 +215,7 @@ fn sdk_server() -> SdkServer {
 fn sdk_server_with(provider: Arc<dyn crate::LlmProvider>, model: impl Into<String>) -> SdkServer {
     apply_sdk_bundle(
         SdkServer::with_provider(provider, model)
-            .compaction(crate::CompactionPolicy::default())
+            .compaction(crate::CompactionPolicy::token_pressure())
             .with_permission_presets(
                 crate::credentials::permission_presets_rpc::default_catalogue(),
             ),

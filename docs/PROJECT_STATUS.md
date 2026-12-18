@@ -51,7 +51,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | Agent loop | `core/agent-loop` | `core/agent_loop.rs` | partial | 循环/工具/恢复/压缩已接线；无 Cordis hook 同构 |
 | Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | **correct** | live cancel → `ABORTED*`；crash/fork → `TOOL_NOT_STARTED` / `OUTCOME_UNKNOWN` |
 | System prompt | `core/system-prompt` | `core/system_prompt.rs` | **correct** | 段序+挂载段名金样；标准工具集全文金样 `mounted_toolset_full_prompt_matches_dsh_prose` |
-| Compaction basic | `compaction-basic` | `agent_loop::compact_history` | **correct** | threshold 0.8 / retain 0.16 / headroom 64k；overflow 压缩后重试一次 |
+| Compaction basic | `compaction-basic` | `compaction/basic.rs` + `agent_loop` | **correct** | 生产触发是 token pressure（0.8 / 0.16 / headroom 65536），CLI 与 SDK/RPC 都走这条；`GIRDER_COMPACT_AFTER` 才是消息数覆盖。自动路径 fail-closed（summary 失败不改写表面，`compaction/end.error`）；framed summary 不更小则拒绝；`/compact` 固定英文文案含 `(~T tokens)`。overflow 先 durable prune 再 retain 0，generation 前进才重试。model-switch 失败保留旧 route 并报 `MODEL_SWITCH_COMPACTION_FAILED`。Cordis loader/locale 不在范围。 |
 | Session follow | `api/session-controller` | `api/remote.rs` + session controller | **correct** | 缺失会话返回 `session/not-found`，不空 snapshot |
 | JSONL / SQLite | `session-persistence-*` | `session/*`, `storage/*` | partial | JSONL 权威；SQLite 目录+FTS5；`with_takeover` 有 |
 | FTS5 | `session-query-sqlite` | `sqlite_catalog::search_fts` + `CatalogCatalogue` | **correct** | `session.search` / query 优先 `search_text`→FTS；无索引目录回退扫描 |

@@ -135,6 +135,30 @@ impl CompactionPolicy {
         }
     }
 
+    /// Production trigger: token pressure from the active context window.
+    ///
+    /// Message counts are not consulted. `GIRDER_COMPACT_AFTER` is the explicit count override and
+    /// builds a normal [`Self::new`] policy instead. Ratios live in [`crate::compaction::basic`].
+    #[must_use]
+    pub const fn token_pressure() -> Self {
+        Self {
+            trigger_messages: usize::MAX,
+            trigger_bytes: None,
+            keep_recent: DEFAULT_KEEP_RECENT,
+            require_pairing: true,
+        }
+    }
+
+    /// Whether [`Self::token_pressure`] is this value.
+    ///
+    /// A finite message trigger or a byte trigger is an explicit override. The sentinel is
+    /// `usize::MAX` messages and no byte trigger, which no count-based deployment sets: a trigger
+    /// that never fires is [`Self::token_pressure`], and the loop measures tokens instead.
+    #[must_use]
+    pub const fn is_token_pressure(&self) -> bool {
+        self.trigger_messages == usize::MAX && self.trigger_bytes.is_none()
+    }
+
     /// Decides what to do with `messages`.
     ///
     /// The decision never depends on where the caller happens to be in a turn: it reads the whole

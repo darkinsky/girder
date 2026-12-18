@@ -135,51 +135,27 @@ async fn compact(context: &LoopContext, rest: &str) -> String {
     if !rest.is_empty() {
         return COMPACT_USAGE.to_owned();
     }
-    let Some(policy) = context.compaction.clone() else {
-        return "Compaction is not configured for this session.".to_owned();
-    };
-    let events = match context.session.replay().await {
-        Ok(events) => events,
-        Err(error) => return format!("Compaction could not read the session: {error}"),
-    };
-    match plan_compact(&events, &policy) {
-        CompactPlan::Nothing => "No compactable history yet.".to_owned(),
-        CompactPlan::Refused(reason) => reason,
-        CompactPlan::Ready {
-            id,
-            text: _,
-            shadowed,
-            count,
-        } => {
-            let conversation = crate::session::visible_turns(&events)
-                .into_iter()
-                .filter(|turn| shadowed.iter().any(|id| id == &turn.key))
-                .map(|turn| turn.message)
-                .collect();
-            let summary = match crate::compaction::collect_model_summary(
-                std::sync::Arc::clone(&context.provider),
-                context.model.clone(),
-                conversation,
-                crate::CancellationToken::new(),
-            )
-            .await
-            {
-                Ok(summary) => crate::compaction::checkpoint_text(&summary),
-                Err(error) => return error,
-            };
-            if let Err(error) = context
-                .session
-                .append(SessionEvent::CompactionSummary {
-                    id,
-                    text: summary,
-                    shadowed,
-                })
-                .await
-            {
-                return format!("Compaction finished, but the session could not be saved: {error}");
-            }
-            format!("Compacted {count} history items.")
-        }
+    if context.compaction.is_none() {
+        return crate::compaction::basic::NOT_CONFIGURED_TEXT.to_owned();
+    }
+    let outcome = crate::compaction::basic::run_manual_with(
+        context.session.as_ref(),
+        Some(std::sync::Arc::clone(&context.provider)),
+        context.provider_name.as_deref().unwrap_or(&context.model),
+        &context.model,
+        context.tools.schemas(),
+        crate::CancellationToken::new(),
+        false,
+        Some(crate::compaction::basic::SummaryLink {
+            session: std::sync::Arc::clone(&context.session),
+            bus: std::sync::Arc::clone(&context.bus),
+            scope: Some(crate::agent_scope(context.agent_id.as_str())),
+        }),
+    )
+    .await;
+    match outcome {
+        crate::compaction::basic::ManualOutcome::Success { text }
+        | crate::compaction::basic::ManualOutcome::Failure { text, .. } => text,
     }
 }
 
@@ -497,11 +473,7 @@ mod tests {
         };
         assert!(shadowed.len() > 1, "{shadowed:?}");
         let mut stored = events;
-        stored.push(SessionEvent::CompactionSummary {
-            id,
-            text: text.clone(),
-            shadowed,
-        });
+        stored.push(SessionEvent::compaction_summary(id, text.clone(), shadowed));
         let visible = model_messages(&stored);
         let texts: Vec<String> = visible
             .iter()
@@ -560,7 +532,10 @@ mod tests {
         }
 
         let session = Arc::new(crate::MemorySession::new());
-        for (id, text) in [("m1", "alpha-request"), ("m2", "beta-request")] {
+        for (id, text) in [
+            ("m1", format!("alpha-request {}", "x".repeat(4_000))),
+            ("m2", "beta-request".to_owned()),
+        ] {
             session
                 .append(SessionEvent::user_text(id, text))
                 .await
@@ -581,7 +556,10 @@ mod tests {
         );
         context.compaction = Some(CompactionPolicy::new(1, 1));
         let text = super::execute(&context, Command::Compact(String::new())).await;
-        assert!(text.starts_with("Compacted "), "{text}");
+        assert!(
+            text.starts_with("Compacted ") && text.contains("(~") && text.contains("tokens)."),
+            "{text}"
+        );
         assert_eq!(
             purpose.lock().expect("purpose").as_deref(),
             Some("compaction")

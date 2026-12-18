@@ -583,25 +583,70 @@ pub enum SessionEvent {
     /// A summary that replaces earlier model-visible history.
     ///
     /// The replaced rows stay in the log. [`model_messages`] omits every id in `shadowed`, including
-    /// the id of an older summary a later compaction replaced.
+    /// the id of an older summary a later compaction replaced. The extra fields are upstream's
+    /// `compaction/summary` payload: route, usage, and the shadow price of the replaced span.
     #[serde(rename = "compaction/summary")]
     CompactionSummary {
         /// Identity of this summary, so a later compaction can replace it.
         id: String,
-        /// The text that stands in for the replaced history.
+        /// The framed checkpoint that stands in for the replaced history.
+        ///
+        /// Written as upstream's `summary`. Older host logs that stored `text` still load.
+        #[serde(rename = "summary", alias = "text")]
         text: String,
         /// Message ids and tool-call ids this summary replaces.
+        #[serde(default)]
         shadowed: Vec<String>,
+        /// Same identity as `id` when the writer followed the upstream field name.
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "compactionId")]
+        compaction_id: Option<String>,
+        /// Manual command that started this compaction, when it was `/compact`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "sourceCommandId"
+        )]
+        source_command_id: Option<String>,
+        /// Provider that wrote the summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        /// Model that wrote the summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Generation cap sent with the summary call.
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "maxTokens")]
+        max_tokens: Option<u32>,
+        /// Provider-reported usage for the summary call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::llm::TokenUsage>,
+        /// Shadowed ids in surface order. Same membership as `shadowed` on the host path.
+        #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "shadowedSeqs")]
+        shadowed_seqs: Vec<String>,
+        /// Heuristic token price of the replaced span.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "shadowedTokenCount"
+        )]
+        shadowed_token_count: Option<u64>,
+        /// First and last shadowed ids. A position span, stored as the host's surface keys.
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "shadowedRange")]
+        shadowed_range: Option<ShadowedRange>,
     },
 
     /// Images omitted so a later request can fit the route's image budget.
     ///
     /// The original blocks stay in the log. A request replaces every listed attachment with the
-    /// offload placeholder before it is sent.
+    /// offload placeholder before it is sent. `targets` is upstream's `{ seq, imageIndexes }`
+    /// selection; `attachments` is the id list a replay hides.
     #[serde(rename = "image/offload")]
     ImageOffload {
         /// Attachment ids, oldest first.
+        #[serde(default)]
         attachments: Vec<String>,
+        /// Per-message image indexes that were dropped.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<ImageOffloadTarget>,
     },
 
     /// Durable identity of a session-backed subagent child.
@@ -676,11 +721,26 @@ pub enum SessionEvent {
     },
 
     /// A compaction pass started (v4 durable lifecycle event).
+    ///
+    /// `turn` is the open turn, or `null` for a standalone manual transaction. `sourceCommandId`
+    /// correlates a `/compact` command. `trigger` is the older host field and is omitted when empty.
     #[serde(rename = "compaction/start")]
     CompactionStart {
         #[serde(rename = "compactionId")]
         compaction_id: String,
+        /// Older host label. Empty on events that only carry the upstream fields.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         trigger: String,
+        /// Manual command identity, when this compaction was requested by one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "sourceCommandId"
+        )]
+        source_command_id: Option<String>,
+        /// Open turn, or `null` when the transaction stands between turns.
+        #[serde(default)]
+        turn: Option<u64>,
     },
 
     /// A durable compaction checkpoint replacing shadowed history rows.
@@ -695,11 +755,46 @@ pub enum SessionEvent {
     },
 
     /// A compaction pass ended (v4 durable lifecycle event).
+    ///
+    /// A failed attempt sets `error` and does not replace the surface. `outcome` is the older host
+    /// field; new failures leave it empty and carry the diagnostic on `error`.
     #[serde(rename = "compaction/end")]
     CompactionEnd {
         #[serde(rename = "compactionId")]
         compaction_id: String,
+        /// Older host label such as `compacted`. Empty when `error` is the outcome.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         outcome: String,
+        /// Manual command identity, when this compaction was requested by one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "sourceCommandId"
+        )]
+        source_command_id: Option<String>,
+        /// Same turn as the matching start.
+        #[serde(default)]
+        turn: Option<u64>,
+        /// Why the attempt failed. Absent when the replacement landed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
+    /// Shadow price of one model-free tool-result prune.
+    ///
+    /// Upstream `compaction/prune`. The replacement `tool/result` is appended immediately after,
+    /// and replay keeps that later result for the same call id.
+    #[serde(rename = "compaction/prune")]
+    CompactionPrune {
+        /// First and last replaced surface keys. A single tool result uses the same id twice.
+        #[serde(rename = "shadowedRange")]
+        shadowed_range: ShadowedRange,
+        /// Replaced surface keys, in order.
+        #[serde(rename = "shadowedSeqs")]
+        shadowed_seqs: Vec<String>,
+        /// Heuristic token price of the replaced content.
+        #[serde(rename = "shadowedTokenCount")]
+        shadowed_token_count: u64,
     },
 
     /// Workspace files announced to the user by the `present` tool.
@@ -748,7 +843,114 @@ impl CommandSource {
     }
 }
 
+/// First and last surface keys a compaction or prune replaced.
+///
+/// Upstream stores numeric seqs. This host's surface identity is the message or tool-call id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowedRange {
+    /// First shadowed key.
+    pub start: String,
+    /// Last shadowed key.
+    pub end: String,
+}
+
+/// One message's offloaded image indexes.
+///
+/// Upstream `image/offload` target: `{ seq, imageIndexes }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageOffloadTarget {
+    /// Message position in the request that failed.
+    pub seq: u64,
+    /// Indexes of the dropped images inside that message.
+    #[serde(rename = "imageIndexes")]
+    pub image_indexes: Vec<u64>,
+}
+
 impl SessionEvent {
+    /// Opens a compaction transaction.
+    #[must_use]
+    pub fn compaction_started(
+        compaction_id: impl Into<String>,
+        turn: Option<u64>,
+        source_command_id: Option<String>,
+    ) -> Self {
+        Self::CompactionStart {
+            compaction_id: compaction_id.into(),
+            trigger: String::new(),
+            source_command_id,
+            turn,
+        }
+    }
+
+    /// Closes a compaction transaction. `error` is set when the surface was not replaced.
+    #[must_use]
+    pub fn compaction_finished(
+        compaction_id: impl Into<String>,
+        turn: Option<u64>,
+        source_command_id: Option<String>,
+        error: Option<String>,
+    ) -> Self {
+        Self::CompactionEnd {
+            compaction_id: compaction_id.into(),
+            outcome: String::new(),
+            source_command_id,
+            turn,
+            error,
+        }
+    }
+
+    /// Records a framed summary and the upstream shadow-price fields.
+    #[must_use]
+    pub fn compaction_summary_full(summary: crate::compaction::basic::SummaryEvent) -> Self {
+        let range = match summary.shadowed.as_slice() {
+            [] => None,
+            [only] => Some(ShadowedRange {
+                start: only.clone(),
+                end: only.clone(),
+            }),
+            items => Some(ShadowedRange {
+                start: items[0].clone(),
+                end: items[items.len() - 1].clone(),
+            }),
+        };
+        Self::CompactionSummary {
+            compaction_id: Some(summary.id.clone()),
+            source_command_id: summary.source_command_id,
+            provider: summary.provider,
+            model: summary.model,
+            max_tokens: summary.max_tokens,
+            usage: summary.usage,
+            shadowed_seqs: summary.shadowed.clone(),
+            shadowed_token_count: summary.shadowed_token_count,
+            shadowed_range: range,
+            id: summary.id,
+            text: summary.text,
+            shadowed: summary.shadowed,
+        }
+    }
+
+    /// A summary that only names the replaced ids. Tests and older callers use this shape.
+    #[must_use]
+    pub fn compaction_summary(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        shadowed: Vec<String>,
+    ) -> Self {
+        let id = id.into();
+        let text = text.into();
+        Self::compaction_summary_full(crate::compaction::basic::SummaryEvent {
+            id,
+            text,
+            shadowed,
+            provider: None,
+            model: None,
+            max_tokens: None,
+            usage: None,
+            shadowed_token_count: None,
+            source_command_id: None,
+        })
+    }
+
     /// Builds the durable model selection event used by adapters that own a session's route.
     #[must_use]
     pub fn model_selection(selection: crate::core::agent::ModelSelection) -> Self {
@@ -797,6 +999,7 @@ impl SessionEvent {
             Self::CompactionStart { .. } => "compaction/start",
             Self::CompactionCheckpoint { .. } => "compaction/checkpoint",
             Self::CompactionEnd { .. } => "compaction/end",
+            Self::CompactionPrune { .. } => "compaction/prune",
             Self::DeliverablesPresented { .. } => "deliverables/presented",
             Self::WorkspaceChanges { .. } => "workspace/changes",
             Self::UserRecall { .. } => "user/recall",
@@ -843,6 +1046,7 @@ impl SessionEvent {
             | Self::CompactionStart { .. }
             | Self::CompactionCheckpoint { .. }
             | Self::CompactionEnd { .. }
+            | Self::CompactionPrune { .. }
             | Self::ImageOffload { .. }
             | Self::SubagentDescriptor(_)
             | Self::TeamMode { .. }
@@ -1562,18 +1766,13 @@ pub fn model_messages(events: &[SessionEvent]) -> Vec<crate::llm::Message> {
 }
 
 /// The model-visible rows, keeping the id of each one.
+///
+/// A summary is inserted where the first row it replaces stood, so a kept prefix — including a
+/// system message that was never part of the span — stays in front and the tail stays behind.
+/// A later `tool/result` for the same call replaces the earlier one in place: that is how a
+/// `compaction/prune` substitute reaches the model without a read-time trim.
 #[must_use]
 pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
-    let shadowed: std::collections::HashSet<&str> = events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::CompactionSummary { shadowed, .. }
-            | SessionEvent::CompactionCheckpoint { shadowed, .. } => Some(shadowed.as_slice()),
-            _ => None,
-        })
-        .flatten()
-        .map(String::as_str)
-        .collect();
     let recalled: std::collections::HashSet<&str> = events
         .iter()
         .filter_map(|event| match event {
@@ -1581,14 +1780,12 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
             _ => None,
         })
         .collect();
-    let mut summaries = Vec::new();
     let mut turns = Vec::new();
     for event in events {
         match event {
             SessionEvent::UserMessage { message }
             | SessionEvent::DeveloperMessage { message, .. } => {
-                if shadowed.contains(message.id.as_str())
-                    || recalled.contains(message.id.as_str())
+                if recalled.contains(message.id.as_str())
                     || harness_command(message)
                     || (message.content.is_empty()
                         && matches!(
@@ -1608,9 +1805,6 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                 });
             }
             SessionEvent::AssistantMessage { message } => {
-                if shadowed.contains(message.id.as_str()) {
-                    continue;
-                }
                 turns.push(VisibleTurn {
                     key: message.id.as_str().to_owned(),
                     message: crate::llm::Message::new(
@@ -1621,16 +1815,12 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                 });
             }
             SessionEvent::ToolResult { id, content, .. } => {
-                if shadowed.contains(id.as_str()) {
-                    continue;
-                }
-                let content = crate::core::tool_result_pruning::prune_blocks(content);
                 let chat_id = crate::util::brand::MessageId::new(format!("tool-{}", id.as_str()))
                     .unwrap_or_else(|_| {
                         crate::util::brand::MessageId::new("tool-result")
                             .expect("constant is valid")
                     });
-                turns.push(VisibleTurn {
+                let turn = VisibleTurn {
                     key: id.as_str().to_owned(),
                     message: crate::llm::Message::tool_result(id.clone(), content.clone()),
                     chat: crate::session::message::Message::new(
@@ -1641,32 +1831,54 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                         },
                         content.clone(),
                     ),
-                });
-            }
-            SessionEvent::CompactionSummary { id, text, .. }
-            | SessionEvent::CompactionCheckpoint {
-                id, summary: text, ..
-            } => {
-                if shadowed.contains(id.as_str()) {
-                    continue;
+                };
+                if let Some(existing) = turns.iter_mut().rfind(|row| row.key == turn.key) {
+                    *existing = turn;
+                } else {
+                    turns.push(turn);
                 }
-                let chat_id = crate::util::brand::MessageId::new(id.clone()).unwrap_or_else(|_| {
-                    crate::util::brand::MessageId::new("compaction").expect("constant is valid")
-                });
-                let chat = crate::session::message::Message::user(chat_id, text.clone());
-                // The summary describes what came before the rows that survived, so it is shown
-                // first. Appending it after those rows would read as a remark about the ending.
-                summaries.push(VisibleTurn {
-                    key: id.clone(),
-                    message: crate::llm::Message::new(crate::llm::Role::User, chat.content.clone()),
-                    chat,
-                });
             }
+            SessionEvent::CompactionSummary {
+                id, text, shadowed, ..
+            }
+            | SessionEvent::CompactionCheckpoint {
+                id,
+                summary: text,
+                shadowed,
+                ..
+            } => place_summary(&mut turns, id, text, shadowed),
             _ => {}
         }
     }
-    summaries.extend(turns);
-    summaries
+    turns
+}
+
+/// Inserts one checkpoint at the first shadowed row and drops every id it names.
+fn place_summary(turns: &mut Vec<VisibleTurn>, id: &str, text: &str, shadowed: &[String]) {
+    let chat_id = crate::util::brand::MessageId::new(id.to_owned()).unwrap_or_else(|_| {
+        crate::util::brand::MessageId::new("compaction").expect("constant is valid")
+    });
+    let chat = crate::session::message::Message::user(chat_id, text.to_owned());
+    let summary = VisibleTurn {
+        key: id.to_owned(),
+        message: crate::llm::Message::new(crate::llm::Role::User, chat.content.clone()),
+        chat,
+    };
+    let mut insert_at = None;
+    let mut kept = Vec::with_capacity(turns.len());
+    for turn in turns.drain(..) {
+        if shadowed.iter().any(|key| key == &turn.key) {
+            if insert_at.is_none() {
+                insert_at = Some(kept.len());
+            }
+        } else {
+            kept.push(turn);
+        }
+    }
+    if let Some(pos) = insert_at {
+        kept.insert(pos, summary);
+    }
+    *turns = kept;
 }
 
 /// Whether a user message is a harness command rather than something the model should read.

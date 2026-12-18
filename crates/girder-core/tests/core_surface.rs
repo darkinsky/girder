@@ -267,6 +267,7 @@ fn an_image_offload_is_skipped_by_the_fold() {
         SurfaceEnvelope::log_only(
             SessionEvent::ImageOffload {
                 attachments: vec!["att-1".to_owned()],
+                targets: Vec::new(),
             },
             1,
         ),

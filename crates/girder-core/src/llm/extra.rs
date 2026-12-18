@@ -123,6 +123,9 @@ pub const NO_ADAPTER: &str = "NO_ADAPTER";
 /// The failure's `offload_images` names how many more of the *oldest* retained occurrences must go.
 pub const IMAGE_OFFLOAD_REQUIRED: &str = "IMAGE_OFFLOAD_REQUIRED";
 
+/// Canonical code: the proposed model could not compact the history into its window.
+pub const MODEL_SWITCH_COMPACTION_FAILED: &str = "MODEL_SWITCH_COMPACTION_FAILED";
+
 /// Canonical code: nothing more specific is known.
 pub const UNKNOWN: &str = "UNKNOWN";
 
@@ -164,7 +167,7 @@ pub const FAILURE_CODES: [&str; 52] = [
     "INVALID_RESPONSE",
     "MALFORMED_RESPONSE",
     "MISSING_CREDENTIAL",
-    "MODEL_SWITCH_COMPACTION_FAILED",
+    MODEL_SWITCH_COMPACTION_FAILED,
     "MODEL_UNSUPPORTED",
     "NO_ADAPTER",
     "NO_CREDENTIAL_STORE",

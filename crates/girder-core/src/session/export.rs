@@ -148,7 +148,7 @@ pub fn serialize_session_log_jsonl(
 pub fn attachment_ids_in_events(events: &[SessionEvent]) -> Vec<String> {
     let mut ids = BTreeSet::new();
     for event in events {
-        if let SessionEvent::ImageOffload { attachments } = event {
+        if let SessionEvent::ImageOffload { attachments, .. } = event {
             for id in attachments {
                 if !id.is_empty() {
                     ids.insert(id.clone());
@@ -404,6 +404,7 @@ mod tests {
     fn zip_embeds_attachments_under_media() {
         let events = vec![SessionEvent::ImageOffload {
             attachments: vec!["img1".to_owned()],
+            targets: Vec::new(),
         }];
         assert_eq!(attachment_ids_in_events(&events), vec!["img1".to_owned()]);
         let zip = session_log_zip_with_attachments(

@@ -237,6 +237,8 @@ fn session_v4_events_round_trip_and_replay_respects_checkpoints_and_recalls() {
         SessionEvent::CompactionStart {
             compaction_id: "c1".to_owned(),
             trigger: "auto".to_owned(),
+            source_command_id: None,
+            turn: None,
         },
         SessionEvent::CompactionCheckpoint {
             id: "c1".to_owned(),
@@ -247,6 +249,9 @@ fn session_v4_events_round_trip_and_replay_respects_checkpoints_and_recalls() {
         SessionEvent::CompactionEnd {
             compaction_id: "c1".to_owned(),
             outcome: "compacted".to_owned(),
+            source_command_id: None,
+            turn: None,
+            error: None,
         },
         SessionEvent::DeliverablesPresented {
             turn: 1,

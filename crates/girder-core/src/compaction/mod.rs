@@ -20,6 +20,7 @@
 //! a turn leaves a history whose tool calls and results reference a hole. A range keeps the surviving
 //! prefix and suffix each internally consistent, and the summary stands in for the middle.
 
+pub mod basic;
 pub mod hook;
 pub mod summary;
 

@@ -17,9 +17,8 @@
 //!
 //! # Why the classification is a code rather than a variant
 //!
-//! [`LlmError`] carries two variants because that is all the layer above needs. Which failures are worth retrying is a
-//! transport question -- a 429 is, a 401 is not -- so the classification belongs here, where the transport is known,
-//! rather than in an error type every provider would have to extend.
+//! A provider failure is still a string: a 429 is worth retrying and a 401 is not, and that decision belongs here,
+//! where the transport is known. [`LlmError::ModelSwitchCompactionFailed`] already names its code. It is not retried.
 
 use std::sync::Arc;
 
@@ -135,6 +134,9 @@ fn classify(error: &LlmError) -> String {
         // A cancellation is not a retryable code, so the policy refuses it on the first check rather than after a
         // backoff the caller has to wait through.
         LlmError::Cancelled => "CANCELLED".to_owned(),
+        LlmError::ModelSwitchCompactionFailed { .. } => {
+            crate::llm::extra::MODEL_SWITCH_COMPACTION_FAILED.to_owned()
+        }
         LlmError::Provider(message) => classify_provider(message).to_owned(),
     }
 }

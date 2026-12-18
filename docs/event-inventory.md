@@ -146,7 +146,7 @@ DeepSeek Harness 后端事件契约目录，供 Girder 事件总线与 RPC 转�
 | `app-boot/*` | 1 | E | `AppBoot` |
 | `authorization/*` | 1 | E | `Authorization` |
 | `command/*`,`commands/*` | 2 | E | `Command` |
-| `compaction/*` | 1 | W | `Compaction` |
+| `compaction/summary-error` | 1 | W | `CompactionSummaryError` |
 | `domain/*` | 1 | E | `Domain` |
 | `feedback/*` | 1 | P | `Feedback` |
 | `forge/*` | 1 | P | `Forge` |
@@ -166,6 +166,10 @@ DeepSeek Harness 后端事件契约目录，供 Girder 事件总线与 RPC 转�
 ## 实现备注
 
 1. **`waterfall` 是重点**：17 个，其中 `tools/*` 三个构成执行管线。
+   `compaction/summary-error` 是其中的 summary 恢复链：监听器返回 `true` 表示已经写出可重试的持久进度
+   （image-offload 在失败带 `offload_images` 时卸下最旧图片，追加 `image/offload` 的 `{seq, imageIndexes}`，
+   并改写本次工作区消息）。没有监听器时终端返回 `false`，调用方不再重试。该事件不带 `Scoped<T>`；
+   调用方有 agent scope 时走 `waterfall_scoped`（全局监听器仍会收到），否则走 `waterfall`。
 2. **`bail`/`serial` 的返回值语义**：上游用 `null`/`false`/`undefined` 三态判断「未 bail」，
    Rust 用 `Option<Out>` 表达。
 3. **作用域过滤**（`Scoped<T>`）：上游约 20 个事件带 `this: Scoped<...>`，按 agent 过滤；

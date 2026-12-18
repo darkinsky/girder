@@ -840,6 +840,37 @@ pub enum LlmError {
     /// The caller cancelled before the response completed.
     #[error("request cancelled")]
     Cancelled,
+
+    /// A model switch was refused because compaction could not fit the new window.
+    ///
+    /// The previous request route is left in place. The display text is the sentence clients match.
+    #[error("MODEL_SWITCH_COMPACTION_FAILED: Cannot switch to {provider}/{model}: context compaction failed: {message}. The previous request model is preserved; retry or select a model with a larger context window.")]
+    ModelSwitchCompactionFailed {
+        /// Provider the caller tried to select.
+        provider: String,
+        /// Model the caller tried to select.
+        model: String,
+        /// Why compaction stopped.
+        message: String,
+    },
+}
+
+impl LlmError {
+    /// Stable routing code for this failure.
+    ///
+    /// [`Self::Provider`] stays [`crate::llm::extra::UNKNOWN`] here. Its transport code is the
+    /// string classification in [`crate::llm::retrying_provider::retry_code`], which has to read
+    /// the provider's own text. Dedicated variants return their code directly.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "CANCELLED",
+            Self::ModelSwitchCompactionFailed { .. } => {
+                crate::llm::extra::MODEL_SWITCH_COMPACTION_FAILED
+            }
+            Self::Provider(_) => crate::llm::extra::UNKNOWN,
+        }
+    }
 }
 
 /// A source of model responses.

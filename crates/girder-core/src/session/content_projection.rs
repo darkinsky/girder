@@ -626,39 +626,80 @@ pub fn project_offloaded_images(
     })
 }
 
+/// One message's newly offloaded image occurrences.
+///
+/// `seq` is the message's position in the request that failed. `image_indexes` count image
+/// occurrences inside that message, which is upstream's `{ seq, imageIndexes }` selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffloadedImage {
+    /// Position of the message in the failed request.
+    pub seq: u64,
+    /// Indexes of the images just offloaded, among that message's image blocks.
+    pub image_indexes: Vec<u64>,
+    /// Attachment ids of those images, oldest first.
+    pub attachments: Vec<String>,
+}
+
 /// Replaces the oldest `count` images in user and tool messages with the offload placeholder.
 ///
 /// Assistant images are left alone: they are model output, not input the route is being asked to
-/// accept again. Returns the attachment ids that were replaced, in the order they occurred.
+/// accept again. Returns one target per message that lost an image.
 #[must_use]
-pub fn offload_oldest_images(messages: &mut [Message], count: usize) -> Vec<String> {
-    let mut ids = Vec::new();
+pub fn offload_oldest_image_targets(messages: &mut [Message], count: usize) -> Vec<OffloadedImage> {
+    let mut left = count;
+    let mut targets = Vec::new();
     if count == 0 {
-        return ids;
+        return targets;
     }
-    for message in messages.iter_mut() {
-        if ids.len() >= count {
+    for (seq, message) in messages.iter_mut().enumerate() {
+        if left == 0 {
             break;
         }
         if message.role == girder_core::Role::Assistant {
             continue;
         }
+        let mut image_index = 0_u64;
+        let mut indexes = Vec::new();
+        let mut attachments = Vec::new();
         let mut content = Vec::with_capacity(message.content.len());
         for block in std::mem::take(&mut message.content) {
-            if ids.len() < count {
-                if let ContentBlock::Image { attachment } = &block {
-                    ids.push(attachment.id_string());
+            if let ContentBlock::Image { ref attachment } = block {
+                if left > 0 {
+                    indexes.push(image_index);
+                    attachments.push(attachment.id_string());
                     content.push(ContentBlock::Text {
                         text: offload_placeholder(attachment),
                     });
+                    left -= 1;
+                    image_index += 1;
                     continue;
                 }
+                image_index += 1;
             }
             content.push(block);
         }
         message.content = content;
+        if !indexes.is_empty() {
+            let seq = u64::try_from(seq).unwrap_or(u64::MAX);
+            targets.push(OffloadedImage {
+                seq,
+                image_indexes: indexes,
+                attachments,
+            });
+        }
     }
-    ids
+    targets
+}
+
+/// Replaces the oldest `count` images and returns their attachment ids.
+///
+/// Assistant images are left alone. The ids are what a later request hides.
+#[must_use]
+pub fn offload_oldest_images(messages: &mut [Message], count: usize) -> Vec<String> {
+    offload_oldest_image_targets(messages, count)
+        .into_iter()
+        .flat_map(|target| target.attachments)
+        .collect()
 }
 
 /// Replaces images whose attachment id was recorded by an earlier offload.
