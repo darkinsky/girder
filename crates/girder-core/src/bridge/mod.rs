@@ -7,11 +7,14 @@ mod acp;
 mod jsonrpc;
 mod rpc;
 mod sdk;
+pub mod stdio_gate;
 
 pub use rpc::{
-    serve_acp_stdio, serve_acp_stdio_persistent, serve_acp_stdio_with_provider,
+    install_sdk_bundle, serve_acp_stdio, serve_acp_stdio_persistent, serve_acp_stdio_with_provider,
     serve_acp_stdio_with_provider_persistent, serve_acp_stdio_with_provider_persistent_routes,
     serve_sdk_stdio, serve_sdk_stdio_persistent, serve_sdk_stdio_persistent_with_attachments,
     serve_sdk_stdio_with_provider, serve_sdk_stdio_with_provider_persistent,
     serve_sdk_stdio_with_provider_persistent_and_attachments,
 };
+pub use sdk::outcome_status;
+pub use stdio_gate::{StdioGate, parse_acp, parse_sdk, stdin_end_exit};

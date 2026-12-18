@@ -84,7 +84,10 @@ mod tests {
         });
         check_schemastery(&json!({"count": 2, "extra": true}), &schema).expect("open");
         let error = check_schemastery(&json!({"count": "nope"}), &schema).expect_err("type");
-        assert!(error.contains("number") || error.contains("integer"), "{error}");
+        assert!(
+            error.contains("number") || error.contains("integer"),
+            "{error}"
+        );
         let missing = check_schemastery(&json!({}), &schema).expect_err("required");
         assert!(missing.contains("required"), "{missing}");
     }

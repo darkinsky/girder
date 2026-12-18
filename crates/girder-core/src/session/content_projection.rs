@@ -195,10 +195,7 @@ impl ImageAttachmentRef {
     /// Fields present on the log win. Missing fields keep the sidecar value, or the id-only
     /// placeholder (`image/png`, zero size) when the sidecar has no record.
     #[must_use]
-    pub fn from_logged(
-        attachment: &girder_core::ImageContentRef,
-        resolved: Option<Self>,
-    ) -> Self {
+    pub fn from_logged(attachment: &girder_core::ImageContentRef, resolved: Option<Self>) -> Self {
         let mut reference = resolved.unwrap_or_else(|| {
             Self::new(
                 attachment.id(),
@@ -851,8 +848,7 @@ pub fn required_image_offload(
             let ContentBlock::Image { attachment } = block else {
                 continue;
             };
-            let resolved =
-                ImageBlock::retained(ImageAttachmentRef::from_logged(attachment, None));
+            let resolved = ImageBlock::retained(ImageAttachmentRef::from_logged(attachment, None));
             lengths.push(budget.represent(version_bytes(&resolved)));
         }
     }

@@ -23,6 +23,8 @@ use girder_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod profile;
+
 /// Send one prompt to the agent, or serve the RPC endpoint.
 #[derive(clap::Parser)]
 #[command(name = "girder", version, about)]
@@ -109,6 +111,28 @@ enum Command {
         /// PEM private key for `--tls-cert`.
         #[arg(long)]
         tls_key: Option<std::path::PathBuf>,
+
+        /// Bind address host. Overrides the host in `--bind` when set.
+        ///
+        /// Wildcard addresses are rejected. Omitted keeps `--bind`.
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Listen port. Overrides the port in `--bind` when set.
+        #[arg(long)]
+        port: Option<String>,
+
+        /// Advertised HTTP(S) root. Grants no trust by itself.
+        #[arg(long)]
+        public_url: Option<String>,
+
+        /// Extra authority the browser-trust fence accepts. Repeatable.
+        #[arg(long = "trusted-host")]
+        trusted_host: Vec<String>,
+
+        /// Do not open the Web UI in the default browser.
+        #[arg(long)]
+        no_open: bool,
     },
 
     /// Speak the Agent Client Protocol on stdin and stdout.
@@ -150,6 +174,25 @@ enum TypertCommand {
     },
 }
 
+/// Web flags shared by `girder serve` and `girder --profile web`.
+#[derive(Clone, Debug, Default)]
+struct ServeWeb {
+    /// `--host`, when named.
+    host: Option<String>,
+    /// `--port`, when named and numeric.
+    port: Option<u16>,
+    /// `--public-url`.
+    public_url: Option<String>,
+    /// `--trusted-host` values, plus the public URL host when one was named.
+    trusted_hosts: Vec<String>,
+    /// `--no-open`.
+    no_open: bool,
+    /// Profile web announces through the upstream handoff after the listener exists.
+    profile_web: bool,
+    /// Presets for `agentPresets.list`, including unresolved skill-directory status.
+    presets: Option<std::sync::Arc<girder_core::preset::agent_presets::Registry>>,
+}
+
 /// A prompt, or a subcommand.
 enum Mode {
     Prompt(String),
@@ -160,6 +203,7 @@ enum Mode {
         gzip: bool,
         tls_cert: Option<std::path::PathBuf>,
         tls_key: Option<std::path::PathBuf>,
+        web: ServeWeb,
     },
     /// Explain one installation spec.
     Plugin(String),
@@ -176,7 +220,7 @@ enum Mode {
 #[tokio::main]
 async fn main() -> Result<()> {
     enter_landlock_launcher();
-    let mut cli = match launcher_cli() {
+    let mut cli = match launcher_cli().await {
         Some(cli) => cli,
         None => Cli::parse(),
     };
@@ -197,16 +241,61 @@ async fn main() -> Result<()> {
                 gzip,
                 tls_cert,
                 tls_key,
+                host,
+                port,
+                public_url,
+                trusted_host,
+                no_open,
             }),
             _,
-        ) => Mode::Serve {
-            bind,
-            watch,
-            dist_index,
-            gzip,
-            tls_cert,
-            tls_key,
-        },
+        ) => {
+            let port = match port.as_deref() {
+                Some(text) => {
+                    if !text.chars().all(|ch| ch.is_ascii_digit()) {
+                        anyhow::bail!(
+                            "error: --port must be a number, got {}",
+                            serde_json::to_string(text).unwrap_or_else(|_| text.to_owned())
+                        );
+                    }
+                    match text.parse::<u16>() {
+                        Ok(value) => Some(value),
+                        Err(_) => anyhow::bail!(
+                            "error: --port must be a number, got {}",
+                            serde_json::to_string(text).unwrap_or_else(|_| text.to_owned())
+                        ),
+                    }
+                }
+                None => None,
+            };
+            if let Some(host) = host.as_deref() {
+                if girder_core::is_wildcard_host(host) {
+                    anyhow::bail!(
+                        "error: --host {host} is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address instead"
+                    );
+                }
+            }
+            if let Some(url) = public_url.as_deref() {
+                girder_core::host::public_url::parse_public_url(url, "--public-url")
+                    .map_err(|error| anyhow::anyhow!("error: {error}"))?;
+            }
+            Mode::Serve {
+                bind,
+                watch,
+                dist_index,
+                gzip,
+                tls_cert,
+                tls_key,
+                web: ServeWeb {
+                    host,
+                    port,
+                    public_url,
+                    trusted_hosts: trusted_host,
+                    no_open,
+                    profile_web: false,
+                    presets: None,
+                },
+            }
+        }
         (Some(Command::Acp), _) => Mode::Acp,
         (Some(Command::Sdk), _) => Mode::Sdk,
         (Some(Command::Plugin { spec }), _) => Mode::Plugin(spec),
@@ -359,8 +448,9 @@ async fn main() -> Result<()> {
             gzip,
             tls_cert,
             tls_key,
+            web,
         } => {
-            serve(cli, bind, watch, dist_index, gzip, tls_cert, tls_key).await?;
+            serve(cli, bind, watch, dist_index, gzip, tls_cert, tls_key, web).await?;
             return Ok(());
         }
         // Handled above, before boot, so this arm is only reached if that return is removed.
@@ -371,7 +461,7 @@ async fn main() -> Result<()> {
 
 /// `--profile`, `plugin --profile`, and the dump flags follow the `dsh` launcher split.
 /// `girder serve` and a positional prompt stay on clap.
-fn launcher_cli() -> Option<Cli> {
+async fn launcher_cli() -> Option<Cli> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match girder_core::boot::cmdline::girder_handoff(&argv, env!("CARGO_PKG_VERSION")) {
         girder_core::boot::cmdline::Handoff::Passthrough => None,
@@ -397,6 +487,10 @@ fn launcher_cli() -> Option<Cli> {
                 &patches,
                 from_default.as_deref(),
             );
+            if profile::is_bundle_profile(&profile) {
+                let code = profile::run(&profile, &args).await;
+                std::process::exit(code);
+            }
             let mut full = vec!["girder".to_owned()];
             full.extend(args);
             Some(Cli::parse_from(full))
@@ -423,7 +517,10 @@ fn launcher_cli() -> Option<Cli> {
         girder_core::boot::cmdline::Handoff::Run(
             girder_core::boot::cmdline::Invocation::DumpSchema { .. },
         ) => {
-            println!("{}", girder_core::boot::json_schema::host_boot_schema_pretty());
+            println!(
+                "{}",
+                girder_core::boot::json_schema::host_boot_schema_pretty()
+            );
             std::process::exit(0);
         }
         girder_core::boot::cmdline::Handoff::Run(
@@ -582,7 +679,62 @@ fn explain_spec(spec: &str) -> Result<()> {
 ///
 /// An unknown mode name. Failing is the point: falling back to the widest mode would turn a typo in
 /// a config file into a shell with full access.
-fn path_policy(mode: &str, workspace: &std::path::Path) -> Result<girder_core::PathPolicy> {
+fn compose_bind(bind: &str, host: Option<&str>, port: Option<u16>) -> String {
+    if host.is_none() && port.is_none() {
+        return bind.to_owned();
+    }
+    let (bind_host, bind_port) = split_bind(bind);
+    let host = host.unwrap_or(bind_host);
+    let port = port.unwrap_or(bind_port);
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn split_bind(bind: &str) -> (&str, u16) {
+    if let Some(rest) = bind.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            return (host, port.parse().unwrap_or(8787));
+        }
+    }
+    if let Some((host, port)) = bind.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') {
+            return (host, port.parse().unwrap_or(8787));
+        }
+    }
+    (bind, 8787)
+}
+
+fn ssh_launch_env() -> std::collections::BTreeMap<String, String> {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+        .collect()
+}
+
+fn try_open_browser(url: &str) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    match std::process::Command::new(program).arg(url).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "browser launcher exited with code {}",
+            status.code().unwrap_or(1)
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn path_policy_with_roots(
+    mode: &str,
+    workspace: &std::path::Path,
+    extra_writable: &[std::path::PathBuf],
+) -> Result<girder_core::PathPolicy> {
     let parsed = girder_core::parse_mode(mode).ok_or_else(|| {
         anyhow::anyhow!(
             "`--sandbox {mode}` is not a mode; expected one of read-only, workspace-write, danger-full-access"
@@ -601,6 +753,12 @@ fn path_policy(mode: &str, workspace: &std::path::Path) -> Result<girder_core::P
             // A root of `/` is the honest spelling of "no confinement" in a set-of-roots model.
             policy.readable.insert(std::path::PathBuf::from("/"));
             policy.writable.insert(std::path::PathBuf::from("/"));
+        }
+    }
+    if parsed != girder_core::SandboxMode::ReadOnly {
+        for root in extra_writable {
+            policy.readable.insert(root.clone());
+            policy.writable.insert(root.clone());
         }
     }
     Ok(policy)
@@ -788,6 +946,7 @@ async fn serve(
     gzip: bool,
     tls_cert: Option<std::path::PathBuf>,
     tls_key: Option<std::path::PathBuf>,
+    web: ServeWeb,
 ) -> Result<()> {
     // Checked before binding: a deployment that cannot work should say so once instead of serving one error per
     // client. Only a fatal finding refuses to start, because a missing provider is the offline path and a missing
@@ -806,8 +965,24 @@ async fn serve(
     let cordis = girder_core::CordisHost::new();
     let bus = cordis.bus();
     girder_core::session::bind_event_bus(Arc::clone(&bus));
+    let bind = compose_bind(&bind, web.host.as_deref(), web.port);
+    if let Some(host) = web.host.as_deref() {
+        girder_core::host::web_glue::require_public_url_for_zone(host, web.public_url.as_deref())
+            .map_err(|error| anyhow::anyhow!(error))?;
+    }
     let endpoint = resolve_bind(&bind)?;
     let tls = load_tls(&tls_cert, &tls_key)?;
+    let bind_host = endpoint
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|address| address.ip().to_string());
+    let browser_trust = girder_core::host::request_trust::compile_browser_trust(
+        &web.trusted_hosts,
+        web.public_url.as_deref(),
+        bind_host,
+        tls.is_some(),
+    )
+    .map_err(|error| anyhow::anyhow!("error: {error}"))?;
     let listener = tokio::net::TcpListener::bind(&endpoint).await?;
     let address = listener.local_addr()?;
     let static_frontend = dist_index
@@ -832,6 +1007,23 @@ async fn serve(
     print_banner(address, &selected, tls.is_some());
     let scheme = if tls.is_some() { "https" } else { "http" };
     let base_url = format!("{scheme}://{address}/");
+    let bound_host = web.host.clone().unwrap_or_else(|| address.ip().to_string());
+    if let Some(warning) = girder_core::host::web_glue::plain_http_warning(
+        if tls.is_some() { "https:" } else { "http:" },
+        &bound_host,
+    ) {
+        eprintln!("{warning}");
+    }
+    let advertised =
+        girder_core::host::web_glue::advertised_url(web.public_url.as_deref(), &base_url)
+            .map_err(|error| anyhow::anyhow!(error))?;
+    if web.public_url.is_some() || web.profile_web {
+        girder_core::register_shell_bindings(
+            girder_core::host::web_glue::web_shell_env(true, &advertised)
+                .into_iter()
+                .map(|binding| (binding.variable, binding.value)),
+        );
+    }
     if let Some(auth) = browser_auth.as_ref() {
         let url = auth.authenticated_url(&base_url)?;
         bus.on_waterfall::<girder_core::host::authorize::WebserverEntryUrl, _>(
@@ -851,8 +1043,66 @@ async fn serve(
             },
         );
     }
-    for entry in girder_core::host::authorize::collect_entry_urls(&bus, base_url).await {
-        println!("{}: {}", entry.label, entry.url);
+    let collected = girder_core::host::authorize::collect_entry_urls(
+        &bus,
+        if web.public_url.is_some() {
+            advertised.clone()
+        } else {
+            base_url.clone()
+        },
+    )
+    .await;
+    if web.profile_web {
+        // The listener is up and the startup checks above have passed, which is this process's
+        // audit. Printing earlier would advertise a URL the server is not yet bound to.
+        let mut entries: Vec<girder_core::host::web_glue::WebEntry> = collected
+            .into_iter()
+            .map(|entry| girder_core::host::web_glue::WebEntry {
+                label: if entry.label == "girder web url" {
+                    "dsh web".to_owned()
+                } else {
+                    entry.label
+                },
+                url: entry.url,
+                open: entry.open,
+            })
+            .collect();
+        if entries.is_empty() {
+            entries.push(girder_core::host::web_glue::WebEntry {
+                label: "dsh web".to_owned(),
+                url: advertised.clone(),
+                open: true,
+            });
+        }
+        let effect =
+            girder_core::host::web_glue::handoff(&girder_core::host::web_glue::HandoffPlan {
+                print_url: true,
+                open_browser: !web.no_open,
+                ssh: girder_core::host::web_glue::launched_through_ssh(&ssh_launch_env()),
+                loader_failed: false,
+                disposed_before_ready: false,
+                server_gone: false,
+                audit_failed: false,
+                already_announced: false,
+                entries,
+                open_error: None,
+                open_cancelled: false,
+            });
+        for line in &effect.logs {
+            println!("{line}");
+        }
+        if let Some(url) = effect.opened.clone() {
+            if let Err(error) = try_open_browser(&url) {
+                eprintln!(
+                    "{}",
+                    girder_core::host::web_glue::scrub_open_failure(&error, &url)
+                );
+            }
+        }
+    } else {
+        for entry in collected {
+            println!("{}: {}", entry.label, entry.url);
+        }
     }
     let local_credentials = match local_credentials() {
         Ok(creds) => Some(creds),
@@ -914,6 +1164,7 @@ async fn serve(
         &tools,
         &workspace,
         &cli.sandbox,
+        &[],
         Some(Arc::clone(&bus)),
         Arc::clone(&schedules),
         Some(Arc::clone(&jobs)),
@@ -1089,6 +1340,10 @@ async fn serve(
     girder_core::register_workspace_methods(&mut remote, &workspaces);
     // Browsing a workspace: the same filesystem the tools use, so a client sees what a model sees.
     let fs: Arc<dyn girder_core::FileSystem> = Arc::new(girder_core::LocalFileSystem);
+    let presets = web
+        .presets
+        .clone()
+        .unwrap_or_else(girder_core::preset::agent_presets::default_registry);
     let questions = register_workspace_file_surface(
         &mut remote,
         &fs,
@@ -1105,6 +1360,7 @@ async fn serve(
         &tools,
         &settings_store,
         &goals,
+        &presets,
     );
     tools.register(girder_core::ask_user_question_tool_with_bus(
         Arc::clone(&questions),
@@ -1283,6 +1539,7 @@ async fn serve(
     if let Some((cert, key)) = tls {
         rpc_server = rpc_server.with_tls(cert, key);
     }
+    rpc_server = rpc_server.with_browser_trust(browser_trust);
     let serve_result = girder_rpc::serve_server(listener, rpc_server, cancel).await;
     cordis.dispose().await;
     serve_result?;
@@ -1392,10 +1649,24 @@ fn register_tools(
     Arc<girder_core::core::plan_mode::PlanSessions>,
     Arc<girder_core::team::tools::TeamSessions>,
 )> {
+    register_tools_with_roots(tools, workspace, sandbox, &[])
+}
+
+fn register_tools_with_roots(
+    tools: &girder_core::ToolRegistry,
+    workspace: &std::path::Path,
+    sandbox: &str,
+    extra_writable: &[std::path::PathBuf],
+) -> Result<(
+    Option<Arc<tokio::sync::Mutex<girder_core::shell::working_dir::WorkingDirectory>>>,
+    Arc<girder_core::core::plan_mode::PlanSessions>,
+    Arc<girder_core::team::tools::TeamSessions>,
+)> {
     register_tools_with_bus(
         tools,
         workspace,
         sandbox,
+        extra_writable,
         None,
         Arc::new(girder_core::MemoryScheduleStore::new()),
         None,
@@ -1406,6 +1677,7 @@ fn register_tools_with_bus(
     tools: &girder_core::ToolRegistry,
     workspace: &std::path::Path,
     sandbox: &str,
+    extra_writable: &[std::path::PathBuf],
     bus: Option<Arc<girder_core::EventBus>>,
     schedules: Arc<dyn girder_core::schedule::rpc::ScheduleStore>,
     jobs: Option<Arc<girder_core::JobRegistry>>,
@@ -1426,7 +1698,7 @@ fn register_tools_with_bus(
         }
     };
     tools.register(girder_core::bash_tool_with_persistent_shell(
-        path_policy(sandbox, workspace)?,
+        path_policy_with_roots(sandbox, workspace, extra_writable)?,
         jobs,
         persistent_bash,
     ));
@@ -1684,6 +1956,7 @@ fn register_workspace_file_surface(
     tools: &Arc<girder_core::ToolRegistry>,
     settings: &Arc<dyn girder_core::SettingsStore>,
     live_goals: &Arc<std::sync::Mutex<girder_core::GoalState>>,
+    presets: &Arc<girder_core::preset::agent_presets::Registry>,
 ) -> Arc<girder_core::QuestionQueue> {
     // Settings share this function rather than `serve` because they are the other half of what a client configures --
     // and because `serve` has been at the length limit three times now, which is the lint saying the same thing.
@@ -1900,9 +2173,10 @@ fn register_workspace_file_surface(
     girder_core::team::agent_teams::register_agent_team_methods(remote, &session_catalog());
     // `agentPresets.*`: the capability sets a session may start from. This build's presets name
     // tools and a model rather than a Cordis plugin list, which is stated in the module.
+    // A profile that recorded an unresolved skill directory keeps that status on `broken`.
     girder_core::preset::agent_presets::register_agent_preset_methods(
         remote,
-        &girder_core::preset::agent_presets::default_registry(),
+        presets,
         &session_catalog(),
     );
     // `messageFeedback.*` and `sessionFeedback.record`: both append to the session log. A catalog

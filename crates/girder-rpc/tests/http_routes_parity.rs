@@ -61,9 +61,7 @@ async fn send_http(
     body: &[u8],
 ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let has_host = headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
     let mut req = format!("{method} {path} HTTP/1.1\r\n");
     if !has_host {
         req.push_str(&format!("Host: {addr}\r\n"));
@@ -201,8 +199,14 @@ async fn deliverables_present_host_and_changes_routes_work() {
     assert_eq!(host["fileManager"], "directory");
 
     // GET /api/changes.summary
-    let (status, _, body) =
-        send_http(&addr, "GET", "/api/changes.summary?sessionId=sess-1&seq=5", &[], b"").await;
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.summary?sessionId=sess-1&seq=5",
+        &[],
+        b"",
+    )
+    .await;
     assert_eq!(status, 200);
     let summary: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(summary["turn"], 2);

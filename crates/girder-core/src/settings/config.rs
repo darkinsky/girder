@@ -190,6 +190,14 @@ pub struct When {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_platform: Option<String>,
 
+    /// Profile name (`ctx.get('profileContext').name`). Absent means no profile is booted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+
+    /// True when the booted profile is not this name, including when none is booted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_profile: Option<String>,
+
     /// Negates the whole condition.
     #[serde(default)]
     pub not: bool,
@@ -207,6 +215,12 @@ pub struct Environment {
     pub vars: HashMap<String, String>,
     /// `std::env::consts::OS` for the running host; tests override it.
     pub platform: String,
+    /// Booted profile name. `None` is a process with no profile context.
+    pub profile: Option<String>,
+    /// Working directory `${cwd}` resolves to. `None` reads the process directory.
+    pub cwd: Option<String>,
+    /// Harness home `${dsh_home}` resolves to.
+    pub dsh_home: Option<String>,
 }
 
 impl Environment {
@@ -217,7 +231,31 @@ impl Environment {
             services: Vec::new(),
             vars: std::env::vars().collect(),
             platform: std::env::consts::OS.to_owned(),
+            profile: None,
+            cwd: None,
+            dsh_home: None,
         }
+    }
+
+    /// Records the booted profile name.
+    #[must_use]
+    pub fn with_profile(mut self, name: impl Into<String>) -> Self {
+        self.profile = Some(name.into());
+        self
+    }
+
+    /// Pins `${cwd}`.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Pins `${dsh_home}`.
+    #[must_use]
+    pub fn with_dsh_home(mut self, home: impl Into<String>) -> Self {
+        self.dsh_home = Some(home.into());
+        self
     }
 
     /// Records the given services as published.
@@ -281,6 +319,12 @@ impl When {
         if let Some(platform) = &self.not_platform {
             result &= env.platform != *platform;
         }
+        if let Some(profile) = &self.profile {
+            result &= env.profile.as_deref() == Some(profile.as_str());
+        }
+        if let Some(profile) = &self.not_profile {
+            result &= env.profile.as_deref() != Some(profile.as_str());
+        }
         if self.not {
             result = !result;
         }
@@ -315,6 +359,10 @@ pub struct Patch {
     /// Marks or unmarks the target as a group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<bool>,
+
+    /// Replaces the services the target injects, the same wholesale write as `config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<ConfigValue>,
 }
 
 /// A warning raised while applying patches.
@@ -463,6 +511,9 @@ impl EntryList {
             }
             if let Some(group) = patch.group {
                 target.group = Some(group);
+            }
+            if let Some(inject) = &patch.inject {
+                target.inject = Some(inject.clone());
             }
             self.owners.insert(id.clone(), Owner::Patch(index));
         }
@@ -707,7 +758,8 @@ fn resolve_value(value: &serde_json::Value, env: &Environment) -> serde_json::Va
 
 /// Expands `${...}` references in `text`.
 ///
-/// Supported forms: `${env.NAME}`, `${env.NAME:-default}`, `${cwd}`, `${home}`, `${platform}`.
+/// Supported forms: `${env.NAME}`, `${env.NAME:-default}`, `${env.NAME||default}` (empty counts as
+/// absent, matching `||`), `${cwd}`, `${home}`, `${dsh_home}`, `${platform}`.
 /// An unknown form is left verbatim rather than blanked, so a typo is visible in the output instead
 /// of silently producing an empty path.
 fn interpolate(text: &str, env: &Environment) -> String {
@@ -736,20 +788,27 @@ fn interpolate(text: &str, env: &Environment) -> String {
 
 fn expand_reference(reference: &str, env: &Environment) -> Option<String> {
     if let Some(name) = reference.strip_prefix("env.") {
-        let (key, default) = match name.split_once(":-") {
-            Some((key, default)) => (key, Some(default)),
-            None => (name, None),
+        let (key, default, falsy) = if let Some((key, default)) = name.split_once("||") {
+            (key, Some(default), true)
+        } else if let Some((key, default)) = name.split_once(":-") {
+            (key, Some(default), false)
+        } else {
+            (name, None, false)
         };
         return Some(match env.vars.get(key) {
+            Some(value) if falsy && value.is_empty() => default.unwrap_or("").to_owned(),
             Some(value) => value.clone(),
             None => default.unwrap_or("").to_owned(),
         });
     }
     match reference {
-        "cwd" => std::env::current_dir()
-            .ok()
-            .map(|path| path.display().to_string()),
+        "cwd" => env.cwd.clone().or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|path| path.display().to_string())
+        }),
         "home" => std::env::var("HOME").ok(),
+        "dsh_home" => env.dsh_home.clone(),
         "platform" => Some(env.platform.clone()),
         _ => None,
     }

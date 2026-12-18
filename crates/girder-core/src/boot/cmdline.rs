@@ -156,7 +156,11 @@ fn parse_boot(argv: &[String], version: &str) -> Result<Invocation, ExitReport> 
                 continue;
             }
             if token == "--from-default-profile" {
-                from_default = Some(next_value(argv, &mut index, "--from-default-profile <name>")?);
+                from_default = Some(next_value(
+                    argv,
+                    &mut index,
+                    "--from-default-profile <name>",
+                )?);
                 continue;
             }
             if let Some(value) = equals_value(token, "--patch") {
@@ -196,9 +200,7 @@ fn parse_boot(argv: &[String], version: &str) -> Result<Invocation, ExitReport> 
         args.extend(argv[index..].iter().cloned());
         break;
     }
-    if profile.is_none()
-        && args.iter().any(|arg| arg == "-h" || arg == "--help")
-    {
+    if profile.is_none() && args.iter().any(|arg| arg == "-h" || arg == "--help") {
         return Err(ExitReport {
             code: 0,
             stdout: LAUNCHER_HELP.to_owned(),
@@ -290,7 +292,11 @@ fn parse_plugin(argv: &[String], manage_desktop: bool) -> Result<Invocation, Exi
                 profile = Some(take_profile(profile, value)?);
                 continue;
             }
-            if token == "-h" || token == "--help" || argv[index..].iter().any(|arg| arg == "-h" || arg == "--help")
+            if token == "-h"
+                || token == "--help"
+                || argv[index..]
+                    .iter()
+                    .any(|arg| arg == "-h" || arg == "--help")
             {
                 return Err(ExitReport {
                     code: 0,
@@ -305,7 +311,9 @@ fn parse_plugin(argv: &[String], manage_desktop: bool) -> Result<Invocation, Exi
         break;
     }
     let Some(profile) = profile else {
-        return Err(error("error: required option '--profile <name>' not specified"));
+        return Err(error(
+            "error: required option '--profile <name>' not specified",
+        ));
     };
     if profile.is_empty() {
         return Err(error("error: --profile needs a name"));
@@ -378,13 +386,20 @@ pub fn looks_like_launcher(argv: &[String]) -> bool {
     if first == "--profile" || first.starts_with("--profile=") {
         return true;
     }
-    if first == "plugin" && argv.iter().any(|arg| arg == "--profile" || arg.starts_with("--profile="))
+    if first == "plugin"
+        && argv
+            .iter()
+            .any(|arg| arg == "--profile" || arg.starts_with("--profile="))
     {
         return true;
     }
     matches!(
         first.as_str(),
-        "--dump-config" | "--dump-default-config" | "--dump-config-schema" | "--from-default-profile" | "--patch"
+        "--dump-config"
+            | "--dump-default-config"
+            | "--dump-config-schema"
+            | "--from-default-profile"
+            | "--patch"
     ) || first.starts_with("--from-default-profile=")
         || first.starts_with("--patch=")
 }
@@ -528,10 +543,23 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(code(&["custom", "-V"]), 0);
-        assert_eq!(parse(&["custom", "-V"]).expect_err("version").stdout, "1.2.3\n");
+        assert_eq!(
+            parse(&["custom", "-V"]).expect_err("version").stdout,
+            "1.2.3\n"
+        );
         assert_eq!(code(&["--help"]), 0);
-        assert!(parse(&["-h"]).expect_err("help").stdout.contains("Usage: dsh [--profile]"));
-        assert!(!parse(&["-h"]).expect_err("help").stdout.contains("help [command]"));
+        assert!(
+            parse(&["-h"])
+                .expect_err("help")
+                .stdout
+                .contains("Usage: dsh [--profile]")
+        );
+        assert!(
+            !parse(&["-h"])
+                .expect_err("help")
+                .stdout
+                .contains("help [command]")
+        );
         assert_eq!(code(&["--", "tui"]), 1);
         assert_eq!(code(&["--profile", "x", "--profile", "tui"]), 1);
         assert!(
@@ -543,8 +571,14 @@ mod tests {
         assert_eq!(code(&["--profile", "desktop"]), 1);
         assert_eq!(code(&["--profile", "x", "--patch="]), 1);
         assert_eq!(code(&["--profile", "x", "--from-default-profile="]), 1);
-        assert_eq!(code(&["--profile", "x", "--dump-config", "--dump-default-config"]), 1);
-        assert_eq!(code(&["web", "--dump-default-config", "--patch", "w.yml"]), 1);
+        assert_eq!(
+            code(&["--profile", "x", "--dump-config", "--dump-default-config"]),
+            1
+        );
+        assert_eq!(
+            code(&["web", "--dump-default-config", "--patch", "w.yml"]),
+            1
+        );
         assert_eq!(code(&["web", "--dump-config", "task"]), 1);
     }
 
@@ -558,8 +592,18 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&["plugin", "--profile", "tui", "--filter", "x", "--profile", "y", "add", "z"])
-                .expect("filter"),
+            parse(&[
+                "plugin",
+                "--profile",
+                "tui",
+                "--filter",
+                "x",
+                "--profile",
+                "y",
+                "add",
+                "z"
+            ])
+            .expect("filter"),
             Invocation::Plugin {
                 profile: "tui".to_owned(),
                 args: vec![
@@ -572,10 +616,21 @@ mod tests {
                 ],
             }
         );
-        let help = parse(&["plugin", "--profile", "tui", "--filter", "x", "add", "--help"])
-            .expect_err("help in the unknown tail");
+        let help = parse(&[
+            "plugin",
+            "--profile",
+            "tui",
+            "--filter",
+            "x",
+            "add",
+            "--help",
+        ])
+        .expect_err("help in the unknown tail");
         assert_eq!(help.code, 0);
-        assert!(help.stdout.contains("Usage: dsh plugin [options] [args...]"));
+        assert!(
+            help.stdout
+                .contains("Usage: dsh plugin [options] [args...]")
+        );
         assert_eq!(code(&["plugin", "--profile", "tui"]), 1);
         assert_eq!(code(&["plugin", "add", "x"]), 1);
         assert_eq!(
@@ -625,7 +680,11 @@ mod tests {
         ])
         .expect("schema")
         {
-            Invocation::DumpSchema { patches, from_default, .. } => {
+            Invocation::DumpSchema {
+                patches,
+                from_default,
+                ..
+            } => {
                 assert_eq!(
                     patches,
                     vec!["first.yml".to_owned(), "second.json".to_owned()]

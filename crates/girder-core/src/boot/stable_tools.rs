@@ -256,13 +256,16 @@ fn plugin_manager(entries: &Registry, args: &Value) -> ToolResult {
             };
             let registry = args.get("registry").and_then(Value::as_str);
             let enabled = args.get("enabled").and_then(Value::as_bool);
-            let approved = args.get("approvedBuilds").and_then(Value::as_array).map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            });
+            let approved = args
+                .get("approvedBuilds")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
             answered(with_next_step(entries.install_request_approved(
                 target,
                 None,

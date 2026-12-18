@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::remote::{RemoteRegistry, SessionCatalog};
 use crate::api::remote_connection_rpc::RemoteConnectionService;
+use crate::browser_use::{BrowserUseKey, BrowserUseRegistry};
 use crate::core::events::EventBus;
 use crate::core::fiber::Fiber;
 use crate::core::intercept::Intercepts;
@@ -101,13 +102,19 @@ impl Default for CordisHost {
 
 impl CordisHost {
     /// Creates a new root Cordis runtime container with a fresh [`EventBus`] already provided under
-    /// [`EventBusKey`].
+    /// [`EventBusKey`], and an empty browser-use slot under [`BrowserUseKey`].
     #[must_use]
     pub fn new() -> Self {
         let registry = Registry::new();
         let bus = Arc::new(EventBus::new());
         let ctx = registry.context("cordis-root");
         let _ = ctx.register::<EventBusKey>(Arc::clone(&bus));
+        // The browser-use slot starts empty. A provider plugin injects `browserUse` and occupies
+        // it; publishing the service here is what makes that injection resolvable.
+        registry
+            .context("browser-use")
+            .register::<BrowserUseKey>(Arc::new(BrowserUseRegistry::new()))
+            .expect("browserUse is published once, at startup");
         Self {
             registry,
             scope: Scope::new(),
@@ -229,6 +236,12 @@ mod tests {
     async fn host_provides_resolves_and_disposes_in_reverse_order() {
         let host = CordisHost::new();
         assert!(host.get::<EventBusKey>().is_ok());
+        assert!(
+            host.get::<super::BrowserUseKey>()
+                .expect("browserUse")
+                .provider_name()
+                .is_none()
+        );
 
         let tools: Arc<dyn crate::core::tools::ToolRegistryView> =
             Arc::new(crate::core::tools::ToolRegistry::new());

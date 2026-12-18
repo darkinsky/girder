@@ -796,12 +796,14 @@ impl FileStore {
         staged: &StagedObject,
         target: &Path,
     ) -> Result<bool, AttachmentError> {
-        let parent = target.parent().ok_or_else(|| AttachmentError::WriteFailed {
-            reason: format!(
-                "attachment target `{}` has no parent directory",
-                target.display()
-            ),
-        })?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| AttachmentError::WriteFailed {
+                reason: format!(
+                    "attachment target `{}` has no parent directory",
+                    target.display()
+                ),
+            })?;
         std::fs::create_dir_all(parent).map_err(|error| AttachmentError::WriteFailed {
             reason: error.to_string(),
         })?;
@@ -846,12 +848,14 @@ impl FileStore {
         reason = "the alias link does not consult other store state"
     )]
     fn link_alias(&self, source: &Path, target: &Path, hex: &str) -> Result<(), AttachmentError> {
-        let parent = target.parent().ok_or_else(|| AttachmentError::WriteFailed {
-            reason: format!(
-                "attachment alias `{}` has no parent directory",
-                target.display()
-            ),
-        })?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| AttachmentError::WriteFailed {
+                reason: format!(
+                    "attachment alias `{}` has no parent directory",
+                    target.display()
+                ),
+            })?;
         std::fs::create_dir_all(parent).map_err(|error| AttachmentError::WriteFailed {
             reason: error.to_string(),
         })?;
@@ -1027,10 +1031,7 @@ pub(crate) fn ensure_durable_home(home: &Path) -> Result<(), AttachmentError> {
             return Ok(());
         }
     }
-    sync_directories(&created_directory_sync_chain(
-        home,
-        &filesystem_root(home),
-    ))?;
+    sync_directories(&created_directory_sync_chain(home, &filesystem_root(home)))?;
     durable_homes()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -36,8 +36,7 @@ const QR_TOKEN_LEN: usize = 43;
 
 const FILE_CSP: &str = "sandbox; default-src 'none'";
 const DETAIL_CSP: &str = "sandbox";
-const PUBLISHED_DETAIL_CSP: &str =
-    "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+const PUBLISHED_DETAIL_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
 const QR_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const OAUTH_CALLBACK_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
@@ -219,7 +218,11 @@ pub(crate) async fn api_file(
         return plain_file_error(method, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let params = parse_query_pairs(uri.query().unwrap_or(""));
-    let Some(path_str) = params.get("path").and_then(|v| v.first()).map(String::as_str) else {
+    let Some(path_str) = params
+        .get("path")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+    else {
         return plain_file_error(method, StatusCode::BAD_REQUEST, "missing path");
     };
     if path_str.is_empty() {
@@ -245,7 +248,11 @@ pub(crate) async fn api_file(
     }
     let max_bytes = server.max_file_bytes();
     if meta.len() > max_bytes {
-        return plain_file_error(method, StatusCode::PAYLOAD_TOO_LARGE, "file exceeds byte limit");
+        return plain_file_error(
+            method,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file exceeds byte limit",
+        );
     }
     let version = file_version_of(&meta);
     let requested_version = params.get("v").and_then(|v| v.first()).map(String::as_str);
@@ -269,7 +276,10 @@ pub(crate) async fn api_file(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CONTENT_LENGTH, meta.len().to_string())
-            .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+            .header(
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            )
             .header("x-content-type-options", "nosniff")
             .header("content-security-policy", FILE_CSP)
             .body(Body::empty())
@@ -288,13 +298,20 @@ pub(crate) async fn api_file(
         }
     };
     if bytes.len() as u64 > max_bytes {
-        return plain_file_error(method, StatusCode::PAYLOAD_TOO_LARGE, "file exceeds byte limit");
+        return plain_file_error(
+            method,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file exceeds byte limit",
+        );
     }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, bytes.len().to_string())
-        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
         .header("x-content-type-options", "nosniff")
         .header("content-security-policy", FILE_CSP)
         .body(Body::from(bytes))
@@ -374,13 +391,22 @@ pub(crate) async fn api_present_open(
         .map(String::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return plain_text(StatusCode::BAD_REQUEST, "Invalid Presented file coordinates.");
+        return plain_text(
+            StatusCode::BAD_REQUEST,
+            "Invalid Presented file coordinates.",
+        );
     };
     let Some(seq) = parse_coordinate(&params, "seq") else {
-        return plain_text(StatusCode::BAD_REQUEST, "Invalid Presented file coordinates.");
+        return plain_text(
+            StatusCode::BAD_REQUEST,
+            "Invalid Presented file coordinates.",
+        );
     };
     let Some(index) = parse_coordinate(&params, "index") else {
-        return plain_text(StatusCode::BAD_REQUEST, "Invalid Presented file coordinates.");
+        return plain_text(
+            StatusCode::BAD_REQUEST,
+            "Invalid Presented file coordinates.",
+        );
     };
     if !server.desktop_environment().available() {
         return plain_text(StatusCode::CONFLICT, "Host desktop unavailable.");
@@ -460,10 +486,16 @@ pub(crate) async fn api_changes_summary(
         .map(String::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return plain_text(StatusCode::BAD_REQUEST, "Invalid change summary coordinates.");
+        return plain_text(
+            StatusCode::BAD_REQUEST,
+            "Invalid change summary coordinates.",
+        );
     };
     let Some(seq) = parse_coordinate(&params, "seq").map(|v| v as u64) else {
-        return plain_text(StatusCode::BAD_REQUEST, "Invalid change summary coordinates.");
+        return plain_text(
+            StatusCode::BAD_REQUEST,
+            "Invalid change summary coordinates.",
+        );
     };
     let Some(summary) = server.workspace_changes().get(session_id, seq) else {
         return plain_text(StatusCode::NOT_FOUND, "Change summary unavailable.");
@@ -654,11 +686,12 @@ pub(crate) async fn api_plugin_market_detail_file(
     else {
         return detail_not_found();
     };
-    if let Some(image) = girder_core::boot::plugin_market_rpc::MarketCatalog::published_detail_image(
-        document,
-        destination,
-    )
-    .await
+    if let Some(image) =
+        girder_core::boot::plugin_market_rpc::MarketCatalog::published_detail_image(
+            document,
+            destination,
+        )
+        .await
     {
         return detail_http_response(image, PUBLISHED_DETAIL_CSP);
     }
@@ -713,9 +746,10 @@ pub(crate) async fn api_plugin_manager_detail_file(
     {
         return detail_http_response(image, PUBLISHED_DETAIL_CSP);
     }
-    let Some(resolved) = server
-        .plugin_detail_files()
-        .resolve_manager(bundle, document, destination)
+    let Some(resolved) =
+        server
+            .plugin_detail_files()
+            .resolve_manager(bundle, document, destination)
     else {
         return detail_not_found();
     };
@@ -854,10 +888,7 @@ pub(crate) fn is_qr_login_uri(uri: &Uri) -> bool {
     modes.len() == 1 && modes[0] == "qr" && !params.contains_key("token")
 }
 
-pub(crate) async fn remote_qr_login(
-    State(server): State<RpcServer>,
-    request: Request,
-) -> Response {
+pub(crate) async fn remote_qr_login(State(server): State<RpcServer>, request: Request) -> Response {
     if !is_qr_login_uri(request.uri()) {
         return qr_empty(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -1018,7 +1049,11 @@ async fn handle_pairing_op(server: RpcServer, request: Request, op: PairingOp) -
         .and_then(|v| v.split(';').next())
         .map(|v| v.trim().to_ascii_lowercase());
     if essence.as_deref() != Some("application/json") {
-        return pairing_json(StatusCode::BAD_REQUEST, json!({ "status": "invalid" }), None);
+        return pairing_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "status": "invalid" }),
+            None,
+        );
     }
     let bytes = match read_bounded_body(request, MAX_PAIRING_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -1030,14 +1065,26 @@ async fn handle_pairing_op(server: RpcServer, request: Request, op: PairingOp) -
             );
         }
         Err(BodyReadError::Failed) => {
-            return pairing_json(StatusCode::BAD_REQUEST, json!({ "status": "invalid" }), None);
+            return pairing_json(
+                StatusCode::BAD_REQUEST,
+                json!({ "status": "invalid" }),
+                None,
+            );
         }
     };
     let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
-        return pairing_json(StatusCode::BAD_REQUEST, json!({ "status": "invalid" }), None);
+        return pairing_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "status": "invalid" }),
+            None,
+        );
     };
     let Some((id, secret)) = parse_pairing_ticket_input(&parsed) else {
-        return pairing_json(StatusCode::BAD_REQUEST, json!({ "status": "invalid" }), None);
+        return pairing_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "status": "invalid" }),
+            None,
+        );
     };
     let scheme = if server.is_tls() { "https" } else { "http" };
     let Some(host) = headers
@@ -1046,7 +1093,11 @@ async fn handle_pairing_op(server: RpcServer, request: Request, op: PairingOp) -
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return pairing_json(StatusCode::BAD_REQUEST, json!({ "status": "invalid" }), None);
+        return pairing_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "status": "invalid" }),
+            None,
+        );
     };
     let authority = url::Url::parse(&format!("{scheme}://{host}"))
         .map(|u| u.origin().ascii_serialization())
@@ -1058,7 +1109,11 @@ async fn handle_pairing_op(server: RpcServer, request: Request, op: PairingOp) -
                 .remote_connection()
                 .create_pairing_request_with_credentials(authority, None, id, secret)
             {
-                Ok(ticket) => pairing_json(StatusCode::OK, serde_json::to_value(ticket).unwrap_or_else(|_| json!({})), None),
+                Ok(ticket) => pairing_json(
+                    StatusCode::OK,
+                    serde_json::to_value(ticket).unwrap_or_else(|_| json!({})),
+                    None,
+                ),
                 Err(_) => pairing_json(
                     StatusCode::TOO_MANY_REQUESTS,
                     json!({ "status": "busy" }),
@@ -1071,9 +1126,9 @@ async fn handle_pairing_op(server: RpcServer, request: Request, op: PairingOp) -
                 .remote_connection()
                 .poll_pairing_status(&id, &secret, &authority);
             if should_issue_cookie {
-                let cookie = server
-                    .browser_auth_ref()
-                    .and_then(|auth| auth.issue_browser_cookie(&headers, server.is_tls(), now_millis()));
+                let cookie = server.browser_auth_ref().and_then(|auth| {
+                    auth.issue_browser_cookie(&headers, server.is_tls(), now_millis())
+                });
                 if let Some(cookie) = cookie {
                     return pairing_json(
                         StatusCode::OK,
@@ -1209,7 +1264,11 @@ pub(crate) async fn mcp_oauth_callback(
             return oauth_html(StatusCode::GONE, OAUTH_INCOMPLETE_HTML);
         };
         let state_ok = received_state.len() == slot.expected_state.len()
-            && bool::from(received_state.as_bytes().ct_eq(slot.expected_state.as_bytes()));
+            && bool::from(
+                received_state
+                    .as_bytes()
+                    .ct_eq(slot.expected_state.as_bytes()),
+            );
         if !state_ok {
             return oauth_html(StatusCode::BAD_REQUEST, OAUTH_INCOMPLETE_HTML);
         }
@@ -1227,7 +1286,10 @@ pub(crate) async fn mcp_oauth_callback(
             }
             true
         } else {
-            let err = errors.first().cloned().unwrap_or_else(|| "oauth_error".to_owned());
+            let err = errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "oauth_error".to_owned());
             if let Some(tx) = sender {
                 let _ = tx.send(Err(err));
             }
@@ -1358,7 +1420,11 @@ pub(crate) async fn api_session_export(
         return plain_file_error(method, StatusCode::BAD_REQUEST, "missing sessionId");
     };
     let Some(catalog) = server.session_catalog().cloned() else {
-        return plain_file_error(method, StatusCode::SERVICE_UNAVAILABLE, "no session catalog");
+        return plain_file_error(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no session catalog",
+        );
     };
     let Some(record) = catalog.read(session_id).await else {
         return plain_file_error(method, StatusCode::NOT_FOUND, "session not found");

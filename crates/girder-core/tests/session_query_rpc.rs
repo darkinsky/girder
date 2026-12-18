@@ -63,7 +63,10 @@ async fn a_match_reports_its_session_position_kind_and_text() {
     assert_eq!(hits.len(), 1, "{value}");
     assert_eq!(hits[0]["sessionId"], "s1");
     assert_eq!(hits[0]["snippet"], "the needle");
-    assert!(hits[0].get("seq").is_none(), "a summary is not an event row");
+    assert!(
+        hits[0].get("seq").is_none(),
+        "a summary is not an event row"
+    );
     assert_eq!(value["hasMore"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -179,7 +182,10 @@ async fn the_default_page_is_twenty_sessions() {
         .iter()
         .map(|item| item["sessionId"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), ids.iter().collect::<std::collections::BTreeSet<_>>().len());
+    assert_eq!(
+        ids.len(),
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -228,7 +234,10 @@ async fn a_long_chinese_message_is_cut_on_a_character_boundary() {
         .as_str()
         .expect("a string")
         .to_owned();
-    assert!(text.chars().count() <= 240, "bounded in code points: {text}");
+    assert!(
+        text.chars().count() <= 240,
+        "bounded in code points: {text}"
+    );
     assert!(!text.contains('\u{fffd}'), "no character was split: {text}");
     assert!(text.contains('会'), "the match stays visible: {text}");
 

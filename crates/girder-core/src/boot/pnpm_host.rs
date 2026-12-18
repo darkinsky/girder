@@ -180,11 +180,15 @@ pub fn printed_error(printed: &str) -> String {
 
 fn failure_of(run: &PnpmRun) -> (InstallFailureKind, String) {
     let printed = printed_error(run.stdout.trim());
-    let log = [run.stderr.trim(), printed.as_str(), run.cause_code.as_deref().unwrap_or("")]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let log = [
+        run.stderr.trim(),
+        printed.as_str(),
+        run.cause_code.as_deref().unwrap_or(""),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n");
     let facts = InstallFailureFacts {
         log: &log,
         cause_code: run.cause_code.as_deref(),
@@ -440,15 +444,9 @@ pub fn list_versions(
         Some(url) => RegistryRequest::Url(url.to_owned()),
         None => RegistryRequest::Configured,
     };
-    let plan = registry_plan(&requested, &configured).unwrap_or_else(|_| vec![registry.map(str::to_owned)]);
-    let asked = match ask_registries(
-        command,
-        cwd,
-        name,
-        &VERSION_LIST_FIELDS,
-        &plan,
-        &parsed,
-    ) {
+    let plan = registry_plan(&requested, &configured)
+        .unwrap_or_else(|_| vec![registry.map(str::to_owned)]);
+    let asked = match ask_registries(command, cwd, name, &VERSION_LIST_FIELDS, &plan, &parsed) {
         Ok(asked) => asked,
         Err(refusal) => return refusal,
     };
@@ -598,7 +596,10 @@ fn node_modules_dir(cwd: &Path, name: &str) -> PathBuf {
 /// `stale-approval` when a name is not pending, or the workspace file is not a mapping.
 pub fn approve_builds(dir: &Path, names: &[String]) -> Result<(), String> {
     let mut policy = read_policy(dir)?;
-    if names.iter().any(|name| !policy.pending.iter().any(|pending| pending == name)) {
+    if names
+        .iter()
+        .any(|name| !policy.pending.iter().any(|pending| pending == name))
+    {
         return Err("stale-approval".to_owned());
     }
     if names.is_empty() {
@@ -803,7 +804,8 @@ mod tests {
 
     #[test]
     fn ignored_build_names_skip_wildcards_and_credentials() {
-        let output = "Ignored build scripts: left, *, user:pass@git+https://user:secret@host/repo.git\n";
+        let output =
+            "Ignored build scripts: left, *, user:pass@git+https://user:secret@host/repo.git\n";
         assert_eq!(blocked_build_names(output), vec!["left".to_owned()]);
     }
 
@@ -830,7 +832,10 @@ mod tests {
         );
         approve_builds(&dir, &["native".to_owned()]).expect("approve");
         let saved = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).expect("saved");
-        assert!(saved.contains("native: true") || saved.contains("native:true"), "{saved}");
+        assert!(
+            saved.contains("native: true") || saved.contains("native:true"),
+            "{saved}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

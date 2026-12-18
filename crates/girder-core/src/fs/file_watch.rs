@@ -145,10 +145,7 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, (u64, u64)> {
 /// The workspace watcher keeps [`is_skipped_dir`]. HMR passes its own predicate so `cache`, `data`,
 /// and dot directories are ignored without changing what a workspace scan reports.
 #[must_use]
-pub fn snapshot_filtered(
-    root: &Path,
-    skip_dir: fn(&str) -> bool,
-) -> BTreeMap<String, (u64, u64)> {
+pub fn snapshot_filtered(root: &Path, skip_dir: fn(&str) -> bool) -> BTreeMap<String, (u64, u64)> {
     let mut entries = BTreeMap::new();
     walk(root, root, 0, skip_dir, &mut entries);
     entries

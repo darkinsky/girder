@@ -330,7 +330,13 @@ async fn read_repository(
     };
     // The repository README is the last source. Locale files inside it are not a second package.
     let _ = languages;
-    for name in ["README.md", "readme.md", "Readme.md", "README.markdown", "README"] {
+    for name in [
+        "README.md",
+        "readme.md",
+        "Readme.md",
+        "README.markdown",
+        "README",
+    ] {
         let path = join_rel(&directory, name);
         if let Some(bytes) = read_source(custom, &source, &path, DOCUMENT_MAX).await? {
             return Ok(found(&source, &path, "repository", &bytes));
@@ -351,7 +357,9 @@ fn locale_detail_path(bytes: &[u8]) -> Option<String> {
 
 fn found(source: &DetailOrigin, path: &str, origin: &str, bytes: &[u8]) -> LoadedDetail {
     let key = source_key(source);
-    let markdown = String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_owned();
+    let markdown = String::from_utf8_lossy(bytes)
+        .trim_start_matches('\u{feff}')
+        .to_owned();
     let document = document_id(&key, path);
     LoadedDetail {
         value: json!({
@@ -520,7 +528,9 @@ fn git_clone_url(page: &str) -> Option<String> {
         path.push_str(".git");
         return Some(format!("https://github.com/{path}"));
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("ssh://") || trimmed.starts_with("git@")
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@")
     {
         return Some(trimmed.to_owned());
     }
@@ -619,10 +629,7 @@ fn detail_image_path(document: &str, authored: &str) -> Option<(String, String)>
     let relative = if let Some(from_root) = decoded.strip_prefix('/') {
         normalize_rel(from_root)?
     } else {
-        let parent = document
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("");
+        let parent = document.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         normalize_rel(&join_rel(parent, &decoded))?
     };
     let media = image_media(&relative)?;
@@ -734,9 +741,7 @@ fn read_git_blob(
 }
 
 fn repository_allows_file(repository: &str) -> bool {
-    repository.starts_with("file:")
-        || repository.starts_with('/')
-        || Path::new(repository).is_dir()
+    repository.starts_with("file:") || repository.starts_with('/') || Path::new(repository).is_dir()
 }
 
 fn git_cache_dir(repository: &str) -> PathBuf {
@@ -755,9 +760,21 @@ fn ensure_partial_clone(dir: &Path, repository: &str) -> Result<(), String> {
     }
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let allow_file = repository_allows_file(repository);
-    git_run(dir, &["init", "--quiet", "--bare", "--template="], allow_file)?;
-    git_run(dir, &["config", "remote.origin.url", repository], allow_file)?;
-    git_run(dir, &["config", "remote.origin.promisor", "true"], allow_file)?;
+    git_run(
+        dir,
+        &["init", "--quiet", "--bare", "--template="],
+        allow_file,
+    )?;
+    git_run(
+        dir,
+        &["config", "remote.origin.url", repository],
+        allow_file,
+    )?;
+    git_run(
+        dir,
+        &["config", "remote.origin.promisor", "true"],
+        allow_file,
+    )?;
     git_run(
         dir,
         &["config", "remote.origin.partialclonefilter", "blob:none"],
@@ -775,7 +792,12 @@ fn git_run(dir: &Path, args: &[&str], allow_file: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn git_bytes(dir: &Path, args: &[&str], allow_file: bool, max_bytes: u64) -> Result<Vec<u8>, String> {
+fn git_bytes(
+    dir: &Path,
+    args: &[&str],
+    allow_file: bool,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir);
     command.arg("-c").arg("core.hooksPath=/dev/null");
@@ -866,10 +888,7 @@ mod tests {
             scrub_listed_url("https://user:secret@registry.example/pkg"),
             "https://***@registry.example/pkg"
         );
-        assert_eq!(
-            scrub_listed_url("plain text"),
-            "plain text"
-        );
+        assert_eq!(scrub_listed_url("plain text"), "plain text");
     }
 
     #[test]
@@ -877,7 +896,10 @@ mod tests {
         let image = detail_image_path("docs/README.md", "img/diagram.svg");
         assert_eq!(
             image,
-            Some(("docs/img/diagram.svg".to_owned(), "image/svg+xml".to_owned()))
+            Some((
+                "docs/img/diagram.svg".to_owned(),
+                "image/svg+xml".to_owned()
+            ))
         );
         assert!(detail_image_path("README.md", "../secret.svg").is_none());
         assert!(detail_image_path("README.md", "notes.txt").is_none());

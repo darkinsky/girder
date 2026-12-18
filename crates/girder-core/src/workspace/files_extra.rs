@@ -217,9 +217,7 @@ fn registered_root(
         .map(|workspace| workspace.path)
         .ok_or_else(|| {
             let _ = method;
-            RemoteError::Failed(format!(
-                "workspace/not-found: Workspace \"{id}\" not found"
-            ))
+            RemoteError::Failed(format!("workspace/not-found: Workspace \"{id}\" not found"))
         })
 }
 

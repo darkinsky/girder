@@ -1419,7 +1419,8 @@ mod attachment_wire_tests {
                 vec![ContentBlock::Image {
                     attachment:
                         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                            .to_owned().into(),
+                            .to_owned()
+                            .into(),
                 }],
             )],
         );

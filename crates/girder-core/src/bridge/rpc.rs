@@ -203,16 +203,47 @@ pub fn serve_sdk_stdio_with_provider_persistent_and_attachments(
 }
 
 fn sdk_server() -> SdkServer {
-    SdkServer::new()
-        .compaction(crate::CompactionPolicy::default())
-        .with_permission_presets(crate::credentials::permission_presets_rpc::default_catalogue())
+    apply_sdk_bundle(
+        SdkServer::new()
+            .compaction(crate::CompactionPolicy::default())
+            .with_permission_presets(
+                crate::credentials::permission_presets_rpc::default_catalogue(),
+            ),
+    )
 }
 
 fn sdk_server_with(provider: Arc<dyn crate::LlmProvider>, model: impl Into<String>) -> SdkServer {
-    SdkServer::with_provider(provider, model)
-        .compaction(crate::CompactionPolicy::default())
-        .with_permission_presets(crate::credentials::permission_presets_rpc::default_catalogue())
+    apply_sdk_bundle(
+        SdkServer::with_provider(provider, model)
+            .compaction(crate::CompactionPolicy::default())
+            .with_permission_presets(
+                crate::credentials::permission_presets_rpc::default_catalogue(),
+            ),
+    )
 }
+
+/// Bundle overrides applied to the next SDK stdio server this process builds.
+///
+/// sdk-minimal sets `max_tokens_as_success` to false and replaces the persona. An ordinary SDK
+/// profile leaves the flag true unless `DSH_MAX_TOKENS_AS_SUCCESS` says otherwise.
+pub fn install_sdk_bundle(
+    max_tokens_as_success: bool,
+    policy: crate::core::agent_loop::PromptPolicy,
+) {
+    if let Ok(mut slot) = SDK_BUNDLE.lock() {
+        *slot = Some((max_tokens_as_success, policy));
+    }
+}
+
+fn apply_sdk_bundle(server: SdkServer) -> SdkServer {
+    let Some((flag, policy)) = SDK_BUNDLE.lock().ok().and_then(|slot| slot.clone()) else {
+        return server;
+    };
+    server.max_tokens_as_success(flag).prompt_policy(policy)
+}
+
+static SDK_BUNDLE: std::sync::Mutex<Option<(bool, crate::core::agent_loop::PromptPolicy)>> =
+    std::sync::Mutex::new(None);
 
 /// Serves a protocol whose requests may contain a long-running prompt.
 ///

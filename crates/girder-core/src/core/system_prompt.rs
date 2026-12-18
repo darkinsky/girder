@@ -460,6 +460,12 @@ impl Registry {
         self
     }
 
+    /// Drops a section. Used when a profile overlay turns harness identity off.
+    pub fn remove_section(&mut self, name: &str) -> &mut Self {
+        self.sections.remove(name);
+        self
+    }
+
     /// Registers a section only when `text` has something in it.
     ///
     /// The common shape at a call site: a capability contributes prose *when it is active*, and the

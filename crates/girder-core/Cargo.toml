@@ -19,11 +19,13 @@ serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
 icu_normalizer = { version = "2.1.1", default-features = false, features = ["compiled_data"] }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
+ryu = "1.0.23"
 serde_norway = "0.9.42"
 thiserror = "2"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 zstd = "0.14.3"
+url = "2.5"
 flate2 = "1.1.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 openssl = "0.10"

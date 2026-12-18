@@ -17,10 +17,9 @@ use serde_json::Value;
 
 use crate::boot::hmr::{
     ChangeAction, ExportedPlugin, FiberRef, FileIdentity, Graph, ModuleFiles, PlanInput,
-    ReplacementPlan, WatchRootState, WatchState, analyze_changes, classify_change, file_url_to_path,
-    find_watch_root, hmr_ignored_dir, hmr_ignored_event, identity_path, path_to_file_url,
-    plan_replacement,
-    refresh_reaches, with_trailing_sep,
+    ReplacementPlan, WatchRootState, WatchState, analyze_changes, classify_change,
+    file_url_to_path, find_watch_root, hmr_ignored_dir, hmr_ignored_event, identity_path,
+    path_to_file_url, plan_replacement, refresh_reaches, with_trailing_sep,
 };
 use crate::core::fiber::{Fiber, FiberState, PluginSpec};
 use crate::fs::file_watch::PollingWatcher;
@@ -333,7 +332,8 @@ impl LiveRuntime {
                 .ok()
                 .map(|resolved| slash_path(&resolved))
         };
-        let planned = find_watch_root(&filename, &stat, &canonicalize).map_err(|error| error.message())?;
+        let planned =
+            find_watch_root(&filename, &stat, &canonicalize).map_err(|error| error.message())?;
         let mut watcher = PollingWatcher::with_skip(
             PathBuf::from(&planned.root),
             Duration::from_secs(1),
@@ -381,7 +381,11 @@ impl LiveRuntime {
         let mut changed = false;
         for (name, directory) in names {
             let watcher = self.watchers.entry(name).or_insert_with(|| {
-                PollingWatcher::with_skip(directory.clone(), Duration::from_secs(1), hmr_ignored_dir)
+                PollingWatcher::with_skip(
+                    directory.clone(),
+                    Duration::from_secs(1),
+                    hmr_ignored_dir,
+                )
             });
             let changes = watcher.scan();
             let base = slash_path(watcher.workspace());

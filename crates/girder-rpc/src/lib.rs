@@ -118,7 +118,6 @@ pub enum DownlinkFrame {
         #[serde(rename = "eventId")]
         event_id: RemoteEventId,
     },
-
 }
 
 /// Why a client refused a waterfall.

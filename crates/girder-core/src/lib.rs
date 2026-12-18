@@ -52,6 +52,8 @@ pub mod api;
 pub mod attachment;
 pub mod boot;
 pub mod bridge;
+pub mod browser_use;
+pub mod code_runtime;
 pub mod compaction;
 pub mod connector;
 pub mod connector_oauth;
@@ -66,6 +68,7 @@ pub mod feedback;
 pub mod fs;
 pub mod goal;
 pub mod guard;
+pub mod headless;
 pub mod host;
 pub mod identity;
 pub mod interaction;
@@ -190,6 +193,15 @@ pub use boot::{
     BootConfig, BootError, BootReport, Booted, DEFAULT_ENDPOINT, DEFAULT_MODEL,
     Outcome as BootOutcome, boot,
 };
+pub use browser_use::{
+    BrowserUseError, BrowserUseKey, BrowserUseProviderName, BrowserUseRegistry,
+    Registration as BrowserUseRegistration,
+};
+pub use code_runtime::{
+    AbortSignal, CodeBindingErrorClass, CodeBindingFunction, CodeBindingNamespace, CodeJsonValue,
+    CodeRunFailure, CodeRunFailureKind, CodeRunRequest, CodeRunResult, CodeRuntime,
+    CodeRuntimeError, WorkerThreadCodeRuntime, WorkerThreadConfig, binding_fn,
+};
 pub use compaction::hook::{CompactionPolicy, Plan as CompactionPlan, history_cost, message_cost};
 pub use compaction::summary::{
     Segment as CompactionSegment, render as render_compaction,
@@ -228,7 +240,7 @@ pub use core::agent::{
 pub use core::agent_loop::{
     AgentErrorNotice, AgentErrorPayload, AgentPreStep, AgentPreStepArgs, AgentRequest,
     AgentRequestArgs, AgentRequestConfig, AgentRunStatus, AgentStatusNotice, AgentStatusPayload,
-    LiveParents, LoopContext, LoopError, LoopStep, PreStepDecision, dispatch, run,
+    LiveParents, LoopContext, LoopError, LoopStep, PreStepDecision, PromptPolicy, dispatch, run,
 };
 pub use core::agent_scope::{
     Binding as ScopeBinding, ConsumedWork, EndedTurn, Event as ConsumedWorkEvent, ScopeError,
@@ -613,7 +625,8 @@ pub use shell::subprocess::{
 pub use shell::{
     DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, ENV_PREFIX, Environment as ShellEnvironment, Program,
     Request as ShellRequest, RunResult as ShellRunResult, SandboxMode,
-    Specification as ShellSpecification, split_words, which,
+    Specification as ShellSpecification, register_bindings as register_shell_bindings, split_words,
+    which,
 };
 pub use skill::catalog::{
     SkillHomes, SkillMeta, SkillRoot, discover as discover_skills, load_skill_registry,

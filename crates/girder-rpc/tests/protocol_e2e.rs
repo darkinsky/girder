@@ -82,7 +82,12 @@ async fn send(
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(&raw)));
+        .unwrap_or_else(|| {
+            panic!(
+                "malformed HTTP response: {:?}",
+                String::from_utf8_lossy(&raw)
+            )
+        });
 
     let head_str = String::from_utf8_lossy(&raw[..split]);
     let mut lines = head_str.split("\r\n");
@@ -102,10 +107,9 @@ async fn send(
     }
 
     let body_bytes = &raw[split + 4..];
-    let body = if parsed_headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"))
-    {
+    let body = if parsed_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    }) {
         decode_chunked(body_bytes)
     } else {
         String::from_utf8_lossy(body_bytes).into_owned()
@@ -260,7 +264,10 @@ async fn a_method_failure_returns_the_error_envelope_over_http_200() {
     assert_eq!(response.status, 200, "body: {}", response.body);
     let (code, message) = error_parts(&response);
     assert_eq!(code, "FAILED");
-    assert!(message.contains("could not do the thing"), "got {message:?}");
+    assert!(
+        message.contains("could not do the thing"),
+        "got {message:?}"
+    );
 }
 
 #[tokio::test]
@@ -274,7 +281,10 @@ async fn an_unknown_method_reports_the_unknown_method_code() {
     assert_eq!(response.status, 200, "body: {}", response.body);
     let (code, message) = error_parts(&response);
     assert_eq!(code, "UNKNOWN_METHOD", "body: {}", response.body);
-    assert!(message.contains("no.such.namespace.nothing"), "got {message:?}");
+    assert!(
+        message.contains("no.such.namespace.nothing"),
+        "got {message:?}"
+    );
 }
 
 #[tokio::test]
@@ -398,7 +408,11 @@ async fn concurrent_invokes_keep_their_own_responses() {
         let (index, value, response) = handle.await.expect("task must not panic");
         assert_eq!(response.status, 200, "call {index}: {}", response.body);
         let body = response.json();
-        assert_eq!(body["result"]["ok"], true, "call {index}: {}", response.body);
+        assert_eq!(
+            body["result"]["ok"], true,
+            "call {index}: {}",
+            response.body
+        );
         assert_eq!(body["result"]["value"], value);
     }
 }

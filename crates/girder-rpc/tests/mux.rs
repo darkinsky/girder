@@ -75,10 +75,7 @@ async fn a_browser_mux_open_returns_an_item_and_end() {
     // Unary methods must not be opened on the mux stream (DSH `gateway/signature-invalid`).
     let first = next_server_message(&mut socket).await;
     match first {
-        ServerMessage::Error {
-            stream_id,
-            error,
-        } => {
+        ServerMessage::Error { stream_id, error } => {
             assert_eq!(stream_id, "stream-1");
             assert_eq!(error.code, "gateway/signature-invalid");
         }
@@ -98,10 +95,7 @@ async fn a_browser_mux_open_returns_an_item_and_end() {
         .await
         .unwrap();
     match next_server_message(&mut socket).await {
-        ServerMessage::Error {
-            stream_id,
-            error,
-        } => {
+        ServerMessage::Error { stream_id, error } => {
             assert_eq!(stream_id, "stream-2");
             assert_eq!(error.code, "gateway/signature-invalid");
         }

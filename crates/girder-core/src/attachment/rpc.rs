@@ -145,11 +145,8 @@ pub async fn upload_image_binary(
     image_obj.insert("bytes".to_owned(), json!(reference.bytes));
     let width = reference.width.unwrap_or(1);
     let height = reference.height.unwrap_or(1);
-    let (proj_w, proj_h) = normalize_image_dimensions(
-        width,
-        height,
-        girder_core::DEFAULT_REQUEST_LONG_EDGE,
-    );
+    let (proj_w, proj_h) =
+        normalize_image_dimensions(width, height, girder_core::DEFAULT_REQUEST_LONG_EDGE);
     image_obj.insert("width".to_owned(), json!(width));
     image_obj.insert("height".to_owned(), json!(height));
     if let (Some(original_width), Some(original_height)) =

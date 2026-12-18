@@ -109,20 +109,15 @@ async fn read_image(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
     let policy = crate::NormalizationPolicy::default();
-    let normalized = match crate::normalize_image(
-        &data,
-        media_type,
-        source_width,
-        source_height,
-        &policy,
-    ) {
-        Ok(normalized) => normalized,
-        Err(error) => {
-            return Ok(ToolResult::error(format!(
-                "cannot normalize image: {error}"
-            )));
-        }
-    };
+    let normalized =
+        match crate::normalize_image(&data, media_type, source_width, source_height, &policy) {
+            Ok(normalized) => normalized,
+            Err(error) => {
+                return Ok(ToolResult::error(format!(
+                    "cannot normalize image: {error}"
+                )));
+            }
+        };
     let data_len = normalized.data.len();
     let width = normalized.width;
     let height = normalized.height;
@@ -188,9 +183,7 @@ async fn read_image(
             crate::llm::ContentBlock::Text {
                 text: text_envelope,
             },
-            crate::llm::ContentBlock::Image {
-                attachment: logged,
-            },
+            crate::llm::ContentBlock::Image { attachment: logged },
         ],
         value: Some(crate::core::tools::ToolValue::Json(value)),
         is_error: false,

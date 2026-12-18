@@ -725,6 +725,7 @@ dependencies = [
  "openssl",
  "reqwest",
  "rusqlite",
+ "ryu",
  "serde",
  "serde_json",
  "serde_norway",
@@ -733,6 +734,7 @@ dependencies = [
  "tokio",
  "tokio-openssl",
  "tokio-util",
+ "url",
  "zstd",
 ]
 

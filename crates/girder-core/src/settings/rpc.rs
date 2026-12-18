@@ -713,7 +713,9 @@ fn canonical_index(segment: &str) -> Option<usize> {
     if segment == "0" {
         return Some(0);
     }
-    if segment.is_empty() || segment.starts_with('0') || !segment.bytes().all(|byte| byte.is_ascii_digit())
+    if segment.is_empty()
+        || segment.starts_with('0')
+        || !segment.bytes().all(|byte| byte.is_ascii_digit())
     {
         return None;
     }
@@ -1731,7 +1733,10 @@ mod secret_projection_tests {
             &json!({"token": "s3cret", "name": "ada", "apiKey": "leak"}),
         );
         assert!(stripped.get("token").is_none());
-        assert!(stripped.get("apiKey").is_none(), "undeclared keys are not projected");
+        assert!(
+            stripped.get("apiKey").is_none(),
+            "undeclared keys are not projected"
+        );
         assert_eq!(stripped["name"], "ada");
         assert!(
             secrets

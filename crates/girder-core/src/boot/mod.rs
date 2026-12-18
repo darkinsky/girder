@@ -24,6 +24,7 @@
 //! work" a single line in the log rather than an investigation.
 
 pub mod app;
+pub mod bundle;
 pub mod cmdline;
 pub mod extra_tools;
 pub mod hmr;
@@ -38,8 +39,8 @@ pub mod plugin_hot;
 pub mod plugin_manager_rpc;
 pub mod plugin_market;
 pub mod plugin_market_rpc;
-pub mod pnpm_host;
 pub mod plugin_runtime;
+pub mod pnpm_host;
 pub mod stable_tools;
 
 use std::collections::BTreeMap;

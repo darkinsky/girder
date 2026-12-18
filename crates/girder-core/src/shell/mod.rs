@@ -32,6 +32,7 @@ pub mod working_dir;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::session::retention::TextStrategy;
@@ -41,6 +42,25 @@ use crate::session::retention::TextStrategy;
 /// A prefix rather than a list so a command can recognise the harness's own values — a test that must
 /// not inherit a real API key checks for names starting with this.
 pub const ENV_PREFIX: &str = "GIRDER_";
+
+/// Values a host surface asked every child shell to receive.
+///
+/// `std::env::set_var` is unsafe in this toolchain, so a web URL is registered here and folded into
+/// [`Environment::baseline`] instead of the process environment.
+static REGISTERED_BINDINGS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Records shell variables for later child processes.
+///
+/// A later registration of the same name replaces the earlier value. A poisoned lock keeps the
+/// previous map: a shell that started without the binding is safer than one that panics.
+pub fn register_bindings(pairs: impl IntoIterator<Item = (String, String)>) {
+    let Ok(mut registered) = REGISTERED_BINDINGS.lock() else {
+        return;
+    };
+    for (name, value) in pairs {
+        registered.insert(name, value);
+    }
+}
 
 /// What a caller asks to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +168,10 @@ impl Environment {
     /// finds its directory, and the locale so output encoding matches. Everything else is opt-in.
     #[must_use]
     pub fn baseline() -> Self {
+        let set = REGISTERED_BINDINGS
+            .lock()
+            .map(|registered| registered.clone())
+            .unwrap_or_default();
         Self {
             passed: vec![
                 "PATH".to_owned(),
@@ -157,7 +181,7 @@ impl Environment {
                 "TERM".to_owned(),
                 "TMPDIR".to_owned(),
             ],
-            set: BTreeMap::new(),
+            set,
         }
     }
 

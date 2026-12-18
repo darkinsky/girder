@@ -3017,8 +3017,11 @@ fn content_block(value: &Value) -> Result<ContentBlock, Failure> {
 
 fn image_content_ref(value: Option<&Value>) -> crate::llm::ImageContentRef {
     match value {
-        Some(value @ (Value::String(_) | Value::Object(_))) => serde_json::from_value(value.clone())
-            .unwrap_or_else(|_| crate::llm::ImageContentRef::id_only(attachment_id(Some(value)))),
+        Some(value @ (Value::String(_) | Value::Object(_))) => {
+            serde_json::from_value(value.clone()).unwrap_or_else(|_| {
+                crate::llm::ImageContentRef::id_only(attachment_id(Some(value)))
+            })
+        }
         other => crate::llm::ImageContentRef::id_only(attachment_id(other)),
     }
 }

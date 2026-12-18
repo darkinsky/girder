@@ -3125,22 +3125,10 @@ fn hydrate_image_attachment(
         }
     };
     fill(&mut logged, "attachmentId", Value::String(meta.id));
-    fill(
-        &mut logged,
-        "mediaType",
-        Value::String(meta.media_type),
-    );
+    fill(&mut logged, "mediaType", Value::String(meta.media_type));
     fill(&mut logged, "bytes", Value::from(meta.bytes));
-    fill(
-        &mut logged,
-        "width",
-        Value::from(meta.width.unwrap_or(1)),
-    );
-    fill(
-        &mut logged,
-        "height",
-        Value::from(meta.height.unwrap_or(1)),
-    );
+    fill(&mut logged, "width", Value::from(meta.width.unwrap_or(1)));
+    fill(&mut logged, "height", Value::from(meta.height.unwrap_or(1)));
     if !logged.contains_key("originalDimensions")
         && let (Some(width), Some(height)) = (meta.original_width, meta.original_height)
     {
@@ -5497,9 +5485,10 @@ pub fn register_attachment_method<S: crate::attachment::ImageShelf + 'static>(
                 .get("mediaType")
                 .and_then(Value::as_str)
                 .unwrap_or(&image.media_type);
-            let bytes = attachment.get("bytes").and_then(Value::as_u64).unwrap_or(
-                u64::try_from(image.data.len()).unwrap_or(u64::MAX),
-            );
+            let bytes = attachment
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::try_from(image.data.len()).unwrap_or(u64::MAX));
             let width = attachment
                 .get("width")
                 .and_then(Value::as_u64)

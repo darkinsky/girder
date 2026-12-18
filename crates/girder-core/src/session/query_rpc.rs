@@ -241,13 +241,17 @@ struct RankedHit {
 ///
 /// Upstream's window: `match_count DESC, document_length ASC, time DESC, seq DESC`.
 fn better_event(candidate: &RankedHit, current: &RankedHit) -> bool {
-    (candidate.match_count, std::cmp::Reverse(candidate.length), candidate.time, candidate.seq)
-        > (
-            current.match_count,
-            std::cmp::Reverse(current.length),
-            current.time,
-            current.seq,
-        )
+    (
+        candidate.match_count,
+        std::cmp::Reverse(candidate.length),
+        candidate.time,
+        candidate.seq,
+    ) > (
+        current.match_count,
+        std::cmp::Reverse(current.length),
+        current.time,
+        current.seq,
+    )
 }
 
 /// Registers `session.search` over a session catalog.

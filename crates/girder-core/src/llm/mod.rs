@@ -318,9 +318,7 @@ impl<'de> Deserialize<'de> for ImageContentRef {
                     .or_else(|| record.get("id"))
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| {
-                        serde::de::Error::custom(
-                            "image attachment object requires attachmentId",
-                        )
+                        serde::de::Error::custom("image attachment object requires attachmentId")
                     })?
                     .to_owned();
                 let number = |key: &str| record.get(key).and_then(serde_json::Value::as_u64);

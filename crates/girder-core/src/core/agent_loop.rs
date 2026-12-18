@@ -620,6 +620,42 @@ const FIRST_CHUNK_MS: u64 = 120_000;
 /// something broke, and waiting two minutes to say so wastes the turn.
 const IDLE_MS: u64 = 30_000;
 
+/// Persona and identity flags from a bundle's `system-prompt` row.
+///
+/// `persona_prefix: None` keeps the coding-agent sentence the headless, ACP, SDK, and web overlays
+/// all use. sdk-minimal sets the other sentence and turns the two include flags off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptPolicy {
+    /// Deployment persona. `None` selects the coding-agent sentence.
+    pub persona_prefix: Option<String>,
+    /// Whether `harness:identity` stays in the prompt.
+    pub include_harness_identity: bool,
+    /// Whether cwd, sandbox, and approval reminders are registered.
+    pub include_runtime_context: bool,
+}
+
+impl Default for PromptPolicy {
+    fn default() -> Self {
+        Self {
+            persona_prefix: None,
+            include_harness_identity: true,
+            include_runtime_context: true,
+        }
+    }
+}
+
+impl PromptPolicy {
+    /// sdk-minimal's standalone prompt: no harness identity, no runtime reminder.
+    #[must_use]
+    pub fn sdk_minimal(persona: impl Into<String>) -> Self {
+        Self {
+            persona_prefix: Some(persona.into()),
+            include_harness_identity: false,
+            include_runtime_context: false,
+        }
+    }
+}
+
 /// What the loop needs to run.
 ///
 /// Injected as a struct rather than resolved from the registry per call, so a test can build one
@@ -700,6 +736,9 @@ pub struct LoopContext {
 
     /// The consecutive identical tool calls of this conversation.
     pub repeat_chain: std::sync::Mutex<crate::core::repeat_reminder::Chain>,
+
+    /// Persona, harness identity, and runtime-context flags.
+    pub prompt_policy: PromptPolicy,
 
     /// Whether the opening message should be sent to the model for a title.
     ///
@@ -909,6 +948,7 @@ impl LoopContext {
             prior_messages: Vec::new(),
             live_parents: None,
             repeat_chain: std::sync::Mutex::new(crate::core::repeat_reminder::Chain::new()),
+            prompt_policy: PromptPolicy::default(),
             refine_titles: false,
             approver: None,
             pending_approvals: None,
@@ -2486,12 +2526,18 @@ fn turn_stream<'a>(
             let mut prompt = crate::core::system_prompt::Registry::new();
             let mounted_tools: Vec<String> = tool_schemas.iter().map(|schema| schema.name.clone()).collect();
             crate::core::system_prompt::contribute_mounted(&mut prompt, &mounted_tools);
+            if !context.prompt_policy.include_harness_identity {
+                prompt.remove_section("harness:identity");
+            }
             prompt.variable("model", Some(selection.model.clone()));
+            let persona = context.prompt_policy.persona_prefix.clone().unwrap_or_else(|| {
+                "You are a coding agent powered by the {{model}} model.".to_owned()
+            });
             prompt.section(
                 crate::core::system_prompt::SectionSpec::new(
                     "deployment:persona-prefix",
                     crate::core::system_prompt::section_order::DEPLOYMENT_PERSONA_PREFIX,
-                    "You are a coding agent powered by the {{model}} model.",
+                    persona,
                 ),
             );
             // These facts change with the session and must stay out of the reusable prompt
@@ -2502,6 +2548,7 @@ fn turn_stream<'a>(
             } else {
                 None
             };
+            if context.prompt_policy.include_runtime_context {
             if let Some(cwd) = working_directory.as_deref() {
                 prompt
                     .context(crate::core::system_prompt::ContextSpec::new(
@@ -2513,9 +2560,11 @@ fn turn_stream<'a>(
                     .required())
                     .expect("working-directory context name is unique");
             }
+            }
             let sandbox = context
                 .session_sandbox
                 .or_else(|| context.permissions.as_ref().map(|state| state.knobs().sandbox));
+            if context.prompt_policy.include_runtime_context {
             if let Some(mode) = sandbox {
                 let text = match mode {
                     crate::shell::SandboxMode::ReadOnly => {
@@ -2561,6 +2610,7 @@ fn turn_stream<'a>(
                     )
                     .literal())
                     .expect("approval context name is unique");
+            }
             }
             if planning {
                 prompt.section(

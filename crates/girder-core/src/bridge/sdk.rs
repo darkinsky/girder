@@ -191,6 +191,10 @@ pub struct Server {
     parents: Arc<crate::LiveParents>,
     subagents: Arc<crate::SubagentRegistry>,
     plan_sessions: Arc<crate::core::plan_mode::PlanSessions>,
+    /// Upstream `maxTokensAsSuccess`. Default true matches an unset `DSH_MAX_TOKENS_AS_SUCCESS`.
+    max_tokens_as_success: Arc<AtomicBool>,
+    /// Persona and identity flags. sdk-minimal replaces the default coding-agent sentence.
+    prompt_policy: crate::core::agent_loop::PromptPolicy,
 }
 
 impl Server {
@@ -228,6 +232,8 @@ impl Server {
             parents: Arc::new(crate::LiveParents::new()),
             subagents: Arc::new(crate::SubagentRegistry::new()),
             plan_sessions: Arc::new(crate::core::plan_mode::PlanSessions::new()),
+            max_tokens_as_success: Arc::new(AtomicBool::new(true)),
+            prompt_policy: crate::core::agent_loop::PromptPolicy::default(),
         };
         server.watch_subagents();
         server.watch_user_questions();
@@ -241,6 +247,20 @@ impl Server {
     #[must_use]
     pub fn attachments(mut self, store: Arc<crate::attachment::FileStore>) -> Self {
         self.attachments = Some(store);
+        self
+    }
+
+    /// Whether a `max-tokens` finish counts as success. sdk-minimal sets this to false.
+    #[must_use]
+    pub fn max_tokens_as_success(self, flag: bool) -> Self {
+        self.max_tokens_as_success.store(flag, Ordering::Relaxed);
+        self
+    }
+
+    /// Replaces the default coding-agent persona.
+    #[must_use]
+    pub fn prompt_policy(mut self, policy: crate::core::agent_loop::PromptPolicy) -> Self {
+        self.prompt_policy = policy;
         self
     }
 
@@ -408,6 +428,7 @@ impl Server {
 
     fn watch_subagents(&self) {
         let sink = Arc::clone(&self.notifications);
+        let max_tokens_as_success = Arc::clone(&self.max_tokens_as_success);
         self.bus.on::<crate::core::agent_loop::SubagentStart, _>(
             "sdk-subagent",
             crate::Order::Append,
@@ -453,6 +474,12 @@ impl Server {
                 ) {
                     return;
                 }
+                let status = if stop_reason == "max-tokens" {
+                    outcome_status("max-tokens", max_tokens_as_success.load(Ordering::Relaxed))
+                        .to_owned()
+                } else {
+                    status
+                };
                 let mut payload = json!({
                     "provider": provider,
                     "agentId": args.child_session_id,
@@ -1641,6 +1668,7 @@ impl Server {
         let user_questions = Arc::clone(&self.user_questions);
         let question_calls = Arc::clone(&self.question_calls);
         let call_limits = Arc::clone(&self.limits);
+        let prompt_policy = self.prompt_policy.clone();
         let worker = std::thread::Builder::new()
             .name(format!("sdk-{owned_session}"))
             .spawn(move || {
@@ -1664,6 +1692,7 @@ impl Server {
                     question_calls,
                     call_limits,
                     goal,
+                    prompt_policy,
                 )
             })
             .ok();
@@ -1917,6 +1946,7 @@ fn drive_lane(
     question_calls: Arc<Mutex<BTreeMap<String, OutstandingQuestion>>>,
     call_limits: Arc<Mutex<CallLimits>>,
     goal: Arc<Mutex<crate::goal::GoalState>>,
+    prompt_policy: crate::core::agent_loop::PromptPolicy,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2009,6 +2039,7 @@ fn drive_lane(
             Arc::clone(&goal),
             goal_round,
             goal_mark,
+            prompt_policy.clone(),
         ));
         if lane.cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
             abandon_questions(&question_calls, &notifications, &session_id);
@@ -2121,6 +2152,7 @@ async fn run_sdk_prompt(
     goal: Arc<Mutex<crate::goal::GoalState>>,
     goal_round: bool,
     goal_mark: Option<GoalAdmission>,
+    prompt_policy: crate::core::agent_loop::PromptPolicy,
 ) -> Result<TurnSettlement, String> {
     use futures::StreamExt as _;
 
@@ -2181,6 +2213,7 @@ async fn run_sdk_prompt(
     }
     loop_context.accepts_images = attachments.is_some();
     loop_context.attachments = attachments;
+    loop_context.prompt_policy = prompt_policy;
     loop_context.max_output_tokens = limits.max_tokens;
     loop_context.reasoning_effort = limits.reasoning_effort.clone();
     loop_context.client_time_zone = client_time_zone;
@@ -2693,6 +2726,30 @@ fn command_name_and_args(command: &NativeCommand, blocks: &[Value]) -> (&'static
     (name, args)
 }
 
+/// Upstream `successStatus`: `completed` is ok, `max-tokens` is ok only when the flag is set,
+/// and every other finish is an error.
+#[must_use]
+pub fn outcome_status(finish_reason: &str, max_tokens_as_success: bool) -> &'static str {
+    match finish_reason {
+        "completed" => "ok",
+        "max-tokens" if max_tokens_as_success => "ok",
+        _ => "error",
+    }
+}
+
+#[cfg(test)]
+mod outcome_status_tests {
+    use super::outcome_status;
+
+    #[test]
+    fn max_tokens_is_success_only_when_the_flag_says_so() {
+        assert_eq!(outcome_status("completed", false), "ok");
+        assert_eq!(outcome_status("max-tokens", true), "ok");
+        assert_eq!(outcome_status("max-tokens", false), "error");
+        assert_eq!(outcome_status("error", true), "error");
+    }
+}
+
 fn settlement_from(events: &[crate::SessionEvent]) -> TurnSettlement {
     let mut finish_reason = "completed".to_owned();
     let mut final_response = String::new();
@@ -3061,7 +3118,8 @@ fn admit_sdk_blocks(
     let published = if inline_images.is_empty() {
         Vec::new()
     } else {
-        let store = store.ok_or_else(|| Fault::internal("SDK image prompt requires an attachment store"))?;
+        let store = store
+            .ok_or_else(|| Fault::internal("SDK image prompt requires an attachment store"))?;
         let prepared = crate::attachment::prepare_encoded_images(
             &inline_images,
             &crate::attachment::Limits::default(),

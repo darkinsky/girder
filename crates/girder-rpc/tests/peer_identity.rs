@@ -309,7 +309,10 @@ async fn strict_mode_rejects_unknown_and_revoked_peers() {
     let _ = peer.dispose();
     let after = post(&server, &[("Cookie", valid_cookie.as_str())], &rpc_body()).await;
     assert_eq!(after.json()["result"]["ok"], false, "{}", after.body);
-    assert_eq!(after.json()["result"]["error"]["code"], "gateway/peer-disposed");
+    assert_eq!(
+        after.json()["result"]["error"]["code"],
+        "gateway/peer-disposed"
+    );
     assert_eq!(server.calls(), 1);
 }
 
@@ -341,6 +344,110 @@ async fn origin_fence_blocks_untrusted_and_allows_trusted_origins() {
             &rpc_body(),
         )
         .await;
-        assert_eq!(allowed.status, 200, "origin {good_origin}: {}", allowed.body);
+        assert_eq!(
+            allowed.status, 200,
+            "origin {good_origin}: {}",
+            allowed.body
+        );
     }
+}
+
+#[tokio::test]
+async fn trusted_host_fence_rejects_foreign_hosts_and_admits_the_configured_set() {
+    let trust = girder_core::host::request_trust::compile_browser_trust(
+        &["lab.internal".to_owned()],
+        Some("https://app.example/ui"),
+        Some("10.1.2.3".to_owned()),
+        false,
+    )
+    .expect("trust");
+    let (directory, credential) = directory_with_operator();
+    let server = start(|server| {
+        server
+            .with_peer_directory(directory)
+            .with_browser_trust(trust)
+    })
+    .await;
+    let cookie = server.api_cookie(&credential);
+    let loopback = server.address.to_string();
+
+    let foreign = request_host(&server, Some("evil.example"), &[]).await;
+    assert_eq!(foreign.status, 403, "{}", foreign.body);
+    let missing = request_host(&server, None, &[]).await;
+    assert!(
+        missing.status == 400 || missing.status == 403,
+        "missing Host must not be admitted: {}",
+        missing.status
+    );
+    let cross = request_host(
+        &server,
+        Some(&loopback),
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+    )
+    .await;
+    assert_eq!(cross.status, 403, "{}", cross.body);
+    let mismatched = request_host(
+        &server,
+        Some("lab.internal"),
+        &[("Origin", "https://elsewhere.example")],
+    )
+    .await;
+    assert_eq!(mismatched.status, 403, "{}", mismatched.body);
+
+    let named = request_host(&server, Some("lab.internal:9"), &[]).await;
+    assert_ne!(named.status, 403, "{}", named.body);
+    let public_host = request_host(&server, Some("app.example"), &[]).await;
+    assert_ne!(public_host.status, 403, "{}", public_host.body);
+    let bind = request_host(&server, Some("10.1.2.3:9"), &[]).await;
+    assert_ne!(bind.status, 403, "{}", bind.body);
+    let local = request_host(&server, Some(&loopback), &[("Cookie", cookie.as_str())]).await;
+    assert_eq!(local.status, 200, "{}", local.body);
+    assert_eq!(server.calls(), 1);
+}
+
+async fn request_host(server: &Server, host: Option<&str>, headers: &[(&str, &str)]) -> Response {
+    let authority = server.address.to_string();
+    let mut stream = tokio::net::TcpStream::connect(authority.as_str())
+        .await
+        .unwrap();
+    let payload = rpc_body().to_string();
+    let mut raw = format!(
+        "POST {WHOAMI_PATH} HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        payload.len()
+    );
+    if let Some(host) = host {
+        raw.push_str("Host: ");
+        raw.push_str(host);
+        raw.push_str("\r\n");
+    }
+    for (name, value) in headers {
+        raw.push_str(name);
+        raw.push_str(": ");
+        raw.push_str(value);
+        raw.push_str("\r\n");
+    }
+    raw.push_str("\r\n");
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    stream.write_all(payload.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let split = buf
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("headers");
+    let head = String::from_utf8_lossy(&buf[..split]);
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = String::from_utf8_lossy(&buf[split + 4..]).into_owned();
+    Response { status, body }
 }

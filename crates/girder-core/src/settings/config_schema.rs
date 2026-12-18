@@ -949,7 +949,14 @@ pub fn validate_json_schema(schema: &Value, value: &Value, path: &str) -> Result
                     return Err(format!("{path} must be a string"));
                 };
                 let length = text.chars().count() as f64;
-                check_json_number(schema, "minLength", "maxLength", length, path, "string length")?;
+                check_json_number(
+                    schema,
+                    "minLength",
+                    "maxLength",
+                    length,
+                    path,
+                    "string length",
+                )?;
             }
             "number" => {
                 let Some(number) = value.as_f64() else {
@@ -1028,7 +1035,9 @@ pub fn validate_json_schema(schema: &Value, value: &Value, path: &str) -> Result
                         }
                     }
                 }
-                let additional = schema.get("additionalProperties").unwrap_or(&Value::Bool(true));
+                let additional = schema
+                    .get("additionalProperties")
+                    .unwrap_or(&Value::Bool(true));
                 for (key, item) in object {
                     if let Some(property) = properties.get(key) {
                         validate_json_schema(property, item, &json_path(path, key))?;
@@ -1118,7 +1127,10 @@ fn project_json(schema: &Schema) -> Value {
             let mut object = Map::new();
             object.insert("type".to_owned(), serde_json::json!("object"));
             object.insert("properties".to_owned(), Value::Object(properties));
-            object.insert("additionalProperties".to_owned(), serde_json::json!(!closed));
+            object.insert(
+                "additionalProperties".to_owned(),
+                serde_json::json!(!closed),
+            );
             if !required.is_empty() {
                 object.insert("required".to_owned(), Value::Array(required));
             }

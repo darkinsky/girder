@@ -79,6 +79,11 @@ pub struct Preset {
     pub tools: Vec<String>,
     /// The model a session starts on, when the preset names one.
     pub model: Option<String>,
+    /// Why this definition could not mount a dependency. Absent when the preset is usable.
+    ///
+    /// Upstream's roster includes the same field so a failed skill directory stays visible instead
+    /// of disappearing from `agentPresets.list`.
+    pub broken: Option<String>,
 }
 
 impl Preset {
@@ -92,6 +97,7 @@ impl Preset {
             order: None,
             tools: Vec::new(),
             model: None,
+            broken: None,
         }
     }
 
@@ -107,6 +113,9 @@ impl Preset {
         if let Some(order) = self.order {
             row["order"] = json!(order);
         }
+        if let Some(broken) = &self.broken {
+            row["broken"] = json!(broken);
+        }
         // Upstream marks the default on the row rather than naming it once, so a client reading a
         // single row can tell without consulting another field.
         row["isDefault"] = json!(default_id == Some(self.id.as_str()));
@@ -115,7 +124,7 @@ impl Preset {
 }
 
 /// The preset registry.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Registry {
     presets: BTreeMap<String, Preset>,
     default_id: Option<String>,
@@ -252,6 +261,9 @@ pub fn register_agent_preset_methods(
             }
             if let Some(description) = &preset.description {
                 value["description"] = json!(description);
+            }
+            if let Some(broken) = &preset.broken {
+                value["broken"] = json!(broken);
             }
             Ok(value)
         })
@@ -433,6 +445,18 @@ mod tests {
         let mut registry = Registry::new();
         registry.insert(preset("only", None));
         assert_eq!(registry.default_id(), Some("only"));
+    }
+
+    #[test]
+    fn a_broken_skill_directory_is_visible_on_the_roster_row() {
+        let mut preset = Preset::new("standard");
+        assert!(preset.to_row(None).get("broken").is_none());
+        preset.broken =
+            Some("skill directory unresolved: @deepseek-ai/dsh-agent-preset/skills".to_owned());
+        assert_eq!(
+            preset.to_row(None)["broken"],
+            json!("skill directory unresolved: @deepseek-ai/dsh-agent-preset/skills")
+        );
     }
 
     #[test]

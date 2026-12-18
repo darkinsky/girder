@@ -55,6 +55,10 @@ pub struct RpcServer {
     directory: Option<Arc<PeerDirectory>>,
     /// Origins outside loopback that may reach a strict server, spelled as a browser sends them.
     trusted_origins: Arc<Vec<String>>,
+    /// Host/Origin fence for `--trusted-host`, the public URL host, loopback, and the bind address.
+    ///
+    /// `None` keeps the older origin list so existing listeners do not change admission.
+    browser_trust: Option<girder_core::host::request_trust::BrowserTrust>,
     /// Whether a trusted request with no credential speaks for the local owner.
     local_owner: bool,
     /// Optional browser frontend served from the router's fallback seat.
@@ -116,6 +120,7 @@ impl RpcServer {
             remote: None,
             directory: None,
             trusted_origins: Arc::new(Vec::new()),
+            browser_trust: None,
             local_owner: false,
             static_frontend: None,
             client_boot: None,
@@ -180,6 +185,19 @@ impl RpcServer {
     #[must_use]
     pub fn trusting_origins(mut self, origins: Vec<String>) -> Self {
         self.trusted_origins = Arc::new(origins);
+        self
+    }
+
+    /// Installs the Host-header fence used by `girder serve` and `--profile web`.
+    ///
+    /// Requests are admitted when `Host` is loopback, the bind address, a `--trusted-host` entry,
+    /// or the host of `--public-url`. An attached `Origin` must name that same authority.
+    #[must_use]
+    pub fn with_browser_trust(
+        mut self,
+        trust: girder_core::host::request_trust::BrowserTrust,
+    ) -> Self {
+        self.browser_trust = Some(trust);
         self
     }
 
@@ -290,10 +308,7 @@ impl RpcServer {
 
     /// Sets the session catalog used by deliverables routes (`/api/present.open`).
     #[must_use]
-    pub fn with_session_catalog(
-        mut self,
-        catalog: Arc<dyn girder_core::SessionCatalog>,
-    ) -> Self {
+    pub fn with_session_catalog(mut self, catalog: Arc<dyn girder_core::SessionCatalog>) -> Self {
         self.session_catalog = Some(catalog);
         self
     }
@@ -1485,7 +1500,7 @@ async fn connect_operator(
     let Some(auth) = server.browser_auth.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !connect_is_trusted(request.headers(), &server.trusted_origins) {
+    if !request_is_trusted(&server, request.headers(), false, true) {
         return plain(StatusCode::FORBIDDEN, "forbidden");
     }
     let Some(directory) = server.directory.as_ref() else {
@@ -1555,6 +1570,32 @@ fn plain(status: StatusCode, body: impl Into<axum::body::Body>) -> Response {
         axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+}
+
+fn request_is_trusted(
+    server: &RpcServer,
+    headers: &HeaderMap,
+    allow_cross_site: bool,
+    connect: bool,
+) -> bool {
+    if let Some(trust) = &server.browser_trust {
+        return girder_core::host::request_trust::is_trusted_api_request(
+            girder_core::host::request_trust::TrustHeaders {
+                host: headers.get("host").and_then(|value| value.to_str().ok()),
+                origin: headers.get("origin").and_then(|value| value.to_str().ok()),
+                sec_fetch_site: headers
+                    .get("sec-fetch-site")
+                    .and_then(|value| value.to_str().ok()),
+            },
+            trust,
+            allow_cross_site,
+        );
+    }
+    if connect {
+        connect_is_trusted(headers, &server.trusted_origins)
+    } else {
+        source_is_trusted(headers, &server.trusted_origins, allow_cross_site)
+    }
 }
 
 fn connect_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
@@ -1701,8 +1742,9 @@ async fn admit_http(
     // applies to matched anonymous and required routes outside `/connect`.
     // OAuth browser redirects carry `Sec-Fetch-Site: cross-site` from the IdP, so only the Host fence applies there.
     if path != "/connect" {
-        let allow_cross_site = path == "/oauth/callback" || path.starts_with("/mcp/oauth/callback/");
-        if !source_is_trusted(request.headers(), &server.trusted_origins, allow_cross_site) {
+        let allow_cross_site =
+            path == "/oauth/callback" || path.starts_with("/mcp/oauth/callback/");
+        if !request_is_trusted(&server, request.headers(), allow_cross_site, false) {
             return plain_webserver_response(403, "forbidden".to_owned());
         }
     }
@@ -1838,7 +1880,7 @@ fn admit(
     server: &RpcServer,
     headers: &HeaderMap,
 ) -> Result<Peer, Rejection> {
-    let trusted = origin_is_trusted(headers, &server.trusted_origins);
+    let trusted = request_is_trusted(server, headers, false, false);
     let presented = presented_credential(server, headers);
     let credential = match &presented {
         PresentedCredential::Browser => Credential::Browser,
@@ -1921,7 +1963,8 @@ fn source_is_trusted(
                 };
                 match (cu.port(), host_url.port()) {
                     (Some(cp), hp) => {
-                        cu.host_str().is_some_and(|ch| ch.eq_ignore_ascii_case(hostname))
+                        cu.host_str()
+                            .is_some_and(|ch| ch.eq_ignore_ascii_case(hostname))
                             && hp == Some(cp)
                     }
                     (None, _) => cu
@@ -1964,10 +2007,6 @@ fn source_is_trusted(
     host.eq_ignore_ascii_case("localhost") || girder_core::is_loopback_host(&host)
 }
 
-fn origin_is_trusted(headers: &HeaderMap, trusted_origins: &[String]) -> bool {
-    source_is_trusted(headers, trusted_origins, false)
-}
-
 /// Admits one socket, returning its [`Connection`] or the status to refuse the upgrade with.
 ///
 /// The upgrade is refused *before* the socket is established: a client that was never admitted must
@@ -1979,7 +2018,7 @@ fn admit_socket(
     let Some(directory) = &server.directory else {
         return Ok(None);
     };
-    let trusted = origin_is_trusted(headers, &server.trusted_origins);
+    let trusted = request_is_trusted(server, headers, false, false);
     let presented = presented_credential(server, headers);
     let credential = match &presented {
         PresentedCredential::Browser => Credential::Browser,
