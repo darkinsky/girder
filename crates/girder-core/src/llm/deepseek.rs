@@ -163,6 +163,8 @@ pub struct DeepSeekProvider {
     /// Model route passed to `deepseek-auth` billing. `None` is an unconnected route:
     /// API key, then account.
     auth_route: Option<String>,
+    /// Credential reference resolved on every request. Defaults to `DEEPSEEK_API_KEY`.
+    key_ref: String,
 }
 
 impl DeepSeekProvider {
@@ -197,7 +199,15 @@ impl DeepSeekProvider {
                 crate::settings::call_config::CallConfig::default(),
             ),
             attachments: None,
+            key_ref: "DEEPSEEK_API_KEY".to_owned(),
         })
+    }
+
+    /// Resolves `reference` on every request instead of freezing the startup key.
+    #[must_use]
+    pub fn with_key_ref(mut self, reference: impl Into<String>) -> Self {
+        self.key_ref = reference.into();
+        self
     }
 
     /// Reads `sha256:` images from `root` when a request is serialized.
@@ -948,7 +958,8 @@ impl LlmProvider for DeepSeekProvider {
         }
         let log = log.filter(|_| self.session_log_enabled && request.purpose.is_none());
         let url = self.config.endpoint();
-        let key = self.config.api_key.clone();
+        let key = crate::credentials::lookup::live_or_fallback(&self.key_ref, &self.config.api_key)
+            .unwrap_or_default();
         let auth_route = self.auth_route.clone();
         let version = self.config.anthropic_version.clone();
         let client = self.client.clone();
@@ -1488,14 +1499,11 @@ mod account_inference_tests {
         store
             .write_record(
                 ACCOUNT_GRANT_KEY,
-                &CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: serde_json::json!({
-                        "version": 1,
-                        "token": "tok_visible",
-                        "issuer": origin,
-                    }),
-                },
+                &CredentialRecord::grant(serde_json::json!({
+                    "version": 1,
+                    "token": "tok_visible",
+                    "issuer": origin,
+                })),
             )
             .expect("grant");
         let hub = Arc::new(Hub::with_transport(

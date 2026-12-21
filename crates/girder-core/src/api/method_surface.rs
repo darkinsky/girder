@@ -235,6 +235,21 @@ const DECLARED: &[Declared] = &[
         capability: Some("MCP registry"),
     },
     Declared {
+        method: "mcpManager.startAuthorization",
+        registration: "register_mcp_manager_methods",
+        capability: Some("ServerConfig"),
+    },
+    Declared {
+        method: "mcpManager.cancelAuthorization",
+        registration: "register_mcp_manager_methods",
+        capability: Some("ServerConfig"),
+    },
+    Declared {
+        method: "mcpManager.signOut",
+        registration: "register_mcp_manager_methods",
+        capability: Some("ServerConfig"),
+    },
+    Declared {
         // Served from a file the endpoint survey missed: it scanned `src/index.ts` only.
         method: "skills.list",
         registration: "register_skill_methods",

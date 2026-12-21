@@ -310,14 +310,11 @@ mod tests {
         store
             .write_record(
                 girder_core::credentials::account::ACCOUNT_GRANT_KEY,
-                &girder_core::credentials::account::CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: serde_json::json!({
-                        "version": 1,
-                        "token": "tok_visible",
-                        "issuer": origin,
-                    }),
-                },
+                &girder_core::credentials::account::CredentialRecord::grant(serde_json::json!({
+                    "version": 1,
+                    "token": "tok_visible",
+                    "issuer": origin,
+                })),
             )
             .expect("grant");
         let hub = Arc::new(

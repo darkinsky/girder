@@ -316,6 +316,19 @@ impl Hub {
     /// Stops new sign-in on this hub. In-flight `auth_init` records a failed attempt.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        withdraw_authorization();
+    }
+
+    /// Current attempt phase, if an attempt exists.
+    #[must_use]
+    pub fn attempt_phase(&self) -> Option<&'static str> {
+        self.attempt_lock().as_ref().map(|attempt| attempt.phase)
+    }
+
+    /// How long one sign-in attempt may run.
+    #[must_use]
+    pub fn attempt_timeout(&self) -> Duration {
+        self.attempt_timeout
     }
 
     /// Starts a browser login, or joins one that is still in progress.
@@ -389,6 +402,16 @@ impl Hub {
         tokio::spawn(async move {
             hub.settle_auth_init(origin, id, body, client_headers).await;
         });
+        if let Some(service) = super::authorization::installed() {
+            std::thread::spawn(move || {
+                let _ = service.begin(
+                    ACCOUNT_GRANT_KEY,
+                    None,
+                    Arc::new(super::authorization::SilentInteraction),
+                    None,
+                );
+            });
+        }
         self.state(store)
     }
 
@@ -515,6 +538,7 @@ impl Hub {
             .unwrap_or("")
             .to_owned();
         if let Some((authorize_id, verifier, headers)) = self.cancel_local(&id) {
+            withdraw_authorization();
             if let Some(origin) = self.origin.clone() {
                 let timeout = self.request_timeout;
                 tokio::spawn(async move {
@@ -828,10 +852,8 @@ impl Hub {
                 .unwrap_or_else(PoisonError::into_inner) = Some((token.to_owned(), profile));
         }
         self.set_phase("committing");
-        let record = CredentialRecord {
-            kind: "grant".to_owned(),
-            payload: json!({"version": 1, "token": token, "issuer": origin}),
-        };
+        let record =
+            CredentialRecord::grant(json!({"version": 1, "token": token, "issuer": origin}));
         if self.store.write_record(ACCOUNT_GRANT_KEY, &record).is_err() {
             self.finish("failed", Some("storage"));
             return failure_page(&pending);
@@ -1170,6 +1192,7 @@ impl Hub {
 
     fn finish_id(&self, id: &str, phase: &'static str, error: Option<&'static str>) {
         let mut guard = self.attempt_lock();
+        let mut updated = false;
         if let Some(attempt) = guard.as_mut().filter(|attempt| attempt.id == id) {
             if attempt.phase == "cancelled" || attempt.phase == "committing" {
                 return;
@@ -1184,8 +1207,12 @@ impl Hub {
                 attempt.verifier.clear();
                 attempt.oauth_state.clear();
             }
+            updated = true;
         }
         drop(guard);
+        if updated && matches!(phase, "failed" | "expired" | "cancelled") {
+            withdraw_authorization();
+        }
         self.note_snapshot();
     }
 
@@ -1296,6 +1323,9 @@ impl Hub {
             attempt.authorize_url = None;
         }
         drop(guard);
+        if matches!(phase, "failed" | "expired" | "cancelled") {
+            withdraw_authorization();
+        }
         self.note_snapshot();
     }
 
@@ -1323,10 +1353,7 @@ impl Hub {
         self.store
             .write_record(
                 ACCOUNT_DEVICE_KEY,
-                &CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: json!({ "id": id }),
-                },
+                &CredentialRecord::grant(json!({ "id": id })),
             )
             .map_err(|_| "storage")
     }
@@ -1342,10 +1369,9 @@ fn read_grant(store: &dyn CredentialSource) -> Result<Option<Grant>, &'static st
         return Ok(None);
     };
     let grant = grant_from_payload(&serde_json::from_str::<Value>(&raw).map_err(|_| "storage")?)?;
-    let record = CredentialRecord {
-        kind: "grant".to_owned(),
-        payload: json!({"version": 1, "token": grant.token, "issuer": grant.issuer}),
-    };
+    let record = CredentialRecord::grant(
+        json!({"version": 1, "token": grant.token, "issuer": grant.issuer}),
+    );
     if store.write_record(ACCOUNT_GRANT_KEY, &record).is_ok() {
         let _ = store.unset(DEEPSEEK_ACCOUNT_REFERENCE);
     }
@@ -1755,6 +1781,21 @@ static PROCESS: Mutex<Option<std::sync::Arc<Hub>>> = Mutex::new(None);
 /// A later registration replaces the previous hub. The first one no longer owns the callback.
 pub fn publish(hub: std::sync::Arc<Hub>) {
     *PROCESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(hub);
+}
+
+/// The hub published for `/oauth/callback`, if any.
+#[must_use]
+pub fn published() -> Option<std::sync::Arc<Hub>> {
+    PROCESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn withdraw_authorization() {
+    if let Some(service) = super::authorization::installed() {
+        service.cancel(ACCOUNT_GRANT_KEY);
+    }
 }
 
 /// Closes the published hub and drops it. Later callbacks are 404.

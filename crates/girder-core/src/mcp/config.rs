@@ -52,6 +52,8 @@ pub struct McpOAuthConfig {
     pub client_id: Option<String>,
     pub scope: Option<String>,
     pub request_timeout_ms: u64,
+    /// Deadline through the browser callback and token exchange.
+    pub authorization_timeout_ms: u64,
     /// Upstream `oauth.credentialKey`, for example `mcp-client/linear`.
     pub credential_key: Option<String>,
 }
@@ -61,10 +63,49 @@ impl Default for McpOAuthConfig {
         Self {
             client_id: None,
             scope: None,
-            request_timeout_ms: 15_000,
+            request_timeout_ms: 10_000,
+            authorization_timeout_ms: 600_000,
             credential_key: None,
         }
     }
+}
+
+/// Access token stored in an MCP OAuth grant record. Never logs the value.
+#[must_use]
+pub fn grant_access_token(
+    record: &::girder_core::credentials::account::CredentialRecord,
+) -> Option<String> {
+    if record.kind != "grant" {
+        return None;
+    }
+    record
+        .payload
+        .pointer("/tokens/access_token")
+        .or_else(|| record.payload.pointer("/token/access_token"))
+        .or_else(|| record.payload.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// HTTP headers for one Streamable HTTP server, including a stored OAuth grant when present.
+#[must_use]
+pub fn http_headers_with_grant(
+    server: &ServerConfig,
+    store: Option<&dyn ::girder_core::CredentialSource>,
+) -> BTreeMap<String, String> {
+    let mut headers = server.headers.clone();
+    if let Some(oauth) = &server.oauth
+        && let Some(key) = oauth.credential_key.as_deref()
+        && let Some(store) = store
+        && let Ok(Some(record)) = store.read_record(key)
+        && let Some(token) = grant_access_token(&record)
+    {
+        headers
+            .entry("Authorization".to_owned())
+            .or_insert_with(|| format!("Bearer {token}"));
+    }
+    headers
 }
 
 /// Transport kind configured for an MCP server.
@@ -418,7 +459,12 @@ fn parse_oauth_field(entry: &Value) -> Option<McpOAuthConfig> {
         .get("requestTimeoutMs")
         .or_else(|| obj.get("request_timeout_ms"))
         .and_then(Value::as_u64)
-        .unwrap_or(15_000);
+        .unwrap_or(10_000);
+    let authorization_timeout_ms = obj
+        .get("authorizationTimeoutMs")
+        .or_else(|| obj.get("authorization_timeout_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(600_000);
     let credential_key = obj
         .get("credentialKey")
         .or_else(|| obj.get("credential_key"))
@@ -429,6 +475,7 @@ fn parse_oauth_field(entry: &Value) -> Option<McpOAuthConfig> {
         client_id,
         scope,
         request_timeout_ms,
+        authorization_timeout_ms,
         credential_key,
     })
 }

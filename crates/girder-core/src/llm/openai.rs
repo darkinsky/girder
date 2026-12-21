@@ -111,6 +111,10 @@ impl OpenAiConfig {
 pub struct OpenAiProvider {
     config: OpenAiConfig,
     client: reqwest::Client,
+    /// Credential reference resolved on every request. Defaults to `OPENAI_API_KEY`.
+    key_ref: String,
+    /// Optional grant record whose access token outranks the API key.
+    grant_key: Option<String>,
 }
 
 impl OpenAiProvider {
@@ -127,7 +131,26 @@ impl OpenAiProvider {
             .read_timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(|error| LlmError::Provider(format!("http client: {error}")))?;
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            key_ref: "OPENAI_API_KEY".to_owned(),
+            grant_key: None,
+        })
+    }
+
+    /// Resolves `reference` on every request instead of freezing the startup key.
+    #[must_use]
+    pub fn with_key_ref(mut self, reference: impl Into<String>) -> Self {
+        self.key_ref = reference.into();
+        self
+    }
+
+    /// Uses a stored OAuth grant on every request when one is present.
+    #[must_use]
+    pub fn with_grant_key(mut self, key: impl Into<String>) -> Self {
+        self.grant_key = Some(key.into());
+        self
     }
 
     /// The configuration in use.
@@ -301,13 +324,25 @@ impl LlmProvider for OpenAiProvider {
     ) -> BoxFut<Result<ChunkStream, LlmError>> {
         let body = self.body(&request);
         let url = self.config.endpoint();
-        let key = self.config.api_key.clone();
+        let fallback = self.config.api_key.clone();
+        let key_ref = self.key_ref.clone();
+        let grant_key = self.grant_key.clone();
         let client = self.client.clone();
 
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled);
             }
+            let grant = grant_key
+                .as_deref()
+                .and_then(crate::credentials::lookup::grant_bearer);
+            let Some(key) = grant.or_else(|| {
+                crate::credentials::lookup::live_or_fallback(&key_ref, &fallback)
+            }) else {
+                return Err(LlmError::Provider(format!(
+                    "{key_ref} is not set; set it to use the live provider"
+                )));
+            };
 
             let response = client
                 .post(&url)

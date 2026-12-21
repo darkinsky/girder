@@ -28,8 +28,11 @@ pub mod account;
 mod account_platform;
 pub mod account_rpc;
 pub(crate) mod account_signin;
+pub mod authorization;
 pub mod deepseek_auth;
 pub mod local;
+pub mod lookup;
+pub mod pi_ai_oauth;
 pub mod permission_presets_rpc;
 pub mod permissions;
 

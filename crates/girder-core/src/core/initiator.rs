@@ -10,7 +10,10 @@ tokio::task_local! {
 }
 
 /// Runs `operation` with `agent` as the inherited initiator.
-pub async fn with_initiator<T>(agent: AgentId, operation: impl std::future::Future<Output = T>) -> T {
+pub async fn with_initiator<T>(
+    agent: AgentId,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
     INITIATOR.scope(agent, operation).await
 }
 

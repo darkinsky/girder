@@ -49,7 +49,10 @@ pub fn require_typescript_runtime() -> Result<WorkerThreadCodeRuntime, String> {
 
 /// Builds the reserved `run_code` transport. Not a registered capability.
 #[must_use]
-pub fn create_run_code_tool(tools: &Arc<dyn ToolRegistryView>, config: PtcConfig) -> ToolDefinition {
+pub fn create_run_code_tool(
+    tools: &Arc<dyn ToolRegistryView>,
+    config: PtcConfig,
+) -> ToolDefinition {
     let registry = Arc::clone(tools);
     let execute: ToolBody = Arc::new(move |args: Value, ctx| {
         let registry = Arc::clone(&registry);

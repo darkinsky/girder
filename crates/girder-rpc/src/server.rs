@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use girder_core::EventBus;
@@ -419,6 +419,14 @@ impl RpcServer {
             .expect("oauth callback is registered once");
         routes
             .register_with_auth(
+                RouteKind::Exact,
+                "/llm-pi-ai/oauth/callback",
+                Responder::Handler,
+                anonymous.clone(),
+            )
+            .expect("pi-ai oauth callback is registered once");
+        routes
+            .register_with_auth(
                 RouteKind::Prefix,
                 "/mcp/oauth/callback",
                 Responder::Handler,
@@ -509,6 +517,7 @@ impl RpcServer {
         let mut router = Router::new()
             .route(REMOTE_STREAM_MUX_PATH, get(upgrade))
             .route("/oauth/callback", get(oauth_callback))
+            .route("/llm-pi-ai/oauth/callback", get(pi_ai_oauth_callback))
             // Policy table marks `/denied` as Deny; admit_http returns 403 before this body runs.
             .route(
                 "/denied",
@@ -1743,7 +1752,9 @@ async fn admit_http(
     // OAuth browser redirects carry `Sec-Fetch-Site: cross-site` from the IdP, so only the Host fence applies there.
     if path != "/connect" {
         let allow_cross_site =
-            path == "/oauth/callback" || path.starts_with("/mcp/oauth/callback/");
+            path == "/oauth/callback"
+                || path == "/llm-pi-ai/oauth/callback"
+                || path.starts_with("/mcp/oauth/callback/");
         if !request_is_trusted(&server, request.headers(), allow_cross_site, false) {
             return plain_webserver_response(403, "forbidden".to_owned());
         }
@@ -2035,6 +2046,21 @@ fn admit_socket(
 fn status_of(rejection: Rejection) -> axum::http::StatusCode {
     axum::http::StatusCode::from_u16(rejection.status())
         .unwrap_or(axum::http::StatusCode::FORBIDDEN)
+}
+
+async fn pi_ai_oauth_callback(uri: Uri) -> Response {
+    let (status, body) =
+        girder_core::credentials::pi_ai_oauth::http_callback(uri.query().unwrap_or(""));
+    oauth_html_status(status, body)
+}
+
+fn oauth_html_status(status: u16, body: &'static str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn oauth_callback(uri: Uri) -> Response {

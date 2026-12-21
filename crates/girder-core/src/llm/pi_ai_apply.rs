@@ -2005,6 +2005,67 @@ impl fmt::Display for CredentialFault {
 
 impl std::error::Error for CredentialFault {}
 
+/// Builds a live adapter for one resolved settings profile.
+///
+/// The adapter re-resolves [`ResolvedPiAiProviderProfile::api_key_env`] on every
+/// request through the installed credential source, so rotation and `unset`
+/// take effect without a restart.
+///
+/// # Errors
+///
+/// Returns [`girder_core::llm::LlmError::Provider`] when the HTTP client cannot be built.
+pub fn adapter_from_profile(
+    profile: &ResolvedPiAiProviderProfile,
+) -> Result<std::sync::Arc<dyn girder_core::llm::LlmProvider>, girder_core::llm::LlmError> {
+    let reference = profile
+        .api_key_env
+        .clone()
+        .unwrap_or_else(|| default_key_ref(profile));
+    let key = girder_core::credentials::lookup::resolve(&reference).unwrap_or_default();
+    let protocol = profile.api.as_deref().unwrap_or(profile.provider.as_str());
+    if protocol.contains("deepseek") || profile.provider.contains("deepseek") {
+        let mut config = girder_core::llm::deepseek::DeepSeekConfig::new(
+            profile
+                .base_url
+                .clone()
+                .unwrap_or_else(|| girder_core::llm::deepseek::DEFAULT_BASE_URL.to_owned()),
+            key,
+        );
+        if let Some(model) = profile.models.first() {
+            config.default_model = model.id.clone();
+        }
+        let provider =
+            girder_core::llm::deepseek::DeepSeekProvider::new(config)?.with_key_ref(reference);
+        return Ok(std::sync::Arc::new(provider));
+    }
+    let config = girder_core::llm::openai::OpenAiConfig::new(
+        profile
+            .base_url
+            .clone()
+            .unwrap_or_else(|| girder_core::llm::openai::DEFAULT_BASE_URL.to_owned()),
+        key,
+        profile
+            .models
+            .first()
+            .map(|model| model.id.clone())
+            .unwrap_or_else(|| "gpt-4o-mini".to_owned()),
+    );
+    let mut provider =
+        girder_core::llm::openai::OpenAiProvider::new(config)?.with_key_ref(reference);
+    if let Some(grant_key) = record_key_for(&profile.provider) {
+        provider = provider.with_grant_key(grant_key);
+    }
+    Ok(std::sync::Arc::new(provider))
+}
+
+fn default_key_ref(profile: &ResolvedPiAiProviderProfile) -> String {
+    if profile.provider.contains("deepseek") {
+        "DEEPSEEK_API_KEY".to_owned()
+    } else {
+        "OPENAI_API_KEY".to_owned()
+    }
+}
+
 /// Decides what one route's credential resolution means.
 ///
 /// `reference` is the profile's `apiKeyEnv` and `resolved` whatever the seam found for it — the

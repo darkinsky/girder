@@ -1264,6 +1264,19 @@ pub(crate) async fn mcp_oauth_callback(
         return oauth_html(StatusCode::BAD_REQUEST, OAUTH_INCOMPLETE_HTML);
     }
     let received_state = &states[0];
+    if let Some(ok) = girder_core::mcp::oauth::complete_http(
+        &key_hash,
+        received_state,
+        codes.first().map(String::as_str),
+        isses.first().cloned(),
+        errors.first().map(String::as_str),
+    ) {
+        return if ok {
+            oauth_html(StatusCode::OK, OAUTH_RECEIVED_HTML)
+        } else {
+            oauth_html(StatusCode::BAD_REQUEST, OAUTH_INCOMPLETE_HTML)
+        };
+    }
     let outcome = {
         let mut slots = server
             .mcp_oauth_callbacks()

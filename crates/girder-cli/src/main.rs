@@ -315,7 +315,18 @@ async fn main() -> Result<()> {
         Mode::Acp => {
             // A missing key stays closed. The offline script answers a prompt by itself, and this
             // protocol must not report that invented turn as a model stop.
-            let creds = local_credentials().ok();
+            let creds = match local_credentials() {
+                Ok(creds) => {
+                    girder_core::credentials::lookup::install(
+                        Arc::clone(&creds) as Arc<dyn girder_core::CredentialSource>
+                    );
+                    Some(creds)
+                }
+                Err(error) => {
+                    eprintln!("[credentials] {error}");
+                    None
+                }
+            };
             if let Some(creds) = creds.clone() {
                 let (origin, transport) =
                     girder_core::credentials::account_rpc::account_config_from_env();
@@ -392,7 +403,18 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Mode::Sdk => {
-            let creds = local_credentials().ok();
+            let creds = match local_credentials() {
+                Ok(creds) => {
+                    girder_core::credentials::lookup::install(
+                        Arc::clone(&creds) as Arc<dyn girder_core::CredentialSource>
+                    );
+                    Some(creds)
+                }
+                Err(error) => {
+                    eprintln!("[credentials] {error}");
+                    None
+                }
+            };
             if let Some(creds) = creds.clone() {
                 let (origin, transport) =
                     girder_core::credentials::account_rpc::account_config_from_env();
@@ -1018,6 +1040,8 @@ async fn serve(
     .map_err(|error| anyhow::anyhow!("error: {error}"))?;
     let listener = tokio::net::TcpListener::bind(&endpoint).await?;
     let address = listener.local_addr()?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    girder_core::mcp::oauth::publish_origin(format!("{scheme}://{address}"));
     let static_frontend = dist_index
         .map(girder_core::host::webserver::StaticConfig::from_index)
         .transpose()
@@ -1144,6 +1168,11 @@ async fn serve(
             None
         }
     };
+    if let Some(creds) = local_credentials.clone() {
+        girder_core::credentials::lookup::install(
+            Arc::clone(&creds) as Arc<dyn girder_core::CredentialSource>
+        );
+    }
     let discovered_listing =
         match girder_core::llm::listing_fetch::discover_listing_from_lookup(|name| {
             lookup_credential(local_credentials.as_deref(), name)
@@ -1256,6 +1285,7 @@ async fn serve(
     );
     girder_core::AgentRuntime::set_default_model(&mut runtime, default_model);
     girder_core::AgentRuntime::register_provider(&mut runtime, "deepseek", provider);
+    register_settings_adapters(&mut runtime);
     // What the model accepts, taken from the catalogue the picker already reads. Without this the loop sends whatever
     // the conversation has accumulated and learns the answer from the provider's error, which names a limit without
     // saying how far past it the request was.
@@ -1294,10 +1324,8 @@ async fn serve(
     let prompt_scope = Arc::new(std::sync::Mutex::new(
         girder_core::ScopedPromptRegistry::default(),
     ));
-    let _ = cordis.provide::<girder_core::SystemPromptKey>(
-        "system-prompt",
-        Arc::clone(&prompt_scope),
-    );
+    let _ =
+        cordis.provide::<girder_core::SystemPromptKey>("system-prompt", Arc::clone(&prompt_scope));
     girder_core::AgentRuntime::set_prompt_scope(&mut runtime, prompt_scope);
     girder_core::AgentRuntime::set_request_retry(&mut runtime, call_retry_policy(&cli.model));
     girder_core::AgentRuntime::set_refine_titles(&mut runtime, true);
@@ -1360,7 +1388,14 @@ async fn serve(
     register_capability_tools_with(&tools, &workspace, &goals, Arc::clone(&workflows));
     // The servers in settings, started once and held so a later restart stops the child that is
     // actually answering. An empty list is a deployment with no MCP, not a failure.
-    let (mcp_servers, mcp_live) = mount_mcp(Arc::clone(&tools), settings_store.as_ref()).await;
+    let (mcp_servers, mcp_live) = mount_mcp(
+        Arc::clone(&tools),
+        settings_store.as_ref(),
+        local_credentials
+            .clone()
+            .map(|creds| creds as Arc<dyn girder_core::CredentialSource>),
+    )
+    .await;
     if let Err(error) = select_tool_executor(&tools) {
         anyhow::bail!("{error}");
     }
@@ -2203,9 +2238,14 @@ fn register_workspace_file_surface(
         girder_core::credentials::account_rpc::account_config_from_env();
     let credentials: Arc<dyn girder_core::CredentialSource> = match local_credentials {
         Some(creds) => creds,
-        None => Arc::new(girder_core::MemoryCredentialSource::new()),
+        None => Arc::new(
+            girder_core::credentials::account::UnavailableCredentialSource::new(
+                "credentials file could not be opened; writes are refused",
+            ),
+        ),
     };
     girder_core::register_credential_methods(remote, &credentials);
+    install_authorization(Arc::clone(&credentials));
     girder_core::credentials::account_rpc::register_account_methods_with(
         remote,
         &credentials,
@@ -2408,6 +2448,7 @@ fn configured_mcp_servers(
 async fn mount_mcp(
     tools: Arc<girder_core::ToolRegistry>,
     settings: &dyn girder_core::SettingsStore,
+    credentials: Option<Arc<dyn girder_core::CredentialSource>>,
 ) -> (
     Arc<Vec<girder_core::mcp::config::ServerConfig>>,
     Arc<girder_core::McpRegistry>,
@@ -2416,10 +2457,11 @@ async fn mount_mcp(
     let registry = Arc::new(girder_core::McpRegistry::new());
     for server in configs.iter().filter(|server| server.enabled) {
         let transport: Arc<dyn girder_core::McpTransport> = if let Some(url) = &server.url {
+            let headers = girder_core::http_headers_with_grant(server, credentials.as_deref());
             match girder_core::McpHttp::with_timeout(
                 server.name.clone(),
                 url.clone(),
-                server.headers.clone(),
+                headers,
                 Some(std::time::Duration::from_secs(20)),
             ) {
                 Ok(http) => Arc::new(http),
@@ -2507,6 +2549,41 @@ fn lookup_credential(
     source
         .and_then(|creds| creds.resolve_value(name))
         .or_else(|| std::env::var(name).ok().filter(|val| !val.is_empty()))
+}
+
+fn register_settings_adapters(runtime: &mut Arc<girder_core::AgentRuntime>) {
+    let path = sessions_root().join("settings.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(providers) = document.get("providers") else {
+        return;
+    };
+    let installed = girder_core::llm::pi_ai_apply::InstalledRoutes::new();
+    let Ok(profiles) = girder_core::llm::pi_ai_apply::resolve_profiles_from_json(
+        providers,
+        &installed,
+        girder_core::llm::provider_catalog::Validation::Deferred,
+    ) else {
+        return;
+    };
+    for (name, profile) in profiles {
+        match girder_core::llm::pi_ai_apply::adapter_from_profile(&profile) {
+            Ok(adapter) => {
+                girder_core::AgentRuntime::register_provider(runtime, name, adapter);
+            }
+            Err(error) => eprintln!("[settings] adapter `{name}` skipped: {error}"),
+        }
+    }
+}
+
+fn install_authorization(store: Arc<dyn girder_core::CredentialSource>) {
+    let service = Arc::new(girder_core::AuthorizationService::new(Arc::clone(&store)));
+    girder_core::credentials::authorization::register_host_flows(&service, store);
+    girder_core::credentials::authorization::install(service);
 }
 
 fn build_provider_with_lookup(
@@ -3089,9 +3166,26 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     register_capability_tools(&tools, &workspace, &goals);
     let prompt_settings =
         girder_core::FileSettingsStore::open(sessions_root().join("settings.json"));
-    let _mcp = mount_mcp(Arc::clone(&tools), &prompt_settings).await;
-
-    let local_creds = local_credentials().ok();
+    let local_creds = match local_credentials() {
+        Ok(creds) => {
+            girder_core::credentials::lookup::install(
+                Arc::clone(&creds) as Arc<dyn girder_core::CredentialSource>
+            );
+            Some(creds)
+        }
+        Err(error) => {
+            eprintln!("[credentials] {error}");
+            None
+        }
+    };
+    let _mcp = mount_mcp(
+        Arc::clone(&tools),
+        &prompt_settings,
+        local_creds
+            .clone()
+            .map(|creds| creds as Arc<dyn girder_core::CredentialSource>),
+    )
+    .await;
     if let Some(creds) = local_creds.clone() {
         let (origin, transport) = girder_core::credentials::account_rpc::account_config_from_env();
         girder_core::credentials::account_rpc::bind_inference_auth(creds, origin, transport);

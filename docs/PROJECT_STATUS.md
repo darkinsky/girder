@@ -127,6 +127,27 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | OAuth client 来自环境变量或凭据引用；错误不含 secret / code | `connector_oauth` | **correct** | 厂商 CLI 登录仍走 CLI，不走这张表 |
 | Cordis loader / HMR、客户端 React 页、厂商交互式 CLI 登录、npm 平台包解析 | — | **out** | Host 只生成 argv 并拉起上游可执行文件 |
 
+### 4.8 Credentials（Host）
+
+对照 `packages/credentials` 五个子包的 Host 行为，不是 Cordis `ctx.credentials` / fiber，也不是客户端页面或 locale 包标题。密钥只走 Host 解析，测试只用假占位符。Host 可观察缺口已关；剩余仅 Cordis fiber 与客户端 UI/locale。
+
+| 不变量（DSH） | Girder | 判定 |
+|---|---|---|
+| refs / records 两套键；`modifyRecord` 为记录写路径；`listRecords` / `describeRecord` | `credentials/account.rs` + `local.rs` | **correct** |
+| 落盘 `api-key` `{kind,key?,env?}` 与 `grant` `{kind,payload}`；未知 kind 拒绝 | `CredentialRecord` + 文件 provider | **correct** |
+| 解析顺序 file > env > project-env > user-env；启动环境快照 | `LocalCredentialSource::resolve` | **correct** |
+| 跨进程写锁、注释保留、flat→v1 迁移、versioned refs 的 POSIX 名 | `local.rs` | **correct** |
+| 热重载失败保留 last-good；写路径 fail-closed；同长度改写可被推送观察 | `local.rs` inotify + 内容对账 | **correct** | Linux inotify，100ms debounce；非 Linux 回落轮询 |
+| 凭据文件打不开时 RPC 写拒绝，不假装 Memory 已保存 | CLI `UnavailableCredentialSource` | **correct** |
+| OpenAI / DeepSeek 每请求重查密钥；`unset` 后不回落到启动密钥 | `lookup::live_or_fallback` | **correct** |
+| `settings providers.*.apiKeyEnv` 绑定真实 adapter | CLI `register_settings_adapters` | **correct** |
+| MCP runtime 读取 `oauth.credentialKey` grant | CLI `mount_mcp`、ACP HTTP、`http_headers_with_grant` | **correct** |
+| `authorization`：`registerFlow` / `begin` / `cancel` / `list` / `describe`；单飞；decline=cancelled；`NOT_COMMITTED`；`authorization/settled` | `credentials/authorization.rs` | **correct** | pi-ai `models.login` OAuth 与 MCP / connector 浏览器对话均经 `registerFlow`；无 client 配置 fail-closed |
+| RPC `describe`/`set`/`unset`；`unset` 缺失为 no-op；拒绝码 `credential/rejected`；写返回 void | `register_credential_methods` | **correct** | Girder `RemoteError::Failed` 前缀承载该码 |
+| Memory `describe.writable` 与 local 一致为 true | `MemoryCredentialSource` | **correct** |
+| Host `getDeviceIdentity` / `getPlatformSession`；事件 `signed-out` / `model-sign-in-required` | `account_signin::Hub` | **correct** | remotes 转发含 `deepseek-account/signed-out` 与 `authorization/settled` |
+| Cordis `ctx.credentials` / `ctx.authorization`、客户端 UI、locale 包标题 | — | **out** |  |
+
 ## 5. 明确不做（不是缺口）
 
 - `packages/client`、`apps/web`、`apps/desktop`（可用 `--dist-index` 挂载上游产物）

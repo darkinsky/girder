@@ -491,6 +491,45 @@ fn the_parse_feeds_the_start() {
     assert_eq!(started[1].failed, None);
 }
 
+#[test]
+fn http_headers_read_the_stored_oauth_grant() {
+    use girder_core::credentials::account::{
+        CredentialRecord, CredentialSource, MemoryCredentialSource,
+    };
+    use mcp_config::{McpOAuthConfig, ServerConfig, http_headers_with_grant};
+
+    let store = MemoryCredentialSource::new();
+    store
+        .write_record(
+            "mcp-client/linear",
+            &CredentialRecord::grant(json!({
+                "tokens": { "access_token": "fake-mcp-grant" }
+            })),
+        )
+        .expect("grant");
+    let server = ServerConfig {
+        name: "linear".to_owned(),
+        command: String::new(),
+        args: Vec::new(),
+        url: Some("https://mcp.example.test".to_owned()),
+        headers: Default::default(),
+        oauth: Some(McpOAuthConfig {
+            credential_key: Some("mcp-client/linear".to_owned()),
+            ..McpOAuthConfig::default()
+        }),
+        env: Default::default(),
+        tool_loading: girder_core::mcp::ToolLoading::Eager,
+        enabled: true,
+    };
+    let headers = http_headers_with_grant(&server, Some(&store));
+    assert!(
+        headers.get("Authorization").map(String::as_str) == Some("Bearer fake-mcp-grant"),
+        "grant header missing or mismatched"
+    );
+    let missing = http_headers_with_grant(&server, None);
+    assert!(missing.get("Authorization").is_none());
+}
+
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.
 mod mcp {
     pub use super::mcp_config as config;

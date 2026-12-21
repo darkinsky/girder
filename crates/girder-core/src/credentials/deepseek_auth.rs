@@ -778,11 +778,27 @@ pub async fn authorize_inference(
                 account: authorization.credential,
             });
         }
+        if auth.route_kind(route) == Some(AuthKind::Account) {
+            if let Some(bus) = crate::session::event_bus() {
+                bus.emit::<super::account::ModelSignInRequired>(serde_json::json!({}));
+            }
+            return Err(DeepSeekAuthError::new(
+                "ACCOUNT_SIGN_IN_REQUIRED",
+                "Sign in to DeepSeek to use the account provider. The request destination must allow account authentication.".to_owned(),
+            ));
+        }
     }
-    Ok(InferenceAuth {
-        headers: vec![("x-api-key".to_owned(), fallback_key.to_owned())],
-        account: None,
-    })
+    let live = crate::credentials::lookup::live_or_fallback(DEEPSEEK_API_KEY, fallback_key);
+    match live {
+        Some(key) if !key.is_empty() => Ok(InferenceAuth {
+            headers: vec![("x-api-key".to_owned(), key)],
+            account: None,
+        }),
+        _ => Err(DeepSeekAuthError::new(
+            "MISSING_CREDENTIAL",
+            "DEEPSEEK_API_KEY is not set; set it to use the live provider".to_owned(),
+        )),
+    }
 }
 
 /// Account token the installed service would send to `url`, when no API key is stored.
@@ -962,14 +978,11 @@ mod tests {
         store
             .write_record(
                 ACCOUNT_GRANT_KEY,
-                &CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: serde_json::json!({
-                        "version": 1,
-                        "token": "tok_visible",
-                        "issuer": origin,
-                    }),
-                },
+                &CredentialRecord::grant(serde_json::json!({
+                    "version": 1,
+                    "token": "tok_visible",
+                    "issuer": origin,
+                })),
             )
             .expect("grant");
         let hub = Arc::new(Hub::with_transport(
@@ -1033,14 +1046,11 @@ mod tests {
         store
             .write_record(
                 ACCOUNT_GRANT_KEY,
-                &CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: serde_json::json!({
-                        "version": 1,
-                        "token": "tok_visible",
-                        "issuer": origin,
-                    }),
-                },
+                &CredentialRecord::grant(serde_json::json!({
+                    "version": 1,
+                    "token": "tok_visible",
+                    "issuer": origin,
+                })),
             )
             .expect("grant");
         let hub = Arc::new(Hub::with_transport(
@@ -1106,14 +1116,11 @@ mod tests {
         store
             .write_record(
                 ACCOUNT_GRANT_KEY,
-                &CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: serde_json::json!({
-                        "version": 1,
-                        "token": "tok_visible",
-                        "issuer": platform,
-                    }),
-                },
+                &CredentialRecord::grant(serde_json::json!({
+                    "version": 1,
+                    "token": "tok_visible",
+                    "issuer": platform,
+                })),
             )
             .expect("grant");
         let hub = Arc::new(Hub::with_transport(

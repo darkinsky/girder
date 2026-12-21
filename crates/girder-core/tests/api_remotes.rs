@@ -34,11 +34,14 @@ use api_remotes_gap::{
 
 // ---- the allowlist ----------------------------------------------------------------------------
 
-/// Upstream's `API_REMOTE_FORWARDED_EVENTS` has thirty-one entries. A number pins the table against
-/// an accidental deletion; the *names* below pin it against a rename.
+/// The allowlist is upstream's forwarded Host events plus the credentials events a Client must
+/// observe (`deepseek-account/signed-out`, `authorization/settled`). A number pins the table
+/// against an accidental deletion; the *names* below pin it against a rename.
 #[test]
 fn the_allowlist_is_the_same_thirty_one_events_upstream_forwards() {
-    assert_eq!(FORWARDED_EVENTS.len(), 31);
+    assert_eq!(FORWARDED_EVENTS.len(), 33);
+    assert!(is_forwardable("deepseek-account/signed-out"));
+    assert!(is_forwardable("authorization/settled"));
 }
 
 #[test]
@@ -68,7 +71,7 @@ fn a_duplicate_name_is_reported_rather_than_silently_shadowed() {
         }
         seen.push(entry.name());
     }
-    assert_eq!(seen.len(), 31);
+    assert_eq!(seen.len(), 33);
     // And the typed error still exists for the failure the loop above proves is absent.
     let error = AllowlistError::Duplicate { event: "x/y" };
     assert!(error.to_string().contains("more than once"));
@@ -122,7 +125,7 @@ fn names_are_returned_in_upstream_order() {
     let names = forwarded_event_names();
     assert_eq!(names.first(), Some(&"agent-preset/selected"));
     assert_eq!(names.last(), Some(&"web/providers-changed"));
-    assert_eq!(names.len(), 31);
+    assert_eq!(names.len(), 33);
 }
 
 #[test]

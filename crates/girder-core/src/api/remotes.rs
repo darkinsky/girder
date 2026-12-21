@@ -186,12 +186,22 @@ pub const FORWARDED_EVENTS: &[ForwardedEvent] = &[
         readers: &[],
     },
     ForwardedEvent {
+        name: "deepseek-account/signed-out",
+        delivery: Delivery::Emit,
+        readers: &[],
+    },
+    ForwardedEvent {
         name: "credentials/record-updated",
         delivery: Delivery::Emit,
         readers: &[],
     },
     ForwardedEvent {
         name: "credentials/reference-updated",
+        delivery: Delivery::Emit,
+        readers: &[],
+    },
+    ForwardedEvent {
+        name: "authorization/settled",
         delivery: Delivery::Emit,
         readers: &[],
     },
@@ -297,7 +307,7 @@ pub const SESSION_RESOURCE_KIND: &str = "session";
 
 /// The allowlisted entries, by name.
 ///
-/// Linear search over thirty-one entries rather than a map: a lookup is one dispatch, and a `Map`
+/// Linear search over the allowlist rather than a map: a lookup is one dispatch, and a `Map`
 /// would need a lazy initializer or a `phf` dependency for a table this size.
 #[must_use]
 pub fn forwarded_event(name: &str) -> Option<&'static ForwardedEvent> {

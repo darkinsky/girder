@@ -245,9 +245,7 @@ pub struct AgentRuntime {
     /// Default model for agents created without a session-specific selection.
     default_model: Option<Arc<crate::core::agent_default_model::AgentDefaultModel>>,
     /// Host system-prompt scope chain. Copied onto every loop this runtime starts.
-    prompt_scope: Option<
-        Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>,
-    >,
+    prompt_scope: Option<Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>>,
 }
 
 impl AgentRuntime {
@@ -797,7 +795,8 @@ impl AgentRuntime {
         let session_id = session_id.to_owned();
         tokio::spawn(async move {
             let agent_id = crate::util::brand::AgentId::new(&session_id).unwrap_or_else(|_| {
-                crate::util::brand::AgentId::new("invalid-session-id").expect("a constant id is valid")
+                crate::util::brand::AgentId::new("invalid-session-id")
+                    .expect("a constant id is valid")
             });
             crate::core::initiator::with_initiator(agent_id, async {
                 runtime
@@ -851,14 +850,17 @@ impl AgentRuntime {
             agent.bind_session(Arc::clone(session));
             return (agent, false);
         }
-        let options = self.default_model.as_ref().map_or_else(AgentOptions::default, |store| {
-            let selection = store.current_selection();
-            let mut options = AgentOptions::new(selection.provider, selection.model);
-            if let Some(effort) = selection.reasoning_effort {
-                options = options.with_reasoning(effort);
-            }
-            options
-        });
+        let options = self
+            .default_model
+            .as_ref()
+            .map_or_else(AgentOptions::default, |store| {
+                let selection = store.current_selection();
+                let mut options = AgentOptions::new(selection.provider, selection.model);
+                if let Some(effort) = selection.reasoning_effort {
+                    options = options.with_reasoning(effort);
+                }
+                options
+            });
         let agent = std::sync::Arc::new(Agent::new(AgentSpec::root(
             SessionId::new(session_id).unwrap_or_else(|_| {
                 SessionId::new("invalid-session-id").expect("a constant id is valid")
@@ -931,9 +933,7 @@ impl AgentRuntime {
         } else {
             agent.followup(message)
         };
-        let turn = slot
-            .turn
-            .saturating_add(u64::try_from(depth).unwrap_or(1));
+        let turn = slot.turn.saturating_add(u64::try_from(depth).unwrap_or(1));
         drop(running);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {

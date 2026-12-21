@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn known_events_match_the_upstream_forwarded_allowlist() {
         let events = known_events();
-        assert_eq!(events.len(), 31);
+        assert_eq!(events.len(), 33);
         for expected in [
             "api-session/activity",
             "api-session/added",
@@ -434,6 +434,10 @@ mod tests {
             "plugin-market/changed",
             "cordis/request-run",
             "web/providers-changed",
+            "deepseek-account/signed-out",
+            "authorization/settled",
+            "credentials/record-updated",
+            "credentials/reference-updated",
         ] {
             assert!(events.contains(&expected), "missing {expected}: {events:?}");
         }

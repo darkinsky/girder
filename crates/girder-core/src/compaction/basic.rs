@@ -397,9 +397,7 @@ pub fn envelope_tokens(
     let mut total = messages.iter().fold(0_u64, |sum, message| {
         sum.saturating_add(estimate_message(message))
     });
-    let has_system = messages
-        .iter()
-        .any(|message| message.role == Role::System);
+    let has_system = messages.iter().any(|message| message.role == Role::System);
     if !has_system && let Some(system_prompt) = system_prompt {
         total = total
             .saturating_add(estimate_text(system_prompt))
@@ -766,7 +764,11 @@ pub fn unmatched_compaction(events: &[SessionEvent]) -> bool {
 }
 
 fn pinned_system(messages: &[Message]) -> usize {
-    usize::from(messages.first().is_some_and(|message| message.role == Role::System))
+    usize::from(
+        messages
+            .first()
+            .is_some_and(|message| message.role == Role::System),
+    )
 }
 
 fn system_head_text(messages: &[Message]) -> Option<String> {

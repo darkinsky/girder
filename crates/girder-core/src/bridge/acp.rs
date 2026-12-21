@@ -2288,7 +2288,23 @@ fn start_mcp(value: &Value, session_cwd: &str) -> Result<Option<Arc<crate::McpRe
                             "mcpServers[{index}].url must be an absolute HTTP(S) URL"
                         )));
                     }
-                    let headers = http_headers(server.get("headers"), index)?;
+                    let mut headers = http_headers(server.get("headers"), index)?;
+                    if let Some(key) = server
+                        .get("oauth")
+                        .and_then(|oauth| {
+                            oauth
+                                .get("credentialKey")
+                                .or_else(|| oauth.get("credential_key"))
+                        })
+                        .and_then(Value::as_str)
+                        .filter(|key| !key.is_empty())
+                        && let Ok(Some(record)) = crate::credentials::lookup::read_record(key)
+                        && let Some(token) = crate::mcp::config::grant_access_token(&record)
+                    {
+                        headers
+                            .entry("Authorization".to_owned())
+                            .or_insert_with(|| format!("Bearer {token}"));
+                    }
                     let transport = crate::McpHttp::new(&name, url, headers).map_err(|error| {
                         Fault::invalid(format!("mcpServers[{index}].url is not usable: {error}"))
                     })?;

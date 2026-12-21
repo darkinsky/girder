@@ -663,14 +663,11 @@ mod tests {
         store
             .write_record(
                 CREDENTIAL_KEY,
-                &CredentialRecord {
-                    kind: "grant".to_owned(),
-                    payload: serde_json::json!({
-                        "version": 1,
-                        "token": token,
-                        "issuer": issuer,
-                    }),
-                },
+                &CredentialRecord::grant(serde_json::json!({
+                    "version": 1,
+                    "token": token,
+                    "issuer": issuer,
+                })),
             )
             .expect("grant record");
     }

@@ -105,6 +105,7 @@ pub use boot::install::{
 pub use credentials::account::{
     CredentialSource, MemoryCredentialSource, register_credential_methods,
 };
+pub use credentials::authorization::Service as AuthorizationService;
 pub use credentials::local::{LocalCredentialSource, mask_credential};
 pub use host::open_in_app::{
     HostFacts as OpenInAppHostFacts, LaunchOutcome as OpenInAppLaunchOutcome, OpenInAppIcon,
@@ -238,7 +239,6 @@ pub use core::agent::{
     validate as validate_model_selection,
 };
 pub use core::agent_default_model::AgentDefaultModel;
-pub use core::initiator::{current_initiator, require_initiator, with_initiator};
 pub use core::agent_loop::{
     AgentErrorNotice, AgentErrorPayload, AgentPreStep, AgentPreStepArgs, AgentRequest,
     AgentRequestArgs, AgentRequestConfig, AgentRunStatus, AgentStatusNotice, AgentStatusPayload,
@@ -262,6 +262,7 @@ pub use core::events::{
     child_scope,
 };
 pub use core::fiber::{Disposer, Fiber, FiberError, FiberState, PluginBody, PluginSpec};
+pub use core::initiator::{current_initiator, require_initiator, with_initiator};
 pub use core::observation::{
     Conflict as ObservationConflict, EditError, Observation, Session as ObservationSession,
     Version as FileVersion, replace_exactly_once, replace_lines, version_of,
@@ -298,11 +299,11 @@ pub use core::tool_result_pruning::{
     Presentation, apply as apply_pruning, decide as decide_pruning,
 };
 pub use core::tools::{
-    PostExecuteArgs, PostToolDecision, PreToolDecision, RUN_CODE_NAME, ResolvedToolSet, ToolBody,
-    TOOL_ORDER_REST, ToolDefinition, ToolError, ToolExecute, ToolExecution, ToolExecutorKind,
-    ToolPostExecute, ToolPreExecute, ToolPtcDispatchLog, ToolRegistry, ToolRegistryError,
-    ToolRegistryView, ToolRestriction, ToolResult, ToolRunContext, ToolValue, ToolsKey,
-    NestedToolDispatch,
+    NestedToolDispatch, PostExecuteArgs, PostToolDecision, PreToolDecision, RUN_CODE_NAME,
+    ResolvedToolSet, TOOL_ORDER_REST, ToolBody, ToolDefinition, ToolError, ToolExecute,
+    ToolExecution, ToolExecutorKind, ToolPostExecute, ToolPreExecute, ToolPtcDispatchLog,
+    ToolRegistry, ToolRegistryError, ToolRegistryView, ToolRestriction, ToolResult, ToolRunContext,
+    ToolValue, ToolsKey,
 };
 pub use credentials::account::{ModelSignInRequired, SessionExpired};
 pub use credentials::permission_presets_rpc::PermissionPresetsCatalogChanged;
@@ -461,8 +462,8 @@ pub use mcp::client::{
 };
 pub use mcp::config::{
     ConfigError as McpConfigError, McpOAuthConfig, McpTransportConfig,
-    ServerConfig as McpServerConfig, StartedServer as StartedMcpServer,
-    parse_config as parse_mcp_config, start_all as start_mcp_servers,
+    ServerConfig as McpServerConfig, StartedServer as StartedMcpServer, grant_access_token,
+    http_headers_with_grant, parse_config as parse_mcp_config, start_all as start_mcp_servers,
 };
 pub use mcp::http::Http as McpHttp;
 pub use mcp::stdio::{FrameBuffer, StdioConfig, decode_frames, encode_frame};
@@ -737,7 +738,8 @@ pub use typert::{
     Catalogue, Field, Method, ObjectSchema, Parameter, Schema, Variant, to_typescript,
 };
 pub use util::atomic_write::{
-    AtomicError, DEFAULT_LOCK_WAIT, Mode, with_lock, write_atomic, write_text_atomic,
+    AtomicError, DEFAULT_LOCK_WAIT, Mode, with_lock, with_lock_sync, write_atomic,
+    write_text_atomic,
 };
 pub use util::brand::{
     AgentId, AgentIdBrand, Brand, Id, IdError, MAX_ID_LEN, MessageId, MessageIdBrand, SessionId,

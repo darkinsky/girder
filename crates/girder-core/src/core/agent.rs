@@ -894,8 +894,7 @@ impl Agent {
         if inbox.next_turn().is_empty() {
             return claimed;
         }
-        let splice =
-            crate::api::inbox::Splice::remove(crate::api::inbox::Target::NextTurn, 0, 1);
+        let splice = crate::api::inbox::Splice::remove(crate::api::inbox::Target::NextTurn, 0, 1);
         if let Ok(previous) = inbox.apply(&splice)
             && let Some(message) = previous.next_turn().first().cloned()
         {

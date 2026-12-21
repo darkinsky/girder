@@ -909,9 +909,8 @@ pub struct LoopContext {
     committed_sections: std::sync::Mutex<crate::core::system_prompt::CommittedSections>,
 
     /// Host stand-in for the Cordis system-prompt scope chain. A nearer registration wins.
-    pub prompt_scope: Option<
-        std::sync::Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>,
-    >,
+    pub prompt_scope:
+        Option<std::sync::Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>>,
 
     /// Whether workspace instructions are loaded as a durable baseline. Default on, matching `dsh-base`.
     ///
@@ -2051,10 +2050,7 @@ async fn run_steps(
             .store(step_index, std::sync::atomic::Ordering::Relaxed);
         let selection = active_selection(context);
         apply_session_executor(context);
-        match context
-            .tools
-            .executor_for(Some(context.agent_id.as_str()))
-        {
+        match context.tools.executor_for(Some(context.agent_id.as_str())) {
             crate::core::tools::ToolExecutorKind::Unavailable => {
                 return Err(LoopError::Scheduling {
                     reason: "the selected tool executor is unavailable".to_owned(),
@@ -2063,8 +2059,9 @@ async fn run_steps(
             crate::core::tools::ToolExecutorKind::Ptc => {
                 if crate::ptc::tools::require_typescript_runtime().is_err() {
                     return Err(LoopError::Scheduling {
-                        reason: "PTC mode requires a TypeScript runtime (`language = \"typescript\"`)"
-                            .to_owned(),
+                        reason:
+                            "PTC mode requires a TypeScript runtime (`language = \"typescript\"`)"
+                                .to_owned(),
                     });
                 }
                 if context
@@ -2327,13 +2324,12 @@ async fn record_request_metadata(
     if let Some(max_tokens) = max_output {
         cfg = cfg.with_max_tokens(max_tokens);
     }
-    let header = crate::llm::request_header::canonical_header(
-        &crate::llm::request_header::EpochHeader {
+    let header =
+        crate::llm::request_header::canonical_header(&crate::llm::request_header::EpochHeader {
             config: cfg,
             adapter_defaults: None,
             tools: (!tool_schemas.is_empty()).then_some(tool_schemas.to_vec()),
-        },
-    );
+        });
     let previous_header = crate::llm::request_header::request_header_of(session_events);
     let header_changed = match &previous_header {
         Some(prev) => !crate::llm::request_header::header_equals(prev, &header),
@@ -2359,10 +2355,8 @@ async fn record_request_metadata(
             .iter()
             .map(|tool| tool.name.as_str())
             .collect();
-        let current_names: std::collections::BTreeSet<&str> = tool_schemas
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect();
+        let current_names: std::collections::BTreeSet<&str> =
+            tool_schemas.iter().map(|tool| tool.name.as_str()).collect();
         let mut content = Vec::new();
         for tool in tool_schemas {
             if !previous_names.contains(tool.name.as_str()) {
@@ -2471,22 +2465,25 @@ async fn assemble_prompt_registry(
     // wherever the next `push_str` happens to go. Registration order is irrelevant — the
     // numbers decide — which is the property the ad-hoc concatenation did not have.
     let mut prompt = crate::core::system_prompt::Registry::new();
-    let mounted_tools: Vec<String> = tool_schemas.iter().map(|schema| schema.name.clone()).collect();
+    let mounted_tools: Vec<String> = tool_schemas
+        .iter()
+        .map(|schema| schema.name.clone())
+        .collect();
     crate::core::system_prompt::contribute_mounted(&mut prompt, &mounted_tools);
     if !context.prompt_policy.include_harness_identity {
         prompt.remove_section("harness:identity");
     }
     prompt.variable("model", Some(selection.model.clone()));
-    let persona = context.prompt_policy.persona_prefix.clone().unwrap_or_else(|| {
-        "You are a coding agent powered by the {{model}} model.".to_owned()
-    });
-    prompt.section(
-        crate::core::system_prompt::SectionSpec::new(
-            "deployment:persona-prefix",
-            crate::core::system_prompt::section_order::DEPLOYMENT_PERSONA_PREFIX,
-            persona,
-        ),
-    );
+    let persona = context
+        .prompt_policy
+        .persona_prefix
+        .clone()
+        .unwrap_or_else(|| "You are a coding agent powered by the {{model}} model.".to_owned());
+    prompt.section(crate::core::system_prompt::SectionSpec::new(
+        "deployment:persona-prefix",
+        crate::core::system_prompt::section_order::DEPLOYMENT_PERSONA_PREFIX,
+        persona,
+    ));
     // These facts change with the session and must stay out of the reusable prompt
     // sections. Upstream renders them as a replacing snapshot so a changed directory or
     // policy does not leave the model with two contradictory instructions.
@@ -2510,9 +2507,12 @@ async fn assemble_prompt_registry(
                 .expect("working-directory context name is unique");
         }
     }
-    let sandbox = context
-        .session_sandbox
-        .or_else(|| context.permissions.as_ref().map(|state| state.knobs().sandbox));
+    let sandbox = context.session_sandbox.or_else(|| {
+        context
+            .permissions
+            .as_ref()
+            .map(|state| state.knobs().sandbox)
+    });
     if context.prompt_policy.include_runtime_context {
         if let Some(mode) = sandbox {
             let text = match mode {
@@ -2618,9 +2618,7 @@ async fn assemble_prompt_registry(
         &mut prompt,
         context.prompt_policy.include_runtime_context,
     );
-    if context
-        .tools
-        .executor_for(Some(context.agent_id.as_str()))
+    if context.tools.executor_for(Some(context.agent_id.as_str()))
         == crate::core::tools::ToolExecutorKind::Ptc
     {
         prompt.section(
@@ -2760,15 +2758,14 @@ fn apply_session_executor(context: &LoopContext) {
         .as_ref()
         .and_then(|catalog| catalog.agent_preset(context.agent_id.as_str()))
         .or_else(|| crate::preset::agent_presets::selected(context.agent_id.as_str()));
-    let Some(kind) = crate::core::tools::ToolRegistry::executor_for_preset(preset.as_deref()) else {
+    let Some(kind) = crate::core::tools::ToolRegistry::executor_for_preset(preset.as_deref())
+    else {
         return;
     };
     if kind == crate::core::tools::ToolExecutorKind::Ptc
         && context.tools.ensure_ptc_transport().is_err()
     {
-        context
-            .tools
-            .unload_executor_for(context.agent_id.as_str());
+        context.tools.unload_executor_for(context.agent_id.as_str());
         return;
     }
     context
@@ -4151,9 +4148,7 @@ async fn dispatch_with_contexts(
     execution: ToolExecution,
     cancel: CancellationToken,
 ) -> Result<(ToolResult, Vec<String>), LoopError> {
-    let executor = context
-        .tools
-        .executor_for(Some(context.agent_id.as_str()));
+    let executor = context.tools.executor_for(Some(context.agent_id.as_str()));
     if executor == crate::core::tools::ToolExecutorKind::Unavailable {
         return Ok((
             ToolResult::error("the selected tool executor is unavailable"),
@@ -4176,10 +4171,7 @@ async fn dispatch_with_contexts(
     if executor == crate::core::tools::ToolExecutorKind::Native
         && execution.name == crate::core::tools::RUN_CODE_NAME
     {
-        return Ok((
-            ToolResult::error("no tool named `run_code`"),
-            Vec::new(),
-        ));
+        return Ok((ToolResult::error("no tool named `run_code`"), Vec::new()));
     }
     let Some(tool) = context
         .tools
@@ -4196,10 +4188,9 @@ async fn dispatch_with_contexts(
         ));
     };
     if execution.name != crate::core::tools::RUN_CODE_NAME
-        && let Some(resolved) = context.tools.resolve_step(
-            context.agent_id.as_str(),
-            &execution,
-        )
+        && let Some(resolved) = context
+            .tools
+            .resolve_step(context.agent_id.as_str(), &execution)
         && !resolved.admits(&execution.name)
     {
         return Ok((

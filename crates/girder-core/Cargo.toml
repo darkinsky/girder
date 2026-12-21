@@ -12,7 +12,7 @@ girder-macros = { path = "../girder-macros" }
 async-stream = "0.3.6"
 futures = { version = "0.3", features = ["std"] }
 libc = "0.2.191"
-nix = { version = "0.31.3", features = ["signal", "process"] }
+nix = { version = "0.31.3", features = ["signal", "process", "inotify"] }
 reqwest = { version = "0.13.5", features = ["json", "stream", "query"] }
 rusqlite = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -33,7 +33,7 @@ hex = "0.4"
 tokio-openssl = "0.6"
 
 [dev-dependencies]
-nix = { version = "0.31.3", features = ["signal", "process"] }
+nix = { version = "0.31.3", features = ["signal", "process", "inotify"] }
 tokio = { workspace = true }
 
 [features]

@@ -281,6 +281,54 @@ where
     result
 }
 
+/// Same as [`with_lock`], for a synchronous caller.
+///
+/// Credentials writes are synchronous today; they still need the cross-process
+/// lock so two Hosts cannot lose a token refresh.
+///
+/// # Errors
+///
+/// Same as [`with_lock`].
+pub fn with_lock_sync<F, T, E>(path: &Path, wait: Duration, operation: F) -> Result<T, E>
+where
+    F: FnOnce() -> Result<T, E>,
+    E: From<AtomicError>,
+{
+    let lock = lock_path(path);
+    let deadline = Instant::now() + wait;
+    let mut delay = RETRY_INITIAL;
+
+    loop {
+        match acquire(&lock) {
+            Ok(()) => break,
+            Err(error) => {
+                if is_stale(&lock) && std::fs::remove_file(&lock).is_ok() {
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(E::from(AtomicError::LockTimeout {
+                        path: lock.display().to_string(),
+                    }));
+                }
+                let _ = error;
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(RETRY_MAX);
+            }
+        }
+    }
+
+    let result = operation();
+    if let Err(source) = std::fs::remove_file(&lock)
+        && result.is_ok()
+    {
+        return Err(E::from(AtomicError::Unlock {
+            path: lock.display().to_string(),
+            source,
+        }));
+    }
+    result
+}
+
 /// Creates the lock file exclusively, recording this process as its holder.
 fn acquire(lock: &Path) -> std::io::Result<()> {
     use std::io::Write as _;

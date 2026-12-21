@@ -681,14 +681,44 @@ impl Host {
                         "connector/busy: {short}: another account operation is in progress"
                     )));
                 }
-                let state = operation_id();
-                let (url, receiver) = self.oauth.begin_session(short, &state).map_err(failed)?;
+                let Some(key) = mcp_credential_key(account.kind) else {
+                    return Err(failed("connector/not-authorized".to_owned()));
+                };
+                let (flow, worker) = crate::mcp::oauth::start_connector_authorization(
+                    &key,
+                    short,
+                    Arc::clone(&self.oauth),
+                    Arc::clone(&self.credentials),
+                )
+                .map_err(failed)?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut url = None;
+                while std::time::Instant::now() < deadline {
+                    url = flow.authorization_url();
+                    if url.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let Some(url) = url else {
+                    if let Some(service) = crate::credentials::authorization::installed() {
+                        service.cancel(&key);
+                        service.unregister(&key);
+                    }
+                    return Err(failed(
+                        "connector/not-authorized: MCP OAuth did not publish a browser URL"
+                            .to_owned(),
+                    ));
+                };
                 let id = operation_id();
                 let cancel = tokio_util::sync::CancellationToken::new();
                 {
                     let mut session = lock_session(&account.session);
                     if session.live.is_some() {
-                        self.oauth.abandon(&state);
+                        if let Some(service) = crate::credentials::authorization::installed() {
+                            service.cancel(&key);
+                            service.unregister(&key);
+                        }
                         return Err(failed(format!(
                             "connector/busy: {short}: another account operation is in progress"
                         )));
@@ -707,28 +737,27 @@ impl Host {
                 self.bump();
                 let session = Arc::clone(&account.session);
                 let wake = self.wake.clone();
-                let oauth = Arc::clone(&self.oauth);
-                let credentials = Arc::clone(&self.credentials);
-                let kind = account.kind;
-                let short = short.to_owned();
+                let key_for_wait = key.clone();
                 tokio::spawn(async move {
-                    let code = tokio::select! {
+                    let mut finished = tokio::task::spawn_blocking(move || worker.join());
+                    let outcome = tokio::select! {
                         () = cancel.cancelled() => {
-                            finish(&session, &cancel, false);
-                            wake.send_modify(|value| *value = value.wrapping_add(1));
-                            return;
+                            if let Some(service) = crate::credentials::authorization::installed() {
+                                service.cancel(&key_for_wait);
+                            }
+                            let _ = finished.await;
+                            None
                         }
-                        incoming = receiver => incoming,
-                    };
-                    let ok = match code {
-                        Ok(Ok(code)) => {
-                            exchange_and_store(&oauth, &credentials, &short, kind, &code)
-                                .await
-                                .is_ok()
-                        }
-                        _ => false,
+                        joined = &mut finished => match joined {
+                            Ok(Ok(Ok(status))) => Some(status),
+                            _ => None,
+                        },
                     };
                     let cancelled = cancel.is_cancelled();
+                    let ok = matches!(
+                        outcome,
+                        Some(crate::credentials::authorization::Status::Authorized)
+                    );
                     {
                         let mut session = lock_session(&session);
                         let failure = session.live.as_ref().and_then(|live| live.failure.clone());
@@ -756,12 +785,13 @@ impl Host {
                             failure: if ok || cancelled { None } else { failure },
                         });
                         if ok {
-                            // The grant is stored. Listing tools is `retry`, so a public URL is not
-                            // probed from the authorization callback.
                             session.account = present::Account::Mcp {
                                 state: present::McpLinkState::Closed,
                             };
                         }
+                    }
+                    if let Some(service) = crate::credentials::authorization::installed() {
+                        service.unregister(&key_for_wait);
                     }
                     wake.send_modify(|value| *value = value.wrapping_add(1));
                 });
@@ -993,10 +1023,14 @@ fn finish_mcp(
 }
 
 fn access_token(record: &CredentialRecord) -> Option<String> {
+    if record.kind != "grant" {
+        return None;
+    }
     record
         .payload
-        .get("token")
-        .and_then(|token| token.get("access_token"))
+        .pointer("/tokens/access_token")
+        .or_else(|| record.payload.pointer("/token/access_token"))
+        .or_else(|| record.payload.get("access_token"))
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty() && !token.contains(['\r', '\n']))
         .map(str::to_owned)
@@ -1336,6 +1370,7 @@ async fn fetch_limited(url: &str, timeout: Duration, max: u64) -> Result<Vec<u8>
     Ok(bytes.to_vec())
 }
 
+#[allow(dead_code)]
 async fn exchange_and_store(
     oauth: &OAuthRegistry,
     credentials: &Arc<dyn CredentialSource>,
@@ -1358,14 +1393,11 @@ async fn exchange_and_store(
     credentials
         .write_record(
             &key,
-            &CredentialRecord {
-                kind: "oauth-grant".to_owned(),
-                payload: json!({
-                    "version": 1,
-                    "connector": connector,
-                    "token": token,
-                }),
-            },
+            &CredentialRecord::grant(json!({
+                "version": 1,
+                "connector": connector,
+                "token": token,
+            })),
         )
         .map_err(|_| "connector/failed: the grant was not stored".to_owned())?;
     Ok(())

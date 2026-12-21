@@ -929,9 +929,7 @@ impl ToolRegistry {
             .clone();
         let mut admitted = std::collections::BTreeSet::new();
         for name in self.visible_names(Some(agent_id)) {
-            let enabled = activations
-                .get(&name)
-                .is_none_or(|when| when(probe));
+            let enabled = activations.get(&name).is_none_or(|when| when(probe));
             if enabled {
                 admitted.insert(name);
             }
@@ -1229,9 +1227,7 @@ impl ToolRegistryView for ToolRegistry {
     fn ensure_ptc_transport(&self) -> Result<(), String> {
         crate::ptc::tools::require_typescript_runtime()?;
         if self.get(RUN_CODE_NAME).is_none() {
-            return Err(
-                "PTC mode requires the reserved `run_code` transport".to_owned(),
-            );
+            return Err("PTC mode requires the reserved `run_code` transport".to_owned());
         }
         Ok(())
     }

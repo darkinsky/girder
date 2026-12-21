@@ -14,9 +14,9 @@
 //!   than answering a short object, so a page cannot silently under-render.
 //! - **the fan-out is bounded** — more than [`MAX_DESCRIBE_REFS`] references is refused before any
 //!   provider work starts.
-//! - **a provider refusal is its own code carrying the provider's message** — `FAILED`, not
-//!   `INVALID_ARGUMENTS`, because the request was fine.
-//! - **`unset` of nothing is refused** rather than reported as a success.
+//! - **a provider refusal is `credential/rejected` carrying the provider's message** — the request
+//!   was fine.
+//! - **`unset` of nothing is a no-op** matching upstream.
 //! - **the declarations match what each method does** — `describe` is a read, `set` a write,
 //!   `unset` destructive, so a read-only policy can list and cannot erase.
 //! - **the default source refuses rather than pretending** — no storage configured is reported as a
@@ -113,7 +113,7 @@ async fn describe_prices_every_row_it_was_asked_about() {
     // A reference nobody set is an ordinary answer, not an error: a fresh install describes every
     // row it renders and most of them are unset.
     assert_eq!(items["UNSET_ONE"]["configured"], json!(false));
-    assert_eq!(items["UNSET_ONE"]["writable"], json!(false));
+    assert_eq!(items["UNSET_ONE"]["writable"], json!(true));
 }
 
 #[tokio::test]
@@ -265,15 +265,17 @@ async fn a_provider_preview_is_carried_verbatim_but_a_missing_one_is_omitted() {
 async fn set_then_unset_round_trips_through_the_registry() {
     let (registry, source) = registry();
 
-    ok(
+    let written = ok(
         &registry,
         SET_METHOD,
         json!({"ref": "DEEPSEEK_API_KEY", "value": "sk-1"}),
     )
     .await;
+    assert_eq!(written, json!(null));
     assert_eq!(source.len(), 1);
 
-    ok(&registry, UNSET_METHOD, json!({"ref": "DEEPSEEK_API_KEY"})).await;
+    let removed = ok(&registry, UNSET_METHOD, json!({"ref": "DEEPSEEK_API_KEY"})).await;
+    assert_eq!(removed, json!(null));
     assert!(source.is_empty());
 }
 
@@ -318,15 +320,11 @@ async fn a_bad_reference_is_refused_on_the_write_path_too() {
 }
 
 #[tokio::test]
-async fn unset_of_a_reference_that_holds_nothing_is_refused() {
+async fn unset_of_a_reference_that_holds_nothing_is_a_noop() {
     let (registry, _source) = registry();
 
-    let failure = err(&registry, UNSET_METHOD, json!({"ref": "NEVER_SET"})).await;
-
-    // Not reported as a success: the caller meant to remove something, and "done" would hide that
-    // its own listing was stale.
-    assert_eq!(failure.code(), "INVALID_ARGUMENTS");
-    assert!(message(&failure).contains("NEVER_SET"), "got: {failure}");
+    let answer = ok(&registry, UNSET_METHOD, json!({"ref": "NEVER_SET"})).await;
+    assert_eq!(answer, json!(null));
 }
 
 #[tokio::test]
@@ -358,16 +356,14 @@ async fn a_provider_refusal_is_a_failed_call_carrying_the_provider_message() {
     )
     .await;
 
-    // `FAILED`, not `INVALID_ARGUMENTS`: the request was fine and the provider refused it, which is
-    // the distinction a client needs to stop retrying for the first case and keep trying for the
-    // second.
+    // The request was fine and the provider refused it. Wire code is `credential/rejected`.
     assert_eq!(failure.code(), "FAILED");
+    assert_eq!(failure.wire_code(), "credential/rejected");
     assert!(
         message(&failure).contains("no longer parses"),
         "the provider's own message must reach the user: {failure}"
     );
-    // And the refusal names the reference, never the value.
-    assert!(message(&failure).contains("`K`"), "got: {failure}");
+    assert!(message(&failure).contains("K"), "got: {failure}");
     assert!(
         !message(&failure).contains("sk-very-secret"),
         "a refusal carried the value: {failure}"
@@ -384,6 +380,7 @@ async fn the_default_source_refuses_writes_and_reports_why() {
 
     let failure = err(&registry, SET_METHOD, json!({"ref": "K", "value": "v"})).await;
     assert_eq!(failure.code(), "FAILED");
+    assert_eq!(failure.wire_code(), "credential/rejected");
     // The reason names the call a host makes to fix it; "not supported" would leave an operator
     // guessing which half to supply.
     assert!(

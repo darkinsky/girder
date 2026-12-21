@@ -85,7 +85,18 @@ fn start_stdio(profile: &str) -> anyhow::Result<()> {
             "deepseek-flash".to_owned()
         }
     });
-    let creds = crate::local_credentials().ok();
+    let creds = match crate::local_credentials() {
+        Ok(creds) => {
+            girder_core::credentials::lookup::install(
+                std::sync::Arc::clone(&creds) as std::sync::Arc<dyn girder_core::CredentialSource>
+            );
+            Some(creds)
+        }
+        Err(error) => {
+            eprintln!("[credentials] {error}");
+            None
+        }
+    };
     let lookup = |name: &str| crate::lookup_credential(creds.as_deref(), name);
     let sessions = crate::sessions_root().join(profile);
     if profile == "acp" {

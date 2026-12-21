@@ -231,6 +231,124 @@ pub fn register_mcp_manager_methods(
         "restart",
         crate::guard::access::Declaration::write("mcpServer"),
     );
+
+    let authorizing = Arc::clone(servers);
+    registry.register(NAMESPACE, "startAuthorization", move |call: RemoteCall| {
+        let servers = Arc::clone(&authorizing);
+        Box::pin(async move {
+            let name = call
+                .args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| crate::api::remote::RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "startAuthorization".to_owned(),
+                    message: "`name` is required".to_owned(),
+                })?
+                .to_owned();
+            let Some(server) = servers.iter().find(|server| server.name == name).cloned() else {
+                return Err(crate::api::remote::RemoteError::Failed(format!(
+                    "mcp-manager/unknown-server: no MCP server named `{name}` is configured"
+                )));
+            };
+            let Some(store) = crate::credentials::lookup::installed() else {
+                return Err(crate::api::remote::RemoteError::Failed(
+                    "MCP OAuth requires a credentials provider".to_owned(),
+                ));
+            };
+            let view = tokio::task::spawn_blocking(move || {
+                crate::mcp::oauth::start_authorization(&server, store)
+            })
+            .await
+            .map_err(|_| {
+                crate::api::remote::RemoteError::Failed(
+                    "MCP OAuth authorization worker failed".to_owned(),
+                )
+            })?
+            .map_err(crate::api::remote::RemoteError::Failed)?;
+            Ok(json!({
+                "id": view.id,
+                "phase": view.phase,
+                "authorizationUrl": view.authorization_url,
+            }))
+        })
+    });
+    registry.declare(
+        NAMESPACE,
+        "startAuthorization",
+        crate::guard::access::Declaration::write("mcpServer"),
+    );
+
+    registry.register(NAMESPACE, "cancelAuthorization", move |call: RemoteCall| {
+        Box::pin(async move {
+            let name = call
+                .args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| crate::api::remote::RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "cancelAuthorization".to_owned(),
+                    message: "`name` is required".to_owned(),
+                })?;
+            let id = call
+                .args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| crate::api::remote::RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "cancelAuthorization".to_owned(),
+                    message: "`id` is required".to_owned(),
+                })?;
+            crate::mcp::oauth::cancel_authorization(name, id)
+                .map_err(crate::api::remote::RemoteError::Failed)?;
+            Ok(Value::Null)
+        })
+    });
+    registry.declare(
+        NAMESPACE,
+        "cancelAuthorization",
+        crate::guard::access::Declaration::write("mcpServer"),
+    );
+
+    let signing_out = Arc::clone(servers);
+    let sign_out_live = live.clone();
+    registry.register(NAMESPACE, "signOut", move |call: RemoteCall| {
+        let servers = Arc::clone(&signing_out);
+        let live = sign_out_live.clone();
+        Box::pin(async move {
+            let name = call
+                .args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| crate::api::remote::RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: "signOut".to_owned(),
+                    message: "`name` is required".to_owned(),
+                })?
+                .to_owned();
+            let Some(server) = servers.iter().find(|server| server.name == name).cloned() else {
+                return Err(crate::api::remote::RemoteError::Failed(format!(
+                    "mcp-manager/unknown-server: no MCP server named `{name}` is configured"
+                )));
+            };
+            let Some(store) = crate::credentials::lookup::installed() else {
+                return Err(crate::api::remote::RemoteError::Failed(
+                    "mcp-manager: OAuth requires a credentials provider".to_owned(),
+                ));
+            };
+            if let Some(live) = &live {
+                let _ = live.stop(&name).await;
+            }
+            crate::mcp::oauth::sign_out(&server, store.as_ref())
+                .map_err(crate::api::remote::RemoteError::Failed)?;
+            Ok(Value::Null)
+        })
+    });
+    registry.declare(
+        NAMESPACE,
+        "signOut",
+        crate::guard::access::Declaration::write("mcpServer"),
+    );
 }
 
 #[cfg(test)]

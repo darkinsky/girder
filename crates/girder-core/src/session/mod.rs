@@ -1941,10 +1941,7 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                     crate::session::message::MessageSource::SystemPrompt { reset: true, .. }
                 ) || matches!(
                     message.source,
-                    crate::session::message::MessageSource::SystemPrompt {
-                        sections: None,
-                        ..
-                    }
+                    crate::session::message::MessageSource::SystemPrompt { sections: None, .. }
                 );
                 if reset {
                     turns.retain(|turn| turn.message.role != crate::llm::Role::System);
@@ -2033,7 +2030,9 @@ pub fn tool_history(events: &[SessionEvent]) -> crate::llm::ToolHistory {
                 let tools = header
                     .get("tools")
                     .cloned()
-                    .and_then(|value| serde_json::from_value::<Vec<crate::llm::ToolSchema>>(value).ok())
+                    .and_then(|value| {
+                        serde_json::from_value::<Vec<crate::llm::ToolSchema>>(value).ok()
+                    })
                     .unwrap_or_default();
                 headers.insert(index as u64, tools.clone());
                 let redeclared = tools.iter().any(|tool| {
@@ -2041,7 +2040,9 @@ pub fn tool_history(events: &[SessionEvent]) -> crate::llm::ToolHistory {
                         .get(&tool.name)
                         .is_some_and(|before| before != tool)
                 });
-                let starts_series = header.get("startsSeries").and_then(serde_json::Value::as_bool)
+                let starts_series = header
+                    .get("startsSeries")
+                    .and_then(serde_json::Value::as_bool)
                     == Some(true)
                     || header.get("reason").and_then(serde_json::Value::as_str) == Some("series");
                 if baseline.is_none() || starts_series || redeclared {
@@ -2100,8 +2101,7 @@ pub fn tool_history(events: &[SessionEvent]) -> crate::llm::ToolHistory {
             _ => {}
         }
     }
-    if active.len() != available.len()
-        || active.iter().any(|tool| !available.contains(&tool.name))
+    if active.len() != available.len() || active.iter().any(|tool| !available.contains(&tool.name))
     {
         return crate::llm::ToolHistory {
             tools: active,
@@ -2119,8 +2119,7 @@ fn place_summary(turns: &mut Vec<VisibleTurn>, id: &str, text: &str, shadowed: &
     let chat = crate::session::message::Message::user(chat_id, text.to_owned());
     let summary = VisibleTurn {
         key: id.to_owned(),
-        message: crate::llm::Message::new(crate::llm::Role::User, chat.content.clone())
-            .with_id(id),
+        message: crate::llm::Message::new(crate::llm::Role::User, chat.content.clone()).with_id(id),
         chat,
     };
     let mut insert_at = None;

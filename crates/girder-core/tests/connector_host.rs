@@ -402,6 +402,9 @@ async fn mcp_connect_puts_the_client_id_in_the_url_and_stores_the_grant() {
     let config = ConnectorConfig::default()
         .bind(LINEAR, LINEAR_URL)
         .with_oauth(Arc::clone(&oauth));
+    let store = config.credentials();
+    let service = Arc::new(girder_core::AuthorizationService::new(Arc::clone(&store)));
+    girder_core::credentials::authorization::install(service);
     let mut registry = RemoteRegistry::new();
     girder_core::connector::register_connector_account_methods_with(&mut registry, &config);
     let mut watch = Watch::open(&registry);
@@ -454,7 +457,7 @@ async fn mcp_connect_puts_the_client_id_in_the_url_and_stores_the_grant() {
     )
     .expect("store")
     .expect("grant");
-    assert_eq!(record.kind, "oauth-grant");
+    assert_eq!(record.kind, "grant");
     assert_eq!(record.payload["token"]["access_token"], "tok-1");
     let spec = mcp_server_description(girder_core::connector::Kind::Linear, LINEAR_URL)
         .expect("linear spec");
@@ -545,10 +548,9 @@ async fn retry_lists_on_demand_tools_without_leaking_the_grant() {
     girder_core::credentials::account::CredentialSource::write_record(
         credentials.as_ref(),
         "mcp-client/linear",
-        &girder_core::credentials::account::CredentialRecord {
-            kind: "oauth-grant".to_owned(),
-            payload: json!({ "version": 1, "token": { "access_token": token } }),
-        },
+        &girder_core::credentials::account::CredentialRecord::grant(
+            json!({ "version": 1, "token": { "access_token": token } }),
+        ),
     )
     .expect("grant");
     let mcp = Arc::new(girder_core::McpRegistry::new());
@@ -636,10 +638,9 @@ async fn retry_after_incomplete_cleanup_names_the_host_restart() {
     girder_core::credentials::account::CredentialSource::write_record(
         credentials.as_ref(),
         "mcp-client/linear",
-        &girder_core::credentials::account::CredentialRecord {
-            kind: "oauth-grant".to_owned(),
-            payload: json!({ "token": { "access_token": "cleanup-token-secret" } }),
-        },
+        &girder_core::credentials::account::CredentialRecord::grant(
+            json!({ "token": { "access_token": "cleanup-token-secret" } }),
+        ),
     )
     .expect("grant");
     let mcp = Arc::new(girder_core::McpRegistry::new());

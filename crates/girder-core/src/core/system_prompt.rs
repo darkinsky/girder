@@ -592,8 +592,7 @@ impl Registry {
             self.section(section.clone());
         }
         for context in other.contexts.values() {
-            self.contexts
-                .insert(context.name.clone(), context.clone());
+            self.contexts.insert(context.name.clone(), context.clone());
         }
         for (name, value) in &other.variables {
             self.variables.insert(name.clone(), value.clone());
@@ -720,9 +719,11 @@ impl Registry {
                     transformed.sections.push(section.clone());
                 }
             }
-            transformed
-                .sections
-                .sort_by(|left, right| left.order.cmp(&right.order).then_with(|| left.name.cmp(&right.name)));
+            transformed.sections.sort_by(|left, right| {
+                left.order
+                    .cmp(&right.order)
+                    .then_with(|| left.name.cmp(&right.name))
+            });
         }
         if self.suppress_optional_context {
             let required: HashSet<&str> = original
@@ -868,7 +869,9 @@ impl Registry {
                     self.sections
                         .get(&section.name)
                         .cloned()
-                        .unwrap_or_else(|| SectionSpec::new(&section.name, section.order, &section.text))
+                        .unwrap_or_else(|| {
+                            SectionSpec::new(&section.name, section.order, &section.text)
+                        })
                 });
         } else if committed.sections.is_empty() && committed.last_rendered.is_none() {
             // First accepted assembly still commits a head, even when every section is empty.
@@ -902,12 +905,8 @@ impl Registry {
             if complete.is_some_and(|active| active.name != section.name) {
                 continue;
             }
-            let text = self.resolve(
-                &section.name,
-                &section.text,
-                section.interpolate,
-                "section",
-            )?;
+            let text =
+                self.resolve(&section.name, &section.text, section.interpolate, "section")?;
             rendered.push(RenderedSection {
                 name: section.name.clone(),
                 order: section.order,
@@ -1001,7 +1000,10 @@ fn assemble_system_admission(
         .collect();
     let mut captured = sections.to_vec();
     for committed in &state.sections {
-        if !captured.iter().any(|section| section.name == committed.name) {
+        if !captured
+            .iter()
+            .any(|section| section.name == committed.name)
+        {
             captured.push(RenderedSection {
                 name: committed.name.clone(),
                 order: committed.order,
@@ -1072,13 +1074,15 @@ fn assemble_system_admission(
         if section.retired {
             let notice_index = draft.content.len();
             draft.content.push(section.text.clone());
-            draft.sections.push(crate::session::message::SystemPromptSection {
-                name: section.name.clone(),
-                state: Some("retired".to_owned()),
-                content_index: None,
-                order: Some(section.order),
-                notice_index: vec![notice_index],
-            });
+            draft
+                .sections
+                .push(crate::session::message::SystemPromptSection {
+                    name: section.name.clone(),
+                    state: Some("retired".to_owned()),
+                    content_index: None,
+                    order: Some(section.order),
+                    notice_index: vec![notice_index],
+                });
             continue;
         }
         let committed = previous.get(section.name.as_str());
@@ -1106,13 +1110,15 @@ fn assemble_system_admission(
         });
         let content_index = draft.content.len();
         draft.content.push(section.text.clone());
-        draft.sections.push(crate::session::message::SystemPromptSection {
-            name: section.name.clone(),
-            state: Some("active".to_owned()),
-            content_index: Some(content_index),
-            order: Some(section.order),
-            notice_index: notice_index.into_iter().collect(),
-        });
+        draft
+            .sections
+            .push(crate::session::message::SystemPromptSection {
+                name: section.name.clone(),
+                state: Some("active".to_owned()),
+                content_index: Some(content_index),
+                order: Some(section.order),
+                notice_index: notice_index.into_iter().collect(),
+            });
     }
     SystemAdmission::Append(vec![draft])
 }
@@ -1146,13 +1152,15 @@ fn replace_system_prompt(
         if section.retired {
             let notice_index = draft.content.len();
             draft.content.push(section.text.clone());
-            draft.sections.push(crate::session::message::SystemPromptSection {
-                name: section.name.clone(),
-                state: Some("retired".to_owned()),
-                content_index: None,
-                order: Some(section.order),
-                notice_index: vec![notice_index],
-            });
+            draft
+                .sections
+                .push(crate::session::message::SystemPromptSection {
+                    name: section.name.clone(),
+                    state: Some("retired".to_owned()),
+                    content_index: None,
+                    order: Some(section.order),
+                    notice_index: vec![notice_index],
+                });
             continue;
         }
         if complete || !section.text.is_empty() {
@@ -1183,13 +1191,15 @@ fn rebuild_system_prompt(sections: &[RenderedSection], complete: bool) -> System
 fn append_active(draft: &mut SystemDraft, section: &RenderedSection) {
     let content_index = draft.content.len();
     draft.content.push(section.text.clone());
-    draft.sections.push(crate::session::message::SystemPromptSection {
-        name: section.name.clone(),
-        state: Some("active".to_owned()),
-        content_index: Some(content_index),
-        order: Some(section.order),
-        notice_index: Vec::new(),
-    });
+    draft
+        .sections
+        .push(crate::session::message::SystemPromptSection {
+            name: section.name.clone(),
+            state: Some("active".to_owned()),
+            content_index: Some(content_index),
+            order: Some(section.order),
+            notice_index: Vec::new(),
+        });
 }
 
 fn system_event(
@@ -1199,7 +1209,9 @@ fn system_event(
     draft: SystemDraft,
 ) -> crate::session::SessionEvent {
     let id = crate::util::brand::MessageId::new(format!("sys-t{turn}-s{step}-{index}"))
-        .unwrap_or_else(|_| crate::util::brand::MessageId::new("sys-0").expect("constant is valid"));
+        .unwrap_or_else(|_| {
+            crate::util::brand::MessageId::new("sys-0").expect("constant is valid")
+        });
     let content = draft
         .content
         .into_iter()
@@ -1275,7 +1287,9 @@ fn fold_admission_event(
             }
             for section in sections.as_deref().unwrap_or(&[]) {
                 if section.state.as_deref() == Some("retired") {
-                    state.sections.retain(|committed| committed.name != section.name);
+                    state
+                        .sections
+                        .retain(|committed| committed.name != section.name);
                     continue;
                 }
                 let text = section
@@ -1334,7 +1348,9 @@ pub fn effective_system_text(events: &[crate::session::SessionEvent]) -> Option<
     if let Some(text) = whole {
         return Some(text);
     }
-    Some(effective_text_from_sections(&fold_admissions(events).sections))
+    Some(effective_text_from_sections(
+        &fold_admissions(events).sections,
+    ))
 }
 
 fn effective_text_from_sections(sections: &[CommittedSection]) -> String {
@@ -1827,8 +1843,9 @@ pub fn fold_legacy_prompt(
     let crate::session::SessionEvent::SystemMessage { message, .. } = event else {
         return state;
     };
-    let crate::session::message::MessageSource::SystemPrompt { reset, sections, .. } =
-        &message.source
+    let crate::session::message::MessageSource::SystemPrompt {
+        reset, sections, ..
+    } = &message.source
     else {
         return state;
     };

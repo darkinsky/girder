@@ -117,9 +117,8 @@ pub(crate) async fn run(
         },
     ];
 
-    let wrapped = format!(
-        "const inspect = (...values) => hostInspect.inspect({{ values }});\n{code}"
-    );
+    let wrapped =
+        format!("const inspect = (...values) => hostInspect.inspect({{ values }});\n{code}");
     let mut request = CodeRunRequest::new(wrapped, bindings);
     if ctx.cancel.is_cancelled() {
         request.signal = Some(AbortSignal::aborted("the program was cancelled"));
@@ -162,7 +161,9 @@ pub(crate) async fn run(
 
 fn subcall_budget(per_minute: u32, timeout_secs: u64) -> u32 {
     let minutes = timeout_secs.max(1).div_ceil(60);
-    per_minute.saturating_mul(u32::try_from(minutes).unwrap_or(1)).max(1)
+    per_minute
+        .saturating_mul(u32::try_from(minutes).unwrap_or(1))
+        .max(1)
 }
 
 async fn nested_call(
@@ -179,9 +180,7 @@ async fn nested_call(
 ) -> Result<CodeJsonValue, String> {
     let n = calls.fetch_add(1, Ordering::SeqCst).saturating_add(1);
     if n > budget {
-        return Err(format!(
-            "the program used more than {budget} tool calls"
-        ));
+        return Err(format!("the program used more than {budget} tool calls"));
     }
     if name.is_empty() || name == RUN_CODE_NAME {
         return Err("the program named a tool it is not allowed to call".to_owned());
@@ -278,7 +277,10 @@ fn result_value(result: &ToolResult) -> Value {
                 return substituted;
             }
         }
-        let rendered: Vec<Value> = images.iter().map(|attachment| program_image(attachment)).collect();
+        let rendered: Vec<Value> = images
+            .iter()
+            .map(|attachment| program_image(attachment))
+            .collect();
         if rendered.len() == 1 {
             return rendered.into_iter().next().unwrap_or(Value::Null);
         }
@@ -301,7 +303,9 @@ fn result_value(result: &ToolResult) -> Value {
 
 fn program_image(attachment: &str) -> Value {
     let store = crate::attachment::FileStore::open(crate::attachment::environment_root()).ok();
-    let meta = store.as_ref().and_then(|store| store.image_meta(attachment));
+    let meta = store
+        .as_ref()
+        .and_then(|store| store.image_meta(attachment));
     let path = store
         .as_ref()
         .and_then(|store| store.image_host_path(attachment))
