@@ -382,12 +382,14 @@ impl DeepSeekProvider {
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
+            .filter(|message| message.role != Role::System)
             .map(|message| {
                 // The Messages API has no `tool` role: a tool result is a `user` turn holding a
                 // `tool_result` block. That block is not optional — every `tool_use` must be
                 // answered by one in the immediately following message, and the API rejects the
                 // request otherwise.
                 let role = match message.role {
+                    Role::System | Role::Developer => "user",
                     Role::Tool | Role::User => "user",
                     Role::Assistant => "assistant",
                 };
@@ -432,7 +434,31 @@ impl DeepSeekProvider {
             "messages": messages,
         });
 
-        if let Some(system) = &request.system_prompt {
+        let derived_system = {
+            let parts: Vec<String> = request
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::System)
+                .map(|message| {
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                })
+                .filter(|text| !text.is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        };
+        if let Some(system) = request
+            .system_prompt
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or(derived_system.as_deref().filter(|text| !text.is_empty()))
+        {
             body["system"] = serde_json::json!(system);
         }
         if !request.tools.is_empty() {
@@ -887,6 +913,14 @@ fn block_to_wire(
         ContentBlock::File { attachment } => serde_json::json!({
             "type": "text",
             "text": format!("[file {attachment}]"),
+        }),
+        ContentBlock::ToolAddition { tool_name } => serde_json::json!({
+            "type": "tool_addition",
+            "tool": { "type": "tool_reference", "name": tool_name },
+        }),
+        ContentBlock::ToolRemoval { tool_name } => serde_json::json!({
+            "type": "tool_removal",
+            "tool": { "type": "tool_reference", "name": tool_name },
         }),
     }
 }

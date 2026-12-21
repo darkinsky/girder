@@ -316,6 +316,9 @@ pub enum SessionEvent {
         step: u64,
         /// The message.
         message: crate::session::message::Message,
+        /// Header sequence that carries added tool definitions, when additions are present.
+        #[serde(default, rename = "headerSeq", skip_serializing_if = "Option::is_none")]
+        header_seq: Option<u64>,
     },
 
     /// The model's response for one step.
@@ -466,6 +469,13 @@ pub enum SessionEvent {
         /// The window, when the catalogue declared one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_window: Option<u64>,
+        /// `in-history` when the model reads a later system message as the effective prompt.
+        #[serde(
+            default,
+            rename = "systemPromptUpdate",
+            skip_serializing_if = "Option::is_none"
+        )]
+        system_prompt_update: Option<String>,
     },
 
     /// The exact request envelope a turn was built from.
@@ -598,7 +608,11 @@ pub enum SessionEvent {
         #[serde(default)]
         shadowed: Vec<String>,
         /// Same identity as `id` when the writer followed the upstream field name.
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "compactionId")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "compactionId"
+        )]
         compaction_id: Option<String>,
         /// Manual command that started this compaction, when it was `/compact`.
         #[serde(
@@ -620,7 +634,11 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<crate::llm::TokenUsage>,
         /// Shadowed ids in surface order. Same membership as `shadowed` on the host path.
-        #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "shadowedSeqs")]
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            rename = "shadowedSeqs"
+        )]
         shadowed_seqs: Vec<String>,
         /// Heuristic token price of the replaced span.
         #[serde(
@@ -630,7 +648,11 @@ pub enum SessionEvent {
         )]
         shadowed_token_count: Option<u64>,
         /// First and last shadowed ids. A position span, stored as the host's surface keys.
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "shadowedRange")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "shadowedRange"
+        )]
         shadowed_range: Option<ShadowedRange>,
     },
 
@@ -824,6 +846,85 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level: Option<String>,
     },
+
+    /// One durable inbox splice. Upstream `agent/inbox/spliced`.
+    ///
+    /// The live queues are a fold of these events, so `session.updateQueue` survives a restart.
+    #[serde(rename = "agent/inbox/spliced")]
+    InboxSpliced {
+        /// `next-turn` or `next-step`.
+        target: String,
+        /// 0-based position in that queue.
+        start: usize,
+        /// How many entries to remove. Omitted when zero, matching upstream.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "removedCount"
+        )]
+        removed_count: Option<usize>,
+        /// Messages inserted at `start`.
+        #[serde(default)]
+        inserted: Vec<crate::session::message::Message>,
+        /// Why the splice happened, when the writer named one (`claim`, `discard`, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+    },
+
+    /// A failed or interrupted model attempt that produced no assistant message.
+    ///
+    /// Upstream `assistant/attempt`. Log-only: `deriveMessages` ignores it.
+    #[serde(rename = "assistant/attempt")]
+    AssistantAttempt {
+        /// Turn the attempt belonged to.
+        turn: u64,
+        /// Step the attempt belonged to.
+        step: u64,
+        /// Compact stream frames captured before the attempt settled.
+        #[serde(default)]
+        stream: Vec<serde_json::Value>,
+    },
+
+    /// One nested PTC sub-call starting. Upstream `tool/ptc-dispatch-start`.
+    #[serde(rename = "tool/ptc-dispatch-start")]
+    PtcDispatchStart {
+        /// The outer `run_code` call.
+        #[serde(rename = "rootCallId")]
+        root_call_id: ToolCallId,
+        /// Immediate parent call.
+        #[serde(rename = "parentCallId")]
+        parent_call_id: ToolCallId,
+        /// Opaque nested call id (`<parent>:ptc:<n>`).
+        #[serde(rename = "subCallId")]
+        sub_call_id: ToolCallId,
+        /// Tool the program named.
+        name: String,
+        /// JSON-normalized arguments.
+        arguments: serde_json::Value,
+    },
+
+    /// One nested PTC sub-call settling. Upstream `tool/ptc-dispatch`.
+    #[serde(rename = "tool/ptc-dispatch")]
+    PtcDispatch {
+        /// The outer `run_code` call.
+        #[serde(rename = "rootCallId")]
+        root_call_id: ToolCallId,
+        /// Immediate parent call.
+        #[serde(rename = "parentCallId")]
+        parent_call_id: ToolCallId,
+        /// Opaque nested call id matching the start event.
+        #[serde(rename = "subCallId")]
+        sub_call_id: ToolCallId,
+        /// Tool the program named.
+        name: String,
+        /// JSON-normalized arguments.
+        arguments: serde_json::Value,
+        /// Whether the nested call failed.
+        #[serde(rename = "isError")]
+        is_error: bool,
+        /// Model-facing content of the nested result.
+        content: Vec<ContentBlock>,
+    },
 }
 
 /// Who started a native command.
@@ -1004,6 +1105,10 @@ impl SessionEvent {
             Self::WorkspaceChanges { .. } => "workspace/changes",
             Self::UserRecall { .. } => "user/recall",
             Self::SystemNotice { .. } => "system/notice",
+            Self::InboxSpliced { .. } => "agent/inbox/spliced",
+            Self::AssistantAttempt { .. } => "assistant/attempt",
+            Self::PtcDispatchStart { .. } => "tool/ptc-dispatch-start",
+            Self::PtcDispatch { .. } => "tool/ptc-dispatch",
         }
     }
 
@@ -1018,7 +1123,8 @@ impl SessionEvent {
             | Self::DeveloperMessage { turn, .. }
             | Self::SystemMessage { turn, .. }
             | Self::DeliverablesPresented { turn, .. }
-            | Self::WorkspaceChanges { turn } => Some(*turn),
+            | Self::WorkspaceChanges { turn }
+            | Self::AssistantAttempt { turn, .. } => Some(*turn),
             Self::UserMessage { .. }
             | Self::AssistantMessage { .. }
             | Self::ModelUsage { .. }
@@ -1056,7 +1162,10 @@ impl SessionEvent {
             | Self::CommandRun { .. }
             | Self::CommandDone { .. }
             | Self::UserRecall { .. }
-            | Self::SystemNotice { .. } => None,
+            | Self::SystemNotice { .. }
+            | Self::InboxSpliced { .. }
+            | Self::PtcDispatchStart { .. }
+            | Self::PtcDispatch { .. } => None,
         }
     }
 }
@@ -1759,6 +1868,14 @@ pub struct VisibleTurn {
 /// stays in the log without being sent to the model.
 #[must_use]
 pub fn model_messages(events: &[SessionEvent]) -> Vec<crate::llm::Message> {
+    derive_messages(events)
+}
+
+/// Derived request history. Upstream `Session.deriveMessages`.
+///
+/// The returned messages are a detached snapshot: mutating a later replay cannot rewrite them.
+#[must_use]
+pub fn derive_messages(events: &[SessionEvent]) -> Vec<crate::llm::Message> {
     visible_turns(events)
         .into_iter()
         .map(|turn| turn.message)
@@ -1783,8 +1900,7 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
     let mut turns = Vec::new();
     for event in events {
         match event {
-            SessionEvent::UserMessage { message }
-            | SessionEvent::DeveloperMessage { message, .. } => {
+            SessionEvent::UserMessage { message } => {
                 if recalled.contains(message.id.as_str())
                     || harness_command(message)
                     || (message.content.is_empty()
@@ -1800,17 +1916,63 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                     message: crate::llm::Message::new(
                         crate::llm::Role::User,
                         message.content.clone(),
-                    ),
+                    )
+                    .with_id(message.id.as_str()),
+                    chat: message.clone(),
+                });
+            }
+            SessionEvent::DeveloperMessage { message, .. } => {
+                if recalled.contains(message.id.as_str()) || message.content.is_empty() {
+                    continue;
+                }
+                turns.push(VisibleTurn {
+                    key: message.id.as_str().to_owned(),
+                    message: crate::llm::Message::new(
+                        crate::llm::Role::Developer,
+                        message.content.clone(),
+                    )
+                    .with_id(message.id.as_str()),
+                    chat: message.clone(),
+                });
+            }
+            SessionEvent::SystemMessage { message, .. } => {
+                let reset = matches!(
+                    message.source,
+                    crate::session::message::MessageSource::SystemPrompt { reset: true, .. }
+                ) || matches!(
+                    message.source,
+                    crate::session::message::MessageSource::SystemPrompt {
+                        sections: None,
+                        ..
+                    }
+                );
+                if reset {
+                    turns.retain(|turn| turn.message.role != crate::llm::Role::System);
+                }
+                if message.content.is_empty() {
+                    continue;
+                }
+                turns.push(VisibleTurn {
+                    key: message.id.as_str().to_owned(),
+                    message: crate::llm::Message::new(
+                        crate::llm::Role::System,
+                        message.content.clone(),
+                    )
+                    .with_id(message.id.as_str()),
                     chat: message.clone(),
                 });
             }
             SessionEvent::AssistantMessage { message } => {
+                if message.content.is_empty() {
+                    continue;
+                }
                 turns.push(VisibleTurn {
                     key: message.id.as_str().to_owned(),
                     message: crate::llm::Message::new(
                         crate::llm::Role::Assistant,
                         message.content.clone(),
-                    ),
+                    )
+                    .with_id(message.id.as_str()),
                     chat: message.clone(),
                 });
             }
@@ -1822,7 +1984,8 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
                     });
                 let turn = VisibleTurn {
                     key: id.as_str().to_owned(),
-                    message: crate::llm::Message::tool_result(id.clone(), content.clone()),
+                    message: crate::llm::Message::tool_result(id.clone(), content.clone())
+                        .with_id(id.as_str()),
                     chat: crate::session::message::Message::new(
                         chat_id,
                         crate::session::message::Role::Tool,
@@ -1853,6 +2016,101 @@ pub fn visible_turns(events: &[SessionEvent]) -> Vec<VisibleTurn> {
     turns
 }
 
+/// Folds committed headers and developer messages into request tool history.
+///
+/// Aligns with upstream `Session.toolHistory()`.
+#[must_use]
+pub fn tool_history(events: &[SessionEvent]) -> crate::llm::ToolHistory {
+    let mut headers = std::collections::BTreeMap::<u64, Vec<crate::llm::ToolSchema>>::new();
+    let mut declared = std::collections::BTreeMap::<String, crate::llm::ToolSchema>::new();
+    let mut active = Vec::new();
+    let mut available = std::collections::BTreeSet::<String>::new();
+    let mut baseline = None;
+    let mut history = crate::llm::ToolHistory::default();
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            SessionEvent::RequestHeader { header } => {
+                let tools = header
+                    .get("tools")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<Vec<crate::llm::ToolSchema>>(value).ok())
+                    .unwrap_or_default();
+                headers.insert(index as u64, tools.clone());
+                let redeclared = tools.iter().any(|tool| {
+                    declared
+                        .get(&tool.name)
+                        .is_some_and(|before| before != tool)
+                });
+                let starts_series = header.get("startsSeries").and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    || header.get("reason").and_then(serde_json::Value::as_str) == Some("series");
+                if baseline.is_none() || starts_series || redeclared {
+                    baseline = Some(index as u64);
+                    declared = tools
+                        .iter()
+                        .map(|tool| (tool.name.clone(), tool.clone()))
+                        .collect();
+                    history = crate::llm::ToolHistory {
+                        tools: tools.clone(),
+                        updates: Vec::new(),
+                    };
+                    available = tools.iter().map(|tool| tool.name.clone()).collect();
+                }
+                active = tools;
+            }
+            SessionEvent::DeveloperMessage {
+                message,
+                header_seq,
+                ..
+            } => {
+                let definitions = header_seq
+                    .and_then(|seq| headers.get(&seq))
+                    .cloned()
+                    .unwrap_or_default();
+                let additions: Vec<crate::llm::ToolSchema> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        crate::llm::ContentBlock::ToolAddition { tool_name } => definitions
+                            .iter()
+                            .find(|tool| tool.name == *tool_name)
+                            .cloned(),
+                        _ => None,
+                    })
+                    .collect();
+                for tool in &additions {
+                    declared.insert(tool.name.clone(), tool.clone());
+                }
+                for block in &message.content {
+                    match block {
+                        crate::llm::ContentBlock::ToolAddition { tool_name } => {
+                            available.insert(tool_name.clone());
+                        }
+                        crate::llm::ContentBlock::ToolRemoval { tool_name } => {
+                            available.remove(tool_name);
+                        }
+                        _ => {}
+                    }
+                }
+                history.updates.push(crate::llm::ToolHistoryUpdate {
+                    message_id: message.id.as_str().to_owned(),
+                    additions,
+                });
+            }
+            _ => {}
+        }
+    }
+    if active.len() != available.len()
+        || active.iter().any(|tool| !available.contains(&tool.name))
+    {
+        return crate::llm::ToolHistory {
+            tools: active,
+            updates: Vec::new(),
+        };
+    }
+    history
+}
+
 /// Inserts one checkpoint at the first shadowed row and drops every id it names.
 fn place_summary(turns: &mut Vec<VisibleTurn>, id: &str, text: &str, shadowed: &[String]) {
     let chat_id = crate::util::brand::MessageId::new(id.to_owned()).unwrap_or_else(|_| {
@@ -1861,7 +2119,8 @@ fn place_summary(turns: &mut Vec<VisibleTurn>, id: &str, text: &str, shadowed: &
     let chat = crate::session::message::Message::user(chat_id, text.to_owned());
     let summary = VisibleTurn {
         key: id.to_owned(),
-        message: crate::llm::Message::new(crate::llm::Role::User, chat.content.clone()),
+        message: crate::llm::Message::new(crate::llm::Role::User, chat.content.clone())
+            .with_id(id),
         chat,
     };
     let mut insert_at = None;

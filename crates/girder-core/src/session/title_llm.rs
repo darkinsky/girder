@@ -652,7 +652,9 @@ impl Response {
                 ContentBlock::ToolCall { .. } => (Block::ToolCall, None),
                 ContentBlock::Reasoning { .. }
                 | ContentBlock::Image { .. }
-                | ContentBlock::File { .. } => (Block::Other, None),
+                | ContentBlock::File { .. }
+                | ContentBlock::ToolAddition { .. }
+                | ContentBlock::ToolRemoval { .. } => (Block::Other, None),
             })
             .collect();
         let finish = match finish {

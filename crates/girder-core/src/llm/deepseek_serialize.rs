@@ -522,7 +522,13 @@ impl SerializeRequest {
                     .tools
                     .iter()
                     .cloned()
-                    .map(SerializeTool::new)
+                    .map(|tool| {
+                        if tool.defer_loading {
+                            SerializeTool::deferred(tool)
+                        } else {
+                            SerializeTool::new(tool)
+                        }
+                    })
                     .collect(),
             ),
         }
@@ -741,7 +747,9 @@ fn input_blocks(
                 }
                 wire.extend(image_to_wire(&image));
             }
-            other @ ContentBlock::File { .. } => {
+            other @ (ContentBlock::File { .. }
+            | ContentBlock::ToolAddition { .. }
+            | ContentBlock::ToolRemoval { .. }) => {
                 return Err(unsupported(format!(
                     "user/tool-result content {}",
                     other.type_name()
@@ -820,6 +828,18 @@ fn developer_update(message: &ChatMessage) -> Result<Vec<Value>, SerializeError>
                 if !text.is_empty() {
                     blocks.push(json!({ "type": "text", "text": text }));
                 }
+            }
+            ContentBlock::ToolAddition { tool_name } => {
+                blocks.push(json!({
+                    "type": "tool_addition",
+                    "tool": { "type": "tool_reference", "name": tool_name },
+                }));
+            }
+            ContentBlock::ToolRemoval { tool_name } => {
+                blocks.push(json!({
+                    "type": "tool_removal",
+                    "tool": { "type": "tool_reference", "name": tool_name },
+                }));
             }
             other => {
                 return Err(unsupported(format!(
@@ -911,6 +931,8 @@ impl WireTurn {
 /// Maps the request `Role` onto the log `Role`.
 fn role_of(role: Role) -> ChatRole {
     match role {
+        Role::System => ChatRole::System,
+        Role::Developer => ChatRole::Developer,
         Role::Assistant => ChatRole::Assistant,
         Role::Tool => ChatRole::Tool,
         Role::User => ChatRole::User,
@@ -1321,6 +1343,7 @@ pub fn serialize_llm_request_with_images(
                         model: String::new(),
                         replay_state: None,
                     },
+                    Role::System => MessageSource::system_prompt(),
                     _ => MessageSource::User {
                         form: None,
                         rpc_id: None,

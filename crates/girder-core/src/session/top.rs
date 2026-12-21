@@ -291,7 +291,10 @@ pub fn apply_session_list_metadata(
 /// tmux-context injections are separate kinds; a `User` row with a context `form` is the older
 /// collapsed spelling and is also not a person prompt.
 fn is_human_prompt(source: &MessageSource) -> bool {
-    matches!(source, MessageSource::User { form: None, .. })
+    matches!(
+        source,
+        MessageSource::User { form: None, .. } | MessageSource::Retry { .. }
+    )
 }
 
 /// The registerable `sessionListMetadata` unit.

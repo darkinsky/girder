@@ -30,7 +30,7 @@ fn a_system_message_is_attributed_to_the_system_prompt() {
     let message = ChatMessage::system(id("m1"), "be brief");
 
     assert_eq!(message.role, ChatRole::System);
-    assert!(matches!(message.source, MessageSource::SystemPrompt));
+    assert!(message.source.is_system_prompt());
 }
 
 #[test]

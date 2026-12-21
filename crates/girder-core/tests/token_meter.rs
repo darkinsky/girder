@@ -14,7 +14,7 @@
 // `pub mod token_meter;` belongs to the integrator — and should be deleted together with the
 // `#[path]` attribute once that lands.
 mod llm {
-    pub use girder_core::{ContentBlock, Message};
+    pub use girder_core::{ContentBlock, Message, Role};
 }
 
 #[path = "../src/llm/token_meter.rs"]

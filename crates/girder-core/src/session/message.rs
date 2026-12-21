@@ -139,7 +139,22 @@ pub enum MessageSource {
     },
 
     /// The system prompt.
-    SystemPrompt,
+    ///
+    /// Whole-prompt messages omit `sections`. Incremental updates record named sections so a
+    /// resume can tell a retirement from a rewrite of the surrounding prose.
+    SystemPrompt {
+        /// Whether this update resets earlier sections.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
+        /// Whether this snapshot is a complete-section replacement.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        complete: bool,
+        /// Named section updates, when the producer recorded them.
+        ///
+        /// `None` means a whole-prompt message. `Some` means the fold inspects each named section.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sections: Option<Vec<SystemPromptSection>>,
+    },
 
     /// Another agent relaying a message.
     Relay {
@@ -190,20 +205,146 @@ pub enum MessageSource {
     TimeContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form: Option<ContextForm>,
+        /// Named snapshot sections. Upstream writes `[{ name: "time-context", text }]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<ContextSnapshotSection>,
     },
 
     /// Injected tmux-context notice (`kind: tmux-context` upstream).
     TmuxContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form: Option<ContextForm>,
+        /// Named snapshot sections. Upstream writes `[{ name: "tmux-context", text }]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<ContextSnapshotSection>,
+    },
+
+    /// Workspace instruction baseline or refresh (`kind: agent-instructions` upstream).
+    AgentInstructions {
+        /// Always `instructions` when the producer declared a form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<ContextForm>,
+        /// Marks the complete startup/resume baseline rather than a later delta.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        baseline: bool,
+        /// Discovery, precedence, and budget identity used to validate a resumed baseline.
+        #[serde(
+            default,
+            rename = "baselineIdentity",
+            skip_serializing_if = "Option::is_none"
+        )]
+        baseline_identity: Option<String>,
+        /// The set/replace/remove transitions this message represents.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<AgentInstructionChange>,
+    },
+
+    /// Tool-registry declaration change. Upstream `kind: tool-registry`.
+    ToolRegistry,
+
+    /// Cross-session snapshot (`kind: session-reference` upstream).
+    SessionReference {
+        /// Always `recall` when the producer declared a form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<ContextForm>,
+        /// Source-record format; upstream writes `1`.
+        #[serde(default = "session_reference_version")]
+        version: u32,
+        /// Frozen capture facts for each cited session, in citation order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<SessionReferenceRecord>,
     },
 }
 
+fn session_reference_version() -> u32 {
+    1
+}
+
+/// One named section recorded on a `system-prompt` source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemPromptSection {
+    /// Section name, such as `harness:source`.
+    pub name: String,
+    /// `active` or `retired`, when the producer declared one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Index of this section's text in the message content, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_index: Option<usize>,
+    /// Assembly order, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i32>,
+    /// Content indexes of retirement or replacement notices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notice_index: Vec<usize>,
+}
+
+/// One instruction-file transition stored on an `agent-instructions` source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInstructionChange {
+    /// `set`, `replace`, or `remove`.
+    pub action: String,
+    /// Per-candidate scope key.
+    pub scope: String,
+    /// Model-facing path.
+    pub path: String,
+    /// SHA-1 of the rendered content, when the file was loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// Frozen capture facts for one cited session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReferenceRecord {
+    /// Opaque source session identity.
+    pub session_id: String,
+    /// Label the snapshot was rendered under.
+    pub label: String,
+    /// Source session format generation; absence denotes version 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_format_version: Option<u64>,
+    /// Last event sequence the snapshot covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_through_seq: Option<u64>,
+    /// Whether the source contained a compaction checkpoint.
+    pub compacted: bool,
+    /// Messages the projection produced before retention.
+    pub original_messages: usize,
+    /// Messages the preview carries.
+    pub retained_messages: usize,
+    /// Whole messages dropped.
+    pub omitted_messages: usize,
+    /// UTF-8 text bytes dropped.
+    pub omitted_bytes: u64,
+    /// Whether anything was given up.
+    pub truncated: bool,
+    /// Position of this reference in the prepared message.
+    pub input_index: usize,
+}
+
 impl MessageSource {
+    /// A whole-prompt system source with no incremental section metadata.
+    #[must_use]
+    pub const fn system_prompt() -> Self {
+        Self::SystemPrompt {
+            reset: false,
+            complete: false,
+            sections: None,
+        }
+    }
+
     /// Whether this source is a model.
     #[must_use]
     pub fn is_model(&self) -> bool {
         matches!(self, Self::Model { .. })
+    }
+
+    /// Whether this source is the system prompt.
+    #[must_use]
+    pub fn is_system_prompt(&self) -> bool {
+        matches!(self, Self::SystemPrompt { .. })
     }
 
     /// The call id a tool source answers, when it is one.
@@ -287,7 +428,7 @@ impl Message {
         Self {
             id,
             role: Role::System,
-            source: MessageSource::SystemPrompt,
+            source: MessageSource::system_prompt(),
             content: vec![ContentBlock::Text { text: text.into() }],
         }
     }
@@ -315,7 +456,7 @@ impl Message {
         match self.role {
             Role::Assistant => self.source.is_model(),
             Role::Tool => self.source.call_id().is_some(),
-            Role::System => matches!(self.source, MessageSource::SystemPrompt),
+            Role::System => self.source.is_system_prompt(),
             // A user or developer turn may carry any producer: that is the point of separating the
             // two axes.
             Role::User | Role::Developer => true,

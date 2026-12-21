@@ -199,6 +199,16 @@ fn apply_timed_overrides(
             .values
             .insert(target.key().to_owned(), target.wire(&state));
     }
+    if !summary_only {
+        projected.values.insert(
+            "timeContext".to_owned(),
+            crate::context::time::fold_state_json(events, times),
+        );
+        projected.values.insert(
+            "tmuxContext".to_owned(),
+            crate::context::tmux::fold_state_json(events, times),
+        );
+    }
 }
 
 /// Builds the registry a session's state is folded from.
@@ -293,6 +303,12 @@ pub fn base_projections() -> Vec<Arc<dyn Projection>> {
         )),
         // Route that produced the latest assistant message (compaction answered-route).
         Arc::new(AnsweredRouteProjection),
+        // Durable clock readings (`time-context`). Private to the Host pre-step path.
+        Arc::new(crate::context::time::TimeContextProjection),
+        // Durable tmux location (`tmux-context`). Private to the Host pre-step path.
+        Arc::new(crate::context::tmux::TmuxContextProjection),
+        // Value-bearing harness-dev paragraphs a session already admitted.
+        Arc::new(crate::core::system_prompt::HarnessDevLegacyPromptProjection),
     ]
 }
 
@@ -830,6 +846,7 @@ mod tests {
                 provider: "deepseek".to_owned(),
                 model: "deepseek-flash".to_owned(),
                 context_window: Some(128_000),
+                system_prompt_update: None,
             },
             SessionEvent::SystemMessage {
                 turn: 1,

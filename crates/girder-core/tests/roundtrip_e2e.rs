@@ -111,7 +111,7 @@ fn assistant_message(id: &str, text: &str) -> ChatMessage {
 
 /// The system prompt as it is recorded on the model-visible surface.
 fn system_message(id: &str, text: &str) -> ChatMessage {
-    message(ChatRole::System, MessageSource::SystemPrompt, id, text)
+    message(ChatRole::System, MessageSource::system_prompt(), id, text)
 }
 
 /// A session log holding every event variant once, in a realistic order.
@@ -145,6 +145,7 @@ fn all_event_types() -> Vec<SessionEvent> {
             provider: "deepseek".to_owned(),
             model: "deepseek-chat".to_owned(),
             context_window: Some(64_000),
+            system_prompt_update: None,
         },
         SessionEvent::SessionTitle {
             title: "Round-trip fixture".to_owned(),
@@ -213,6 +214,7 @@ fn all_event_types() -> Vec<SessionEvent> {
         SessionEvent::DeveloperMessage {
             turn: 2,
             step: 1,
+            header_seq: None,
             message: message(
                 ChatRole::Developer,
                 MessageSource::User {

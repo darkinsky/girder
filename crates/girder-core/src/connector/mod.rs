@@ -16,8 +16,8 @@ mod upstream;
 pub use present::Kind;
 
 pub use host::{
-    admit_location, attach_prompt_mcp, contribute_from, contribute_prompts, mcp_credential_key,
-    mcp_guidance, mcp_server_description, register_connector_account_methods,
-    register_connector_account_methods_with, register_skills, ConnectorConfig, Host, LINEAR_URL,
-    NAMESPACE, NOTION_URL, TENCENT_DOCS_URL,
+    ConnectorConfig, Host, LINEAR_URL, NAMESPACE, NOTION_URL, TENCENT_DOCS_URL, admit_location,
+    attach_prompt_mcp, contribute_from, contribute_prompts, mcp_credential_key, mcp_guidance,
+    mcp_server_description, register_connector_account_methods,
+    register_connector_account_methods_with, register_skills,
 };

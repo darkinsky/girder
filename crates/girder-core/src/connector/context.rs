@@ -89,13 +89,7 @@ mod tests {
 
     #[test]
     fn windows_text_uses_powershell_quotes() {
-        let text = cli_path_context_text(
-            "DingTalk",
-            "dws",
-            r"C:\Tools\dws.exe",
-            true,
-            true,
-        );
+        let text = cli_path_context_text("DingTalk", "dws", r"C:\Tools\dws.exe", true, true);
         assert!(text.contains("& 'C:\\Tools\\dws.exe'"));
         assert!(text.contains("$env:PATH = 'C:\\Tools;' + $env:PATH"));
         assert!(!text.contains("PATH="));
@@ -103,7 +97,8 @@ mod tests {
 
     #[test]
     fn a_quote_in_a_powershell_path_is_doubled() {
-        let text = cli_path_context_text("WeCom", "wecom-cli", r"C:\it's\wecom-cli.exe", false, true);
+        let text =
+            cli_path_context_text("WeCom", "wecom-cli", r"C:\it's\wecom-cli.exe", false, true);
         assert!(text.contains(r"& 'C:\it''s\wecom-cli.exe'"));
     }
 }

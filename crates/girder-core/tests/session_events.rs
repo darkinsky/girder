@@ -157,6 +157,7 @@ fn a_developer_event_names_the_turn_and_step_it_rode() {
         turn: 2,
         step: 1,
         message: developer,
+        header_seq: None,
     };
 
     assert_eq!(event.turn(), Some(2));
@@ -301,6 +302,7 @@ fn the_extended_tags_match_the_upstream_spelling() {
                 provider: "ds".to_owned(),
                 model: "m".to_owned(),
                 context_window: Some(64_000),
+                system_prompt_update: None,
             },
             "request/context",
         ),
@@ -389,6 +391,7 @@ fn the_environment_events_round_trip() {
             provider: "p".to_owned(),
             model: "m".to_owned(),
             context_window: None,
+            system_prompt_update: None,
         },
         SessionEvent::SessionTitle {
             title: "t".to_owned(),
@@ -409,6 +412,7 @@ fn an_unknown_context_window_is_omitted_not_zeroed() {
         provider: "p".to_owned(),
         model: "m".to_owned(),
         context_window: None,
+        system_prompt_update: None,
     };
     let text = serde_json::to_string(&event).unwrap();
 

@@ -9,12 +9,12 @@
 pub mod context_gap;
 
 use context_gap::{
-    Candidate, CandidateRecord, ConversationRole, ErrorCode, Event, FullSnapshot, Limits, Omission,
-    REFERENCE_WARNING, Reference, ReferenceInput, RetentionStats, SESSION_REFERENCE_SCHEME,
-    Snapshot, UnavailableReason, decode_uri, encode_uri, format_mention, normalize_references,
-    parse_text, project, rank_candidates, reference_budget, render_omissions,
-    render_reference_prompt, retain, stringify_tag_safe_json, truncate_with_notice,
-    validate_limits,
+    Candidate, CandidateRecord, ConversationItem, ConversationRole, ErrorCode, Event, FullSnapshot,
+    Limits, Omission, REFERENCE_WARNING, Reference, ReferenceInput, ReferencedData, RetentionStats,
+    SESSION_REFERENCE_SCHEME, Snapshot, UnavailableReason, decode_uri, encode_uri, format_mention,
+    normalize_references, parse_text, project, rank_candidates, reference_budget,
+    render_full_transcript, render_omissions, render_reference_prompt, retain,
+    stringify_tag_safe_json, truncate_with_notice, validate_limits,
 };
 
 fn snapshot(events: Vec<Event>) -> Snapshot {
@@ -613,6 +613,20 @@ fn ranking_filters_case_insensitively_over_every_label_field() {
     let by_title = rank_candidates(&records, "self", None, "title b", 10).expect("ranks");
     assert_eq!(by_title.len(), 1);
     assert_eq!(by_title[0].session_id, "beta");
+
+    let fuzzy = rank_candidates(&records, "self", None, "ttlb", 10).expect("ranks");
+    assert_eq!(fuzzy.len(), 1);
+    assert_eq!(fuzzy[0].session_id, "beta");
+}
+
+#[test]
+fn ranking_breaks_affinity_ties_by_search_quality() {
+    let records = [
+        record("weak", Some("/work"), "Title Beta Extra"),
+        record("strong", Some("/work"), "Beta"),
+    ];
+    let ranked = rank_candidates(&records, "self", Some("/work"), "beta", 10).expect("ranks");
+    assert_eq!(ranked[0].session_id, "strong");
 }
 
 #[test]
@@ -688,6 +702,36 @@ fn retention_stats_serialize_with_the_upstream_field_names() {
     assert!(json.contains("\"omittedMessages\":1"), "{json}");
     assert!(json.contains("\"omittedBytes\":10"), "{json}");
     assert!(json.contains("\"truncated\":true"), "{json}");
+}
+
+#[test]
+fn a_full_transcript_stores_text_as_64_codepoint_json_fragments() {
+    let long = "α".repeat(70);
+    let data = ReferencedData {
+        session_id: "source-session".to_owned(),
+        label: "Source".to_owned(),
+        cwd: Some("/work".to_owned()),
+        captured_through_seq: Some(7),
+        conversation: vec![ConversationItem {
+            role: ConversationRole::User,
+            text: long.clone(),
+        }],
+    };
+    let rendered = render_full_transcript(&data, 1);
+    assert!(
+        rendered.contains("at most 64 Unicode code points per line"),
+        "{rendered}"
+    );
+    let first: String = long.chars().take(64).collect();
+    let rest: String = long.chars().skip(64).collect();
+    assert!(
+        rendered.contains(&serde_json::to_string(&first).unwrap()),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&serde_json::to_string(&rest).unwrap()),
+        "{rendered}"
+    );
 }
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.

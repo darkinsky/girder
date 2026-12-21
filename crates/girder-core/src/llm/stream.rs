@@ -158,7 +158,10 @@ impl ReplayBlockKind {
             ContentBlock::Text { .. } => Some(Self::Text),
             ContentBlock::Reasoning { .. } => Some(Self::Reasoning),
             ContentBlock::ToolCall { .. } => Some(Self::ToolCall),
-            ContentBlock::Image { .. } | ContentBlock::File { .. } => None,
+            ContentBlock::Image { .. }
+            | ContentBlock::File { .. }
+            | ContentBlock::ToolAddition { .. }
+            | ContentBlock::ToolRemoval { .. } => None,
         }
     }
 }

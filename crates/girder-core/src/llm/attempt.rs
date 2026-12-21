@@ -503,6 +503,7 @@ fn block_is_visible(block: &ContentBlock) -> bool {
         ContentBlock::ToolCall { .. } => false,
         ContentBlock::Text { text } | ContentBlock::Reasoning { text } => has_non_whitespace(text),
         ContentBlock::Image { .. } | ContentBlock::File { .. } => true,
+        ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. } => true,
     }
 }
 

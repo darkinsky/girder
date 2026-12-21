@@ -29,6 +29,9 @@
 //! No message id may appear twice across both queues. A duplicate would be consumed twice, and the
 //! model would see the same instruction as two separate messages — or, worse, a re-sent message would
 //! look like the user repeating themselves.
+//!
+//! Upstream `packages/core/agent-loop/src/inbox.ts` folds `agent/inbox/spliced`. This module is that
+//! fold, plus the in-memory queues the live agent mutates.
 
 use serde_json::{Value, json};
 
@@ -38,9 +41,9 @@ use crate::session::projection::{Projection, Seq};
 
 /// The `inbox` projection the queue dock reads.
 ///
-/// The published value is `{ "next-turn", "next-step" }`. This log has no `agent/inbox/spliced`
-/// event, so a replay stays empty. The key is still published: a missing inbox is not the same as
-/// an empty one to a client waiting to retire an admitted prompt.
+/// The published value is `{ "next-turn", "next-step" }`. A replay folds every
+/// `agent/inbox/spliced` event; an invalid splice leaves the previous state rather than inventing
+/// a queue the log cannot justify.
 pub struct InboxProjection;
 
 impl Projection for InboxProjection {
@@ -52,8 +55,31 @@ impl Projection for InboxProjection {
         json!({ "next-turn": [], "next-step": [] })
     }
 
-    fn apply(&self, state: Value, _event: &SessionEvent, _seq: Seq) -> Value {
-        state
+    fn apply(&self, state: Value, event: &SessionEvent, _seq: Seq) -> Value {
+        let SessionEvent::InboxSpliced {
+            target,
+            start,
+            removed_count,
+            inserted,
+            ..
+        } = event
+        else {
+            return state;
+        };
+        let Ok(target) = Target::parse(target) else {
+            return state;
+        };
+        let mut inbox = Inbox::from_wire(&state);
+        let splice = Splice {
+            target,
+            start: *start,
+            removed: removed_count.unwrap_or(0),
+            inserted: inserted.clone(),
+        };
+        if inbox.apply(&splice).is_err() {
+            return state;
+        }
+        wire(&inbox)
     }
 }
 
@@ -82,6 +108,19 @@ impl Target {
         match self {
             Self::NextTurn => "next-turn",
             Self::NextStep => "next-step",
+        }
+    }
+
+    /// Parses the upstream wire name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unknown name when it is neither `next-turn` nor `next-step`.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "next-turn" => Ok(Self::NextTurn),
+            "next-step" => Ok(Self::NextStep),
+            other => Err(other.to_owned()),
         }
     }
 }
@@ -124,6 +163,18 @@ impl Splice {
             inserted: Vec::new(),
         }
     }
+
+    /// The durable event this splice writes.
+    #[must_use]
+    pub fn to_event(&self, outcome: Option<&str>) -> SessionEvent {
+        SessionEvent::InboxSpliced {
+            target: self.target.as_str().to_owned(),
+            start: self.start,
+            removed_count: (self.removed > 0).then_some(self.removed),
+            inserted: self.inserted.clone(),
+            outcome: outcome.map(str::to_owned),
+        }
+    }
 }
 
 /// Why a splice was refused.
@@ -160,6 +211,46 @@ impl Inbox {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rebuilds an inbox from the projection wire value.
+    #[must_use]
+    pub fn from_wire(state: &Value) -> Self {
+        Self {
+            next_turn: messages_of(state.get("next-turn")),
+            next_step: messages_of(state.get("next-step")),
+        }
+    }
+
+    /// Folds every `agent/inbox/spliced` event in `events`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first splice the log cannot apply.
+    pub fn from_events(events: &[SessionEvent]) -> Result<Self, InboxError> {
+        let mut inbox = Self::new();
+        for event in events {
+            let SessionEvent::InboxSpliced {
+                target,
+                start,
+                removed_count,
+                inserted,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let Ok(target) = Target::parse(target) else {
+                continue;
+            };
+            inbox.apply(&Splice {
+                target,
+                start: *start,
+                removed: removed_count.unwrap_or(0),
+                inserted: inserted.clone(),
+            })?;
+        }
+        Ok(inbox)
     }
 
     /// The messages waiting for the next turn.
@@ -252,6 +343,18 @@ impl Inbox {
     }
 }
 
+fn messages_of(value: Option<&Value>) -> Vec<Message> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Replays a sequence of splices, as a session log would.
 ///
 /// # Errors
@@ -274,7 +377,9 @@ mod tests {
 
     use super::InboxProjection;
     use crate::session::SessionEvent;
+    use crate::session::message::Message;
     use crate::session::projection::ProjectionRegistry;
+    use crate::util::brand::MessageId;
 
     #[test]
     fn the_inbox_projection_publishes_two_empty_queues() {
@@ -286,6 +391,28 @@ mod tests {
         assert_eq!(
             projected.values["inbox"],
             json!({ "next-turn": [], "next-step": [] })
+        );
+    }
+
+    #[test]
+    fn a_spliced_inbox_survives_projection() {
+        let mut registry = ProjectionRegistry::new();
+        registry
+            .register(Arc::new(InboxProjection))
+            .expect("registered");
+        let message = Message::user(MessageId::new("queued-1").expect("id"), "later");
+        let projected = registry.project(&[SessionEvent::InboxSpliced {
+            target: "next-turn".to_owned(),
+            start: 0,
+            removed_count: None,
+            inserted: vec![message],
+            outcome: None,
+        }]);
+        assert_eq!(
+            projected.values["inbox"]["next-turn"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
         );
     }
 }

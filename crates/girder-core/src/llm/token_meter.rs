@@ -115,6 +115,9 @@ pub fn estimate_blocks(blocks: &[ContentBlock]) -> u64 {
             ContentBlock::File { attachment } => {
                 estimate_text(attachment).saturating_add(BLOCK_OVERHEAD)
             }
+            ContentBlock::ToolAddition { tool_name } | ContentBlock::ToolRemoval { tool_name } => {
+                estimate_text(tool_name).saturating_add(BLOCK_OVERHEAD)
+            }
         })
         .fold(0u64, u64::saturating_add)
 }
@@ -125,12 +128,21 @@ pub fn estimate_blocks(blocks: &[ContentBlock]) -> u64 {
 ///
 /// Upstream special-cases the system role: a system prompt is serialized as a plain string rather
 /// than as typed content blocks, so upstream charges text density plus role framing and *no*
-/// per-block overhead. This port deliberately does not reproduce that arm. Girder's
-/// [`LlmRequest`](crate::LlmRequest) carries the system prompt in a separate
-/// `system_prompt: Option<String>` field, and its [`Message`] has no system role at all, so a
-/// system-role message cannot arrive here; conversation content always has real per-block framing.
+/// per-block overhead. A [`Role::System`] message uses that arm; conversation content keeps
+/// per-block framing.
 #[must_use]
 pub fn estimate_message(message: &Message) -> u64 {
+    if message.role == crate::llm::Role::System {
+        let text: String = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::llm::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        return estimate_text(&text).saturating_add(ROLE_OVERHEAD);
+    }
     estimate_blocks(&message.content).saturating_add(ROLE_OVERHEAD)
 }
 

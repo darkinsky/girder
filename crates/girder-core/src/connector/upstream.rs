@@ -341,9 +341,7 @@ pub fn verify_skill_archive(
     let files = read_skill_archive(bytes, &set.selection, set.bytes)?;
     let digest = digest_files(&files);
     if digest != set.sha256 {
-        return Err(
-            "connector/failed: the kept files do not match the pinned digest".to_owned(),
-        );
+        return Err("connector/failed: the kept files do not match the pinned digest".to_owned());
     }
     Ok(files)
 }
@@ -360,21 +358,24 @@ pub fn publish_files(files: &BTreeMap<String, Vec<u8>>, dest: &Path) -> Result<(
         return Ok(());
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|_| "connector/failed: could not create the skill cache".to_owned())?;
+    fs::create_dir_all(parent)
+        .map_err(|_| "connector/failed: could not create the skill cache".to_owned())?;
     let staging = parent.join(format!(
         ".{}-{}",
         dest.file_name().and_then(|n| n.to_str()).unwrap_or("pin"),
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|_| "connector/failed: could not stage the skill files".to_owned())?;
+    fs::create_dir_all(&staging)
+        .map_err(|_| "connector/failed: could not stage the skill files".to_owned())?;
     for (path, bytes) in files {
         let file = safe_join(&staging, path)?;
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir)
                 .map_err(|_| "connector/failed: could not create a skill directory".to_owned())?;
         }
-        fs::write(&file, bytes).map_err(|_| "connector/failed: could not write a skill file".to_owned())?;
+        fs::write(&file, bytes)
+            .map_err(|_| "connector/failed: could not write a skill file".to_owned())?;
     }
     match fs::rename(&staging, dest) {
         Ok(()) => Ok(()),
@@ -428,12 +429,11 @@ pub fn directory_state(directory: &Path) -> SkillsState {
 ///
 /// The file has no front matter, or the front matter has no skill name and description.
 pub fn read_entry(raw: &str) -> Result<EntrySkill, String> {
-    let (name, description) = crate::skill::catalog::parse_frontmatter(raw)
-        .ok_or_else(|| "connector/failed: the entry skill needs a name and a description".to_owned())?;
+    let (name, description) = crate::skill::catalog::parse_frontmatter(raw).ok_or_else(|| {
+        "connector/failed: the entry skill needs a name and a description".to_owned()
+    })?;
     if !crate::skill::policy::is_skill_name(&name) || description.is_empty() {
-        return Err(
-            "connector/failed: the entry skill needs a name and a description".to_owned(),
-        );
+        return Err("connector/failed: the entry skill needs a name and a description".to_owned());
     }
     let body = body_after_frontmatter(raw).unwrap_or_default();
     if body.is_empty() {
@@ -459,10 +459,14 @@ pub struct EntrySkill {
 
 fn body_after_frontmatter(raw: &str) -> Option<String> {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
     let end = rest.find("\n---").map(|index| index + 1)?;
     let after = rest[end..].strip_prefix("---").unwrap_or(&rest[end..]);
-    let after = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'))?;
+    let after = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))?;
     Some(after.trim().to_owned())
 }
 
@@ -558,7 +562,11 @@ fn read_tar(bytes: &[u8]) -> Result<Vec<TarEntry>, String> {
         let padded = size.div_ceil(512) * 512;
         offset = offset.saturating_add(usize::try_from(padded).unwrap_or(usize::MAX));
         if typeflag == b'L' {
-            long_name = Some(String::from_utf8_lossy(&data).trim_end_matches('\0').to_owned());
+            long_name = Some(
+                String::from_utf8_lossy(&data)
+                    .trim_end_matches('\0')
+                    .to_owned(),
+            );
             continue;
         }
         if typeflag == b'x' || typeflag == b'g' {
@@ -592,7 +600,10 @@ fn header_path(header: &[u8]) -> String {
 }
 
 fn cstr(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
 }
 
@@ -631,9 +642,7 @@ pub fn extract_named_file(bytes: &[u8], name: &str) -> Result<Vec<u8>, String> {
         let segment = entry.path.rsplit('/').next().unwrap_or(entry.path.as_str());
         if segment == name && entry.kind == EntryKind::File {
             if found.is_some() {
-                return Err(format!(
-                    "connector/failed: the archive holds {name} twice"
-                ));
+                return Err(format!("connector/failed: the archive holds {name} twice"));
             }
             found = Some(entry.data);
         } else if segment == name && entry.kind != EntryKind::File {
@@ -667,7 +676,9 @@ pub fn unpack_skill_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Strin
             ));
         }
         if files.contains_key(&path) {
-            return Err(format!("connector/failed: dws-skills.zip holds {path} twice"));
+            return Err(format!(
+                "connector/failed: dws-skills.zip holds {path} twice"
+            ));
         }
         files.insert(path, entry.data);
     }
@@ -708,7 +719,9 @@ pub fn unpack_executable_zip(bytes: &[u8], file_name: &str) -> Result<Vec<u8>, S
             ));
         }
         if found.is_some() {
-            return Err(format!("connector/failed: the archive holds {file_name} twice"));
+            return Err(format!(
+                "connector/failed: the archive holds {file_name} twice"
+            ));
         }
         found = Some(entry.data);
     }
@@ -747,9 +760,8 @@ fn skill_zip_path(name: &str) -> Result<Option<String>, String> {
     } else {
         return Ok(None);
     };
-    skill_segments_ok(rel).map_err(|_| {
-        format!("connector/failed: dws-skills.zip holds the unsafe path {name}")
-    })?;
+    skill_segments_ok(rel)
+        .map_err(|_| format!("connector/failed: dws-skills.zip holds the unsafe path {name}"))?;
     Ok(Some(rel.to_owned()))
 }
 
@@ -766,7 +778,11 @@ fn skill_segments_ok(path: &str) -> Result<(), ()> {
 }
 
 fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
-    if !is_zip(bytes) && !bytes.windows(4).any(|window| window == [0x50, 0x4b, 0x05, 0x06]) {
+    if !is_zip(bytes)
+        && !bytes
+            .windows(4)
+            .any(|window| window == [0x50, 0x4b, 0x05, 0x06])
+    {
         return Err("connector/failed: the archive is not a zip".to_owned());
     }
     let eocd = find_eocd(bytes)?;
@@ -817,7 +833,15 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         if compressed == u32::MAX as usize || local_off == u32::MAX as usize {
             return Err("connector/failed: a zip64 archive is not accepted".to_owned());
         }
-        let data = inflate_local(bytes, local_off, method, compressed, uncompressed, crc, &name)?;
+        let data = inflate_local(
+            bytes,
+            local_off,
+            method,
+            compressed,
+            uncompressed,
+            crc,
+            &name,
+        )?;
         let symlink = zip_symlink(version_made, external);
         let directory = name.ends_with('/') || zip_directory(version_made, external);
         entries.push(ZipEntry {
@@ -856,9 +880,9 @@ fn inflate_local(
         8 => {
             let mut decoder = flate2::read::DeflateDecoder::new(raw);
             let mut plain = Vec::new();
-            decoder.read_to_end(&mut plain).map_err(|_| {
-                format!("connector/failed: {name} is not deflate")
-            })?;
+            decoder
+                .read_to_end(&mut plain)
+                .map_err(|_| format!("connector/failed: {name} is not deflate"))?;
             plain
         }
         _ => {
@@ -994,12 +1018,30 @@ mod tests {
     #[test]
     fn an_unsafe_path_a_symlink_and_a_missing_license_are_refused() {
         let sel = selection();
-        let dot = archive(&[("repo/skills/./a.md", b'0', b"a"), ("repo/LICENSE", b'0', b"l")]);
-        assert!(read_skill_archive(&dot, &sel, 100).unwrap_err().contains("unsafe path"));
-        let link = archive(&[("repo/skills/a.md", b'2', b"/etc/passwd"), ("repo/LICENSE", b'0', b"l")]);
-        assert!(read_skill_archive(&link, &sel, 100).unwrap_err().contains("not a regular file"));
+        let dot = archive(&[
+            ("repo/skills/./a.md", b'0', b"a"),
+            ("repo/LICENSE", b'0', b"l"),
+        ]);
+        assert!(
+            read_skill_archive(&dot, &sel, 100)
+                .unwrap_err()
+                .contains("unsafe path")
+        );
+        let link = archive(&[
+            ("repo/skills/a.md", b'2', b"/etc/passwd"),
+            ("repo/LICENSE", b'0', b"l"),
+        ]);
+        assert!(
+            read_skill_archive(&link, &sel, 100)
+                .unwrap_err()
+                .contains("not a regular file")
+        );
         let no_license = archive(&[("repo/skills/a.md", b'0', b"a")]);
-        assert!(read_skill_archive(&no_license, &sel, 100).unwrap_err().contains("no LICENSE"));
+        assert!(
+            read_skill_archive(&no_license, &sel, 100)
+                .unwrap_err()
+                .contains("no LICENSE")
+        );
     }
 
     #[test]
@@ -1012,8 +1054,14 @@ mod tests {
             ("repo/other/nope.md", b'0', b"nope"),
         ]);
         let files = read_skill_archive(&bytes, &sel, 100).expect("kept");
-        assert_eq!(files.get("LICENSE").map(Vec::as_slice), Some(b"mit".as_slice()));
-        assert_eq!(files.get("skills/a.md").map(Vec::as_slice), Some(b"alpha".as_slice()));
+        assert_eq!(
+            files.get("LICENSE").map(Vec::as_slice),
+            Some(b"mit".as_slice())
+        );
+        assert_eq!(
+            files.get("skills/a.md").map(Vec::as_slice),
+            Some(b"alpha".as_slice())
+        );
         assert!(!files.contains_key("skills/skip.md"));
         assert!(!files.contains_key("other/nope.md"));
     }
@@ -1124,9 +1172,18 @@ mod tests {
             ("ignored.txt", b"no", 0o100644, 0),
         ]);
         let files = unpack_skill_zip(&good).expect("skills");
-        assert_eq!(files.get("calendar/SKILL.md").map(Vec::as_slice), Some(b"body".as_slice()));
-        assert_eq!(files.get("LICENSE").map(Vec::as_slice), Some(b"mit".as_slice()));
-        assert_eq!(files.get("NOTICE").map(Vec::as_slice), Some(b"note".as_slice()));
+        assert_eq!(
+            files.get("calendar/SKILL.md").map(Vec::as_slice),
+            Some(b"body".as_slice())
+        );
+        assert_eq!(
+            files.get("LICENSE").map(Vec::as_slice),
+            Some(b"mit".as_slice())
+        );
+        assert_eq!(
+            files.get("NOTICE").map(Vec::as_slice),
+            Some(b"note".as_slice())
+        );
         assert!(!files.contains_key("ignored.txt"));
         assert!(!files.contains_key("multi/calendar/SKILL.md"));
 
@@ -1134,16 +1191,28 @@ mod tests {
             ("multi/../SECRET", b"x", 0o100644, 0),
             ("LICENSE", b"mit", 0o100644, 0),
         ]);
-        assert!(unpack_skill_zip(&traversal).unwrap_err().contains("unsafe path"));
+        assert!(
+            unpack_skill_zip(&traversal)
+                .unwrap_err()
+                .contains("unsafe path")
+        );
 
         let link = zip_archive(&[
             ("multi/calendar/SKILL.md", b"/etc/passwd", 0o120777, 0),
             ("LICENSE", b"mit", 0o100644, 0),
         ]);
-        assert!(unpack_skill_zip(&link).unwrap_err().contains("not a regular file"));
+        assert!(
+            unpack_skill_zip(&link)
+                .unwrap_err()
+                .contains("not a regular file")
+        );
 
         let no_license = zip_archive(&[("multi/calendar/SKILL.md", b"body", 0o100644, 0)]);
-        assert!(unpack_skill_zip(&no_license).unwrap_err().contains("no LICENSE"));
+        assert!(
+            unpack_skill_zip(&no_license)
+                .unwrap_err()
+                .contains("no LICENSE")
+        );
     }
 
     #[test]
@@ -1157,9 +1226,16 @@ mod tests {
             ("dws.exe", b"elf", 0o100755, 0),
             ("README", b"hi", 0o100644, 0),
         ]);
-        assert_eq!(unpack_executable_zip(&archive, "dws.exe").expect("exe"), b"elf");
+        assert_eq!(
+            unpack_executable_zip(&archive, "dws.exe").expect("exe"),
+            b"elf"
+        );
         let link = zip_archive(&[("dws.exe", b"elsewhere", 0o120777, 0)]);
-        assert!(unpack_executable_zip(&link, "dws.exe").unwrap_err().contains("not a regular file"));
+        assert!(
+            unpack_executable_zip(&link, "dws.exe")
+                .unwrap_err()
+                .contains("not a regular file")
+        );
     }
 
     #[test]

@@ -2054,7 +2054,9 @@ pub fn foreign_assistant(
                 ));
             }
             // A file block is a reference, not model output; it contributes nothing.
-            ContentBlock::File { .. } => {}
+            ContentBlock::File { .. }
+            | ContentBlock::ToolAddition { .. }
+            | ContentBlock::ToolRemoval { .. } => {}
         }
     }
     let stop = if blocks

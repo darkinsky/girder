@@ -1090,6 +1090,9 @@ fn content_text(content: &[ContentBlock]) -> String {
             ContentBlock::ToolCall {
                 name, arguments, ..
             } => vec![name.as_str(), arguments.as_str()],
+            ContentBlock::ToolAddition { tool_name } | ContentBlock::ToolRemoval { tool_name } => {
+                vec![tool_name.as_str()]
+            }
             // Reasoning is private; an attachment reference is a handle, not content.
             ContentBlock::Reasoning { .. }
             | ContentBlock::Image { .. }

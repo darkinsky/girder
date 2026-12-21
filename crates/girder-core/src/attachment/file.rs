@@ -372,6 +372,14 @@ impl FileStore {
         })
     }
 
+    /// Returns the content-addressed path of a stored image, when the object exists.
+    #[must_use]
+    pub fn image_host_path(&self, id: &str) -> Option<PathBuf> {
+        let hex = digest_hex(id)?;
+        let path = self.object_path(hex);
+        path.is_file().then_some(path)
+    }
+
     /// Returns the display path of a stored file, ending in its leaf name.
     #[must_use]
     pub fn file_host_path(&self, id: &str) -> Option<PathBuf> {

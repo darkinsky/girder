@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::core::scope::BoxFut;
 
@@ -325,6 +326,37 @@ pub struct RemoteCall {
     pub args: Value,
     /// The peer name as the caller sent it. This field is not checked against a credential.
     pub peer: String,
+}
+
+tokio::task_local! {
+    static CALL_CANCEL: CancellationToken;
+}
+
+/// Cancellation for the Remote call currently being dispatched.
+///
+/// The transport scopes this around [`RemoteRegistry::dispatch_rpc`]. A handler that is not inside
+/// that scope gets a token that is never cancelled.
+#[must_use]
+pub fn call_cancel() -> CancellationToken {
+    CALL_CANCEL
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| CancellationToken::new())
+}
+
+/// Runs `work` with `cancel` as the current Remote call's cancellation token.
+pub async fn with_call_cancel<T>(
+    cancel: CancellationToken,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    CALL_CANCEL.scope(cancel, work).await
+}
+
+async fn ensure_call_cancel<T>(work: impl std::future::Future<Output = T>) -> T {
+    if CALL_CANCEL.try_with(|_| ()).is_ok() {
+        work.await
+    } else {
+        CALL_CANCEL.scope(CancellationToken::new(), work).await
+    }
 }
 
 /// A method implementation.
@@ -907,6 +939,15 @@ impl RemoteRegistry {
         method: &str,
         call: RemoteCall,
     ) -> Result<Option<BinaryRemoteResult>, RemoteError> {
+        ensure_call_cancel(self.dispatch_rpc_inner(namespace, method, call)).await
+    }
+
+    async fn dispatch_rpc_inner(
+        &self,
+        namespace: &str,
+        method: &str,
+        call: RemoteCall,
+    ) -> Result<Option<BinaryRemoteResult>, RemoteError> {
         let key = (namespace.to_owned(), method.to_owned());
         self.authorise(namespace, method, &call)?;
         self.prepare_admitted(namespace, method, &call.args)?;
@@ -944,6 +985,15 @@ impl RemoteRegistry {
 
     /// Dispatches a unary call and preserves any byte attachments.
     pub async fn dispatch_binary(
+        &self,
+        namespace: &str,
+        method: &str,
+        call: RemoteCall,
+    ) -> Result<BinaryRemoteResult, RemoteError> {
+        ensure_call_cancel(self.dispatch_binary_inner(namespace, method, call)).await
+    }
+
+    async fn dispatch_binary_inner(
         &self,
         namespace: &str,
         method: &str,
@@ -1020,6 +1070,15 @@ impl RemoteRegistry {
     /// Returns [`RemoteError::UnknownMethod`] for a name nobody defined,
     /// [`RemoteError::NotImplemented`] for a defined-but-absent one, and whatever the method reports.
     pub async fn dispatch(
+        &self,
+        namespace: &str,
+        method: &str,
+        call: RemoteCall,
+    ) -> Result<Value, RemoteError> {
+        ensure_call_cancel(self.dispatch_inner(namespace, method, call)).await
+    }
+
+    async fn dispatch_inner(
         &self,
         namespace: &str,
         method: &str,
@@ -1532,6 +1591,9 @@ pub struct SessionCancelRequest {
     /// Session whose running turn is cancelled.
     #[serde(rename = "sessionId")]
     pub session_id: String,
+    /// Whether queued input survives. Upstream default is keep.
+    #[serde(default, rename = "keepInbox", skip_serializing_if = "Option::is_none")]
+    pub keep_inbox: Option<bool>,
 }
 
 /// What `session.cancel` returns.
@@ -3721,7 +3783,8 @@ fn register_cancel(
 
             // The boolean is intentionally dropped: "nothing was running" is not a failure. The
             // alternative — reporting it — would make a client handle a race it cannot act on.
-            let _cancelled = runtime.cancel(&request.session_id);
+            let keep_inbox = request.keep_inbox.unwrap_or(true);
+            let _cancelled = runtime.cancel_with(&request.session_id, keep_inbox);
 
             serde_json::to_value(SessionCancelValue { accepted: true })
                 .map_err(|error| RemoteError::Failed(error.to_string()))

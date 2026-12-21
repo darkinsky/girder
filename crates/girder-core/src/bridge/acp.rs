@@ -1224,6 +1224,10 @@ async fn finish_turn(input: TurnInput) -> Result<Value, Fault> {
             .with_approval_rules(crate::interaction::approval_rules::Rules::new());
     }
     loop_context = loop_context.with_agent(Arc::clone(&agent));
+    if let Ok(state) = crate::shell::working_dir::WorkingDirectory::new(cwd.clone()) {
+        loop_context.working_directory = Some(Arc::new(tokio::sync::Mutex::new(state)));
+    }
+    loop_context.enable_host_context();
     let context = Arc::new(loop_context);
     let _parent = parents.publish(session_id.clone(), Arc::clone(&context));
     let mut selection = crate::ModelSelection::new(&provider_name, &model);
@@ -2516,7 +2520,9 @@ fn session_agent(
         None => crate::AgentOptions::default(),
     };
     let spec = crate::AgentSpec::root(session_id, options).with_cwd(cwd);
-    Ok(Arc::new(crate::Agent::new(spec)))
+    let agent = Arc::new(crate::Agent::new(spec));
+    agent.bind_handle();
+    Ok(agent)
 }
 
 fn listable_record(record: &Record, activating: &BTreeSet<String>) -> bool {
@@ -3595,6 +3601,7 @@ mod tests {
                     provider: "girder".to_owned(),
                     model: "vision".to_owned(),
                     context_window: Some(40),
+                    system_prompt_update: None,
                 },
             ))
             .expect("context");

@@ -40,7 +40,9 @@ use futures::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::agent_loop::{LoopContext, LoopError, LoopStep};
-use crate::core::tools::{ToolDefinition, ToolRegistryView, ToolResult};
+use crate::core::tools::{
+    ToolDefinition, ToolExecution, ToolExecutorKind, ToolRegistryView, ToolResult,
+};
 use crate::session::{MemorySession, Session};
 use crate::util::brand::AgentId;
 
@@ -193,6 +195,20 @@ pub async fn delegate_with(
             crate::session::SessionError::Compression(error.to_string()),
         ))
     })?;
+    if let descriptor::SubagentDescriptorData::Continuable {
+        tool_filter: Some(filter),
+        ..
+    } = &descriptor
+        && filter.is_valid()
+    {
+        let _ = context.tools.restrict_agent(
+            child_id.as_str(),
+            crate::core::tools::ToolRestriction {
+                allow: filter.allow.clone(),
+                deny: filter.deny.clone(),
+            },
+        );
+    }
 
     // The child's tool view is depth-limited rather than the parent's registry: the parent's registry captured *its own*
     // depth when it was built, so a child calling `subagent` would read depth zero forever and re-delegate without ever
@@ -225,6 +241,15 @@ pub async fn delegate_with(
     child.agent = agent;
     child.prior_messages = prior;
     child.live_parents = context.live_parents.clone();
+    child.working_directory = context.working_directory.clone();
+    child.session_catalog = context.session_catalog.clone();
+    child.inject_instructions = context.inject_instructions;
+    child.inject_time_context = context.inject_time_context;
+    child.inject_tmux_context = context.inject_tmux_context;
+    child.instruction_limits = context.instruction_limits.clone();
+    child.harness_checkout = context.harness_checkout.clone();
+    child.web_gui_url = context.web_gui_url.clone();
+    child.spill = context.spill.clone();
     let child = Arc::new(child);
     // A nested call from a server turn looks its parent up by agent id. The child is a parent of
     // the next delegation, so it has to be published for the same reason the root turn is.
@@ -424,11 +449,66 @@ impl ToolRegistryView for DepthLimitedTools {
     }
 
     fn schemas(&self) -> Vec<crate::llm::ToolSchema> {
+        self.schemas_for("")
+    }
+
+    fn schemas_for(&self, agent_id: &str) -> Vec<crate::llm::ToolSchema> {
         self.inner
-            .schemas()
+            .schemas_for(agent_id)
             .into_iter()
             .filter(|schema| !(self.hides_delegation() && schema.name == self.subagent_name))
             .collect()
+    }
+
+    fn get_for(&self, agent_id: &str, name: &str) -> Option<Arc<ToolDefinition>> {
+        if self.hides_delegation() && name == self.subagent_name {
+            return None;
+        }
+        self.inner.get_for(agent_id, name)
+    }
+
+    fn check_guards(&self, execution: &ToolExecution) -> Option<String> {
+        self.inner.check_guards(execution)
+    }
+
+    fn executor_for(&self, agent_id: Option<&str>) -> ToolExecutorKind {
+        self.inner.executor_for(agent_id)
+    }
+
+    fn sdk_definitions(&self, agent_id: Option<&str>) -> Vec<Arc<ToolDefinition>> {
+        self.inner
+            .sdk_definitions(agent_id)
+            .into_iter()
+            .filter(|tool| !(self.hides_delegation() && tool.name == self.subagent_name))
+            .collect()
+    }
+
+    fn resolve_step(
+        &self,
+        agent_id: &str,
+        probe: &ToolExecution,
+    ) -> Option<crate::core::tools::ResolvedToolSet> {
+        self.inner.resolve_step(agent_id, probe)
+    }
+
+    fn restrict_agent(
+        &self,
+        agent_id: &str,
+        filter: crate::core::tools::ToolRestriction,
+    ) -> Result<(), crate::core::tools::ToolRegistryError> {
+        self.inner.restrict_agent(agent_id, filter)
+    }
+
+    fn select_executor_for(&self, agent_id: &str, kind: ToolExecutorKind) {
+        self.inner.select_executor_for(agent_id, kind);
+    }
+
+    fn unload_executor_for(&self, agent_id: &str) {
+        self.inner.unload_executor_for(agent_id);
+    }
+
+    fn ensure_ptc_transport(&self) -> Result<(), String> {
+        self.inner.ensure_ptc_transport()
     }
 }
 

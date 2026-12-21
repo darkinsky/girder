@@ -397,16 +397,26 @@ fn user_requests(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::UserMessage { message } => Some(
-                message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>(),
-            ),
+            SessionEvent::UserMessage { message }
+                if !matches!(
+                    message.source,
+                    girder_core::MessageSource::RuntimeContext { .. }
+                        | girder_core::MessageSource::TimeContext { .. }
+                        | girder_core::MessageSource::TmuxContext { .. }
+                        | girder_core::MessageSource::AgentInstructions { .. }
+                ) =>
+            {
+                Some(
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                )
+            }
             _ => None,
         })
         .collect()
@@ -469,13 +479,17 @@ async fn a_cancelled_turn_writes_aborted_turn_end() {
 
     let events = harness.events("s");
     let types = harness.types("s");
+    let turn_at = types.iter().position(|kind| *kind == "turn/start");
+    let step_at = types.iter().position(|kind| *kind == "step/start");
+    let system_at = types.iter().position(|kind| *kind == "system/message");
+    let user_at = types.iter().position(|kind| *kind == "user/message");
     assert!(
-        types.len() >= 4
-            && types[0] == "user/message"
-            && types[1] == "session/title"
-            && types[2] == "turn/start"
-            && types[3] == "step/start",
-        "cancelled log must open the turn/step before closing: {types:?}"
+        turn_at
+            .zip(step_at)
+            .zip(system_at)
+            .zip(user_at)
+            .is_some_and(|(((turn, step), system), user)| turn < step && step < system && system < user),
+        "cancelled log must open the turn, admit the system prompt, then the claimed user: {types:?}"
     );
     assert!(
         types.iter().any(|t| *t == "turn/end"),

@@ -721,6 +721,12 @@ fn tracked_child_tool(
                     .get("reasoning_effort")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let tool_filter = args.get("toolFilter").and_then(|value| {
+                    serde_json::from_value::<girder_core::subagent::descriptor::ToolFilter>(
+                        value.clone(),
+                    )
+                    .ok()
+                });
                 let context = match parent {
                     ParentSource::Fixed(context) => context,
                     ParentSource::Live(parents) => {
@@ -784,13 +790,17 @@ fn tracked_child_tool(
                 let agent = girder_core::SessionId::new(ticket.clone())
                     .ok()
                     .map(|session_id| {
-                        std::sync::Arc::new(girder_core::Agent::new(
-                            girder_core::AgentSpec::root(
-                                session_id,
-                                girder_core::AgentOptions::new("child", context.model.clone()),
-                            )
-                            .with_depth(context.depth.child()),
-                        ))
+                        {
+                            let agent = std::sync::Arc::new(girder_core::Agent::new(
+                                girder_core::AgentSpec::root(
+                                    session_id,
+                                    girder_core::AgentOptions::new("child", context.model.clone()),
+                                )
+                                .with_depth(context.depth.child()),
+                            ));
+                            agent.bind_handle();
+                            agent
+                        }
                     });
                 let parent_id = ctx.execution.agent_id.as_str().to_owned();
                 if let Some(agent) = &agent {
@@ -821,13 +831,24 @@ fn tracked_child_tool(
                     stop,
                     agent,
                     prior,
-                    girder_core::subagent::descriptor::SubagentDescriptorData::continuable(
-                        if inherit { "fork" } else { "spawn" },
-                        label,
-                        agent_provider,
-                        agent_model,
-                        agent_reasoning_effort,
-                    ),
+                    {
+                        let mut descriptor =
+                            girder_core::subagent::descriptor::SubagentDescriptorData::continuable(
+                                if inherit { "fork" } else { "spawn" },
+                                label,
+                                agent_provider,
+                                agent_model,
+                                agent_reasoning_effort,
+                            );
+                        if let girder_core::subagent::descriptor::SubagentDescriptorData::Continuable {
+                            tool_filter: slot,
+                            ..
+                        } = &mut descriptor
+                        {
+                            *slot = tool_filter.clone();
+                        }
+                        descriptor
+                    },
                 )
                 .await;
                 watcher.abort();

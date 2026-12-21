@@ -59,7 +59,7 @@ fn system(seq: u64, text: &str) -> SurfaceEnvelope {
     let message = Message::new(
         MessageId::new(format!("m{seq}")).expect("generated ids are legal"),
         Role::System,
-        MessageSource::SystemPrompt,
+        MessageSource::system_prompt(),
         vec![ContentBlock::Text {
             text: text.to_owned(),
         }],
@@ -552,7 +552,7 @@ fn a_system_message_may_rewrite_the_system_prompt() {
     let replacement = Message::new(
         MessageId::new("m1").expect("legal id"),
         Role::System,
-        MessageSource::SystemPrompt,
+        MessageSource::system_prompt(),
         vec![ContentBlock::Text {
             text: "new prompt".to_owned(),
         }],

@@ -797,10 +797,7 @@ impl Server {
                 .limits
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let model = limits
-                .model
-                .clone()
-                .unwrap_or_else(|| runner.model.clone());
+            let model = limits.model.clone().unwrap_or_else(|| runner.model.clone());
             let provider_name = self
                 .route
                 .lock()
@@ -1719,6 +1716,7 @@ impl Server {
         let call_limits = Arc::clone(&self.limits);
         let prompt_policy = self.prompt_policy.clone();
         let compaction = self.compaction.clone();
+        let catalog = self.catalog.clone();
         let worker = std::thread::Builder::new()
             .name(format!("sdk-{owned_session}"))
             .spawn(move || {
@@ -1744,6 +1742,7 @@ impl Server {
                     goal,
                     prompt_policy,
                     compaction,
+                    catalog,
                 )
             })
             .ok();
@@ -1999,6 +1998,7 @@ fn drive_lane(
     goal: Arc<Mutex<crate::goal::GoalState>>,
     prompt_policy: crate::core::agent_loop::PromptPolicy,
     compaction: Option<crate::CompactionPolicy>,
+    catalog: Option<Arc<dyn crate::SessionCatalog>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2093,6 +2093,7 @@ fn drive_lane(
             goal_mark,
             prompt_policy.clone(),
             compaction.clone(),
+            catalog.clone(),
         ));
         if lane.cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
             abandon_questions(&question_calls, &notifications, &session_id);
@@ -2207,6 +2208,7 @@ async fn run_sdk_prompt(
     goal_mark: Option<GoalAdmission>,
     prompt_policy: crate::core::agent_loop::PromptPolicy,
     compaction: Option<crate::CompactionPolicy>,
+    catalog: Option<Arc<dyn crate::SessionCatalog>>,
 ) -> Result<TurnSettlement, String> {
     use futures::StreamExt as _;
 
@@ -2226,7 +2228,7 @@ async fn run_sdk_prompt(
     tools.register(crate::patch_tool(workspace.clone()));
     register_durable_goal_tools(&tools, Arc::clone(&goal), Arc::clone(&session), goal_round);
     if let Some(store) = attachments.clone() {
-        crate::fs::model_tools::register_model_tools(&tools, workspace, store);
+        crate::fs::model_tools::register_model_tools(&tools, workspace.clone(), store);
     }
     tools.register(crate::core::plan_mode::exit_plan_mode_tool_with_bus(
         Arc::clone(&plan_sessions),
@@ -2273,6 +2275,13 @@ async fn run_sdk_prompt(
     loop_context.context_window = limits.context_window;
     loop_context.reasoning_effort = limits.reasoning_effort.clone();
     loop_context.client_time_zone = client_time_zone;
+    if let Ok(state) =
+        crate::shell::working_dir::WorkingDirectory::new(workspace.display().to_string())
+    {
+        loop_context.working_directory = Some(Arc::new(tokio::sync::Mutex::new(state)));
+    }
+    loop_context.session_catalog = catalog;
+    loop_context.enable_host_context();
     if let Some(mark) = goal_mark {
         loop_context.opening_source = Some(crate::session::message::MessageSource::Goal {
             goal_id: mark.goal_id,
@@ -5773,7 +5782,16 @@ mod tests {
             request: crate::LlmRequest,
             _cancel: CancellationToken,
         ) -> crate::BoxFut<Result<crate::ChunkStream, crate::LlmError>> {
-            *self.system.lock().expect("system") = request.system_prompt.unwrap_or_default();
+            let mut visible = request.system_prompt.clone().unwrap_or_default();
+            for message in &request.messages {
+                for block in &message.content {
+                    if let crate::ContentBlock::Text { text } = block {
+                        visible.push('\n');
+                        visible.push_str(text);
+                    }
+                }
+            }
+            *self.system.lock().expect("system") = visible;
             Box::pin(async move {
                 let chunks = vec![
                     crate::StreamChunk::TextDelta {

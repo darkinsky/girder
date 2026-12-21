@@ -56,6 +56,10 @@ pub struct ModelInfo {
     pub reasoning_efforts: Option<Vec<(String, String)>>,
     /// Default reasoning effort id (`"high"`, etc.) when `supports_reasoning` is true.
     pub default_reasoning_effort: Option<String>,
+    /// `in-history` when the model reads a later system message as the effective prompt.
+    pub system_prompt_update: Option<String>,
+    /// Mid-conversation tool declaration handling. Absent means every request declares the complete list.
+    pub tool_update: Option<crate::llm::ToolUpdate>,
 }
 
 impl ModelInfo {
@@ -73,7 +77,23 @@ impl ModelInfo {
             supports_reasoning: false,
             reasoning_efforts: None,
             default_reasoning_effort: None,
+            system_prompt_update: None,
+            tool_update: None,
         }
+    }
+
+    /// Declares how this model accepts mid-conversation tool updates.
+    #[must_use]
+    pub fn with_tool_update(mut self, mode: crate::llm::ToolUpdate) -> Self {
+        self.tool_update = Some(mode);
+        self
+    }
+
+    /// Declares that a later system message replaces the opening prompt.
+    #[must_use]
+    pub fn with_system_prompt_update(mut self, mode: impl Into<String>) -> Self {
+        self.system_prompt_update = Some(mode.into());
+        self
     }
 
     /// Declares an unreadable window.

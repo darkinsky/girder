@@ -1453,7 +1453,7 @@ async fn a_running_session_is_marked_on_the_list() {
     });
     let tools: Arc<dyn ToolRegistryView> = Arc::new(ToolRegistry::new());
     let runtime = AgentRuntime::new(RuntimeConfig {
-        provider,
+        provider: Arc::clone(&provider) as Arc<dyn LlmProvider>,
         tools,
         bus: Arc::new(EventBus::new()),
         model: "test".to_owned(),
@@ -1503,7 +1503,8 @@ async fn a_running_session_is_marked_on_the_list() {
         .find(|item| item["sessionId"] == "s")
         .expect("the session remains listed");
     assert_eq!(row["running"], false);
-    assert_eq!(row["agentAvailable"], false);
+    // Durable create/resume keeps the agent after idle, matching upstream `ctx.agents.get`.
+    assert_eq!(row["agentAvailable"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

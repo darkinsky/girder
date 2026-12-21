@@ -364,7 +364,10 @@ fn tool_loading_field(
     index: usize,
     entry: &Value,
 ) -> Result<::girder_core::mcp::ToolLoading, ConfigError> {
-    let Some(raw) = entry.get("toolLoading").or_else(|| entry.get("tool_loading")) else {
+    let Some(raw) = entry
+        .get("toolLoading")
+        .or_else(|| entry.get("tool_loading"))
+    else {
         return Ok(::girder_core::mcp::ToolLoading::Eager);
     };
     let Some(text) = raw.as_str() else {

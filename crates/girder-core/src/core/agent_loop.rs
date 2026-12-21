@@ -146,16 +146,25 @@ pub enum LoopError {
     /// and the loop does not call the provider.
     #[error("the step was blocked before it ran")]
     Blocked,
+
+    /// Durable request-context preparation failed closed.
+    ///
+    /// Session-reference read/budget failures and instruction root-marker I/O refuse the step rather
+    /// than sending the model a prompt that omitted the cited snapshot or the workspace rules.
+    #[error("request context preparation failed: {0}")]
+    Context(String),
 }
 
 /// Whether a proposed step may run.
 ///
 /// Upstream's `PreStepDecision`. [`Self::Clear`] is the rewrite-to-empty batch: first step closes
 /// as completed without a model call (DSH empty admitted batch).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PreStepDecision {
     /// Run the step with the admitted messages.
     Enter,
+    /// Run the step with a rewritten message batch. Upstream pre-step may replace `messages`.
+    EnterRewritten(Vec<crate::session::message::Message>),
     /// Drop this step's newly admitted messages. On step 1 that means no model call.
     Clear,
     /// Close the turn as blocked. No model call is made for this step.
@@ -176,6 +185,9 @@ pub struct AgentPreStepArgs {
     pub provider: String,
     /// Model selected for the step.
     pub model: String,
+    /// Messages claimed for this step. A listener may rewrite the batch.
+    #[serde(default)]
+    pub messages: Vec<crate::session::message::Message>,
 }
 
 /// Waterfall that can refuse a step before it starts.
@@ -343,9 +355,10 @@ pub struct AgentCreatedArgs {
 /// Awaited when an agent is created, before its first turn starts.
 pub struct AgentCreated;
 
-impl crate::Parallel for AgentCreated {
+impl crate::Serial for AgentCreated {
     const NAME: &'static str = "agent/created";
     type Args = AgentCreatedArgs;
+    type Out = ();
 }
 
 /// Arguments for `agent/turn-stopping`.
@@ -364,9 +377,11 @@ pub struct AgentTurnStoppingArgs {
 /// Awaited when a turn is about to stop, before the runtime publishes the end.
 pub struct AgentTurnStopping;
 
-impl crate::Parallel for AgentTurnStopping {
+impl crate::Serial for AgentTurnStopping {
     const NAME: &'static str = "agent/turn-stopping";
     type Args = AgentTurnStoppingArgs;
+    /// `Some(true)` steers the driver to continue the turn.
+    type Out = bool;
 }
 
 /// Arguments for `session/flush`.
@@ -381,22 +396,28 @@ pub struct SessionFlushArgs {
 }
 
 /// Arguments for `system-prompt/assemble`.
+///
+/// Listeners rewrite sections, contexts, and variables. The loop renders the returned presentation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SystemPromptAssembleArgs {
     /// Agent the prompt is being built for.
     #[serde(rename = "agentId")]
     pub agent_id: String,
-    /// The rendered prompt, which a listener may replace.
-    pub prompt: String,
+    /// Uninterpolated sections. A listener may rewrite, drop, or add entries.
+    pub sections: Vec<crate::core::system_prompt::AssembledSection>,
+    /// Uninterpolated contexts.
+    pub contexts: Vec<crate::core::system_prompt::AssembledContext>,
+    /// Prompt variables visible to interpolation.
+    pub variables: std::collections::BTreeMap<String, Option<String>>,
 }
 
-/// Waterfall around the rendered system prompt.
+/// Waterfall around the section presentation, not the concatenated prompt.
 pub struct SystemPromptAssemble;
 
 impl crate::Waterfall for SystemPromptAssemble {
     const NAME: &'static str = "system-prompt/assemble";
     type Args = SystemPromptAssembleArgs;
-    type Out = String;
+    type Out = SystemPromptAssembleArgs;
 }
 
 /// Awaited after a session log flush succeeds.
@@ -886,6 +907,45 @@ pub struct LoopContext {
 
     /// Last system-prompt sections admitted into this session log, for `system_updates` diffing.
     committed_sections: std::sync::Mutex<crate::core::system_prompt::CommittedSections>,
+
+    /// Host stand-in for the Cordis system-prompt scope chain. A nearer registration wins.
+    pub prompt_scope: Option<
+        std::sync::Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>,
+    >,
+
+    /// Whether workspace instructions are loaded as a durable baseline. Default on, matching `dsh-base`.
+    ///
+    /// Discovery still requires a session working directory: tests that never set one do not pick up
+    /// instruction files from the process cwd.
+    pub inject_instructions: bool,
+
+    /// Whether time-context durable readings are injected. Opt-in; production paths enable it.
+    pub inject_time_context: bool,
+
+    /// Whether tmux-context is injected on the first step of a turn. Opt-in.
+    pub inject_tmux_context: bool,
+
+    /// Instruction discovery and budget limits.
+    pub instruction_limits: crate::context::instructions::InstructionLimits,
+
+    /// Catalog used to read cited sessions and candidate titles. Absent fails closed when a mention exists.
+    pub session_catalog: Option<Arc<dyn crate::api::remote::SessionCatalog>>,
+
+    /// Implementation checkout named by harness-dev-context runtime context, when known.
+    pub harness_checkout: Option<String>,
+
+    /// Web GUI URL named by harness-dev-context runtime context, when known.
+    pub web_gui_url: Option<String>,
+
+    /// Paths touched by successful `read`/`write`/`edit` since the last instruction refresh.
+    pub instruction_touches: std::sync::Mutex<Vec<String>>,
+
+    /// Per-session instruction metadata cache. Instruction prose is not retained.
+    pub instruction_versions:
+        std::sync::Mutex<crate::context::instructions::InstructionVersionCache>,
+
+    /// Baseline scopes omitted from the last rendered baseline.
+    pub instruction_excluded_scopes: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl LoopContext {
@@ -975,6 +1035,42 @@ impl LoopContext {
             committed_sections: std::sync::Mutex::new(
                 crate::core::system_prompt::CommittedSections::default(),
             ),
+            prompt_scope: None,
+            inject_instructions: true,
+            inject_time_context: false,
+            inject_tmux_context: false,
+            instruction_limits: crate::context::instructions::InstructionLimits::default(),
+            session_catalog: None,
+            harness_checkout: None,
+            web_gui_url: None,
+            instruction_touches: std::sync::Mutex::new(Vec::new()),
+            instruction_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            instruction_excluded_scopes: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Enables the Host request-context plugins a production deployment mounts.
+    ///
+    /// Time-context is opt-in upstream and stays off in [`Self::new`] so unit tests do not grow an
+    /// extra durable reading. Tmux stays off unless `GIRDER_TMUX_CONTEXT=1`. Harness-dev values come
+    /// from the environment when the host knows them.
+    pub fn enable_host_context(&mut self) {
+        self.inject_instructions = true;
+        self.inject_time_context = true;
+        self.inject_tmux_context =
+            std::env::var("GIRDER_TMUX_CONTEXT").ok().as_deref() == Some("1");
+        if self.harness_checkout.is_none() {
+            self.harness_checkout = harness_checkout_from_env();
+        }
+        if self.web_gui_url.is_none() {
+            self.web_gui_url = std::env::var("GIRDER_WEB_URL")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    std::env::var("DSH_WEB_URL")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                });
         }
     }
 
@@ -1204,10 +1300,31 @@ async fn compact_with_mode(
         bus: Some(Arc::clone(&context.bus)),
         scope: Some(crate::core::events::agent_scope(context.agent_id.as_str())),
         provider,
-        provider_name,
-        model,
-        tools: context.tools.schemas(),
-        system_prompt: crate::compaction::basic::latest_system_prompt(&events),
+        provider_name: provider_name.clone(),
+        model: model.clone(),
+        tools: context.tools.schemas_for(context.agent_id.as_str()),
+        system_prompt: messages
+            .iter()
+            .find(|message| message.role == Role::System)
+            .and_then(|message| {
+                let text = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (!text.is_empty()).then_some(text)
+            })
+            .or_else(|| crate::compaction::basic::latest_system_prompt(&events)),
+        tool_update: context.routes.as_ref().and_then(|routes| {
+            routes
+                .resolve(&provider_name, Some(&model))
+                .ok()
+                .and_then(|(_route, info)| info.tool_update)
+        }),
         cancel,
         turn,
         window,
@@ -1517,12 +1634,28 @@ pub fn run_blocks(
             return;
         }
 
-        // The first user message is durable before any turn starts, unless the caller already
-        // recorded it.
-        // The prompt is durable, but not here: upstream opens `turn/start` *before* claiming the
-        // input, and a `user/message` written first makes a replay show the user speaking before the
-        // turn that carries their message began. It is emitted inside the first iteration instead.
-        let mut prompt_pending = context.record_prompt;
+        // Durable input lives on the inbox until the first step claims it. A caller that already
+        // queued the opening prompt leaves `record_prompt` clear.
+        if context.record_prompt
+            && !prompt_blocks.is_empty()
+            && let Some(agent) = &context.agent
+        {
+            let prompt = crate::session::message::Message::new(
+                context.next_message_id(),
+                crate::session::message::Role::User,
+                context
+                    .opening_source
+                    .clone()
+                    .unwrap_or(crate::session::message::MessageSource::User {
+                        form: None,
+                        rpc_id: None,
+                        client_time_zone: context.client_time_zone.clone(),
+                    }),
+                prompt_blocks.clone(),
+            );
+            agent.followup(prompt);
+            let _ = agent.flush_inbox().await;
+        }
 
         let last_turn = context.first_turn.saturating_add(u64::from(context.max_turns)).saturating_sub(1);
         for turn in context.first_turn..=last_turn {
@@ -1549,18 +1682,9 @@ pub fn run_blocks(
             let _ = context.session.append(SessionEvent::TurnStart { turn }).await;
             yield Ok(LoopStep::TurnStarted { turn });
 
-            // The prompt lands after `turn/start` and only once: a later turn is a continuation and
-            // must not re-record what the user already said.
-            //
-            // `prompt_pending` is false when the caller already wrote it — the RPC runtime does,
-            // before spawning, so a prompt is durable even if the model never answers.
-            if prompt_pending {
-                prompt_pending = false;
-                if let Err(error) = admit_opening_prompt(&context, &messages).await {
-                    yield Err(error);
-                    return;
-                }
-            }
+            // The opening prompt is admitted inside the first step, after `system/message`.
+            // Upstream claims inbox input at pre-step and writes `user/message` only after the
+            // system prompt is on the surface.
 
             // Compacted before the step, not after: a step that ran on an oversized history would pay for the
             // window it was about to exceed, and the provider would refuse the request rather than the loop
@@ -1631,44 +1755,13 @@ pub fn run_blocks(
                 .await;
 
             // Input queued for the next turn continues the conversation even when this turn ended
-            // without tools. A user who typed while the model was answering expects that message to
-            // be answered, and ending here would silently drop it.
-            let mut queued = context
+            // without tools. The next turn's first step claims it, matching upstream `inbox.claim`.
+            let queued_pending = context
                 .agent
                 .as_ref()
-                .map_or_else(Vec::new, |agent| agent.take_queued_turn());
-            // A steer that arrived after the last model step still belongs to the person. The step
-            // loop already consumed steers that landed on a step boundary.
-            if let Some(agent) = &context.agent {
-                queued.extend(agent.take_queued_step());
-            }
-
-            if !queued.is_empty() {
+                .is_some_and(|agent| agent.has_pending());
+            if queued_pending {
                 reset_repeat(&context);
-                for message in &queued {
-                    let _ = context.session.append(SessionEvent::UserMessage {
-                        message: message.clone(),
-                    }).await;
-                    if let Some(staged) = &context.staged_uploads {
-                        let rpc_id = match &message.source {
-                            crate::session::message::MessageSource::User { rpc_id, .. }
-                            | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
-                                rpc_id.as_deref()
-                            }
-                            _ => None,
-                        };
-                        if let Some(rpc_id) = rpc_id {
-                            staged.retire_prompt(context.agent_id.as_str(), rpc_id);
-                        }
-                    }
-                    messages.push(Message::new(
-                        Role::User,
-                        message.content.clone(),
-                    ));
-                }
-                // No `TurnStarted` here: the next iteration of the outer loop writes `turn/start`
-                // itself. Yielding one as well produced two `turn/start` records for one
-                // `turn/end`, which a replay reads as a turn that began twice.
             }
 
             // An armed goal keeps going after a turn that would otherwise end. This is what makes a
@@ -1685,7 +1778,7 @@ pub fn run_blocks(
             // A turn now consumes its own tool steps, so reaching here means the model answered.
             // The conversation continues only when something arrived while it was answering, or a
             // goal asked for another round.
-            if queued.is_empty() && !goal_continued {
+            if !queued_pending && !goal_continued {
                 return;
             }
         }
@@ -1853,6 +1946,22 @@ fn classify_provider_error(message: &str) -> Option<String> {
 /// The agent-teams section's registry name.
 const TEAM_POLICY_SECTION: &str = "team:policy";
 
+fn harness_checkout_from_env() -> Option<String> {
+    for name in ["GIRDER_HARNESS_CHECKOUT", "DSH_HARNESS_CHECKOUT"] {
+        if let Ok(value) = std::env::var(name)
+            && !value.trim().is_empty()
+        {
+            return Some(value);
+        }
+    }
+    if std::env::var("GIRDER_HARNESS_DEV").ok().as_deref() == Some("1") {
+        return std::env::current_dir()
+            .ok()
+            .map(|path| path.display().to_string());
+    }
+    None
+}
+
 /// The browser-time-zone section's registry name.
 const TIME_ZONE_SECTION: &str = "girder:time-zone";
 
@@ -1941,6 +2050,46 @@ async fn run_steps(
             .current_step
             .store(step_index, std::sync::atomic::Ordering::Relaxed);
         let selection = active_selection(context);
+        apply_session_executor(context);
+        match context
+            .tools
+            .executor_for(Some(context.agent_id.as_str()))
+        {
+            crate::core::tools::ToolExecutorKind::Unavailable => {
+                return Err(LoopError::Scheduling {
+                    reason: "the selected tool executor is unavailable".to_owned(),
+                });
+            }
+            crate::core::tools::ToolExecutorKind::Ptc => {
+                if crate::ptc::tools::require_typescript_runtime().is_err() {
+                    return Err(LoopError::Scheduling {
+                        reason: "PTC mode requires a TypeScript runtime (`language = \"typescript\"`)"
+                            .to_owned(),
+                    });
+                }
+                if context
+                    .tools
+                    .get(crate::core::tools::RUN_CODE_NAME)
+                    .is_none()
+                {
+                    return Err(LoopError::Scheduling {
+                        reason: "PTC mode requires the reserved `run_code` transport".to_owned(),
+                    });
+                }
+            }
+            crate::core::tools::ToolExecutorKind::Native => {}
+        }
+        // Upstream order: claim → resolve tools → assemble → pre-step (may rewrite) → step/start → request.
+        let mut claimed_step = context
+            .agent
+            .as_ref()
+            .map(|agent| agent.claim(step_index == 1))
+            .unwrap_or_default();
+        if let Some(agent) = &context.agent {
+            let _ = agent.flush_inbox().await;
+        }
+        let admitted = admitted_tool_schemas(context);
+        let _assembled = assemble_prompt_registry(context, &admitted, &selection).await;
         let decision = context
             .bus
             .waterfall_scoped::<AgentPreStep, _>(
@@ -1951,6 +2100,7 @@ async fn run_steps(
                     step: step_index,
                     provider: selection.provider.clone(),
                     model: selection.model.clone(),
+                    messages: claimed_step.clone(),
                 },
                 |_args| Box::pin(async { PreStepDecision::Enter }),
             )
@@ -1958,22 +2108,16 @@ async fn run_steps(
         if decision == PreStepDecision::Reject {
             return Err(LoopError::Blocked);
         }
-        // Claim step-queued steers before deciding emptiness. `Clear` drops them (DSH rewrite to []).
-        let claimed_step = if decision == PreStepDecision::Clear {
-            let _ = context.agent.as_ref().map(|agent| agent.take_queued_step());
-            Vec::new()
-        } else {
-            context
-                .agent
-                .as_ref()
-                .map(|agent| agent.take_queued_step())
-                .unwrap_or_default()
-        };
+        match decision {
+            PreStepDecision::Clear => claimed_step.clear(),
+            PreStepDecision::EnterRewritten(ref rewritten) => claimed_step = rewritten.clone(),
+            PreStepDecision::Enter | PreStepDecision::Reject => {}
+        }
         // Empty first step → completed without a model call / step/start.
         // `Clear` is the pre-step rewrite-to-[] case (history may already exist).
         // `messages.is_empty()` covers a true blank wake with nothing admitted yet.
         if step_index == 1
-            && (decision == PreStepDecision::Clear
+            && (matches!(decision, PreStepDecision::Clear)
                 || (messages.is_empty() && claimed_step.is_empty()))
         {
             return Ok(());
@@ -1985,6 +2129,17 @@ async fn run_steps(
                 step: step_index,
             })
             .await;
+        // Upstream `step()` admits `system/message` before the claimed user batch.
+        admit_system_for_step(context, turn, step_index).await;
+        if step_index == 1
+            && claimed_step.is_empty()
+            && context.record_prompt
+            && context.agent.is_none()
+        {
+            if let Err(error) = admit_opening_prompt(context, messages).await {
+                return Err(error);
+            }
+        }
         for message in claimed_step {
             let _ = context
                 .session
@@ -1992,7 +2147,36 @@ async fn run_steps(
                     message: message.clone(),
                 })
                 .await;
+            if let Some(staged) = &context.staged_uploads {
+                let rpc_id = match &message.source {
+                    crate::session::message::MessageSource::User { rpc_id, .. }
+                    | crate::session::message::MessageSource::Retry { rpc_id, .. } => {
+                        rpc_id.as_deref()
+                    }
+                    _ => None,
+                };
+                if let Some(rpc_id) = rpc_id {
+                    staged.retire_prompt(context.agent_id.as_str(), rpc_id);
+                }
+            }
             messages.push(Message::new(Role::User, message.content));
+        }
+        if step_index == 1 {
+            let _ = crate::session::title::record_opening_title(context.session.as_ref()).await;
+            if context.refine_titles {
+                crate::session::title_dispatch::spawn_provider_title(
+                    std::sync::Arc::clone(&context.provider),
+                    context.model.clone(),
+                    std::sync::Arc::clone(&context.session),
+                );
+            }
+        }
+
+        if let Err(error) =
+            crate::context::inject::prepare_pre_step(context, messages, turn, step_index, &cancel)
+                .await
+        {
+            return Err(error);
         }
 
         // Whether *this* step ran tools decides whether another follows.
@@ -2030,9 +2214,44 @@ async fn run_steps(
 
         // A provider abort or a finished error ends the turn after this step's tools are recorded.
         // `Length` does not: a later step may still run, and the ceiling stays the turn's reason.
-        if context.halt_after_step() || !finished || !ran_tools {
+        if context.halt_after_step() || !finished {
             return Ok(());
         }
+        if ran_tools {
+            continue;
+        }
+        // Completed without tools. Pending next-step input continues this same turn.
+        if context
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.has_queued_step())
+        {
+            continue;
+        }
+        // Upstream: serial `agent/turn-stopping`, then continue if a listener steered next-step.
+        let continued = context
+            .bus
+            .serial_scoped::<AgentTurnStopping>(
+                crate::core::events::agent_scope(context.agent_id.as_str()),
+                AgentTurnStoppingArgs {
+                    session_id: context.agent_id.as_str().to_owned(),
+                    agent_id: context.agent_id.as_str().to_owned(),
+                    turn,
+                },
+            )
+            .await
+            == Some(true);
+        let steered = context
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.has_queued_step());
+        if continued || steered {
+            if let Some(agent) = &context.agent {
+                let _ = agent.flush_inbox().await;
+            }
+            continue;
+        }
+        return Ok(());
     }
 }
 
@@ -2054,16 +2273,28 @@ async fn record_request_metadata(
     tool_schemas: &[crate::llm::ToolSchema],
     prompt: &crate::core::system_prompt::Registry,
     admitted_reminder: Option<&str>,
-    turn: u64,
-    step: u64,
+    _turn: u64,
+    _step: u64,
 ) {
+    let system_prompt_update = context.routes.as_ref().and_then(|routes| {
+        routes
+            .resolve(&selection.provider, Some(&selection.model))
+            .ok()
+            .and_then(|(_route, info)| info.system_prompt_update.clone())
+    });
     if context.routes.is_some() || context_window.is_some() {
         let latest_context = session_events.iter().rev().find_map(|event| match event {
             SessionEvent::RequestContext {
                 provider,
                 model,
                 context_window,
-            } => Some((provider.as_str(), model.as_str(), *context_window)),
+                system_prompt_update,
+            } => Some((
+                provider.as_str(),
+                model.as_str(),
+                *context_window,
+                system_prompt_update.as_deref(),
+            )),
             _ => None,
         });
         if latest_context
@@ -2071,6 +2302,7 @@ async fn record_request_metadata(
                 selection.provider.as_str(),
                 selection.model.as_str(),
                 context_window,
+                system_prompt_update.as_deref(),
             ))
         {
             let _ = context
@@ -2079,57 +2311,95 @@ async fn record_request_metadata(
                     provider: selection.provider.clone(),
                     model: selection.model.clone(),
                     context_window,
+                    system_prompt_update: system_prompt_update.clone(),
                 })
                 .await;
         }
+    }
 
-        let mut cfg = crate::llm::request_header::HeaderConfig::new(
-            selection.provider.clone(),
-            selection.model.clone(),
-        );
-        if let Some(effort) = &selection.reasoning_effort {
-            cfg = cfg.with_reasoning_effort(effort.clone());
+    let mut cfg = crate::llm::request_header::HeaderConfig::new(
+        selection.provider.clone(),
+        selection.model.clone(),
+    );
+    if let Some(effort) = &selection.reasoning_effort {
+        cfg = cfg.with_reasoning_effort(effort.clone());
+    }
+    if let Some(max_tokens) = max_output {
+        cfg = cfg.with_max_tokens(max_tokens);
+    }
+    let header = crate::llm::request_header::canonical_header(
+        &crate::llm::request_header::EpochHeader {
+            config: cfg,
+            adapter_defaults: None,
+            tools: (!tool_schemas.is_empty()).then_some(tool_schemas.to_vec()),
+        },
+    );
+    let previous_header = crate::llm::request_header::request_header_of(session_events);
+    let header_changed = match &previous_header {
+        Some(prev) => !crate::llm::request_header::header_equals(prev, &header),
+        None => true,
+    };
+    let mut header_seq = None;
+    if header_changed && let Ok(value) = serde_json::to_value(&header) {
+        let _ = context
+            .session
+            .append(SessionEvent::RequestHeader { header: value })
+            .await;
+        if let Ok(events) = context.session.replay().await {
+            header_seq = events.iter().enumerate().rev().find_map(|(index, event)| {
+                matches!(event, SessionEvent::RequestHeader { .. }).then_some(index as u64)
+            });
         }
-        if let Some(max_tokens) = max_output {
-            cfg = cfg.with_max_tokens(max_tokens);
+    }
+    if let Some(previous) = previous_header {
+        let previous_names: std::collections::BTreeSet<&str> = previous
+            .tools
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        let current_names: std::collections::BTreeSet<&str> = tool_schemas
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        let mut content = Vec::new();
+        for tool in tool_schemas {
+            if !previous_names.contains(tool.name.as_str()) {
+                content.push(ContentBlock::ToolAddition {
+                    tool_name: tool.name.clone(),
+                });
+            }
         }
-        let header = crate::llm::request_header::canonical_header(
-            &crate::llm::request_header::EpochHeader {
-                config: cfg,
-                adapter_defaults: None,
-                tools: (!tool_schemas.is_empty()).then_some(tool_schemas.to_vec()),
-            },
-        );
-        let header_changed = match crate::llm::request_header::request_header_of(session_events) {
-            Some(prev) => !crate::llm::request_header::header_equals(&prev, &header),
-            None => true,
-        };
-        if header_changed && let Ok(value) = serde_json::to_value(&header) {
+        for name in previous_names.difference(&current_names) {
+            content.push(ContentBlock::ToolRemoval {
+                tool_name: (*name).to_owned(),
+            });
+        }
+        if !content.is_empty() {
+            let additions = content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolAddition { .. }));
+            let message = crate::session::message::Message::new(
+                context.next_message_id(),
+                crate::session::message::Role::Developer,
+                crate::session::message::MessageSource::ToolRegistry,
+                content,
+            );
             let _ = context
                 .session
-                .append(SessionEvent::RequestHeader { header: value })
+                .append(SessionEvent::DeveloperMessage {
+                    turn: _turn,
+                    step: _step,
+                    message,
+                    header_seq: additions.then_some(header_seq).flatten(),
+                })
                 .await;
         }
     }
 
-    let system_updates = {
-        let mut committed = context
-            .committed_sections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if committed.last_rendered.is_none() {
-            committed.last_rendered = session_events.iter().rev().find_map(|event| match event {
-                SessionEvent::SystemMessage { message, .. } => Some(message.text()),
-                _ => None,
-            });
-        }
-        prompt
-            .system_updates(turn, step, &mut committed)
-            .unwrap_or_default()
-    };
-    for event in system_updates {
-        let _ = context.session.append(event).await;
-    }
+    // `system/message` is admitted at step start by [`admit_system_for_step`].
+    let _ = prompt;
 
     if let Some(text) = admitted_reminder {
         let message = crate::session::message::Message::new(
@@ -2148,6 +2418,22 @@ async fn record_request_metadata(
             .append(SessionEvent::UserMessage { message })
             .await;
     }
+}
+
+async fn record_assistant_attempt(
+    context: &LoopContext,
+    turn: u64,
+    step: u64,
+    chunks: &[crate::llm::StreamChunk],
+) {
+    let stream = chunks
+        .iter()
+        .filter_map(|chunk| serde_json::to_value(chunk).ok())
+        .collect();
+    let _ = context
+        .session
+        .append(SessionEvent::AssistantAttempt { turn, step, stream })
+        .await;
 }
 
 fn recorded_offloads(events: &[SessionEvent]) -> std::collections::HashSet<String> {
@@ -2170,6 +2456,342 @@ fn image_offload_count(error: &crate::llm::LlmError) -> Option<usize> {
         return None;
     };
     crate::compaction::basic::image_offload_request(message)
+}
+
+async fn assemble_prompt_registry(
+    context: &LoopContext,
+    tool_schemas: &[crate::llm::ToolSchema],
+    selection: &crate::core::agent::ModelSelection,
+) -> crate::core::system_prompt::Registry {
+    let session_events = context.session.replay().await.unwrap_or_default();
+    let planning = crate::core::plan_mode::session_is_planning(context.session.as_ref()).await;
+    let team = crate::team::agent_teams::is_enabled(&session_events);
+    // The system prompt is assembled through the ordered section registry rather than
+    // concatenated here, so a section ported later lands where upstream puts it instead of
+    // wherever the next `push_str` happens to go. Registration order is irrelevant — the
+    // numbers decide — which is the property the ad-hoc concatenation did not have.
+    let mut prompt = crate::core::system_prompt::Registry::new();
+    let mounted_tools: Vec<String> = tool_schemas.iter().map(|schema| schema.name.clone()).collect();
+    crate::core::system_prompt::contribute_mounted(&mut prompt, &mounted_tools);
+    if !context.prompt_policy.include_harness_identity {
+        prompt.remove_section("harness:identity");
+    }
+    prompt.variable("model", Some(selection.model.clone()));
+    let persona = context.prompt_policy.persona_prefix.clone().unwrap_or_else(|| {
+        "You are a coding agent powered by the {{model}} model.".to_owned()
+    });
+    prompt.section(
+        crate::core::system_prompt::SectionSpec::new(
+            "deployment:persona-prefix",
+            crate::core::system_prompt::section_order::DEPLOYMENT_PERSONA_PREFIX,
+            persona,
+        ),
+    );
+    // These facts change with the session and must stay out of the reusable prompt
+    // sections. Upstream renders them as a replacing snapshot so a changed directory or
+    // policy does not leave the model with two contradictory instructions.
+    let working_directory = if let Some(state) = &context.working_directory {
+        Some(state.lock().await.current().to_owned())
+    } else {
+        None
+    };
+    if context.prompt_policy.include_runtime_context {
+        if let Some(cwd) = working_directory.as_deref() {
+            prompt
+                .context(
+                    crate::core::system_prompt::ContextSpec::new(
+                        crate::shell::working_dir::CONTEXT_NAME,
+                        crate::core::system_prompt::context_order::WORKING_DIRECTORY,
+                        crate::shell::working_dir::context_text(cwd),
+                    )
+                    .literal()
+                    .required(),
+                )
+                .expect("working-directory context name is unique");
+        }
+    }
+    let sandbox = context
+        .session_sandbox
+        .or_else(|| context.permissions.as_ref().map(|state| state.knobs().sandbox));
+    if context.prompt_policy.include_runtime_context {
+        if let Some(mode) = sandbox {
+            let text = match mode {
+                crate::shell::SandboxMode::ReadOnly => {
+                    "Current DSH file policy: read-only. Any available operation enforced by the DSH file sandbox cannot modify files in the standing mode. Do not refuse a required modification from this policy alone: try an available tool normally and follow any denial and escalation guidance it returns.".to_owned()
+                }
+                crate::shell::SandboxMode::WorkspaceWrite => {
+                    let root = working_directory.as_deref().unwrap_or(".");
+                    format!(
+                        "Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files under the session workspace: {}. Some platform temporary areas may also be writable.",
+                        serde_json::to_string(root).expect("a string is always JSON-serializable"),
+                    )
+                }
+                crate::shell::SandboxMode::Full => {
+                    "Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.".to_owned()
+                }
+            };
+            prompt
+                .context(
+                    crate::core::system_prompt::ContextSpec::new(
+                        "sandbox:policy",
+                        crate::core::system_prompt::context_order::SANDBOX_POLICY,
+                        text,
+                    )
+                    .literal(),
+                )
+                .expect("sandbox context name is unique");
+        }
+        if let Some(approval) = context
+            .permissions
+            .as_ref()
+            .map(|state| state.knobs().approval)
+        {
+            let text = if approval == crate::credentials::permissions::Approval::Never {
+                "Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
+            } else {
+                "Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed."
+            };
+            prompt
+                .context(
+                    crate::core::system_prompt::ContextSpec::new(
+                        "approval:policy",
+                        crate::core::system_prompt::context_order::APPROVAL_POLICY,
+                        text,
+                    )
+                    .literal(),
+                )
+                .expect("approval context name is unique");
+        }
+    }
+    if planning {
+        prompt.section(
+            crate::core::system_prompt::SectionSpec::new(
+                "plan:policy",
+                crate::core::system_prompt::section_order::PLAN_POLICY,
+                format!(
+                    "{}\n\n{}",
+                    crate::core::plan_mode::POLICY_PREFIX,
+                    crate::core::plan_mode::SECTION
+                ),
+            )
+            .literal(),
+        );
+        prompt.section(
+            crate::core::system_prompt::SectionSpec::new(
+                "plan:status",
+                crate::core::system_prompt::section_order::PLAN_POLICY + 1,
+                crate::core::plan_mode::STATUS_ACTIVE,
+            )
+            .literal(),
+        );
+    }
+    if team {
+        prompt.section(
+            crate::core::system_prompt::SectionSpec::new(
+                TEAM_POLICY_SECTION,
+                crate::core::system_prompt::section_order::TEAM_POLICY,
+                crate::team::tools::TEAM_POLICY,
+            )
+            .literal(),
+        );
+    }
+    if !context.inject_time_context
+        && let Some(zone_line) = request_time_zone_guidance(&session_events)
+    {
+        prompt.section(
+            crate::core::system_prompt::SectionSpec::new(
+                TIME_ZONE_SECTION,
+                TIME_ZONE_ORDER,
+                zone_line,
+            )
+            .literal(),
+        );
+    }
+    let legacy = crate::core::system_prompt::legacy_prompt_from_events(&session_events);
+    crate::core::system_prompt::contribute_dev_context(
+        &mut prompt,
+        context.harness_checkout.as_deref(),
+        context.web_gui_url.as_deref(),
+        Some(&legacy),
+    );
+    crate::connector::contribute_prompts(
+        &mut prompt,
+        context.prompt_policy.include_runtime_context,
+    );
+    if context
+        .tools
+        .executor_for(Some(context.agent_id.as_str()))
+        == crate::core::tools::ToolExecutorKind::Ptc
+    {
+        prompt.section(
+            crate::core::system_prompt::SectionSpec::new(
+                "tools:ptc-only",
+                crate::core::system_prompt::section_order::PTC_ONLY,
+                "`run_code` is the only tool you can call directly — a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program.",
+            )
+            .literal(),
+        );
+        let sdk_tools: Vec<crate::ptc::sdk::SdkTool> = context
+            .tools
+            .sdk_definitions(Some(context.agent_id.as_str()))
+            .into_iter()
+            .map(|tool| {
+                crate::ptc::sdk::SdkTool::new(
+                    tool.name.clone(),
+                    tool.description.clone(),
+                    tool.parameters.clone(),
+                    tool.output_schema
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                )
+            })
+            .collect();
+        prompt.section(
+            crate::core::system_prompt::SectionSpec::new(
+                "tools:sdk",
+                crate::core::system_prompt::section_order::TOOLS_SDK,
+                crate::ptc::sdk::render_tools_sdk(
+                    &sdk_tools,
+                    crate::ptc::sdk::ProgramFormat::FunctionBody,
+                ),
+            )
+            .literal(),
+        );
+    }
+    if let Some(scope) = &context.prompt_scope {
+        let overlay = scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve_effective();
+        prompt.absorb(&overlay);
+    }
+    prompt
+}
+
+/// Hoists the opening system prompt ahead of a user the runtime persisted first.
+///
+/// Later `system/message` updates stay at the position they were admitted, matching upstream
+/// `deriveMessages`. Leading-only adapters combine every system node at serialization time.
+fn hoist_opening_system(messages: &mut Vec<Message>) {
+    if messages
+        .first()
+        .is_some_and(|message| message.role == Role::System)
+    {
+        return;
+    }
+    let Some(index) = messages
+        .iter()
+        .position(|message| message.role == Role::System)
+    else {
+        return;
+    };
+    if messages[..index]
+        .iter()
+        .all(|message| message.role == Role::User)
+    {
+        let system = messages.remove(index);
+        messages.insert(0, system);
+    }
+}
+
+/// Admits this step's `system/message` events. Aligns with upstream `assembly.systemUpdates`.
+async fn admit_system_for_step(context: &LoopContext, turn: u64, step: u64) {
+    let selection = active_selection(context);
+    let tool_schemas = admitted_tool_schemas(context);
+    let mut prompt = assemble_prompt_registry(context, &tool_schemas, &selection).await;
+    let original = prompt.presentation();
+    let transformed = context
+        .bus
+        .waterfall_scoped::<SystemPromptAssemble, _>(
+            crate::core::events::agent_scope(context.agent_id.as_str()),
+            SystemPromptAssembleArgs {
+                agent_id: context.agent_id.as_str().to_owned(),
+                sections: original.sections.clone(),
+                contexts: original.contexts.clone(),
+                variables: original.variables.clone(),
+            },
+            |args| Box::pin(async move { args }),
+        )
+        .await;
+    prompt.apply_presentation(prompt.finalize_presentation(
+        &original,
+        crate::core::system_prompt::PromptPresentation {
+            sections: transformed.sections,
+            contexts: transformed.contexts,
+            variables: transformed.variables,
+        },
+    ));
+    let session_events = context.session.replay().await.unwrap_or_default();
+    let system_updates = {
+        let mut committed = crate::core::system_prompt::fold_admissions(&session_events);
+        {
+            let previous = context
+                .committed_sections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for section in &mut committed.sections {
+                if let Some(prior) = previous
+                    .sections
+                    .iter()
+                    .find(|prior| prior.name == section.name)
+                {
+                    section.retirement = prior.retirement.clone();
+                }
+            }
+        }
+        let events = prompt
+            .system_updates(turn, step, &mut committed)
+            .unwrap_or_default();
+        *context
+            .committed_sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = committed;
+        events
+    };
+    for event in system_updates {
+        let _ = context.session.append(event).await;
+    }
+}
+
+/// Selects the executor for this session's preset. Unload stays fail-closed.
+fn apply_session_executor(context: &LoopContext) {
+    let preset = context
+        .session_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.agent_preset(context.agent_id.as_str()))
+        .or_else(|| crate::preset::agent_presets::selected(context.agent_id.as_str()));
+    let Some(kind) = crate::core::tools::ToolRegistry::executor_for_preset(preset.as_deref()) else {
+        return;
+    };
+    if kind == crate::core::tools::ToolExecutorKind::Ptc
+        && context.tools.ensure_ptc_transport().is_err()
+    {
+        context
+            .tools
+            .unload_executor_for(context.agent_id.as_str());
+        return;
+    }
+    context
+        .tools
+        .select_executor_for(context.agent_id.as_str(), kind);
+}
+
+fn admitted_tool_schemas(context: &LoopContext) -> Vec<crate::llm::ToolSchema> {
+    let mut tool_schemas = context.tools.schemas_for(context.agent_id.as_str());
+    if let Some(resolved) = context.tools.resolve_step(
+        context.agent_id.as_str(),
+        &crate::core::tools::ToolExecution {
+            call_id: crate::util::brand::ToolCallId::new("resolve").expect("a literal id is valid"),
+            name: String::new(),
+            arguments: "{}".to_owned(),
+            agent_id: context.agent_id.clone(),
+        },
+    ) {
+        tool_schemas.retain(|schema| {
+            schema.name == crate::core::tools::RUN_CODE_NAME || resolved.admits(&schema.name)
+        });
+    }
+    tool_schemas
 }
 
 fn active_selection(context: &LoopContext) -> crate::core::agent::ModelSelection {
@@ -2406,7 +3028,7 @@ fn turn_stream<'a>(
             .cloned()
             .unwrap_or_else(|| Arc::clone(&context.provider));
 
-        let tool_schemas = context.tools.schemas();
+        let tool_schemas = admitted_tool_schemas(context);
 
         if let Err(error) =
             ensure_model_switch(context, messages, &selection, turn, &cancel).await
@@ -2422,7 +3044,7 @@ fn turn_stream<'a>(
         let mut overflow_retries = 0_u32;
         let mut request_failures = 0u32;
         let mut retry_draws = 0u64;
-        let (stream, request_prompt, request_events, admitted_reminder) = loop {
+        let (stream, _request_prompt, _request_events, _admitted_reminder) = loop {
             let recorded = match context.session.replay().await {
                 Ok(events) => recorded_offloads(&events),
                 Err(_) => std::collections::HashSet::new(),
@@ -2465,156 +3087,10 @@ fn turn_stream<'a>(
                     .await;
             }
             let session_events = context.session.replay().await.unwrap_or_default();
-            let planning =
-                crate::core::plan_mode::session_is_planning(context.session.as_ref()).await;
-            let team = crate::team::agent_teams::is_enabled(&session_events);
-            // The system prompt is assembled through the ordered section registry rather than
-            // concatenated here, so a section ported later lands where upstream puts it instead of
-            // wherever the next `push_str` happens to go. Registration order is irrelevant — the
-            // numbers decide — which is the property the ad-hoc concatenation did not have.
-            let mut prompt = crate::core::system_prompt::Registry::new();
-            let mounted_tools: Vec<String> = tool_schemas.iter().map(|schema| schema.name.clone()).collect();
-            crate::core::system_prompt::contribute_mounted(&mut prompt, &mounted_tools);
-            if !context.prompt_policy.include_harness_identity {
-                prompt.remove_section("harness:identity");
-            }
-            prompt.variable("model", Some(selection.model.clone()));
-            let persona = context.prompt_policy.persona_prefix.clone().unwrap_or_else(|| {
-                "You are a coding agent powered by the {{model}} model.".to_owned()
-            });
-            prompt.section(
-                crate::core::system_prompt::SectionSpec::new(
-                    "deployment:persona-prefix",
-                    crate::core::system_prompt::section_order::DEPLOYMENT_PERSONA_PREFIX,
-                    persona,
-                ),
-            );
-            // These facts change with the session and must stay out of the reusable prompt
-            // sections. Upstream renders them as a replacing snapshot so a changed directory or
-            // policy does not leave the model with two contradictory instructions.
-            let working_directory = if let Some(state) = &context.working_directory {
-                Some(state.lock().await.current().to_owned())
-            } else {
-                None
-            };
-            if context.prompt_policy.include_runtime_context {
-            if let Some(cwd) = working_directory.as_deref() {
-                prompt
-                    .context(crate::core::system_prompt::ContextSpec::new(
-                        crate::shell::working_dir::CONTEXT_NAME,
-                        crate::core::system_prompt::context_order::WORKING_DIRECTORY,
-                        crate::shell::working_dir::context_text(cwd),
-                    )
-                    .literal()
-                    .required())
-                    .expect("working-directory context name is unique");
-            }
-            }
-            let sandbox = context
-                .session_sandbox
-                .or_else(|| context.permissions.as_ref().map(|state| state.knobs().sandbox));
-            if context.prompt_policy.include_runtime_context {
-            if let Some(mode) = sandbox {
-                let text = match mode {
-                    crate::shell::SandboxMode::ReadOnly => {
-                        "Current DSH file policy: read-only. Any available operation enforced by the DSH file sandbox cannot modify files in the standing mode. Do not refuse a required modification from this policy alone: try an available tool normally and follow any denial and escalation guidance it returns.".to_owned()
-                    }
-                    crate::shell::SandboxMode::WorkspaceWrite => {
-                        let root = working_directory.as_deref().unwrap_or(".");
-                        format!(
-                            "Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files under the session workspace: {}. Some platform temporary areas may also be writable.",
-                            serde_json::to_string(root).expect("a string is always JSON-serializable"),
-                        )
-                    }
-                    crate::shell::SandboxMode::Full => {
-                        "Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.".to_owned()
-                    }
-                };
-                prompt
-                    .context(crate::core::system_prompt::ContextSpec::new(
-                        "sandbox:policy",
-                        crate::core::system_prompt::context_order::SANDBOX_POLICY,
-                        text,
-                    )
-                    .literal())
-                    .expect("sandbox context name is unique");
-            }
-            if let Some(approval) = context
-                .permissions
-                .as_ref()
-                .map(|state| state.knobs().approval)
-            {
-                let text = if approval
-                    == crate::credentials::permissions::Approval::Never
-                {
-                    "Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
-                } else {
-                    "Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed."
-                };
-                prompt
-                    .context(crate::core::system_prompt::ContextSpec::new(
-                        "approval:policy",
-                        crate::core::system_prompt::context_order::APPROVAL_POLICY,
-                        text,
-                    )
-                    .literal())
-                    .expect("approval context name is unique");
-            }
-            }
-            if planning {
-                prompt.section(
-                    crate::core::system_prompt::SectionSpec::new(
-                        "plan:policy",
-                        crate::core::system_prompt::section_order::PLAN_POLICY,
-                        format!(
-                            "{}\n\n{}",
-                            crate::core::plan_mode::POLICY_PREFIX,
-                            crate::core::plan_mode::SECTION
-                        ),
-                    )
-                    // Static prose this build does not template. Literal rather than interpolated
-                    // so a future `{{` in the text is prose, and so rendering has no error path.
-                    .literal(),
-                );
-                prompt.section(
-                    crate::core::system_prompt::SectionSpec::new(
-                        "plan:status",
-                        crate::core::system_prompt::section_order::PLAN_POLICY + 1,
-                        crate::core::plan_mode::STATUS_ACTIVE,
-                    )
-                    .literal(),
-                );
-            }
-            if team {
-                prompt.section(
-                    crate::core::system_prompt::SectionSpec::new(
-                        TEAM_POLICY_SECTION,
-                        crate::core::system_prompt::section_order::TEAM_POLICY,
-                        crate::team::tools::TEAM_POLICY,
-                    )
-                    .literal(),
-                );
-            }
-            if let Some(zone_line) = request_time_zone_guidance(&session_events) {
-                prompt.section(
-                    crate::core::system_prompt::SectionSpec::new(
-                        TIME_ZONE_SECTION,
-                        TIME_ZONE_ORDER,
-                        zone_line,
-                    )
-                    .literal(),
-                );
-            }
-            // MCP naming guidance is a section even when runtime context is off. CLI path facts
-            // are context, so they follow the same switch as the working directory.
-            crate::connector::contribute_prompts(
-                &mut prompt,
-                context.prompt_policy.include_runtime_context,
-            );
+            let prompt = assemble_prompt_registry(context, &tool_schemas, &selection).await;
             // Every section above is literal and no variable is registered, so interpolation — the
             // only thing `render` refuses for — cannot run. An empty prompt stays empty, which is
             // what leaves `system_prompt` unset rather than sending a blank system field.
-            let guidance = prompt.render().unwrap_or_default();
             let sections = prompt.context_sections().unwrap_or_default();
             let reminder = {
                 let mut projection = context
@@ -2627,27 +3103,73 @@ fn turn_stream<'a>(
             if let Some(text) = reminder.clone() {
                 crate::core::runtime_context::admit(messages, &mut request.messages, text);
             }
-            let mut system_prompt = (!guidance.is_empty()).then_some(guidance.clone());
-            if let Some(text) = system_prompt.clone() {
-                let assembled = context
-                    .bus
-                    .waterfall_scoped::<SystemPromptAssemble, _>(
-                        crate::core::events::agent_scope(context.agent_id.as_str()),
-                        SystemPromptAssembleArgs {
-                            agent_id: context.agent_id.as_str().to_owned(),
-                            prompt: text,
-                        },
-                        |args| Box::pin(async move { args.prompt }),
-                    )
-                    .await;
-                system_prompt = if assembled.is_empty() {
-                    None
-                } else {
-                    Some(assembled)
-                };
-            }
-            if let Some(system_prompt) = system_prompt {
-                request = request.with_system_prompt(system_prompt);
+            // `system/message` was admitted at step start. Derived history carries the prompt;
+            // the request does not rely on a top-level system field.
+            record_request_metadata(
+                context,
+                &session_events,
+                &selection,
+                active_window,
+                active_max_output,
+                &tool_schemas,
+                &prompt,
+                reminder.as_deref(),
+                turn,
+                step_index,
+            )
+            .await;
+            if let Ok(events) = context.session.replay().await {
+                if context.prior_messages.is_empty() {
+                    let derived = crate::session::model_messages(&events);
+                    if !derived.is_empty() {
+                        // Keep the durable transcript, including images, on `messages` so
+                        // IMAGE_OFFLOAD_REQUIRED can still name the oldest attachment.
+                        *messages = derived.clone();
+                        request.messages = derived;
+                    }
+                    // Mention rewrite is model-facing only: the log keeps the original token.
+                    crate::context::inject::rewrite_mentions_in_place(messages);
+                    crate::context::inject::rewrite_mentions_in_place(&mut request.messages);
+                } else if !request
+                    .messages
+                    .iter()
+                    .any(|message| message.role == Role::System)
+                    && let Some(system) = crate::session::model_messages(&events)
+                        .into_iter()
+                        .find(|message| message.role == Role::System)
+                {
+                    request.messages.insert(0, system);
+                }
+                hoist_opening_system(messages);
+                hoist_opening_system(&mut request.messages);
+                let recorded = recorded_offloads(&events);
+                request.messages = crate::session::content_projection::hide_offloaded_images(
+                    &request.messages,
+                    &recorded,
+                );
+                if !active_accepts_images {
+                    request.messages =
+                        crate::session::content_projection::project_images_for_text_model(
+                            &request.messages,
+                        );
+                }
+                request.tool_history = Some(crate::session::tool_history(&events));
+                let mode = context.routes.as_ref().and_then(|routes| {
+                    routes
+                        .resolve(&selection.provider, Some(&selection.model))
+                        .ok()
+                        .and_then(|(_route, info)| info.tool_update)
+                });
+                let projected = crate::session::content_projection::project_tool_updates(
+                    &request.messages,
+                    Some(&request.tools),
+                    mode,
+                    request.tool_history.as_ref(),
+                );
+                request.messages = projected.messages;
+                if let Some(tools) = projected.tools {
+                    request.tools = tools;
+                }
             }
             let proposed = context
                 .bus
@@ -2697,7 +3219,11 @@ fn turn_stream<'a>(
                     .to_owned(),
                 session: Arc::clone(&context.session),
             };
-            match active_provider.stream_with_session(request, cancel.clone(), Some(log)).await {
+            let request = request.freeze();
+            match active_provider
+                .stream_with_session(request, cancel.clone(), Some(log))
+                .await
+            {
                 Ok(stream) => {
                     // A provider may return successfully after cancellation when its own future
                     // cannot observe the token while waiting for a response. Do not turn that
@@ -2802,6 +3328,7 @@ fn turn_stream<'a>(
                             return;
                         }
                         RetryOutcome::Surface => {
+                            record_assistant_attempt(context, turn, step_index, &[]).await;
                             yield Err(LoopError::Llm(error));
                             return;
                         }
@@ -2832,6 +3359,7 @@ fn turn_stream<'a>(
                 let waited = next_wait(&policy, &stall);
                 let next = tokio::time::timeout(waited, stream.next()).await;
                 let Ok(next) = next else {
+                    record_assistant_attempt(context, turn, step_index, &chunks).await;
                     yield Err(LoopError::Stalled);
                     return;
                 };
@@ -2848,26 +3376,14 @@ fn turn_stream<'a>(
             }
         }
 
-        let assistant = match AssistantMessage::from_chunks(chunks) {
+        let assistant = match AssistantMessage::from_chunks(chunks.clone()) {
             Ok(message) => message,
             Err(error) => {
+                record_assistant_attempt(context, turn, step_index, &chunks).await;
                 yield Err(LoopError::Assemble(error));
                 return;
             }
         };
-        record_request_metadata(
-            context,
-            &request_events,
-            &selection,
-            active_window,
-            active_max_output,
-            &tool_schemas,
-            &request_prompt,
-            admitted_reminder.as_deref(),
-            turn,
-            step_index,
-        )
-        .await;
         let assistant_message = crate::session::message::Message::new(
             context.next_message_id(),
             crate::session::message::Role::Assistant,
@@ -2968,7 +3484,7 @@ async fn settle_one(
         agent_id: context.agent_id.clone(),
     };
     let (mut result, additional_contexts) =
-        dispatch_with_contexts(context, execution, cancel.clone()).await?;
+        dispatch_owned(Arc::clone(context), execution, cancel.clone()).await?;
     // Cancellation after the body ran replaces only a successful outcome — same rule as
     // `ask::finalize_after_cancellation`. A tool-owned error stays; a clean result becomes
     // ABORTED (not ABORTED_BEFORE_DISPATCH), because dispatch already passed the pre-body gate.
@@ -3112,6 +3628,15 @@ fn tool_calls<'a>(
                     }
                 };
                 record_directory_move(context, directory_before.as_deref()).await;
+                crate::context::inject::note_file_touch(
+                    context,
+                    name,
+                    arguments,
+                    settled.is_error,
+                );
+                if directory_before.as_deref() != recorded_directory(context).await.as_deref() {
+                    crate::context::inject::note_cwd_change(context);
+                }
 
                 let _ = context
                     .session
@@ -3305,6 +3830,15 @@ fn tool_calls<'a>(
                         }
                     };
                     record_directory_move(context, before.as_deref()).await;
+                    crate::context::inject::note_file_touch(
+                        context,
+                        name,
+                        arguments,
+                        call.is_error,
+                    );
+                    if before.as_deref() != recorded_directory(context).await.as_deref() {
+                        crate::context::inject::note_cwd_change(context);
+                    }
                     let _ = context
                         .session
                         .append(SessionEvent::ToolResult {
@@ -3595,22 +4129,84 @@ pub async fn dispatch(
     execution: ToolExecution,
     cancel: CancellationToken,
 ) -> Result<ToolResult, LoopError> {
-    dispatch_with_contexts(context, execution, cancel)
+    dispatch_with_contexts(context, None, execution, cancel)
         .await
         .map(|(result, _)| result)
 }
 
+fn dispatch_owned(
+    context: Arc<LoopContext>,
+    execution: ToolExecution,
+    cancel: CancellationToken,
+) -> crate::core::scope::BoxFut<Result<(ToolResult, Vec<String>), LoopError>> {
+    Box::pin(async move {
+        let owned = Arc::clone(&context);
+        dispatch_with_contexts(context.as_ref(), Some(owned), execution, cancel).await
+    })
+}
+
 async fn dispatch_with_contexts(
     context: &LoopContext,
+    owned: Option<Arc<LoopContext>>,
     execution: ToolExecution,
     cancel: CancellationToken,
 ) -> Result<(ToolResult, Vec<String>), LoopError> {
-    let Some(tool) = context.tools.get(&execution.name) else {
+    let executor = context
+        .tools
+        .executor_for(Some(context.agent_id.as_str()));
+    if executor == crate::core::tools::ToolExecutorKind::Unavailable {
+        return Ok((
+            ToolResult::error("the selected tool executor is unavailable"),
+            Vec::new(),
+        ));
+    }
+    let nested = crate::core::tools::nested_dispatch().is_some();
+    if executor == crate::core::tools::ToolExecutorKind::Ptc
+        && !nested
+        && execution.name != crate::core::tools::RUN_CODE_NAME
+    {
+        return Ok((
+            ToolResult::error(format!(
+                "only `run_code` is callable directly — call `{}` from inside a `run_code` program instead",
+                execution.name
+            )),
+            Vec::new(),
+        ));
+    }
+    if executor == crate::core::tools::ToolExecutorKind::Native
+        && execution.name == crate::core::tools::RUN_CODE_NAME
+    {
+        return Ok((
+            ToolResult::error("no tool named `run_code`"),
+            Vec::new(),
+        ));
+    }
+    let Some(tool) = context
+        .tools
+        .get_for(context.agent_id.as_str(), &execution.name)
+        .or_else(|| {
+            (execution.name == crate::core::tools::RUN_CODE_NAME)
+                .then(|| context.tools.get(&execution.name))
+                .flatten()
+        })
+    else {
         return Ok((
             ToolResult::error(format!("no tool named `{}`", execution.name)),
             Vec::new(),
         ));
     };
+    if execution.name != crate::core::tools::RUN_CODE_NAME
+        && let Some(resolved) = context.tools.resolve_step(
+            context.agent_id.as_str(),
+            &execution,
+        )
+        && !resolved.admits(&execution.name)
+    {
+        return Ok((
+            ToolResult::error(format!("no tool named `{}`", execution.name)),
+            Vec::new(),
+        ));
+    }
 
     // The rules are the terminal, not a hook, because the terminal is what runs when no plugin has an opinion.
     let call = execution.clone();
@@ -3675,6 +4271,14 @@ async fn dispatch_with_contexts(
         }
     };
 
+    // Upstream evaluates guards after pre-execute policy and approval resolve.
+    if let Some(reason) = context.tools.check_guards(&execution) {
+        return Ok((
+            ToolResult::error(format!("tool `{}` denied: {reason}", execution.name)),
+            Vec::new(),
+        ));
+    }
+
     // The recorded call is durable before the body runs. A failed flush does not start the tool.
     if let Err(error) = context.session.flush().await {
         return Err(LoopError::Session(error));
@@ -3688,14 +4292,52 @@ async fn dispatch_with_contexts(
             Vec::new(),
         ));
     }
-    let result = run_with_deadline(
-        context,
-        &execution,
-        Arc::clone(&tool),
-        cancel.clone(),
-        outside_granted,
-    )
-    .await;
+    let result = if execution.name == crate::core::tools::RUN_CODE_NAME {
+        if let Some(owned) = owned {
+            let nested_cancel = cancel.clone();
+            let dispatch = crate::core::tools::NestedToolDispatch::new(move |nested| {
+                let owned = Arc::clone(&owned);
+                let nested_cancel = nested_cancel.clone();
+                Box::pin(async move {
+                    dispatch_owned(owned, nested, nested_cancel)
+                        .await
+                        .map(|(result, _)| result)
+                        .map_err(|error| error.to_string())
+                })
+            })
+            .with_bus(Arc::clone(&context.bus), context.agent_id.as_str());
+            crate::core::tools::NESTED_TOOL_DISPATCH
+                .scope(dispatch, async {
+                    run_with_deadline(
+                        context,
+                        &execution,
+                        Arc::clone(&tool),
+                        cancel.clone(),
+                        outside_granted,
+                    )
+                    .await
+                })
+                .await
+        } else {
+            run_with_deadline(
+                context,
+                &execution,
+                Arc::clone(&tool),
+                cancel.clone(),
+                outside_granted,
+            )
+            .await
+        }
+    } else {
+        run_with_deadline(
+            context,
+            &execution,
+            Arc::clone(&tool),
+            cancel.clone(),
+            outside_granted,
+        )
+        .await
+    };
 
     let args = PostExecuteArgs {
         execution: execution.clone(),

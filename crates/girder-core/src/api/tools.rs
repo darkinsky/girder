@@ -56,11 +56,10 @@
 //!
 //! # What this module deliberately does not port
 //!
-//! - **The index's lifetime.** Upstream keeps one [`WorkspaceFileSearch`] per Agent, rebuilds it in
-//!   the background when a tool result invalidates it, and keeps answering from stale entries while
-//!   the rebuild runs. That is a cache policy over a service the caller owns; here the traversal is
-//!   a function of `(root, config)` and a caller that wants caching owns it. What *is* ported is the
-//!   bound the cache exists to protect: [`Config::max_entries`] stops the walk.
+//! - **The index's lifetime.** Upstream keeps one [`WorkspaceFileSearch`] per Agent, rebuilds it
+//!   when a tool result invalidates it, and keeps answering from stale entries while the rebuild
+//!   runs. [`register_file_reference_methods`] owns that per-agent map. [`Config::max_entries`]
+//!   still bounds the walk.
 //! - **Cancellation.** Upstream threads an `AbortSignal` through every `readdir`. [`CancellationToken`](girder_core::CancellationToken)
 //!   is checked at the same points the signal was (`throwIfAborted` before and after each directory,
 //!   and before each entry), so a cancelled call stops where upstream's would.
@@ -83,9 +82,9 @@
 //! and the `pub use`. Library items are spelled `girder_core::…` because the test binary compiles
 //! this exact file by `#[path]`, where a bare `crate::` would name the *test* crate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
@@ -459,14 +458,16 @@ pub fn format_file_mention(candidate: &Candidate, preserve_quote: bool) -> Optio
 
 /// A bounded fuzzy index over one workspace root.
 ///
-/// Not a service and not a cache by default: [`list`](Self::list) walks the tree when a bare query
-/// needs the index. A caller that wants upstream's stale-while-rebuilding behaviour wraps this, which
-/// is what upstream's own per-Agent map does.
-#[derive(Clone, Debug)]
+/// A bounded fuzzy index over one workspace root.
+///
+/// [`list`](Self::list) walks the tree when a bare query needs the index. The per-agent cache keeps
+/// one instance so a later keystroke reuses the settled entries until [`invalidate`](Self::invalidate).
+#[derive(Debug)]
 pub struct WorkspaceFileSearch {
     root: PathBuf,
     config: Config,
     excluded: BTreeSet<String>,
+    cached_index: Mutex<Option<Vec<Candidate>>>,
 }
 
 impl WorkspaceFileSearch {
@@ -482,7 +483,16 @@ impl WorkspaceFileSearch {
             root: root.into(),
             config,
             excluded,
+            cached_index: Mutex::new(None),
         })
+    }
+
+    /// Drops the settled index so the next bare query rebuilds it.
+    pub fn invalidate(&self) {
+        *self
+            .cached_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The config this index was built with.
@@ -502,34 +512,47 @@ impl WorkspaceFileSearch {
     /// filtered by the text after it, and a query that does not is a ranked search over the index.
     /// The empty query lists the root.
     ///
-    /// # Errors
+    /// Ranked path candidates, treating an unreadable root as empty.
     ///
-    /// Nothing. An unreadable root, a directory outside the root, and a missing subdirectory all
-    /// produce an empty list: completion is advisory, and upstream makes the same choice.
+    /// Prefer [`try_list`](Self::try_list) on the Remote path: an unreadable root is fatal there.
     #[must_use]
     pub fn list(&self, raw_query: &str, cancel: &CancellationToken) -> Vec<Candidate> {
+        self.try_list(raw_query, cancel).unwrap_or_default()
+    }
+
+    /// Ranked path candidates.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable workspace root. Upstream refuses to publish an empty index over a root it
+    /// could not read. A cancelled call returns an empty list rather than an error.
+    pub fn try_list(
+        &self,
+        raw_query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Candidate>, String> {
         if cancel.is_cancelled() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // Windows separators are normalised before anything else, so `src\ma` behaves as `src/ma`.
         let query = raw_query.replace('\\', "/");
         match query.rfind('/') {
-            None if query.is_empty() => self.list_directory("", "", cancel),
+            None if query.is_empty() => Ok(self.list_directory("", "", cancel)),
             None => {
-                let indexed = self.index(cancel);
-                rank(
+                let indexed = self.index(cancel)?;
+                Ok(rank(
                     indexed
                         .into_iter()
                         .filter(|candidate| visible_for_global_query(&candidate.path, &query))
                         .collect(),
                     &query,
                     self.config.max_results,
-                )
+                ))
             }
             Some(slash) => {
                 let directory = query.get(..=slash).unwrap_or_default();
                 let fragment = query.get(slash + 1..).unwrap_or_default();
-                self.list_directory(directory, fragment, cancel)
+                Ok(self.list_directory(directory, fragment, cancel))
             }
         }
     }
@@ -624,7 +647,15 @@ impl WorkspaceFileSearch {
     /// than the budget. Upstream's claim is documented in its own test: `maxEntries` below the number
     /// of root entries yields nothing, because the root's own listing fills the budget before any
     /// subdirectory is queued.
-    fn index(&self, cancel: &CancellationToken) -> Vec<Candidate> {
+    fn index(&self, cancel: &CancellationToken) -> Result<Vec<Candidate>, String> {
+        if let Some(cached) = self
+            .cached_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(cached);
+        }
         let mut indexed: Vec<Candidate> = Vec::new();
         let mut queue: Vec<(PathBuf, String)> = vec![(self.root.clone(), String::new())];
         let mut cursor = 0;
@@ -643,7 +674,12 @@ impl WorkspaceFileSearch {
             let entries = if is_root {
                 match read_root(&absolute) {
                     Ok(entries) => entries,
-                    Err(()) => return Vec::new(),
+                    Err(()) => {
+                        return Err(format!(
+                            "workspace root `{}` cannot be read",
+                            absolute.display()
+                        ));
+                    }
                 }
             } else {
                 read_sorted(&absolute, cancel)
@@ -671,7 +707,47 @@ impl WorkspaceFileSearch {
                 }
             }
         }
-        indexed
+        *self
+            .cached_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(indexed.clone());
+        Ok(indexed)
+    }
+}
+
+struct CachedSearch {
+    cwd: PathBuf,
+    search: WorkspaceFileSearch,
+}
+
+fn search_cache() -> &'static Mutex<HashMap<String, CachedSearch>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedSearch>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drops the per-agent file index after a tool result or a working-directory change.
+pub fn invalidate_file_search(agent_id: &str) {
+    if let Some(cached) = search_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(agent_id)
+    {
+        cached.search.invalidate();
+    }
+}
+
+fn cached_search(agent_id: &str, root: PathBuf) -> Result<(), String> {
+    let mut cache = search_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match cache.get(agent_id) {
+        Some(cached) if cached.cwd == root => Ok(()),
+        _ => {
+            let search = WorkspaceFileSearch::new(root.clone(), Config::default())
+                .map_err(|error| error.message().to_owned())?;
+            cache.insert(agent_id.to_owned(), CachedSearch { cwd: root, search });
+            Ok(())
+        }
     }
 }
 
@@ -966,24 +1042,38 @@ where
         let resolver = Arc::clone(&resolver);
         Box::pin(async move {
             let request = parse_request(&call.args)?;
+            let cancel = girder_core::api::remote::call_cancel();
+            if cancel.is_cancelled() {
+                return Err(RemoteError::Failed(
+                    "fileReferences.list was cancelled".to_owned(),
+                ));
+            }
             let Some(root) = resolver(&request.agent_id) else {
-                return Ok(json!({ "candidates": Vec::<Value>::new() }));
+                return Ok(Value::Array(Vec::new()));
             };
-            // A malformed config is a deployment error, and the honest report is the one upstream's
-            // constructor makes: a message naming the rule, not an empty completion list.
-            let search = WorkspaceFileSearch::new(root, Config::default()).map_err(|error| {
+            cached_search(&request.agent_id, root).map_err(|error| {
                 RemoteError::Failed(format!(
-                    "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {}",
-                    error.message()
+                    "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
                 ))
             })?;
-            let cancel = CancellationToken::new();
-            let candidates: Vec<Value> = search
-                .list(&request.query, &cancel)
+            let cache = search_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(cached) = cache.get(&request.agent_id) else {
+                return Ok(Value::Array(Vec::new()));
+            };
+            let candidates: Vec<Value> = cached
+                .search
+                .try_list(&request.query, &cancel)
+                .map_err(|error| {
+                    RemoteError::Failed(format!(
+                        "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
+                    ))
+                })?
                 .iter()
                 .map(Candidate::to_value)
                 .collect();
-            Ok(json!({ "candidates": candidates }))
+            Ok(Value::Array(candidates))
         })
     });
 }
@@ -1004,5 +1094,11 @@ pub fn list(root: &Path, request: &ListRequest) -> Result<Vec<Candidate>, Remote
             error.message()
         ))
     })?;
-    Ok(search.list(&request.query, &CancellationToken::new()))
+    search
+        .try_list(&request.query, &CancellationToken::new())
+        .map_err(|error| {
+            RemoteError::Failed(format!(
+                "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
+            ))
+        })
 }

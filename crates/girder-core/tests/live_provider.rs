@@ -92,6 +92,7 @@ async fn the_model_can_request_a_tool() {
             "properties": { "text": { "type": "string" } },
             "required": ["text"]
         }),
+        defer_loading: false,
     }])
     .with_max_tokens(256);
 
@@ -131,6 +132,7 @@ async fn a_tool_result_is_accepted_by_the_real_api() {
         name: "echo".to_owned(),
         description: "Repeats its input".to_owned(),
         parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+        defer_loading: false,
     }])
     .with_max_tokens(256);
 
@@ -174,6 +176,7 @@ async fn a_tool_result_is_accepted_by_the_real_api() {
         name: "echo".to_owned(),
         description: "Repeats its input".to_owned(),
         parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+        defer_loading: false,
     }])
     .with_max_tokens(256);
 

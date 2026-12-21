@@ -506,6 +506,7 @@ fn boundaries_and_settings_and_prompts_contribute_no_text() {
         SessionEvent::DeveloperMessage {
             turn: 1,
             step: 1,
+            header_seq: None,
             message: ChatMessage::user(
                 girder_core::MessageId::new("d").expect("the fixture message id is legal"),
                 "tool added",

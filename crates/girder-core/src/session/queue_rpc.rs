@@ -29,11 +29,9 @@
 //!    only writer happens to drain everything" is a property of today's call sites rather than of the
 //!    type, the mutation also verifies the entry it replaced and undoes itself when it was not the
 //!    one asked for — see [`replace_pending`].
-//! 2. **The edit is not durable.** Upstream records a queue mutation as an `agent/inbox/spliced`
-//!    event. [`crate::session::SessionEvent`] has no such variant, so this module has nothing to
-//!    append to: the change lives in the live agent's memory and a restart loses it. Inventing an
-//!    event here would put a shape in every session log that no reader understands, so the gap is
-//!    reported instead (see [`QueueError::NoLiveAgent`]) and left for the log layer to close.
+//! 2. **The edit is durable.** Each splice is appended as `agent/inbox/spliced`. A restart folds
+//!    those events back into the inbox. [`QueueError::NoLiveAgent`] remains for a session that has
+//!    never been resumed in this process.
 //! 3. **`steer` moves the item onto the next step.** That is the queue [`crate::Agent::steer`]
 //!    drains between model steps. The item is removed from the next-turn queue first, because the
 //!    inbox rejects an id that is still queued. An item already on the next step is left there.
@@ -221,12 +219,12 @@ pub enum QueueError {
         session_id: String,
     },
 
-    /// The session exists but has no live agent, so it has no pending queue.
+    /// The session exists but has no live agent, so it has no pending queue in this process.
     ///
-    /// A refusal rather than a silent success: this build keeps pending input in memory only, and a
-    /// client told "accepted" would believe an edit had landed that nothing holds.
+    /// A refusal rather than a silent success: resume the agent so the durable inbox can be folded
+    /// before a client edits it.
     #[error(
-        "session `{session_id}` has no live agent, and this build keeps pending input in memory only, so it has nothing queued to change"
+        "session `{session_id}` has no live agent, so it has nothing queued to change until the agent is resumed"
     )]
     NoLiveAgent {
         /// The session that was asked for.
@@ -443,6 +441,11 @@ async fn update_queue(
         }
     }
 
+    agent
+        .flush_inbox()
+        .await
+        .map_err(|error| RemoteError::Failed(error.to_string()))?;
+
     // Upstream's receipt: an acknowledgement, not a copy of the queue. A client that rendered the
     // changed item would be rendering the content it just sent, and one that needed the queue would
     // read it through the session projection instead of inferring it from this reply.
@@ -542,10 +545,13 @@ fn steer_pending(
             .into_remote()
         })?;
     replace_pending(agent, target, index, item_id, None).map_err(QueueError::into_remote)?;
-    if let Err(error) = agent.splice_inbox(&Splice::append(
-        InboxTarget::NextStep,
-        vec![message.clone()],
-    )) {
+    let start = agent.inbox_state().next_step().len();
+    if let Err(error) = agent.splice_inbox(&Splice {
+        target: InboxTarget::NextStep,
+        start,
+        removed: 0,
+        inserted: vec![message.clone()],
+    }) {
         let _ = agent.splice_inbox(&Splice::append(target, vec![message]));
         return Err(QueueError::Inbox {
             reason: error.to_string(),

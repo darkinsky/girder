@@ -136,11 +136,11 @@ pub use api::remote::{
     SessionEventsPage, SessionHeaderMeta, SessionHistoryRecord, SessionListValue,
     SessionPageRequest, SessionPromptRequest, SessionPromptValue, SessionRecord, SessionSummary,
     StreamOpen, StreamYield, bind_session_places, bind_session_places_with_bus,
-    bind_session_places_with_bus_and_archive, declared_gaps, default_registry,
+    bind_session_places_with_bus_and_archive, call_cancel, declared_gaps, default_registry,
     register_attachment_method, register_command_methods, register_job_methods,
     register_model_catalog, register_projection_methods, register_select_model,
     register_session_methods, register_workspace_methods, registered_method_names,
-    registry_with_routes, registry_with_runtime,
+    registry_with_routes, registry_with_runtime, with_call_cancel,
 };
 pub use api::remote_access::{
     CallRequest as AccessCallRequest, MethodAccessResolver, NO_ALLOW, RESOURCE_INVALID,
@@ -237,6 +237,8 @@ pub use core::agent::{
     ModelSelectionView, SelectionError, SelectionSource, inbox_changes,
     validate as validate_model_selection,
 };
+pub use core::agent_default_model::AgentDefaultModel;
+pub use core::initiator::{current_initiator, require_initiator, with_initiator};
 pub use core::agent_loop::{
     AgentErrorNotice, AgentErrorPayload, AgentPreStep, AgentPreStepArgs, AgentRequest,
     AgentRequestArgs, AgentRequestConfig, AgentRunStatus, AgentStatusNotice, AgentStatusPayload,
@@ -283,9 +285,10 @@ pub use core::surface::{
     validate_surface_metadata,
 };
 pub use core::system_prompt::{
+    AssembledContext as PromptAssembledContext, AssembledSection as PromptAssembledSection,
     CommittedSections as PromptCommittedSections,
     ContextSnapshotSection as PromptContextSnapshotSection, ContextSpec as PromptContextSpec,
-    Parts as PromptParts, PromptError, Registry as PromptRegistry,
+    Parts as PromptParts, PromptError, PromptPresentation, Registry as PromptRegistry,
     ScopedRegistry as ScopedPromptRegistry, SectionSpec as PromptSectionSpec,
     assemble as assemble_prompt, context_order as prompt_context_order, contribute_dev_context,
     contribute_mounted, contribute_persona, join_context_sections,
@@ -295,9 +298,11 @@ pub use core::tool_result_pruning::{
     Presentation, apply as apply_pruning, decide as decide_pruning,
 };
 pub use core::tools::{
-    PostExecuteArgs, PostToolDecision, PreToolDecision, ToolBody, ToolDefinition, ToolError,
-    ToolExecute, ToolExecution, ToolPostExecute, ToolPreExecute, ToolRegistry, ToolRegistryView,
-    ToolResult, ToolRunContext, ToolValue, ToolsKey,
+    PostExecuteArgs, PostToolDecision, PreToolDecision, RUN_CODE_NAME, ResolvedToolSet, ToolBody,
+    TOOL_ORDER_REST, ToolDefinition, ToolError, ToolExecute, ToolExecution, ToolExecutorKind,
+    ToolPostExecute, ToolPreExecute, ToolPtcDispatchLog, ToolRegistry, ToolRegistryError,
+    ToolRegistryView, ToolRestriction, ToolResult, ToolRunContext, ToolValue, ToolsKey,
+    NestedToolDispatch,
 };
 pub use credentials::account::{ModelSignInRequired, SessionExpired};
 pub use credentials::permission_presets_rpc::PermissionPresetsCatalogChanged;
@@ -437,7 +442,7 @@ pub use llm::token_meter::{
 pub use llm::{
     AssembleError, AssistantMessage, ChunkStream, ContentBlock, FinishReason, ImageContentRef,
     ImageOriginalDimensions, LlmError, LlmKey, LlmProvider, LlmRequest, Message, Role, StreamChunk,
-    TokenUsage, ToolSchema,
+    TokenUsage, ToolSchema, ToolUpdate,
 };
 pub use lsp::stdio::{
     commands_present as lsp_commands_present, discover_registry as discover_lsp_registry,
@@ -475,7 +480,10 @@ pub use ptc::policy::{
     Decision as PtcDecision, ExecRequest, Limits as PtcLimits, Policy as PtcPolicy,
 };
 pub use ptc::pool::{PoolConfig, PoolError, PooledWorker, WorkerPool};
-pub use ptc::tools::register_run_code_tool;
+pub use ptc::tools::{
+    PtcConfig, create_run_code_tool, register_run_code_tool, require_typescript_runtime,
+    reset_ptc_environment,
+};
 pub use sandbox::path::{Sandbox as PathSandbox, SandboxError, Verdict as SandboxVerdict};
 pub use sandbox::policy::{
     ConfineError as SandboxConfineError, ConfinedArgv, ESCALATION_TARGETS, EscalationApproval,
@@ -529,7 +537,8 @@ pub use session::lifecycle_rpc::{
 };
 pub use session::message::{
     CONTEXT_SUMMARY_MAX_CHARS, ContextForm, ContextSnapshotSection, Message as ChatMessage,
-    MessageError, MessageSource, Role as ChatRole, bound_context_summary, check_history,
+    MessageError, MessageSource, Role as ChatRole, SystemPromptSection, bound_context_summary,
+    check_history,
 };
 pub use session::migration::{
     FormatVersion, Migration, MigrationError, Migrator, detect as detect_format,

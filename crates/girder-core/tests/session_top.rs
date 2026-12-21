@@ -111,7 +111,7 @@ fn system_message() -> SessionEvent {
     SessionEvent::SystemMessage {
         turn: 1,
         step: 1,
-        message: chat(MessageSource::SystemPrompt, vec![text_block("prompt")]),
+        message: chat(MessageSource::system_prompt(), vec![text_block("prompt")]),
     }
 }
 

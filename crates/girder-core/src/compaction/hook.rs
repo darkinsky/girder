@@ -344,6 +344,9 @@ pub fn message_cost(message: &ChatMessage) -> usize {
             } => name.len() + arguments.len(),
             ContentBlock::Image { attachment } => attachment.len(),
             ContentBlock::File { attachment } => attachment.len(),
+            ContentBlock::ToolAddition { tool_name } | ContentBlock::ToolRemoval { tool_name } => {
+                tool_name.len()
+            }
         })
         .sum()
 }

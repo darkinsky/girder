@@ -105,8 +105,19 @@ fn system_prompt_scope_chain_and_admission_supersession() {
     assert_eq!(third.len(), 1);
     let encoded = serde_json::to_value(&third[0]).unwrap();
     assert_eq!(encoded["type"], "system/message");
-    let text = encoded["message"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Switching to complete mode."), "{text}");
+    let text = encoded["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(
+        text.contains(
+            "From this point onward, the following complete system prompt replaces all earlier system-prompt sections."
+        ),
+        "{text}"
+    );
     assert!(text.contains("Complete mode active."), "{text}");
 }
 

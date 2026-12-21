@@ -32,7 +32,7 @@ pub mod rpc;
 
 pub use file::{
     FileStore, PromptReceiptGuard, StagedAttachment, StagedUploadRegistry, StoredFileRef,
-    StoredImageMeta, image_dimensions,
+    StoredImageMeta, environment_root, image_dimensions,
 };
 pub use normalize::{
     DEFAULT_NORMALIZED_MAX_BYTES, DEFAULT_NORMALIZED_MAX_DIMENSION, DEFAULT_NORMALIZED_MAX_PIXELS,

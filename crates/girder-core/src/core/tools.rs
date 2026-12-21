@@ -487,6 +487,8 @@ pub struct ToolDefinition {
     /// This is never shown to the model -- [`Self::schema`] does not carry it. It describes how the
     /// harness schedules, which is not a fact the model can use or should be able to influence.
     pub is_concurrency_safe: Option<ConcurrencyClassifier>,
+    /// Requests deferred loading of this tool into model context. Upstream `deferLoading`.
+    pub defer_loading: bool,
 }
 
 impl std::fmt::Debug for ToolDefinition {
@@ -521,7 +523,15 @@ impl ToolDefinition {
             call_kind: None,
             execute,
             is_concurrency_safe: None,
+            defer_loading: false,
         }
+    }
+
+    /// Marks this tool as deferred until a later `tool-addition` activates it.
+    #[must_use]
+    pub fn deferred(mut self) -> Self {
+        self.defer_loading = true;
+        self
     }
 
     /// Attaches an `output.schema` gate checked at registration.
@@ -579,6 +589,7 @@ impl ToolDefinition {
             name: self.name.clone(),
             description: self.description.clone(),
             parameters: self.parameters.clone(),
+            defer_loading: self.defer_loading,
         }
     }
 }
@@ -612,14 +623,110 @@ pub enum ToolError {
     },
 }
 
+/// Reserved PTC presentation transport. Upstream `RUN_CODE_NAME`.
+pub const RUN_CODE_NAME: &str = "run_code";
+
+/// Which executor a registry currently offers the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolExecutorKind {
+    /// Native schemas for every visible tool.
+    #[default]
+    Native,
+    /// Exclusive `run_code`; other tools live in the generated SDK.
+    Ptc,
+    /// The previously selected executor unloaded. Fail-closed: no fallback.
+    Unavailable,
+}
+
+/// Allow/deny mask for one agent. Upstream `tools.restrict`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolRestriction {
+    /// Keep only these names, when set.
+    pub allow: Option<Vec<String>>,
+    /// Remove these names, when set.
+    pub deny: Option<Vec<String>>,
+}
+
+/// Why a restriction or executor change was refused.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ToolRegistryError {
+    /// `restrict({})` is a no-op and is refused.
+    #[error("tools.restrict() is a no-op: pass `allow` and/or `deny`")]
+    EmptyRestriction,
+    /// The reserved PTC transport cannot be named in a restriction.
+    #[error("tools.restrict() cannot name reserved PTC mode presentation transport \"run_code\"")]
+    ReservedTransport,
+    /// A restriction named a tool that is not registered.
+    #[error("tools.restrict() names unknown tool `{0}`")]
+    UnknownTool(String),
+    /// The selected executor is missing or unloaded.
+    #[error("the selected tool executor is unavailable")]
+    ExecutorUnavailable,
+}
+
+/// A monotonic deny evaluated after pre-execute. Upstream `tools.guard`.
+pub type ToolGuard = Arc<dyn Fn(&ToolExecution) -> Option<String> + Send + Sync>;
+
+/// Step-level admission of tools whose `when` predicate passed. Upstream `ResolvedToolSet`.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedToolSet {
+    admitted: std::collections::BTreeSet<String>,
+    closed: bool,
+}
+
+impl ResolvedToolSet {
+    /// Whether `name` was admitted for this step.
+    #[must_use]
+    pub fn admits(&self, name: &str) -> bool {
+        !self.closed && self.admitted.contains(name)
+    }
+
+    /// Releases the selection. Later lookups return nothing.
+    pub fn dispose(&mut self) {
+        self.closed = true;
+        self.admitted.clear();
+    }
+}
+
+/// Optional per-registration activation. Upstream `when`.
+pub type ToolActivation = Arc<dyn Fn(&ToolExecution) -> bool + Send + Sync>;
+
 /// The registry of available tools.
 ///
 /// A `BTreeMap` so `schemas()` is deterministic: two runs with the same tools must send the model
 /// the same schema order, or prompt caching and snapshot tests both become flaky.
-#[derive(Default)]
+///
+/// Aligns with upstream `packages/core/tools`: restrict, guard, resolve, and executor selection
+/// without Cordis scope layers. Restrictions and executor choice are keyed by agent id.
 pub struct ToolRegistry {
     tools: std::sync::Mutex<BTreeMap<String, Arc<ToolDefinition>>>,
+    activations: std::sync::Mutex<BTreeMap<String, ToolActivation>>,
+    restrictions: std::sync::Mutex<BTreeMap<String, Vec<ToolRestriction>>>,
+    guards: std::sync::Mutex<Vec<ToolGuard>>,
+    executor: std::sync::Mutex<ToolExecutorKind>,
+    scoped_executors: std::sync::Mutex<BTreeMap<String, ToolExecutorKind>>,
+    tool_order: std::sync::Mutex<Option<Vec<String>>>,
+    /// Reserved PTC transport. Kept outside the capability map so `register` cannot shadow it.
+    run_code: std::sync::Mutex<Option<Arc<ToolDefinition>>>,
 }
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self {
+            tools: std::sync::Mutex::new(BTreeMap::new()),
+            activations: std::sync::Mutex::new(BTreeMap::new()),
+            restrictions: std::sync::Mutex::new(BTreeMap::new()),
+            guards: std::sync::Mutex::new(Vec::new()),
+            executor: std::sync::Mutex::new(ToolExecutorKind::Native),
+            scoped_executors: std::sync::Mutex::new(BTreeMap::new()),
+            tool_order: std::sync::Mutex::new(None),
+            run_code: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+/// Reserved [`ToolRegistry::set_tool_order`] marker for unlisted tools.
+pub const TOOL_ORDER_REST: &str = "<unlisted-tools>";
 
 impl ToolRegistry {
     /// Creates an empty registry.
@@ -628,8 +735,281 @@ impl ToolRegistry {
         Self::default()
     }
 
+    /// Sets presentation order. Upstream `systemPrompt.toolOrder`.
+    ///
+    /// # Errors
+    ///
+    /// Duplicate names, a missing [`TOOL_ORDER_REST`] marker, and unknown registered names are refused.
+    pub fn set_tool_order(&self, order: Vec<String>) -> Result<(), ToolRegistryError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &order {
+            if !seen.insert(name.clone()) {
+                return Err(ToolRegistryError::UnknownTool(name.clone()));
+            }
+        }
+        if !seen.contains(TOOL_ORDER_REST) {
+            return Err(ToolRegistryError::UnknownTool(TOOL_ORDER_REST.to_owned()));
+        }
+        let known = self.lock();
+        for name in &order {
+            if name != TOOL_ORDER_REST && !known.contains_key(name) {
+                return Err(ToolRegistryError::UnknownTool(name.clone()));
+            }
+        }
+        drop(known);
+        *self
+            .tool_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(order);
+        Ok(())
+    }
+
+    fn order_schemas(&self, mut schemas: Vec<ToolSchema>) -> Vec<ToolSchema> {
+        let order = self
+            .tool_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(order) = order else {
+            return schemas;
+        };
+        let listed: std::collections::BTreeSet<&str> = order.iter().map(String::as_str).collect();
+        let rest: Vec<ToolSchema> = schemas
+            .iter()
+            .filter(|schema| !listed.contains(schema.name.as_str()))
+            .cloned()
+            .collect();
+        let mut ordered = Vec::new();
+        for name in order {
+            if name == TOOL_ORDER_REST {
+                ordered.extend(rest.clone());
+            } else if let Some(schema) = schemas.iter().find(|schema| schema.name == name) {
+                ordered.push(schema.clone());
+            }
+        }
+        schemas.clear();
+        ordered
+    }
+
+    /// Selects the deployment-default executor.
+    pub fn set_executor(&self, kind: ToolExecutorKind) {
+        *self
+            .executor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = kind;
+    }
+
+    /// Selects an executor for one agent. Unloading later leaves that agent unavailable.
+    pub fn set_executor_for(&self, agent_id: &str, kind: ToolExecutorKind) {
+        self.scoped_executors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.to_owned(), kind);
+    }
+
+    /// Marks the deployment executor unloaded. Does not fall back to the other executor.
+    pub fn unload_executor(&self) {
+        self.set_executor(ToolExecutorKind::Unavailable);
+    }
+
+    /// Marks one agent's executor unloaded. Does not fall back to the deployment executor.
+    pub fn unload_executor_for(&self, agent_id: &str) {
+        self.set_executor_for(agent_id, ToolExecutorKind::Unavailable);
+    }
+
+    /// The executor this agent currently sees.
+    ///
+    /// A deployment or agent unload is fail-closed: the other executor is never selected as a
+    /// fallback.
+    #[must_use]
+    pub fn executor_for(&self, agent_id: Option<&str>) -> ToolExecutorKind {
+        let deployment = *self
+            .executor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deployment == ToolExecutorKind::Unavailable {
+            return ToolExecutorKind::Unavailable;
+        }
+        if let Some(agent_id) = agent_id
+            && let Some(kind) = self
+                .scoped_executors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(agent_id)
+                .copied()
+        {
+            return kind;
+        }
+        deployment
+    }
+
+    /// Maps a session preset onto an executor. `ptc` / `code` select PTC; `native` selects native.
+    /// Other presets leave the deployment default in place.
+    #[must_use]
+    pub fn executor_for_preset(preset: Option<&str>) -> Option<ToolExecutorKind> {
+        match preset.map(str::trim).filter(|id| !id.is_empty()) {
+            Some("ptc" | "code") => Some(ToolExecutorKind::Ptc),
+            Some("native") => Some(ToolExecutorKind::Native),
+            _ => None,
+        }
+    }
+
+    /// Restricts visible tools for one agent.
+    ///
+    /// # Errors
+    ///
+    /// Empty filters, unknown names, and the reserved `run_code` transport are refused.
+    pub fn restrict(
+        &self,
+        agent_id: &str,
+        filter: ToolRestriction,
+    ) -> Result<(), ToolRegistryError> {
+        if filter.allow.is_none() && filter.deny.is_none() {
+            return Err(ToolRegistryError::EmptyRestriction);
+        }
+        let names: Vec<&str> = filter
+            .allow
+            .iter()
+            .flatten()
+            .chain(filter.deny.iter().flatten())
+            .map(String::as_str)
+            .collect();
+        if names.contains(&RUN_CODE_NAME) {
+            return Err(ToolRegistryError::ReservedTransport);
+        }
+        let known = self.lock();
+        for name in names {
+            if !known.contains_key(name) {
+                return Err(ToolRegistryError::UnknownTool(name.to_owned()));
+            }
+        }
+        drop(known);
+        self.restrictions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(agent_id.to_owned())
+            .or_default()
+            .push(filter);
+        Ok(())
+    }
+
+    /// Registers a monotonic deny.
+    pub fn guard(&self, guard: ToolGuard) {
+        self.guards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(guard);
+    }
+
+    /// First guard denial, if any.
+    #[must_use]
+    pub fn check_guards(&self, execution: &ToolExecution) -> Option<String> {
+        self.guards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find_map(|guard| guard(execution))
+    }
+
+    /// Attaches a step-level `when` predicate to a registered tool.
+    pub fn set_activation(&self, name: &str, when: ToolActivation) {
+        self.activations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_owned(), when);
+    }
+
+    /// Resolves the tools admitted for one step.
+    #[must_use]
+    pub fn resolve(&self, agent_id: &str, probe: &ToolExecution) -> ResolvedToolSet {
+        let activations = self
+            .activations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut admitted = std::collections::BTreeSet::new();
+        for name in self.visible_names(Some(agent_id)) {
+            let enabled = activations
+                .get(&name)
+                .is_none_or(|when| when(probe));
+            if enabled {
+                admitted.insert(name);
+            }
+        }
+        ResolvedToolSet {
+            admitted,
+            closed: false,
+        }
+    }
+
+    fn visible_names(&self, agent_id: Option<&str>) -> Vec<String> {
+        let tools = self.lock();
+        let mut names: Vec<String> = tools.keys().cloned().collect();
+        drop(tools);
+        if let Some(agent_id) = agent_id {
+            let restrictions = self
+                .restrictions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(filters) = restrictions.get(agent_id) {
+                for filter in filters {
+                    if let Some(allow) = &filter.allow {
+                        names.retain(|name| allow.iter().any(|allowed| allowed == name));
+                    }
+                    if let Some(deny) = &filter.deny {
+                        names.retain(|name| !deny.iter().any(|denied| denied == name));
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    fn visible_to(&self, agent_id: Option<&str>, name: &str) -> bool {
+        self.visible_names(agent_id)
+            .iter()
+            .any(|visible| visible == name)
+    }
+
+    /// Schemas the model sees for one agent, honouring executor selection.
+    #[must_use]
+    pub fn schemas_for(&self, agent_id: Option<&str>) -> Vec<ToolSchema> {
+        match self.executor_for(agent_id) {
+            ToolExecutorKind::Unavailable => Vec::new(),
+            ToolExecutorKind::Ptc => self
+                .get(RUN_CODE_NAME)
+                .map(|tool| vec![tool.schema()])
+                .unwrap_or_default(),
+            ToolExecutorKind::Native => self.order_schemas(
+                self.visible_names(agent_id)
+                    .into_iter()
+                    .filter(|name| name != RUN_CODE_NAME)
+                    .filter_map(|name| self.get(&name).map(|tool| tool.schema()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Definitions visible to a PTC program (end-capability tools, never `run_code`).
+    #[must_use]
+    pub fn sdk_definitions(&self, agent_id: Option<&str>) -> Vec<Arc<ToolDefinition>> {
+        self.visible_names(agent_id)
+            .into_iter()
+            .filter(|name| name != RUN_CODE_NAME)
+            .filter_map(|name| self.get(&name))
+            .collect()
+    }
+
     /// Drops a tool. Returns whether one was registered under `name`.
     pub fn remove(&self, name: &str) -> bool {
+        if name == RUN_CODE_NAME {
+            return self
+                .run_code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .is_some();
+        }
         self.lock().remove(name).is_some()
     }
 
@@ -643,6 +1023,12 @@ impl ToolRegistry {
     /// (upstream `assertObjectJsonSchema`); a rejected schema leaves the previous registration
     /// untouched and logs the refusal.
     pub fn register(&self, tool: ToolDefinition) {
+        if tool.name == RUN_CODE_NAME {
+            eprintln!(
+                "tool `{RUN_CODE_NAME}` refused: reserved for the PTC mode presentation transport"
+            );
+            return;
+        }
         if let Some(schema) = &tool.output_schema {
             if let Err(error) = crate::core::surface_tail::assert_object_schema(schema) {
                 eprintln!(
@@ -655,16 +1041,47 @@ impl ToolRegistry {
         self.lock().insert(tool.name.clone(), Arc::new(tool));
     }
 
+    /// Installs the reserved `run_code` transport. Upstream keeps it outside registered capabilities.
+    pub fn register_run_code_transport(&self, tool: ToolDefinition) {
+        if tool.name != RUN_CODE_NAME {
+            eprintln!(
+                "run_code transport refused: expected `{RUN_CODE_NAME}`, got `{}`",
+                tool.name
+            );
+            return;
+        }
+        *self
+            .run_code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(tool));
+    }
+
     /// Looks up a tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<ToolDefinition>> {
+        if name == RUN_CODE_NAME {
+            return self
+                .run_code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
         self.lock().get(name).cloned()
     }
 
-    /// Every tool's schema, in name order.
+    /// Looks up a tool visible to `agent_id`, honouring restrictions.
+    #[must_use]
+    pub fn get_for(&self, agent_id: Option<&str>, name: &str) -> Option<Arc<ToolDefinition>> {
+        if name != RUN_CODE_NAME && !self.visible_to(agent_id, name) {
+            return None;
+        }
+        self.get(name)
+    }
+
+    /// Every tool's schema, in name order, for the deployment-default executor.
     #[must_use]
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        self.lock().values().map(|tool| tool.schema()).collect()
+        self.schemas_for(None)
     }
 
     /// Number of registered tools.
@@ -718,6 +1135,46 @@ pub trait ToolRegistryView: Send + Sync {
     fn get(&self, name: &str) -> Option<Arc<ToolDefinition>>;
     /// Every tool's schema, in name order.
     fn schemas(&self) -> Vec<ToolSchema>;
+    /// Schemas visible to one agent. Defaults to [`Self::schemas`].
+    fn schemas_for(&self, _agent_id: &str) -> Vec<ToolSchema> {
+        self.schemas()
+    }
+    /// Lookup honouring per-agent restrictions. Defaults to [`Self::get`].
+    fn get_for(&self, _agent_id: &str, name: &str) -> Option<Arc<ToolDefinition>> {
+        self.get(name)
+    }
+    /// Guard denial, when the registry implements guards.
+    fn check_guards(&self, _execution: &ToolExecution) -> Option<String> {
+        None
+    }
+    /// Current executor. Defaults to native.
+    fn executor_for(&self, _agent_id: Option<&str>) -> ToolExecutorKind {
+        ToolExecutorKind::Native
+    }
+    /// PTC SDK definitions. Defaults to every registered tool except `run_code`.
+    fn sdk_definitions(&self, _agent_id: Option<&str>) -> Vec<Arc<ToolDefinition>> {
+        Vec::new()
+    }
+    /// Step-level admission. `None` means the view does not implement `when` activation.
+    fn resolve_step(&self, _agent_id: &str, _probe: &ToolExecution) -> Option<ResolvedToolSet> {
+        None
+    }
+    /// Restricts one agent's visible tools. Default views ignore the request.
+    fn restrict_agent(
+        &self,
+        _agent_id: &str,
+        _filter: ToolRestriction,
+    ) -> Result<(), ToolRegistryError> {
+        Ok(())
+    }
+    /// Selects an executor for one agent. Default views ignore the request.
+    fn select_executor_for(&self, _agent_id: &str, _kind: ToolExecutorKind) {}
+    /// Unloads one agent's executor without falling back. Default views ignore the request.
+    fn unload_executor_for(&self, _agent_id: &str) {}
+    /// Installs the reserved `run_code` transport when PTC is selected.
+    fn ensure_ptc_transport(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl ToolRegistryView for ToolRegistry {
@@ -727,6 +1184,56 @@ impl ToolRegistryView for ToolRegistry {
 
     fn schemas(&self) -> Vec<ToolSchema> {
         Self::schemas(self)
+    }
+
+    fn schemas_for(&self, agent_id: &str) -> Vec<ToolSchema> {
+        ToolRegistry::schemas_for(self, Some(agent_id))
+    }
+
+    fn get_for(&self, agent_id: &str, name: &str) -> Option<Arc<ToolDefinition>> {
+        ToolRegistry::get_for(self, Some(agent_id), name)
+    }
+
+    fn check_guards(&self, execution: &ToolExecution) -> Option<String> {
+        ToolRegistry::check_guards(self, execution)
+    }
+
+    fn executor_for(&self, agent_id: Option<&str>) -> ToolExecutorKind {
+        ToolRegistry::executor_for(self, agent_id)
+    }
+
+    fn sdk_definitions(&self, agent_id: Option<&str>) -> Vec<Arc<ToolDefinition>> {
+        ToolRegistry::sdk_definitions(self, agent_id)
+    }
+
+    fn resolve_step(&self, agent_id: &str, probe: &ToolExecution) -> Option<ResolvedToolSet> {
+        Some(ToolRegistry::resolve(self, agent_id, probe))
+    }
+
+    fn restrict_agent(
+        &self,
+        agent_id: &str,
+        filter: ToolRestriction,
+    ) -> Result<(), ToolRegistryError> {
+        ToolRegistry::restrict(self, agent_id, filter)
+    }
+
+    fn select_executor_for(&self, agent_id: &str, kind: ToolExecutorKind) {
+        ToolRegistry::set_executor_for(self, agent_id, kind);
+    }
+
+    fn unload_executor_for(&self, agent_id: &str) {
+        ToolRegistry::unload_executor_for(self, agent_id);
+    }
+
+    fn ensure_ptc_transport(&self) -> Result<(), String> {
+        crate::ptc::tools::require_typescript_runtime()?;
+        if self.get(RUN_CODE_NAME).is_none() {
+            return Err(
+                "PTC mode requires the reserved `run_code` transport".to_owned(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -766,4 +1273,107 @@ pub struct PostExecuteArgs {
     pub execution: ToolExecution,
     /// What it produced.
     pub result: ToolResult,
+}
+
+tokio::task_local! {
+    /// Nested PTC calls reuse the loop pipeline installed for the outer `run_code`.
+    pub static NESTED_TOOL_DISPATCH: NestedToolDispatch;
+}
+
+/// Durable copy of one nested PTC result. Upstream `tools/ptc-dispatch-log`.
+#[derive(Clone, Debug, Serialize)]
+pub struct PtcDispatchLogArgs {
+    /// Nested call.
+    pub execution: ToolExecution,
+    /// Settled content the program already received.
+    pub content: Vec<crate::llm::ContentBlock>,
+    /// Whether the nested call failed.
+    pub is_error: bool,
+}
+
+/// Waterfall that may rewrite the durable `tool/ptc-dispatch` content.
+pub struct ToolPtcDispatchLog;
+
+impl crate::Waterfall for ToolPtcDispatchLog {
+    const NAME: &'static str = "tools/ptc-dispatch-log";
+    type Args = PtcDispatchLogArgs;
+    type Out = Vec<crate::llm::ContentBlock>;
+}
+
+/// Host callback that runs one nested tool call through the shared pipeline.
+#[derive(Clone)]
+pub struct NestedToolDispatch {
+    inner: Arc<
+        dyn Fn(ToolExecution) -> crate::core::scope::BoxFut<Result<ToolResult, String>>
+            + Send
+            + Sync,
+    >,
+    bus: Option<Arc<crate::core::events::EventBus>>,
+    agent_id: Option<String>,
+}
+
+impl NestedToolDispatch {
+    /// Wraps a pipeline callback.
+    #[must_use]
+    pub fn new(
+        dispatch: impl Fn(ToolExecution) -> crate::core::scope::BoxFut<Result<ToolResult, String>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(dispatch),
+            bus: None,
+            agent_id: None,
+        }
+    }
+
+    /// Attaches the loop bus so nested logs can run `tools/ptc-dispatch-log`.
+    #[must_use]
+    pub fn with_bus(
+        mut self,
+        bus: Arc<crate::core::events::EventBus>,
+        agent_id: impl Into<String>,
+    ) -> Self {
+        self.bus = Some(bus);
+        self.agent_id = Some(agent_id.into());
+        self
+    }
+
+    /// Runs one nested call.
+    pub async fn dispatch(&self, execution: ToolExecution) -> Result<ToolResult, String> {
+        (self.inner)(execution).await
+    }
+
+    /// Lets a listener rewrite the durable nested log. A failed listener keeps the original content.
+    pub async fn shape_dispatch_log(
+        &self,
+        execution: ToolExecution,
+        content: Vec<crate::llm::ContentBlock>,
+        is_error: bool,
+    ) -> Vec<crate::llm::ContentBlock> {
+        let Some(bus) = &self.bus else {
+            return content;
+        };
+        let agent_id = self
+            .agent_id
+            .clone()
+            .unwrap_or_else(|| execution.agent_id.as_str().to_owned());
+        bus.waterfall_scoped::<ToolPtcDispatchLog, _>(
+            crate::core::events::agent_scope(&agent_id),
+            PtcDispatchLogArgs {
+                execution,
+                content,
+                is_error,
+            },
+            |args| Box::pin(async move { args.content }),
+        )
+        .await
+    }
+}
+
+/// The nested dispatcher installed for the current `run_code`, if any.
+#[must_use]
+pub fn nested_dispatch() -> Option<NestedToolDispatch> {
+    NESTED_TOOL_DISPATCH.try_with(Clone::clone).ok()
 }

@@ -150,6 +150,7 @@ fn tools_are_sent_with_an_input_schema() {
         name: "bash".to_owned(),
         description: "run".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
+        defer_loading: false,
     }]);
     let body = provider().body(&request);
 

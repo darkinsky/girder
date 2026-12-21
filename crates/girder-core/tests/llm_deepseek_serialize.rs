@@ -107,13 +107,13 @@ fn user_blocks(content: Vec<ContentBlock>) -> ChatMessage {
 fn system(value: &str) -> ChatMessage {
     message(
         ChatRole::System,
-        MessageSource::SystemPrompt,
+        MessageSource::system_prompt(),
         vec![text(value)],
     )
 }
 
 fn system_blocks(content: Vec<ContentBlock>) -> ChatMessage {
-    message(ChatRole::System, MessageSource::SystemPrompt, content)
+    message(ChatRole::System, MessageSource::system_prompt(), content)
 }
 
 fn developer(content: Vec<ContentBlock>) -> ChatMessage {
@@ -231,6 +231,7 @@ fn tool(name: &str, deferred: bool) -> SerializeTool {
         name: name.to_owned(),
         description: format!("{name} tool"),
         parameters: json!({ "type": "object" }),
+        defer_loading: false,
     };
     if deferred {
         SerializeTool::deferred(schema)
@@ -1301,6 +1302,7 @@ fn bridges_a_durable_llm_request() {
         name: "read".to_owned(),
         description: "Read a file".to_owned(),
         parameters: json!({ "type": "object" }),
+        defer_loading: false,
     }];
     let mut request = LlmRequest::new(MODEL, vec![Message::new(Role::User, vec![text("hello")])])
         .with_system_prompt("policy")

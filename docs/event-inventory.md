@@ -163,6 +163,19 @@ DeepSeek Harness 后端事件契约目录，供 Girder 事件总线与 RPC 转�
 
 `theme/change`、`locale/change`、`slots/changed` —— 纯 UI 通知，不属于后端事件总线。
 
+## MessageSource kinds（会话日志）
+
+Host 把注入上下文写成 user-role 消息，但 `source.kind` 与真人 prompt 分开，这样原生日志能解码、回放也不会把注入算成一轮对话：
+
+| kind | 生产者 |
+|---|---|
+| `user` | 真人 prompt |
+| `runtime-context` | 运行时快照 |
+| `time-context` | `packages/context/time-context` |
+| `tmux-context` | `packages/context/tmux-context` |
+| `agent-instructions` | `packages/context/agent-instructions` |
+| `session-reference` | `packages/context/session-reference` |
+
 ## 实现备注
 
 1. **`waterfall` 是重点**：17 个，其中 `tools/*` 三个构成执行管线。

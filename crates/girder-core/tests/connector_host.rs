@@ -9,8 +9,8 @@ use std::time::Duration;
 use girder_core::api::extra::UplinkInbox;
 use girder_core::api::remote::{RemoteCall, RemoteError, RemoteRegistry, StreamOpen};
 use girder_core::connector::{
-    admit_location, contribute_from, mcp_guidance, mcp_server_description, register_skills,
-    ConnectorConfig, LINEAR_URL, NAMESPACE,
+    ConnectorConfig, LINEAR_URL, NAMESPACE, admit_location, contribute_from, mcp_guidance,
+    mcp_server_description, register_skills,
 };
 use girder_core::connector_oauth::{OAuthClientConfig, OAuthRegistry};
 use serde_json::{Value, json};
@@ -123,7 +123,10 @@ fn locations_are_admitted_only_when_they_can_be_executed_or_fetched() {
         std::fs::write(&bare, b"#!/bin/sh\n").expect("file");
         assert!(admit_location(FEISHU, bare.to_str().expect("utf8")).is_none());
     }
-    assert_eq!(admit_location(FEISHU, &file).as_deref(), Some(file.as_str()));
+    assert_eq!(
+        admit_location(FEISHU, &file).as_deref(),
+        Some(file.as_str())
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -184,8 +187,14 @@ async fn a_configured_mcp_connector_refuses_authorization_without_probing() {
     assert_eq!(accounts.len(), 7);
     assert_eq!(account(&frame, LINEAR)["configured"], true);
     assert_eq!(account(&frame, LINEAR)["display"]["phase"], "disconnected");
-    assert_eq!(account(&frame, LINEAR)["connection"]["transport"], "streamable-http");
-    assert_eq!(account(&frame, LINEAR)["connection"]["toolLoading"], "on-demand");
+    assert_eq!(
+        account(&frame, LINEAR)["connection"]["transport"],
+        "streamable-http"
+    );
+    assert_eq!(
+        account(&frame, LINEAR)["connection"]["toolLoading"],
+        "on-demand"
+    );
     assert_eq!(
         account(&frame, LINEAR)["connection"]["status"]["reason"],
         "missing"
@@ -423,22 +432,28 @@ async fn mcp_connect_puts_the_client_id_in_the_url_and_stores_the_grant() {
         .split('&')
         .next()
         .expect("state value");
-    assert_eq!(oauth.complete_with_code(state, "auth-code-1").unwrap(), "linear");
+    assert_eq!(
+        oauth.complete_with_code(state, "auth-code-1").unwrap(),
+        "linear"
+    );
     let connected = watch
         .until(|view| {
             account(view, LINEAR)["operation"].is_null()
                 && account(view, LINEAR)["connection"]["status"]["state"] == "closed"
         })
         .await;
-    assert_eq!(account(&connected, LINEAR)["display"]["phase"], "unavailable");
+    assert_eq!(
+        account(&connected, LINEAR)["display"]["phase"],
+        "unavailable"
+    );
     assert!(!connected.to_string().contains("super-secret-value"));
     assert!(!connected.to_string().contains("auth-code-1"));
     let record = girder_core::credentials::account::CredentialSource::read_record(
         config.credentials().as_ref(),
         "mcp-client/linear",
     )
-        .expect("store")
-        .expect("grant");
+    .expect("store")
+    .expect("grant");
     assert_eq!(record.kind, "oauth-grant");
     assert_eq!(record.payload["token"]["access_token"], "tok-1");
     let spec = mcp_server_description(girder_core::connector::Kind::Linear, LINEAR_URL)
@@ -467,7 +482,12 @@ async fn prompts_and_entry_skills_follow_the_configured_connectors() {
     contribute_from(&mut quiet, &config, false);
     let quiet_text = quiet.render().expect("quiet");
     assert!(quiet_text.contains(guidance));
-    assert!(!quiet.context_snapshot().expect("quiet context").contains("/usr/bin/lark-cli"));
+    assert!(
+        !quiet
+            .context_snapshot()
+            .expect("quiet context")
+            .contains("/usr/bin/lark-cli")
+    );
 
     let registry = girder_core::SkillRegistry::new();
     register_skills(&registry, &config);
@@ -500,10 +520,7 @@ async fn retry_lists_on_demand_tools_without_leaking_the_grant() {
                 break;
             };
             let body = read_http(&mut stream);
-            captured
-                .lock()
-                .expect("seen")
-                .push(body.clone());
+            captured.lock().expect("seen").push(body.clone());
             let response = if body.contains("notifications/initialized") {
                 "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
             } else if body.contains("tools/list") {
@@ -556,7 +573,10 @@ async fn retry_lists_on_demand_tools_without_leaking_the_grant() {
         .await;
     let frame = connected.to_string();
     assert!(!frame.contains(token));
-    assert_eq!(account(&connected, LINEAR)["connection"]["tools"], json!(["echo"]));
+    assert_eq!(
+        account(&connected, LINEAR)["connection"]["tools"],
+        json!(["echo"])
+    );
     assert_eq!(account(&connected, LINEAR)["display"]["phase"], "connected");
     let catalog = account(&connected, LINEAR)["connection"]["catalog"]
         .as_str()
@@ -656,7 +676,11 @@ async fn retry_after_incomplete_cleanup_names_the_host_restart() {
         .await
         .expect_err("cleanup blocks restart");
     assert_eq!(again.wire_code(), "connector/unavailable");
-    assert!(again.to_string().contains("cleanup for linear is incomplete"));
+    assert!(
+        again
+            .to_string()
+            .contains("cleanup for linear is incomplete")
+    );
     watch.close().await;
 }
 
@@ -687,7 +711,10 @@ async fn a_local_dws_archive_with_the_wrong_digest_is_not_installed() {
     let settled = watch
         .until(|view| account(view, DINGTALK)["result"]["id"] == id)
         .await;
-    assert_eq!(account(&settled, DINGTALK)["display"]["phase"], "unavailable");
+    assert_eq!(
+        account(&settled, DINGTALK)["display"]["phase"],
+        "unavailable"
+    );
     assert!(!executable.exists());
     watch.close().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -708,9 +735,7 @@ impl girder_core::McpTransport for StopFails {
         _arguments: Value,
     ) -> girder_core::BoxFut<Result<girder_core::McpCallResult, girder_core::McpError>> {
         let name = tool.to_owned();
-        Box::pin(async move {
-            Err(girder_core::McpError::UnknownTool { name })
-        })
+        Box::pin(async move { Err(girder_core::McpError::UnknownTool { name }) })
     }
 
     fn stop(&self) -> girder_core::BoxFut<Result<(), girder_core::McpError>> {

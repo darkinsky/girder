@@ -1,6 +1,7 @@
 //! Upstream `packages/core`.
 
 pub mod agent;
+pub mod agent_default_model;
 pub mod agent_loop;
 pub mod agent_scope;
 pub mod ask;
@@ -10,6 +11,7 @@ pub mod container;
 pub mod events;
 pub mod fiber;
 pub mod fs_events;
+pub mod initiator;
 pub mod intercept;
 pub mod observation;
 pub mod plan_mode;

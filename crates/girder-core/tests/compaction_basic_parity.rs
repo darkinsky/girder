@@ -5,18 +5,18 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures::StreamExt as _;
 use girder_core::compaction::basic::{
-    self, CompactEnv, CompactKind, CompactMode, ManualOutcome, BUSY_TEXT, CANCELLED_TEXT,
-    CHANGED_TEXT, HEADROOM_TOKENS, NO_COMPACTABLE_HISTORY, PERSISTENCE_FAILED_TEXT,
+    self, BUSY_TEXT, CANCELLED_TEXT, CHANGED_TEXT, CompactEnv, CompactKind, CompactMode,
+    HEADROOM_TOKENS, ManualOutcome, NO_COMPACTABLE_HISTORY, PERSISTENCE_FAILED_TEXT,
     SUMMARY_FAILED_TEXT,
 };
 use girder_core::{
-    Agent, AgentId, AgentOptions, AgentSpec, BoxFut, CancellationToken, ChunkStream, CompactionPolicy,
-    ContentBlock, EventBus, FinishReason, ImageContentRef, LlmError, LlmProvider, LlmRequest,
-    LoopContext, LoopError, MemorySession, Message, Order, Role, Session, SessionError, SessionEvent,
-    SessionId, StreamChunk, ToolCallId, ToolRegistry, ToolRegistryView, Waterfall,
+    Agent, AgentId, AgentOptions, AgentSpec, BoxFut, CancellationToken, ChunkStream,
+    CompactionPolicy, ContentBlock, EventBus, FinishReason, ImageContentRef, LlmError, LlmProvider,
+    LlmRequest, LoopContext, LoopError, MemorySession, Message, Order, Role, Session, SessionError,
+    SessionEvent, SessionId, StreamChunk, ToolCallId, ToolRegistry, ToolRegistryView, Waterfall,
 };
-use futures::StreamExt as _;
 
 const WINDOW: u64 = 100_000;
 
@@ -90,6 +90,7 @@ fn env<'a>(
         model: "summary-model".to_owned(),
         tools: Vec::new(),
         system_prompt: Some("system contract".to_owned()),
+        tool_update: None,
         cancel: CancellationToken::new(),
         turn: Some(3),
         window,
@@ -187,13 +188,43 @@ async fn token_pressure_writes_the_upstream_event_shape_and_keeps_the_tail() {
     assert!(texts.last().unwrap().contains("tail-body"), "{texts:?}");
     assert!(!texts.iter().any(|text| text.contains("drop-body")));
 
-    let request = script.requests.lock().expect("requests").pop().expect("call");
+    let request = script
+        .requests
+        .lock()
+        .expect("requests")
+        .pop()
+        .expect("call");
     assert_eq!(request.purpose.as_deref(), Some("compaction"));
-    assert_eq!(request.max_tokens, Some(u32::try_from(HEADROOM_TOKENS).unwrap()));
-    assert_eq!(request.system_prompt.as_deref(), Some("system contract"));
-    assert!(request.messages.last().unwrap().content.iter().any(|block| {
-        matches!(block, ContentBlock::Text { text } if text.contains("compaction engine"))
-    }));
+    assert_eq!(
+        request.max_tokens,
+        Some(u32::try_from(HEADROOM_TOKENS).unwrap())
+    );
+    assert!(
+        request.system_prompt.is_none(),
+        "summary calls derive system from history: {:?}",
+        request.system_prompt
+    );
+    assert_eq!(request.messages.first().map(|message| message.role), Some(girder_core::Role::System));
+    assert!(
+        request.messages.first().is_some_and(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text } if text == "system contract")
+            })
+        }),
+        "{:?}",
+        request.messages
+    );
+    assert!(
+        request
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .any(|block| {
+                matches!(block, ContentBlock::Text { text } if text.contains("compaction engine"))
+            })
+    );
 
     let events = session.events();
     let start = events.iter().find_map(|event| match event {
@@ -241,7 +272,12 @@ async fn token_pressure_writes_the_upstream_event_shape_and_keeps_the_tail() {
     assert_eq!(encoded["model"], "summary-model");
     assert_eq!(encoded["shadowedSeqs"], serde_json::json!(["drop-me"]));
     assert!(encoded["shadowedTokenCount"].as_u64().unwrap_or(0) > 0);
-    assert!(encoded["summary"].as_str().unwrap().contains("checkpoint body"));
+    assert!(
+        encoded["summary"]
+            .as_str()
+            .unwrap()
+            .contains("checkpoint body")
+    );
     assert!(text.contains("<compacted-summary>"));
     assert!(events.iter().any(|event| matches!(
         event,
@@ -278,12 +314,17 @@ async fn a_summary_error_leaves_the_surface_and_records_end_error() {
         &mut messages,
     )
     .await;
-    assert!(matches!(status.kind, CompactKind::Stopped { .. }), "{status:?}");
+    assert!(
+        matches!(status.kind, CompactKind::Stopped { .. }),
+        "{status:?}"
+    );
     assert_eq!(messages, original);
-    assert!(!session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
+    assert!(
+        !session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
     let error = session.events().iter().find_map(|event| match event {
         SessionEvent::CompactionEnd { error, .. } => error.clone(),
         _ => None,
@@ -309,7 +350,10 @@ async fn must_shrink_failure_does_not_replace_the_surface() {
     let session = MemorySession::new();
     seed(
         &session,
-        &[("a", "tiny-left".to_owned()), ("b", "tiny-right".to_owned())],
+        &[
+            ("a", "tiny-left".to_owned()),
+            ("b", "tiny-right".to_owned()),
+        ],
     )
     .await;
     let script = Script::new(vec![Ok(ok_chunks("not smaller"))]);
@@ -325,12 +369,17 @@ async fn must_shrink_failure_does_not_replace_the_surface() {
         &mut messages,
     )
     .await;
-    assert!(matches!(status.kind, CompactKind::Stopped { .. }), "{status:?}");
+    assert!(
+        matches!(status.kind, CompactKind::Stopped { .. }),
+        "{status:?}"
+    );
     assert_eq!(messages.len(), 2);
-    assert!(!session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
+    assert!(
+        !session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
 }
 
 #[tokio::test]
@@ -424,10 +473,12 @@ async fn manual_compact_reports_summary_changed_and_success() {
             text: SUMMARY_FAILED_TEXT.to_owned()
         }
     );
-    assert!(!session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
+    assert!(
+        !session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
 
     let moved = Arc::clone(&session);
     let changer = Arc::new(Script {
@@ -554,10 +605,13 @@ async fn manual_compact_reports_persistence_when_the_checkpoint_will_not_sync() 
             text: PERSISTENCE_FAILED_TEXT.to_owned()
         }
     );
-    assert!(session.inner.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
+    assert!(
+        session
+            .inner
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
 }
 
 #[tokio::test]
@@ -577,16 +631,24 @@ async fn prune_is_durable_only_under_pressure_and_records_the_shadow_price() {
     let script = Script::new(vec![Err(LlmError::Provider("summarizer down".to_owned()))]);
     let mut quiet = messages_of(&session).await;
     let status = basic::compact_messages(
-        env(&session, &script, CompactMode::Pressure, false, Some(WINDOW)),
+        env(
+            &session,
+            &script,
+            CompactMode::Pressure,
+            false,
+            Some(WINDOW),
+        ),
         &mut quiet,
     )
     .await;
     assert_eq!(status.kind, CompactKind::Idle);
     assert!(!status.pruned);
-    assert!(!session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionPrune { .. }
-    )));
+    assert!(
+        !session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionPrune { .. }))
+    );
 
     session
         .append(SessionEvent::user_text("bulk", long("bulk", 140_000)))
@@ -605,7 +667,10 @@ async fn prune_is_durable_only_under_pressure_and_records_the_shadow_price() {
     )
     .await;
     assert!(status.pruned, "{status:?}");
-    assert!(matches!(status.kind, CompactKind::Stopped { .. }), "{status:?}");
+    assert!(
+        matches!(status.kind, CompactKind::Stopped { .. }),
+        "{status:?}"
+    );
     let prune = session.events().iter().find_map(|event| match event {
         SessionEvent::CompactionPrune {
             shadowed_seqs,
@@ -618,7 +683,10 @@ async fn prune_is_durable_only_under_pressure_and_records_the_shadow_price() {
     assert_eq!(seqs, vec!["call-1".to_owned()]);
     assert!(tokens > 0);
     let visible = girder_core::session::visible_turns(&session.events());
-    let tool = visible.iter().find(|turn| turn.key == "call-1").expect("tool");
+    let tool = visible
+        .iter()
+        .find(|turn| turn.key == "call-1")
+        .expect("tool");
     let shown = match &tool.message.content[0] {
         ContentBlock::Text { text } => text.clone(),
         other => panic!("text block, got {other:?}"),
@@ -659,10 +727,7 @@ fn image_offload_records_seq_and_indexes_and_ignores_a_bare_code() {
     assert_eq!(targets[0].seq, 0);
     assert_eq!(targets[0].image_indexes, vec![0]);
     assert_eq!(targets[0].attachments, vec!["sha256:one".to_owned()]);
-    assert!(matches!(
-        messages[1].content[0],
-        ContentBlock::Image { .. }
-    ));
+    assert!(matches!(messages[1].content[0], ContentBlock::Image { .. }));
 }
 
 async fn seeded_image_pressure() -> Arc<MemorySession> {
@@ -690,7 +755,10 @@ async fn seeded_image_pressure() -> Arc<MemorySession> {
         .await
         .expect("image");
     session
-        .append(SessionEvent::user_text("keep-tail", long("tail-body", 80_000)))
+        .append(SessionEvent::user_text(
+            "keep-tail",
+            long("tail-body", 80_000),
+        ))
         .await
         .expect("tail");
     session
@@ -734,7 +802,9 @@ async fn compact_image(
     basic::compact_messages(image_env(session, script, bus, scope), &mut messages).await
 }
 
-fn offload_targets(session: &MemorySession) -> Option<Vec<girder_core::session::ImageOffloadTarget>> {
+fn offload_targets(
+    session: &MemorySession,
+) -> Option<Vec<girder_core::session::ImageOffloadTarget>> {
     session.events().into_iter().find_map(|event| match event {
         SessionEvent::ImageOffload { targets, .. } => Some(targets),
         _ => None,
@@ -798,9 +868,11 @@ async fn summary_error_waterfall_lets_a_listener_recover_or_refuse() {
     let session = seeded_image_pressure().await;
     let script = offload_then_checkpoint();
     let bus = Arc::new(EventBus::new());
-    bus.on_waterfall::<basic::CompactionSummaryError, _>("refuse", Order::Prepend, |_args, _next| {
-        Box::pin(async { false })
-    });
+    bus.on_waterfall::<basic::CompactionSummaryError, _>(
+        "refuse",
+        Order::Prepend,
+        |_args, _next| Box::pin(async { false }),
+    );
     basic::register_summary_image_offload(bus.as_ref());
     let refused = compact_image(&session, &script, Some(bus), None).await;
     assert!(
@@ -813,9 +885,11 @@ async fn summary_error_waterfall_lets_a_listener_recover_or_refuse() {
     let session = seeded_image_pressure().await;
     let script = offload_then_checkpoint();
     let bus = Arc::new(EventBus::new());
-    bus.on_waterfall::<basic::CompactionSummaryError, _>("recover", Order::Append, |_args, _next| {
-        Box::pin(async { true })
-    });
+    bus.on_waterfall::<basic::CompactionSummaryError, _>(
+        "recover",
+        Order::Append,
+        |_args, _next| Box::pin(async { true }),
+    );
     let recovered = compact_image(&session, &script, Some(bus), None).await;
     assert_eq!(recovered.kind, CompactKind::Compacted, "{recovered:?}");
     assert_eq!(script.requests.lock().expect("requests").len(), 2);
@@ -845,7 +919,11 @@ fn loop_context(
 }
 
 async fn drive(context: Arc<LoopContext>) -> Vec<Result<girder_core::LoopStep, LoopError>> {
-    let mut stream = std::pin::pin!(girder_core::run(context, "continue", CancellationToken::new()));
+    let mut stream = std::pin::pin!(girder_core::run(
+        context,
+        "continue",
+        CancellationToken::new()
+    ));
     let mut steps = Vec::new();
     while let Some(step) = stream.next().await {
         steps.push(step);
@@ -874,11 +952,17 @@ async fn the_loop_compacts_on_token_pressure_and_not_on_a_short_history() {
 
     let session = Arc::new(MemorySession::new());
     session
-        .append(SessionEvent::user_text("drop-me", long("drop-body", 90_000)))
+        .append(SessionEvent::user_text(
+            "drop-me",
+            long("drop-body", 90_000),
+        ))
         .await
         .expect("row");
     session
-        .append(SessionEvent::user_text("keep-tail", long("tail-body", 80_000)))
+        .append(SessionEvent::user_text(
+            "keep-tail",
+            long("tail-body", 80_000),
+        ))
         .await
         .expect("row");
     let script = Script::new(vec![
@@ -895,21 +979,29 @@ async fn the_loop_compacts_on_token_pressure_and_not_on_a_short_history() {
         .map(|request| request.purpose.clone())
         .collect();
     assert_eq!(purposes, vec![Some("compaction".to_owned()), None]);
-    assert!(session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
+    assert!(
+        session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
 }
 
 #[tokio::test]
 async fn a_failed_summary_does_not_fail_an_ordinary_turn() {
     let session = Arc::new(MemorySession::new());
     session
-        .append(SessionEvent::user_text("drop-me", long("drop-body", 90_000)))
+        .append(SessionEvent::user_text(
+            "drop-me",
+            long("drop-body", 90_000),
+        ))
         .await
         .expect("row");
     session
-        .append(SessionEvent::user_text("keep-tail", long("tail-body", 80_000)))
+        .append(SessionEvent::user_text(
+            "keep-tail",
+            long("tail-body", 80_000),
+        ))
         .await
         .expect("row");
     let script = Script::new(vec![
@@ -921,14 +1013,18 @@ async fn a_failed_summary_does_not_fail_an_ordinary_turn() {
         steps.iter().all(|step| step.is_ok()),
         "ordinary pressure is fail-closed but the turn continues: {steps:?}"
     );
-    assert!(!session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
-    assert!(session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionEnd { error: Some(_), .. }
-    )));
+    assert!(
+        !session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
+    assert!(
+        session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionEnd { error: Some(_), .. }))
+    );
 }
 
 #[tokio::test]
@@ -939,15 +1035,22 @@ async fn model_switch_failure_keeps_the_previous_route() {
             provider: "old".to_owned(),
             model: "old-model".to_owned(),
             context_window: Some(WINDOW),
+            system_prompt_update: None,
         })
         .await
         .expect("route");
     session
-        .append(SessionEvent::user_text("drop-me", long("drop-body", 90_000)))
+        .append(SessionEvent::user_text(
+            "drop-me",
+            long("drop-body", 90_000),
+        ))
         .await
         .expect("row");
     session
-        .append(SessionEvent::user_text("keep-tail", long("tail-body", 80_000)))
+        .append(SessionEvent::user_text(
+            "keep-tail",
+            long("tail-body", 80_000),
+        ))
         .await
         .expect("row");
     let agent = Arc::new(Agent::new(AgentSpec::root(
@@ -995,10 +1098,12 @@ async fn model_switch_failure_keeps_the_previous_route() {
     let next = agent.next_model().expect("selection");
     assert_eq!(next.provider, "old");
     assert_eq!(next.model, "old-model");
-    assert!(!session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionSummary { .. }
-    )));
+    assert!(
+        !session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionSummary { .. }))
+    );
 }
 
 #[tokio::test]
@@ -1021,10 +1126,12 @@ async fn overflow_prunes_then_retries_when_the_generation_advances() {
     ]);
     let steps = drive(loop_context(Arc::clone(&session), provider(&script), None)).await;
     assert!(steps.iter().all(|step| step.is_ok()), "{steps:?}");
-    assert!(session.events().iter().any(|event| matches!(
-        event,
-        SessionEvent::CompactionPrune { .. }
-    )));
+    assert!(
+        session
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactionPrune { .. }))
+    );
     assert!(script.requests.lock().expect("requests").len() >= 2);
 }
 
@@ -1079,15 +1186,14 @@ fn a_summary_is_inserted_at_the_shadowed_row_not_in_front_of_the_prefix() {
         SessionEvent::user_text("u0", "prefix"),
         SessionEvent::user_text("u1", "middle"),
         SessionEvent::user_text("u2", "tail"),
-        SessionEvent::compaction_summary(
-            "c1",
-            "summary of the middle",
-            vec!["u1".to_owned()],
-        ),
+        SessionEvent::compaction_summary("c1", "summary of the middle", vec!["u1".to_owned()]),
     ];
     let keys: Vec<_> = girder_core::session::visible_turns(&events)
         .into_iter()
         .map(|turn| turn.key)
         .collect();
-    assert_eq!(keys, vec!["u0".to_owned(), "c1".to_owned(), "u2".to_owned()]);
+    assert_eq!(
+        keys,
+        vec!["u0".to_owned(), "c1".to_owned(), "u2".to_owned()]
+    );
 }

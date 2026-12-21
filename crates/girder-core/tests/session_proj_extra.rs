@@ -393,7 +393,7 @@ fn only_the_persons_own_words_open_a_turn() {
                 message: girder_core::ChatMessage::new(
                     girder_core::MessageId::new("s").expect("valid id"),
                     girder_core::ChatRole::User,
-                    MessageSource::SystemPrompt,
+                    MessageSource::system_prompt(),
                     vec![text("you are a helpful agent")],
                 ),
             },

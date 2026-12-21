@@ -104,6 +104,7 @@ fn tools_are_wrapped_in_a_function_object() {
         name: "bash".to_owned(),
         description: "run".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
+        defer_loading: false,
     }]);
     let body = provider().body(&request);
 

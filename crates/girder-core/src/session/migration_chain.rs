@@ -2531,6 +2531,7 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             turn: count_of(row.data.get("turn"), "turn")? as u64,
             step: count_of(row.data.get("step"), "step")? as u64,
             message: message_from(message_record(&row.data)?, Role::Developer)?,
+            header_seq: row.data.get("headerSeq").and_then(Value::as_u64),
         },
         "system/message" => SessionEvent::SystemMessage {
             turn: count_of(row.data.get("turn"), "turn")? as u64,
@@ -2621,6 +2622,11 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             provider: text_field(&row.data, "provider"),
             model: text_field(&row.data, "model"),
             context_window: row.data.get("contextWindow").and_then(Value::as_u64),
+            system_prompt_update: row
+                .data
+                .get("systemPromptUpdate")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         },
         "request/header" => SessionEvent::RequestHeader {
             header: row.data.get("header").cloned().unwrap_or(Value::Null),
@@ -2731,6 +2737,64 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
             )
             .map_err(|error| invalid(format!("todo/write is not a todo list: {error}")))?,
         },
+        "agent/inbox/spliced" => SessionEvent::InboxSpliced {
+            target: text_field(&row.data, "target"),
+            start: row
+                .data
+                .get("start")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0),
+            removed_count: row
+                .data
+                .get("removedCount")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok()),
+            inserted: inbox_inserted(&row.data)?,
+            outcome: row
+                .data
+                .get("outcome")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
+        "assistant/attempt" => SessionEvent::AssistantAttempt {
+            turn: count_of(row.data.get("turn"), "turn")? as u64,
+            step: count_of(row.data.get("step"), "step")? as u64,
+            stream: row
+                .data
+                .get("stream")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        },
+        "tool/ptc-dispatch-start" => SessionEvent::PtcDispatchStart {
+            root_call_id: tool_id(&text_field(&row.data, "rootCallId"))?,
+            parent_call_id: tool_id(&text_field(&row.data, "parentCallId"))?,
+            sub_call_id: tool_id(&text_field(&row.data, "subCallId"))?,
+            name: text_field(&row.data, "name"),
+            arguments: row
+                .data
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new())),
+        },
+        "tool/ptc-dispatch" => SessionEvent::PtcDispatch {
+            root_call_id: tool_id(&text_field(&row.data, "rootCallId"))?,
+            parent_call_id: tool_id(&text_field(&row.data, "parentCallId"))?,
+            sub_call_id: tool_id(&text_field(&row.data, "subCallId"))?,
+            name: text_field(&row.data, "name"),
+            arguments: row
+                .data
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new())),
+            is_error: row
+                .data
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            content: content_blocks(row.data.get("content"))?,
+        },
         _ => return Ok(Vec::new()),
     };
     Ok(vec![event])
@@ -2765,6 +2829,20 @@ fn feedback_put(data: &Map<String, Value>) -> Result<Vec<SessionEvent>, Failure>
         created_at: source.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
         updated_at: source.get("updatedAt").and_then(Value::as_i64).unwrap_or(0),
     }])
+}
+
+fn inbox_inserted(data: &Map<String, Value>) -> Result<Vec<Message>, Failure> {
+    let Some(items) = data.get("inserted").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut messages = Vec::with_capacity(items.len());
+    for item in items {
+        let record = item
+            .as_object()
+            .ok_or_else(|| invalid("inbox splice inserted item must be an object"))?;
+        messages.push(message_from(record, Role::User)?);
+    }
+    Ok(messages)
 }
 
 fn message_record(data: &Map<String, Value>) -> Result<&Map<String, Value>, Failure> {
@@ -2802,7 +2880,47 @@ fn message_source(
     source: Option<&Map<String, Value>>,
 ) -> Result<MessageSource, Failure> {
     if role == Role::System {
-        return Ok(MessageSource::SystemPrompt);
+        let source = source.cloned().unwrap_or_default();
+        let reset = source.get("reset").and_then(Value::as_bool) == Some(true);
+        let complete = source.get("complete").and_then(Value::as_bool) == Some(true);
+        let sections = source
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(crate::session::message::SystemPromptSection {
+                            name: row.get("name").and_then(Value::as_str)?.to_owned(),
+                            state: row.get("state").and_then(Value::as_str).map(str::to_owned),
+                            content_index: row
+                                .get("contentIndex")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok()),
+                            order: row
+                                .get("order")
+                                .and_then(Value::as_i64)
+                                .and_then(|n| i32::try_from(n).ok()),
+                            notice_index: row
+                                .get("noticeIndex")
+                                .and_then(Value::as_array)
+                                .map(|indexes| {
+                                    indexes
+                                        .iter()
+                                        .filter_map(|value| {
+                                            value.as_u64().and_then(|n| usize::try_from(n).ok())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            });
+        return Ok(MessageSource::SystemPrompt {
+            reset,
+            complete,
+            sections,
+        });
     }
     let source = source.cloned().unwrap_or_default();
     let kind = source.get("kind").and_then(Value::as_str).unwrap_or("user");
@@ -2831,6 +2949,9 @@ fn message_source(
                 .or_else(|| source.get("replay_state"))
                 .cloned(),
         });
+    }
+    if kind == "tool-registry" {
+        return Ok(MessageSource::ToolRegistry);
     }
     if kind == "tool" {
         let call = source
@@ -2923,11 +3044,105 @@ fn message_source(
     if kind == "time-context" {
         return Ok(MessageSource::TimeContext {
             form: Some(context_form(kind)),
+            sections: snapshot_sections(&source),
         });
     }
     if kind == "tmux-context" {
         return Ok(MessageSource::TmuxContext {
             form: Some(context_form(kind)),
+            sections: snapshot_sections(&source),
+        });
+    }
+    if kind == "agent-instructions" {
+        let changes = source
+            .get("changes")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(crate::session::message::AgentInstructionChange {
+                            action: row.get("action").and_then(Value::as_str)?.to_owned(),
+                            scope: row.get("scope").and_then(Value::as_str)?.to_owned(),
+                            path: row.get("path").and_then(Value::as_str)?.to_owned(),
+                            digest: row.get("digest").and_then(Value::as_str).map(str::to_owned),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(MessageSource::AgentInstructions {
+            form: Some(ContextForm::Instructions),
+            baseline: source.get("baseline").and_then(Value::as_bool) == Some(true),
+            baseline_identity: source
+                .get("baselineIdentity")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            changes,
+        });
+    }
+    if kind == "session-reference" {
+        let references = source
+            .get("references")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(crate::session::message::SessionReferenceRecord {
+                            session_id: row
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            label: row
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            captured_format_version: row
+                                .get("capturedFormatVersion")
+                                .and_then(Value::as_u64),
+                            captured_through_seq: row
+                                .get("capturedThroughSeq")
+                                .and_then(Value::as_u64),
+                            compacted: row.get("compacted").and_then(Value::as_bool) == Some(true),
+                            original_messages: row
+                                .get("originalMessages")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .unwrap_or(0),
+                            retained_messages: row
+                                .get("retainedMessages")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .unwrap_or(0),
+                            omitted_messages: row
+                                .get("omittedMessages")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .unwrap_or(0),
+                            omitted_bytes: row
+                                .get("omittedBytes")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            truncated: row.get("truncated").and_then(Value::as_bool) == Some(true),
+                            input_index: row
+                                .get("inputIndex")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(MessageSource::SessionReference {
+            form: Some(ContextForm::Recall),
+            version: source
+                .get("version")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(1),
+            references,
         });
     }
     let form = if kind == "user" {
@@ -2940,6 +3155,24 @@ fn message_source(
         rpc_id,
         client_time_zone,
     })
+}
+
+fn snapshot_sections(
+    source: &Map<String, Value>,
+) -> Vec<crate::session::message::ContextSnapshotSection> {
+    source
+        .get("sections")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = row.get("name").and_then(Value::as_str)?.to_owned();
+                    let text = row.get("text").and_then(Value::as_str)?.to_owned();
+                    Some(crate::session::message::ContextSnapshotSection { name, text })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn context_form(kind: &str) -> ContextForm {

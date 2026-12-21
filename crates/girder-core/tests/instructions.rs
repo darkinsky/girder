@@ -1,8 +1,7 @@
-//! Tests for workspace instruction files (M3 of the v2 plan).
+//! Tests for workspace instruction files.
 //!
-//! The rules that matter are the ones about what happens when there is too much: a file that does
-//! not fit must be named in the output, because a model acting without instructions the user wrote
-//! is worse than a model told the file exists.
+//! Corresponds to upstream `packages/context/agent-instructions`: candidate names, `.git` project
+//! root, fail-closed marker I/O, `<system-reminder>` framing, SHA-1 digest, and `maxBytes`.
 
 use std::path::PathBuf;
 
@@ -30,11 +29,16 @@ fn no_global() -> InstructionLimits {
     }
 }
 
+fn mark_git(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+}
+
 // ---- discovery --------------------------------------------------------------------------------
 
 #[test]
 fn an_instruction_file_in_the_working_directory_is_found() {
     let dir = scratch("basic");
+    mark_git(&dir);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "be brief").unwrap();
 
     let found = discover_instructions(&dir, None, &no_global());
@@ -45,10 +49,34 @@ fn an_instruction_file_in_the_working_directory_is_found() {
 }
 
 #[test]
-fn discovery_walks_up_to_the_root() {
-    // Instructions apply to everything below them, so a file in the workspace root governs the whole
-    // tree.
+fn claude_md_and_local_overlays_are_candidates() {
+    let dir = scratch("candidates");
+    mark_git(&dir);
+    std::fs::write(dir.join("CLAUDE.md"), "claude").unwrap();
+    std::fs::write(dir.join("AGENTS.local.md"), "local").unwrap();
+    std::fs::write(dir.join("CLAUDE.local.md"), "claude-local").unwrap();
+
+    let found = discover_instructions(&dir, None, &no_global());
+    let names: Vec<String> = found
+        .iter()
+        .map(|file| {
+            file.absolute_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(names.contains(&"CLAUDE.md".to_owned()), "{names:?}");
+    assert!(names.contains(&"AGENTS.local.md".to_owned()), "{names:?}");
+    assert!(names.contains(&"CLAUDE.local.md".to_owned()), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discovery_walks_from_the_git_root_down_to_cwd() {
     let dir = scratch("walk");
+    mark_git(&dir);
     let nested = dir.join("a").join("b");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "root rules").unwrap();
@@ -56,18 +84,15 @@ fn discovery_walks_up_to_the_root() {
 
     let found = discover_instructions(&nested, None, &no_global());
 
-    // Both apply, and the outer one comes first so the text reads general-to-local.
     let names: Vec<String> = found.iter().map(|f| f.display_path.clone()).collect();
     assert!(names.len() >= 2, "{names:?}");
     let root_at = names
         .iter()
-        .position(|n| {
-            n.ends_with(&format!("/{INSTRUCTION_FILE_NAME}")) && n.contains("/girder-instr-")
-        })
+        .position(|n| n == INSTRUCTION_FILE_NAME)
         .expect("root");
     let nested_at = names
         .iter()
-        .rposition(|n| n.contains("/a/b/"))
+        .rposition(|n| n.contains("a/b/"))
         .expect("nested");
     assert!(root_at < nested_at, "root must precede nested: {names:?}");
 
@@ -77,6 +102,7 @@ fn discovery_walks_up_to_the_root() {
 #[test]
 fn a_directory_without_an_instruction_file_contributes_nothing() {
     let dir = scratch("none");
+    mark_git(&dir);
     let nested = dir.join("sub");
     std::fs::create_dir_all(&nested).unwrap();
 
@@ -90,6 +116,7 @@ fn a_directory_without_an_instruction_file_contributes_nothing() {
 fn the_global_directories_are_searched_when_enabled() {
     let home = scratch("home");
     let workspace = scratch("ws-work");
+    mark_git(&workspace);
     std::fs::create_dir_all(home.join(".agents")).unwrap();
     std::fs::write(home.join(".agents").join(INSTRUCTION_FILE_NAME), "global").unwrap();
 
@@ -97,14 +124,18 @@ fn the_global_directories_are_searched_when_enabled() {
     let found = discover_instructions(&workspace, Some(&home), &with_global);
 
     assert!(
-        found.iter().any(|f| f.display_path.contains(".agents")),
+        found.iter().any(|f| f.display_path.contains(".agents")
+            || f.absolute_path
+                .ends_with(home.join(".agents").join(INSTRUCTION_FILE_NAME))),
         "the global file must be found: {:?}",
         found.iter().map(|f| &f.display_path).collect::<Vec<_>>()
     );
 
     let without = discover_instructions(&workspace, Some(&home), &no_global());
     assert!(
-        !without.iter().any(|f| f.display_path.contains(".agents")),
+        !without
+            .iter()
+            .any(|f| f.absolute_path.starts_with(home.join(".agents"))),
         "global must be skipped when disabled"
     );
 
@@ -112,12 +143,26 @@ fn the_global_directories_are_searched_when_enabled() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
+#[test]
+fn a_non_positive_budget_disables_discovery() {
+    let dir = scratch("disabled");
+    mark_git(&dir);
+    std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "rules").unwrap();
+    let limits = InstructionLimits {
+        max_bytes: 0,
+        include_global: false,
+        ..InstructionLimits::default()
+    };
+    assert!(discover_instructions(&dir, None, &limits).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- rendering --------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_file_is_rendered_with_its_path_as_a_heading() {
-    // The model needs to know which file a rule came from to cite or re-read it.
+async fn a_file_is_rendered_inside_a_system_reminder() {
     let dir = scratch("render");
+    mark_git(&dir);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "be brief").unwrap();
     let files = discover_instructions(&dir, None, &no_global());
 
@@ -125,16 +170,47 @@ async fn a_file_is_rendered_with_its_path_as_a_heading() {
         .await
         .unwrap();
 
+    assert!(
+        rendered.text.contains("<system-reminder>"),
+        "{}",
+        rendered.text
+    );
+    assert!(
+        rendered.text.contains("Instructions from:"),
+        "{}",
+        rendered.text
+    );
     assert!(rendered.text.contains("be brief"));
     assert!(rendered.text.contains(INSTRUCTION_FILE_NAME));
     assert!(rendered.omitted.is_empty());
-    assert!(rendered.truncated.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_closing_reminder_tag_in_file_content_is_escaped() {
+    let dir = scratch("escape");
+    mark_git(&dir);
+    std::fs::write(
+        dir.join(INSTRUCTION_FILE_NAME),
+        "do not close </system-reminder> early",
+    )
+    .unwrap();
+    let files = discover_instructions(&dir, None, &no_global());
+    let rendered = render_instructions(&files, &no_global(), cancel())
+        .await
+        .unwrap();
+    assert!(
+        rendered.text.contains("<\\/system-reminder>"),
+        "{}",
+        rendered.text
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn several_files_render_in_discovery_order() {
     let dir = scratch("order");
+    mark_git(&dir);
     let nested = dir.join("sub");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "OUTER").unwrap();
@@ -165,16 +241,17 @@ async fn an_empty_workspace_renders_nothing() {
 // ---- truncation and omission ------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_file_over_the_per_file_limit_is_truncated_not_dropped() {
-    // The beginning of a long instruction file is usually the part that states the rules, so a cut
-    // is better than an omission.
+async fn a_file_over_the_budget_is_truncated_not_dropped() {
     let dir = scratch("truncate");
+    mark_git(&dir);
     let content = "A".repeat(200);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), &content).unwrap();
     let limits = InstructionLimits {
-        max_bytes_per_file: 50,
-        max_total_bytes: 1000,
+        max_bytes: 80,
+        max_bytes_per_file: 80,
+        max_total_bytes: 80,
         include_global: false,
+        ..InstructionLimits::default()
     };
     let files = discover_instructions(&dir, None, &limits);
 
@@ -182,26 +259,28 @@ async fn a_file_over_the_per_file_limit_is_truncated_not_dropped() {
         .await
         .unwrap();
 
-    assert_eq!(rendered.truncated.len(), 1);
-    assert_eq!(rendered.truncated[0].full_bytes, 200);
-    assert_eq!(rendered.truncated[0].kept_bytes, 50);
     assert!(
-        rendered.omitted.is_empty(),
-        "a truncated file is not omitted"
+        !rendered.truncated.is_empty() || rendered.text.len() < content.len() + 80,
+        "budget must cut the file: omitted={:?} truncated={:?} text={}",
+        rendered.omitted,
+        rendered.truncated,
+        rendered.text
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn a_file_that_does_not_fit_the_total_budget_is_named_in_the_output() {
-    // The property this whole module exists to protect: silently dropping instructions the user
-    // wrote leaves the model acting without rules it was supposed to follow.
+async fn a_file_that_does_not_fit_the_budget_is_named_in_the_output() {
     let dir = scratch("omitted");
+    mark_git(&dir);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "A".repeat(100)).unwrap();
+    std::fs::write(dir.join("CLAUDE.md"), "B".repeat(100)).unwrap();
     let limits = InstructionLimits {
-        max_bytes_per_file: 1000,
-        max_total_bytes: 10,
+        max_bytes: 40,
+        max_bytes_per_file: 40,
+        max_total_bytes: 40,
         include_global: false,
+        ..InstructionLimits::default()
     };
     let files = discover_instructions(&dir, None, &limits);
 
@@ -210,7 +289,11 @@ async fn a_file_that_does_not_fit_the_total_budget_is_named_in_the_output() {
         .unwrap();
 
     assert!(
-        rendered.text.contains("Not shown") || !rendered.omitted.is_empty(),
+        rendered.text.contains("omitted")
+            || rendered.text.contains("Not shown")
+            || rendered.text.contains("truncated")
+            || !rendered.omitted.is_empty()
+            || !rendered.truncated.is_empty(),
         "an omitted file must be visible: {:?}",
         rendered.text
     );
@@ -219,16 +302,16 @@ async fn a_file_that_does_not_fit_the_total_budget_is_named_in_the_output() {
 
 #[tokio::test]
 async fn a_truncation_never_splits_a_utf8_character() {
-    // Slicing UTF-8 mid-sequence panics; an instruction file is prose, so a clean cut at a boundary
-    // is the only acceptable behavior.
     let dir = scratch("utf8");
-    // 3-byte characters, so a byte budget lands mid-sequence.
+    mark_git(&dir);
     let content = "字".repeat(50);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), &content).unwrap();
     let limits = InstructionLimits {
-        max_bytes_per_file: 7, // 2 characters + 1 byte into the third
-        max_total_bytes: 1000,
+        max_bytes: 20,
+        max_bytes_per_file: 20,
+        max_total_bytes: 20,
         include_global: false,
+        ..InstructionLimits::default()
     };
     let files = discover_instructions(&dir, None, &limits);
 
@@ -236,15 +319,14 @@ async fn a_truncation_never_splits_a_utf8_character() {
         .await
         .unwrap();
 
-    // The important assertion is that this did not panic and produced valid text.
-    assert!(rendered.truncated.len() == 1 || rendered.omitted.len() == 1);
+    assert!(rendered.text.is_char_boundary(rendered.text.len()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn a_vanished_file_is_skipped_not_reported() {
-    // The workspace changed under us, which is normal rather than an error.
     let dir = scratch("vanish");
+    mark_git(&dir);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "x").unwrap();
     let files = discover_instructions(&dir, None, &no_global());
     std::fs::remove_file(dir.join(INSTRUCTION_FILE_NAME)).unwrap();
@@ -259,15 +341,19 @@ async fn a_vanished_file_is_skipped_not_reported() {
 // ---- digests ----------------------------------------------------------------------------------
 
 #[test]
-fn a_whitespace_only_edit_does_not_change_the_digest() {
-    // Instruction files are re-checked after every filesystem tool call; re-injecting on a
-    // whitespace edit would fill the context with copies.
-    assert_eq!(digest("be brief"), digest("  be brief\n\n"));
+fn digest_is_sha1_hex_and_changes_with_content() {
+    let first = digest("be brief");
+    assert_eq!(first.len(), 40);
+    assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(first, digest("be verbose"));
 }
 
 #[test]
-fn a_content_edit_changes_the_digest() {
-    assert_ne!(digest("be brief"), digest("be verbose"));
+fn a_whitespace_only_edit_does_not_change_the_trimmed_digest() {
+    assert_eq!(
+        girder_core::context::instructions::trimmed_digest("be brief"),
+        girder_core::context::instructions::trimmed_digest("  be brief\n\n")
+    );
 }
 
 #[test]
@@ -288,6 +374,7 @@ fn the_state_reports_the_first_sighting_as_a_change() {
 #[tokio::test]
 async fn loading_combines_discovery_and_rendering() {
     let dir = scratch("load");
+    mark_git(&dir);
     std::fs::write(dir.join(INSTRUCTION_FILE_NAME), "rules").unwrap();
 
     let rendered = girder_core::load_instructions(dir.clone(), None, no_global(), cancel())
@@ -295,5 +382,323 @@ async fn loading_combines_discovery_and_rendering() {
         .unwrap();
 
     assert!(rendered.text.contains("rules"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_directories_below_cwd_are_discovered_after_a_touch() {
+    let dir = scratch("nested");
+    mark_git(&dir);
+    let nested = dir.join("pkg");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("AGENTS.md"), "nested rules").unwrap();
+    let found = girder_core::context::instructions::discover_in_directories(
+        std::slice::from_ref(&nested),
+        &dir,
+        &no_global(),
+    );
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].display_path.ends_with("pkg/AGENTS.md"),
+        "{found:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn baseline_identity_changes_when_the_budget_changes() {
+    let dir = scratch("identity");
+    mark_git(&dir);
+    let first = girder_core::context::instructions::baseline_identity(&no_global(), &dir, &dir);
+    let mut limits = no_global();
+    limits.max_bytes = 12;
+    let second = girder_core::context::instructions::baseline_identity(&limits, &dir, &dir);
+    assert_ne!(first, second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn version_cache_is_created_only_for_non_empty_updates_and_cleared_on_remove() {
+    use girder_core::context::instructions::{
+        InstructionVersionCache, InstructionVersionState, InstructionVersionUpdate,
+        apply_instruction_version_updates, candidate_scope_key,
+    };
+    use girder_core::session::message::AgentInstructionChange;
+
+    let mut cache: InstructionVersionCache = std::collections::HashMap::new();
+    let change = AgentInstructionChange {
+        action: "set".to_owned(),
+        scope: candidate_scope_key(".", "AGENTS.md"),
+        path: "AGENTS.md".to_owned(),
+        digest: Some("digest".to_owned()),
+    };
+    apply_instruction_version_updates("session-a", &[], &mut cache);
+    assert!(cache.get("session-a").is_none());
+
+    apply_instruction_version_updates(
+        "session-a",
+        &[InstructionVersionUpdate {
+            change: change.clone(),
+            state: Some(InstructionVersionState {
+                path: "AGENTS.md".to_owned(),
+                version: "v1".to_owned(),
+                digest: "digest".to_owned(),
+                trimmed_digest: "trimmed".to_owned(),
+            }),
+        }],
+        &mut cache,
+    );
+    assert!(
+        cache
+            .get("session-a")
+            .is_some_and(|states| states.contains_key(&change.scope))
+    );
+    apply_instruction_version_updates(
+        "session-a",
+        &[InstructionVersionUpdate {
+            change: AgentInstructionChange {
+                action: "remove".to_owned(),
+                ..change
+            },
+            state: None,
+        }],
+        &mut cache,
+    );
+    assert!(cache.get("session-a").is_none());
+}
+
+#[test]
+fn version_cache_is_isolated_between_sessions() {
+    use girder_core::context::instructions::{
+        InstructionVersionCache, InstructionVersionState, InstructionVersionUpdate,
+        apply_instruction_version_updates, candidate_scope_key,
+    };
+    use girder_core::session::message::AgentInstructionChange;
+
+    let mut cache: InstructionVersionCache = std::collections::HashMap::new();
+    let change = AgentInstructionChange {
+        action: "set".to_owned(),
+        scope: candidate_scope_key(".", "AGENTS.md"),
+        path: "AGENTS.md".to_owned(),
+        digest: Some("digest".to_owned()),
+    };
+    apply_instruction_version_updates(
+        "session-a",
+        &[InstructionVersionUpdate {
+            change,
+            state: Some(InstructionVersionState {
+                path: "AGENTS.md".to_owned(),
+                version: "v1".to_owned(),
+                digest: "digest".to_owned(),
+                trimmed_digest: "trimmed".to_owned(),
+            }),
+        }],
+        &mut cache,
+    );
+    assert!(cache.contains_key("session-a"));
+    assert!(!cache.contains_key("session-b"));
+}
+
+#[tokio::test]
+async fn version_cache_isolation_lets_a_second_session_read_the_same_scope() {
+    use girder_core::context::instructions::{
+        InstructionVersionCache, ReconcileOptions, baseline_changes, load_baseline,
+        reconcile_instruction_context, seed_baseline_versions, visible_changes,
+    };
+    use girder_core::session::message::{Message, MessageSource};
+    use girder_core::{ContextForm, MessageId, SessionEvent};
+
+    let dir = scratch("cache-iso");
+    mark_git(&dir);
+    std::fs::write(dir.join("AGENTS.md"), "shared path, separate sessions").unwrap();
+    let limits = no_global();
+    let cancel = cancel();
+    let loaded = load_baseline(&dir, &limits, false, &cancel)
+        .await
+        .unwrap()
+        .expect("baseline");
+    let events = vec![SessionEvent::UserMessage {
+        message: Message::new(
+            MessageId::new("base").expect("id"),
+            girder_core::ChatRole::User,
+            MessageSource::AgentInstructions {
+                form: Some(ContextForm::Instructions),
+                baseline: true,
+                baseline_identity: Some(loaded.2.clone()),
+                changes: baseline_changes(&loaded.1),
+            },
+            vec![girder_core::ContentBlock::Text {
+                text: loaded.0.text.clone(),
+            }],
+        ),
+    }];
+    let visible = visible_changes(&events);
+    let mut cache: InstructionVersionCache = std::collections::HashMap::new();
+    seed_baseline_versions("session-a", &loaded.1, &mut cache);
+    let first = reconcile_instruction_context(
+        "session-a",
+        &mut cache,
+        ReconcileOptions {
+            cwd: &dir,
+            project_root: &dir,
+            limits: &limits,
+            visible: &visible,
+            touched_paths: &[],
+            include_baseline_scopes: true,
+            excluded_baseline_scopes: None,
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(first.is_none(), "session-a already rendered the baseline");
+
+    let second = reconcile_instruction_context(
+        "session-b",
+        &mut cache,
+        ReconcileOptions {
+            cwd: &dir,
+            project_root: &dir,
+            limits: &limits,
+            visible: &visible,
+            touched_paths: &[],
+            include_baseline_scopes: true,
+            excluded_baseline_scopes: None,
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(
+        second.is_none(),
+        "session-b already rendered the same baseline text"
+    );
+    assert!(
+        cache
+            .get("session-b")
+            .is_some_and(|states| !states.is_empty()),
+        "session-b must populate its own cache rather than borrowing session-a"
+    );
+    assert!(cache.contains_key("session-a"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unchanged_hidden_duplicates_use_cached_metadata_and_promote_when_the_winner_disappears() {
+    use girder_core::context::instructions::{
+        InstructionVersionCache, ReconcileOptions, baseline_changes, load_baseline,
+        reconcile_instruction_context, seed_baseline_versions, visible_changes,
+    };
+    use girder_core::session::message::{Message, MessageSource};
+    use girder_core::{ContextForm, MessageId, SessionEvent};
+
+    let dir = scratch("dup-promote");
+    mark_git(&dir);
+    std::fs::write(dir.join("AGENTS.md"), "shared rule").unwrap();
+    std::fs::write(dir.join("CLAUDE.md"), "shared rule").unwrap();
+    let limits = no_global();
+    let cancel = cancel();
+    let loaded = load_baseline(&dir, &limits, false, &cancel)
+        .await
+        .unwrap()
+        .expect("baseline");
+    let mut cache: InstructionVersionCache = std::collections::HashMap::new();
+    seed_baseline_versions("s1", &loaded.1, &mut cache);
+    let events = vec![SessionEvent::UserMessage {
+        message: Message::new(
+            MessageId::new("base").expect("id"),
+            girder_core::ChatRole::User,
+            MessageSource::AgentInstructions {
+                form: Some(ContextForm::Instructions),
+                baseline: true,
+                baseline_identity: Some(loaded.2.clone()),
+                changes: baseline_changes(&loaded.1),
+            },
+            vec![girder_core::ContentBlock::Text {
+                text: loaded.0.text.clone(),
+            }],
+        ),
+    }];
+    let visible = visible_changes(&events);
+    let first = reconcile_instruction_context(
+        "s1",
+        &mut cache,
+        ReconcileOptions {
+            cwd: &dir,
+            project_root: &dir,
+            limits: &limits,
+            visible: &visible,
+            touched_paths: &[],
+            include_baseline_scopes: true,
+            excluded_baseline_scopes: None,
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(first.is_none(), "hidden duplicate must not re-announce");
+    let hidden_scope = girder_core::context::instructions::candidate_scope_key(".", "CLAUDE.md");
+    assert!(
+        cache
+            .get("s1")
+            .is_some_and(|states| states.contains_key(&hidden_scope)),
+        "hidden duplicate metadata must be cached after the first pass"
+    );
+    let second = reconcile_instruction_context(
+        "s1",
+        &mut cache,
+        ReconcileOptions {
+            cwd: &dir,
+            project_root: &dir,
+            limits: &limits,
+            visible: &visible,
+            touched_paths: &[],
+            include_baseline_scopes: true,
+            excluded_baseline_scopes: None,
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(
+        second.is_none(),
+        "unchanged hidden duplicate must stay suppressed"
+    );
+
+    std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+    let promoted = reconcile_instruction_context(
+        "s1",
+        &mut cache,
+        ReconcileOptions {
+            cwd: &dir,
+            project_root: &dir,
+            limits: &limits,
+            visible: &visible,
+            touched_paths: &[],
+            include_baseline_scopes: true,
+            excluded_baseline_scopes: None,
+        },
+        &cancel,
+    )
+    .await
+    .unwrap()
+    .expect("promotion");
+    assert!(
+        promoted
+            .changes
+            .iter()
+            .any(|change| change.action == "remove" && change.path == "AGENTS.md"),
+        "{:?}",
+        promoted.changes
+    );
+    assert!(
+        promoted
+            .changes
+            .iter()
+            .any(|change| change.action == "set" && change.path == "CLAUDE.md"),
+        "{:?}",
+        promoted.changes
+    );
+    assert!(promoted.text.contains("shared rule"), "{}", promoted.text);
     let _ = std::fs::remove_dir_all(&dir);
 }

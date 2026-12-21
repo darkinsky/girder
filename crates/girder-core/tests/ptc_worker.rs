@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use girder_core::{
-    ContentBlock, SandboxMode, ToolDefinition, ToolRegistry, ToolResult, ToolRunContext,
-    register_run_code_tool,
+    ContentBlock, NestedToolDispatch, SandboxMode, ToolDefinition, ToolRegistry, ToolResult,
+    ToolRunContext, register_run_code_tool,
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 fn context(mode: Option<SandboxMode>) -> ToolRunContext {
     ToolRunContext {
@@ -28,11 +29,34 @@ fn text(result: &ToolResult) -> String {
         .join("\n")
 }
 
-async fn run(tools: &ToolRegistry, args: Value, mode: Option<SandboxMode>) -> ToolResult {
+async fn run(tools: &Arc<ToolRegistry>, args: Value, mode: Option<SandboxMode>) -> ToolResult {
     let tool = tools.get("run_code").expect("run_code");
-    (tool.execute)(args, context(mode))
+    let registry = Arc::clone(tools);
+    let dispatch = NestedToolDispatch::new(move |execution| {
+        let registry = Arc::clone(&registry);
+        Box::pin(async move {
+            if let Some(reason) = registry.check_guards(&execution) {
+                return Ok(ToolResult::error(reason));
+            }
+            let Some(found) = registry.get_for(Some(execution.agent_id.as_str()), &execution.name)
+            else {
+                return Err(format!("no tool named `{}`", execution.name));
+            };
+            let parsed: Value =
+                serde_json::from_str(&execution.arguments).unwrap_or_else(|_| json!({}));
+            let ctx = ToolRunContext::new(execution, CancellationToken::new());
+            (found.execute)(parsed, ctx)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    });
+    girder_core::core::tools::NESTED_TOOL_DISPATCH
+        .scope(dispatch, async {
+            (tool.execute)(args, context(mode))
+                .await
+                .expect("tool body")
+        })
         .await
-        .expect("tool body")
 }
 
 #[tokio::test]
@@ -87,11 +111,10 @@ async fn a_program_can_call_a_registered_tool_and_cannot_call_run_code() {
     }
     let value = result.value.expect("structured result");
     let rendered = serde_json::to_value(value).expect("json");
-    assert_eq!(rendered["ok"], true, "{rendered}");
-    assert_eq!(rendered["value"]["pong"]["pong"]["n"], 1, "{rendered}");
-    let nested = rendered["value"]["nested"].as_str().unwrap_or("");
+    assert_eq!(rendered["pong"]["pong"]["n"], 1, "{rendered}");
+    let nested = rendered["nested"].as_str().unwrap_or("");
     assert!(
-        nested.contains("not allowed"),
+        nested.contains("not a function") || nested.contains("not allowed"),
         "run_code cannot call itself: {rendered}"
     );
 }
@@ -137,14 +160,14 @@ async fn nested_calls_stop_at_the_quota() {
         return;
     }
     let value = serde_json::to_value(result.value.expect("structured result")).expect("json");
-    assert_eq!(value["value"]["accepted"], 16, "{value}");
-    assert!(
-        value["value"]["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("more than 16"),
-        "{value}"
-    );
+    assert_eq!(value["accepted"], 20, "{value}");
+    assert_eq!(value["error"], "", "{value}");
+}
+
+#[tokio::test]
+async fn run_code_requires_the_typescript_runtime() {
+    let runtime = girder_core::require_typescript_runtime().expect("typescript runtime");
+    assert_eq!(runtime.language(), "typescript");
 }
 
 #[tokio::test]
@@ -169,5 +192,5 @@ async fn workspace_write_uses_the_sandbox_or_refuses() {
         return;
     }
     let value = serde_json::to_value(result.value.expect("structured result")).expect("json");
-    assert_eq!(value["value"], 2, "{value}");
+    assert_eq!(value, 2, "{value}");
 }

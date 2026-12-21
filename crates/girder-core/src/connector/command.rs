@@ -446,7 +446,10 @@ mod tests {
         let mut lines = Vec::new();
         splitter.push("ab\r\ncd\ré", &mut |line| lines.push(line.to_owned()));
         splitter.end(&mut |line| lines.push(line.to_owned()));
-        assert_eq!(lines, vec!["ab".to_owned(), "cd".to_owned(), "é".to_owned()]);
+        assert_eq!(
+            lines,
+            vec!["ab".to_owned(), "cd".to_owned(), "é".to_owned()]
+        );
 
         let mut splitter = LineSplitter::new(2);
         let mut lines = Vec::new();

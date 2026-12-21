@@ -45,7 +45,7 @@ mod llm {
 
 use content_projection_gap::{
     FileAttachmentRef, ImageAttachmentAccess, ImageAttachmentRef, ImageBlock, ImageRequestBudget,
-    Representation, TOOL_UPDATE_GAP, base64_length, content_has_file, content_has_image, digest,
+    Representation, base64_length, content_has_file, content_has_image, digest,
     file_handle_text, messages_have_file, messages_have_image, offloaded_image_prefix_count,
     offloaded_image_text, position_id, project_files_to_text, project_image_blocks_for_text_model,
     project_images_for_text_model, project_offloaded_images, project_request, quoted,
@@ -743,18 +743,42 @@ fn every_message_role_is_projected_not_only_user_turns() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// the declared gap.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn the_tool_update_gap_names_its_missing_inputs() {
-    // `projectToolUpdates` is the one upstream projection this module does not port; the reason is that
-    // its inputs do not exist in this crate yet, and that reason is pinned so the gap cannot be quietly
-    // forgotten or quietly "fixed" against an invented history model.
-    assert!(TOOL_UPDATE_GAP.contains("projectToolUpdates"));
-    assert!(TOOL_UPDATE_GAP.contains("Developer"));
-    assert!(TOOL_UPDATE_GAP.contains("ToolHistory"));
+fn deferred_tools_activate_only_after_their_addition() {
+    use content_projection_gap::project_tool_updates;
+    use girder_core::{ContentBlock, Role, ToolSchema, ToolUpdate};
+    use girder_core::llm::{ToolHistory, ToolHistoryUpdate};
+
+    let search = ToolSchema::new("search", "Search", serde_json::json!({}));
+    let deferred = search.clone().deferred();
+    let prompt = user_message(vec![ContentBlock::Text { text: "hi".to_owned() }]).with_id("u");
+    let added = girder_core::Message::new(
+        Role::Developer,
+        vec![ContentBlock::ToolAddition { tool_name: "search".to_owned() }],
+    )
+    .with_id("add");
+    let history = ToolHistory {
+        tools: vec![deferred.clone()],
+        updates: vec![ToolHistoryUpdate {
+            message_id: "add".to_owned(),
+            additions: vec![deferred.clone()],
+        }],
+    };
+    let projected = project_tool_updates(
+        &[prompt.clone(), added.clone()],
+        Some(std::slice::from_ref(&deferred)),
+        Some(ToolUpdate::AdditionOnly),
+        Some(&history),
+    );
+    assert!(projected.tools.unwrap()[0].defer_loading);
+    assert!(
+        projected
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Developer),
+        "{:?}",
+        projected.messages
+    );
 }
 
 #[test]

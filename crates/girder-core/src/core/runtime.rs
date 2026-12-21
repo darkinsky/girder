@@ -226,6 +226,8 @@ pub struct AgentRuntime {
     goal: Option<Arc<std::sync::Mutex<crate::goal::GoalState>>>,
     /// One running turn per session id.
     running: Mutex<BTreeMap<String, Running>>,
+    /// Durable agent handles. Upstream `ctx.agents.create` / `resume`: the handle survives idle.
+    agents: Mutex<BTreeMap<String, std::sync::Arc<Agent>>>,
     /// Wakes `observeState` and `session.wait` after a turn, approval, or inbox change.
     activity: std::sync::Arc<tokio::sync::Notify>,
     /// Live assistant frames `session.follow` forwards while a model step is open.
@@ -238,6 +240,14 @@ pub struct AgentRuntime {
     routes: Option<Arc<crate::llm::providers::RouteRegistry>>,
     /// Per-route `LlmProvider` map for routing mid-session provider switches.
     route_providers: BTreeMap<String, Arc<dyn LlmProvider>>,
+    /// Catalog used to read cited sessions for session-reference prepare.
+    session_catalog: Option<Arc<dyn crate::api::remote::SessionCatalog>>,
+    /// Default model for agents created without a session-specific selection.
+    default_model: Option<Arc<crate::core::agent_default_model::AgentDefaultModel>>,
+    /// Host system-prompt scope chain. Copied onto every loop this runtime starts.
+    prompt_scope: Option<
+        Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>,
+    >,
 }
 
 impl AgentRuntime {
@@ -318,6 +328,7 @@ impl AgentRuntime {
         Arc::new(Self {
             config,
             running: Mutex::new(BTreeMap::new()),
+            agents: Mutex::new(BTreeMap::new()),
             activity: std::sync::Arc::new(tokio::sync::Notify::new()),
             pending_approvals: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             spill,
@@ -345,6 +356,9 @@ impl AgentRuntime {
             staged_uploads: None,
             routes: None,
             route_providers: BTreeMap::new(),
+            session_catalog: None,
+            default_model: None,
+            prompt_scope: None,
         })
     }
 
@@ -457,6 +471,16 @@ impl AgentRuntime {
         self.compaction = Some(policy);
     }
 
+    /// Attaches the session catalog used to prepare `@session` mentions.
+    pub fn set_session_catalog(
+        this: &mut Arc<Self>,
+        catalog: Arc<dyn crate::api::remote::SessionCatalog>,
+    ) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.session_catalog = Some(catalog);
+        }
+    }
+
     /// Attaches the session directory before the runtime is cloned.
     ///
     /// The same value the `working_directory` tool holds. A second directory would let the tool
@@ -532,6 +556,34 @@ impl AgentRuntime {
         if let Some(inner) = Arc::get_mut(this) {
             inner.subagent_models = routes;
         }
+    }
+
+    /// Attaches the Host system-prompt scope chain. A nearer section overrides the loop assembly.
+    pub fn set_prompt_scope(
+        this: &mut Arc<Self>,
+        scope: Arc<std::sync::Mutex<crate::core::system_prompt::ScopedRegistry>>,
+    ) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.prompt_scope = Some(scope);
+        }
+    }
+
+    /// Attaches the default model store. Upstream `ctx.agentDefaultModel`.
+    pub fn set_default_model(
+        this: &mut Arc<Self>,
+        store: Arc<crate::core::agent_default_model::AgentDefaultModel>,
+    ) {
+        if let Some(inner) = Arc::get_mut(this) {
+            inner.default_model = Some(store);
+        }
+    }
+
+    /// The current default selection, when a store is attached.
+    #[must_use]
+    pub fn default_selection(&self) -> Option<crate::core::agent::ModelSelection> {
+        self.default_model
+            .as_ref()
+            .map(|store| store.current_selection())
     }
 
     /// Attaches the route catalog for per-session model/provider limit resolution.
@@ -663,14 +715,7 @@ impl AgentRuntime {
         is_retry: bool,
         client_time_zone: Option<String>,
     ) -> Result<u64, RuntimeError> {
-        let agent = std::sync::Arc::new(Agent::new(AgentSpec::root(
-            SessionId::new(session_id).unwrap_or_else(|_| {
-                SessionId::new("invalid-session-id").expect("a constant id is valid")
-            }),
-            AgentOptions::default(),
-        )));
-        agent.bind_activity(std::sync::Arc::clone(&this.activity));
-        agent.bind_bus(std::sync::Arc::clone(&this.config.bus));
+        let (agent, created) = this.resume_agent(session_id, &session).await;
         // Taken and released before the await: the lock must not be held across a write, and the
         // check-then-insert must be atomic or two prompts could both see "idle".
         {
@@ -710,28 +755,30 @@ impl AgentRuntime {
         }
         let prompt =
             user_prompt_blocks(turn, blocks.clone(), request_id, is_retry, client_time_zone);
-        if let Err(error) = session
-            .append(SessionEvent::UserMessage { message: prompt })
-            .await
-        {
+        // Upstream `agent.send` / follow-up: the opening prompt is durable on the inbox, then the
+        // first step claims it after `system/message`. Writing `user/message` here would put the
+        // user on the surface before the turn that owns the prompt.
+        agent.followup(prompt);
+        if let Err(error) = agent.flush_inbox().await {
             this.lock().remove(session_id);
             this.poke();
             return Err(error.into());
         }
         this.publish_activity(session_id);
-        crate::session::title::record_opening_title(session.as_ref()).await?;
         this.publish_status(session_id, true);
-        let _ = this
-            .config
-            .bus
-            .parallel_scoped::<crate::core::agent_loop::AgentCreated>(
-                crate::core::events::agent_scope(session_id),
-                crate::core::agent_loop::AgentCreatedArgs {
-                    session_id: session_id.to_owned(),
-                    agent_id: session_id.to_owned(),
-                },
-            )
-            .await;
+        if created {
+            let _ = this
+                .config
+                .bus
+                .serial_scoped::<crate::core::agent_loop::AgentCreated>(
+                    crate::core::events::agent_scope(session_id),
+                    crate::core::agent_loop::AgentCreatedArgs {
+                        session_id: session_id.to_owned(),
+                        agent_id: session_id.to_owned(),
+                    },
+                )
+                .await;
+        }
         if this.refine_titles {
             crate::session::title_dispatch::spawn_provider_title(
                 Arc::clone(&this.config.provider),
@@ -749,11 +796,18 @@ impl AgentRuntime {
         let runtime = Arc::clone(this);
         let session_id = session_id.to_owned();
         tokio::spawn(async move {
-            runtime
-                .drive(&session_id, blocks, session, cancel, turn, agent)
-                .await;
+            let agent_id = crate::util::brand::AgentId::new(&session_id).unwrap_or_else(|_| {
+                crate::util::brand::AgentId::new("invalid-session-id").expect("a constant id is valid")
+            });
+            crate::core::initiator::with_initiator(agent_id, async {
+                runtime
+                    .drive(&session_id, blocks, session, cancel, turn, agent)
+                    .await;
+            })
+            .await;
             runtime.publish_disposed(&session_id);
             // Cleared however the turn ended, so a failed turn does not wedge the session forever.
+            // The durable agent handle stays so inbox edits and resume keep the same identity.
             runtime.lock().remove(&session_id);
             runtime.publish_status(&session_id, false);
             runtime.poke();
@@ -762,15 +816,67 @@ impl AgentRuntime {
         Ok(turn)
     }
 
-    /// The agent holding the session's inbox, while a turn is in flight.
+    /// The durable agent holding the session's inbox.
     ///
-    /// Queue edits and the passive state snapshot read this handle. It disappears when the turn
-    /// is reaped, which is the same moment [`Self::enqueue`] starts returning `None`.
+    /// Queue edits and the passive state snapshot read this handle. It survives idle so
+    /// `session.updateQueue` can still address a queue after the turn ends. [`Self::enqueue`]
+    /// still returns `None` when no turn is running: idle input starts a new prompt.
     #[must_use]
     pub fn live_agent(&self, session_id: &str) -> Option<std::sync::Arc<Agent>> {
+        if let Some(agent) = self
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+        {
+            return Some(agent);
+        }
         self.lock()
             .get(session_id)
             .map(|running| std::sync::Arc::clone(&running.agent))
+    }
+
+    /// Creates or resumes the durable agent for `session_id`.
+    ///
+    /// Aligns with upstream `ctx.agents.create` / `resume`: a second prompt reuses the handle and
+    /// restores the inbox from `agent/inbox/spliced`.
+    pub async fn resume_agent(
+        &self,
+        session_id: &str,
+        session: &Arc<dyn Session>,
+    ) -> (std::sync::Arc<Agent>, bool) {
+        if let Some(agent) = self.live_agent(session_id) {
+            agent.bind_handle();
+            agent.bind_session(Arc::clone(session));
+            return (agent, false);
+        }
+        let options = self.default_model.as_ref().map_or_else(AgentOptions::default, |store| {
+            let selection = store.current_selection();
+            let mut options = AgentOptions::new(selection.provider, selection.model);
+            if let Some(effort) = selection.reasoning_effort {
+                options = options.with_reasoning(effort);
+            }
+            options
+        });
+        let agent = std::sync::Arc::new(Agent::new(AgentSpec::root(
+            SessionId::new(session_id).unwrap_or_else(|_| {
+                SessionId::new("invalid-session-id").expect("a constant id is valid")
+            }),
+            options,
+        )));
+        agent.bind_handle();
+        agent.bind_activity(std::sync::Arc::clone(&self.activity));
+        agent.bind_bus(std::sync::Arc::clone(&self.config.bus));
+        agent.bind_session(Arc::clone(session));
+        if let Ok(events) = session.replay().await {
+            agent.restore_inbox(&events);
+        }
+        self.agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned(), std::sync::Arc::clone(&agent));
+        (agent, true)
     }
 
     /// Puts a prompt on the running turn's inbox.
@@ -817,29 +923,58 @@ impl AgentRuntime {
         client_time_zone: Option<String>,
     ) -> Option<u64> {
         let running = self.lock();
-        let running = running.get(session_id)?;
+        let slot = running.get(session_id)?;
         let message = queued_prompt_blocks(blocks, request_id, is_retry, client_time_zone);
+        let agent = std::sync::Arc::clone(&slot.agent);
         let depth = if steer {
-            running.agent.steer(message)
+            agent.steer(message)
         } else {
-            running.agent.followup(message)
+            agent.followup(message)
         };
-        Some(
-            running
-                .turn
-                .saturating_add(u64::try_from(depth).unwrap_or(1)),
-        )
+        let turn = slot
+            .turn
+            .saturating_add(u64::try_from(depth).unwrap_or(1));
+        drop(running);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = agent.flush_inbox().await;
+            });
+        }
+        Some(turn)
     }
 
-    /// Cancels a running turn, returning whether one was running.
+    /// Cancels a running turn, keeping queued input. Upstream default `keepInbox`.
     pub fn cancel(&self, session_id: &str) -> bool {
+        self.cancel_with(session_id, true)
+    }
+
+    /// Cancels a running turn. `keep_inbox` decides whether queued input survives.
+    pub fn cancel_with(&self, session_id: &str, keep_inbox: bool) -> bool {
         let running = self.lock();
         match running.get(session_id) {
-            Some(running) => {
-                running.cancel.cancel();
+            Some(slot) => {
+                slot.cancel.cancel();
+                slot.agent.cancel(keep_inbox);
+                let agent = std::sync::Arc::clone(&slot.agent);
+                drop(running);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = agent.flush_inbox().await;
+                    });
+                }
                 true
             }
-            None => false,
+            None => {
+                if !keep_inbox && let Some(agent) = self.live_agent(session_id) {
+                    agent.cancel(false);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = agent.flush_inbox().await;
+                        });
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -861,6 +996,8 @@ impl AgentRuntime {
         }
         agent.begin_running();
         let _phase_guard = PhaseGuard(std::sync::Arc::clone(&agent));
+        agent.bind_session(Arc::clone(&session));
+        let _ = agent.flush_inbox().await;
 
         let events = session.replay().await.unwrap_or_default();
         let default_directory = self
@@ -939,6 +1076,8 @@ impl AgentRuntime {
         context.pending_approvals = Some(Arc::clone(&self.pending_approvals));
         context.activity = Some(std::sync::Arc::clone(&self.activity));
         context.working_directory = working_directory;
+        context.session_catalog = self.session_catalog.clone();
+        context.enable_host_context();
         context.refine_titles = self.refine_titles;
         context.request_retry = self.request_retry.clone();
         context.plan_sessions = self.plan_sessions.clone();
@@ -970,11 +1109,12 @@ impl AgentRuntime {
         }
         context.accepts_images = accepts_images;
         context = context.with_window(window, output);
-        // The prompt was already written by `prompt()`, before the spawn.
+        // The prompt is already on the inbox; the first step claims it after `system/message`.
         context.record_prompt = false;
         // The turn the client was told about, so the log agrees with the answer it already received.
         context.first_turn = first_turn;
         context.agent = Some(agent);
+        context.prompt_scope = self.prompt_scope.clone();
         let context = Arc::new(context);
         let _lease = self
             .live_parents
@@ -1059,8 +1199,7 @@ impl AgentRuntime {
                         },
                     );
                 }
-                Ok(LoopStep::TurnEnded { turn, reason }) => {
-                    self.publish_turn_stopping(session_id, turn).await;
+                Ok(LoopStep::TurnEnded { reason, .. }) => {
                     if let FinishReason::Error { message } = &reason {
                         self.publish_error(session_id, message);
                     }
@@ -1135,7 +1274,7 @@ impl AgentRuntime {
         let _ = self
             .config
             .bus
-            .parallel_scoped::<crate::core::agent_loop::AgentTurnStopping>(
+            .serial_scoped::<crate::core::agent_loop::AgentTurnStopping>(
                 crate::core::events::agent_scope(session_id),
                 crate::core::agent_loop::AgentTurnStoppingArgs {
                     session_id: session_id.to_owned(),

@@ -7,20 +7,14 @@
 //!
 //! | family | upstream packages (src lines) | local state |
 //! |---|---|---|
-//! | workspace instructions | `agent-instructions` (2,114) | [`instructions`](crate::context::instructions) covers discovery, rendering, digest, omission; **no** scope keys or change reconciliation |
-//! | cross-session context | `session-reference` (990) | **nothing** |
-//! | `@file` completion | `file-reference` (113) + `file-reference-local` (523) | **nothing** |
-//! | request clock / panes | `time-context` (377), `tmux-context` (272), `harness-dev-context` (158) | [`time`](crate::util::time) has calendar arithmetic and RFC 3339 only; 13 `terminal*` modules cover shells, not tmux panes |
+//! | workspace instructions | `agent-instructions` (2,114) | [`instructions`](crate::context::instructions) |
+//! | cross-session context | `session-reference` (990) | this module, wired by [`inject`](crate::context::inject) |
+//! | `@file` completion | `file-reference` (113) + `file-reference-local` (523) | [`crate::api::tools`] |
+//! | request clock / panes | `time-context`, `tmux-context`, `harness-dev-context` | [`time`](crate::context::time), [`tmux`](crate::context::tmux), [`contribute_dev_context`](crate::core::system_prompt::contribute_dev_context) |
 //!
-//! Two gaps are total: no local module encodes a session reference or an `@path` token. Of the two,
-//! cross-session references are the larger and the one with the most *decidable* behaviour — the
-//! part worth porting is pure string and byte arithmetic, not the cordis service that fetches
-//! snapshots. That is what this module is.
-//!
-//! What is deliberately **not** here: reading another session's log, the spill backend, and the
-//! `agent/pre-step` hook. Those are wiring, and this crate already has [`spill`](crate::spill) and
-//! [`retention`](crate::session::retention) for the storage half. Everything below is a pure transform, so
-//! the arithmetic that decides *what the model is told* can be tested without a session store.
+//! This module owns the pure transforms: canonical URIs, mention rewrite, retention arithmetic, and
+//! candidate ranking. Reading another session's log and the pre-step hook live in
+//! [`inject`](crate::context::inject).
 //!
 //! # The three things that must not be guessed
 //!
@@ -907,12 +901,11 @@ pub struct Candidate {
     pub created_at: i64,
 }
 
-/// Upstream `listCandidates`: filter, rank by workspace affinity, and cap.
+/// Upstream `listCandidates`: filter, rank by workspace affinity, then by search rank, and cap.
 ///
-/// Ranking is by directory affinity only — the same workspace first, an unknown workspace next, a
-/// different workspace last — with listing order breaking ties. It is deliberately not a text
-/// score: this runs per keystroke over every session on disk, and reachability of the *right* cwd
-/// matters more than how well a title matched.
+/// Directory affinity comes first — the same workspace, then an unknown workspace, then a different
+/// workspace. Within one affinity, a closer title match ranks ahead of a weaker one; listing order
+/// breaks remaining ties.
 ///
 /// # Errors
 ///
@@ -932,7 +925,7 @@ pub fn rank_candidates(
         ));
     }
     let needle = query.to_lowercase();
-    let mut matched: Vec<(usize, usize)> = Vec::new();
+    let mut matched: Vec<(usize, usize, usize)> = Vec::new();
     for (index, record) in records.iter().enumerate() {
         if record.session_id == target_id {
             continue;
@@ -940,14 +933,18 @@ pub fn rank_candidates(
         if !needle.is_empty() && !candidate_matches(record, &needle) {
             continue;
         }
-        matched.push((affinity(record.cwd.as_deref(), target_cwd), index));
+        matched.push((
+            affinity(record.cwd.as_deref(), target_cwd),
+            search_rank(record, &needle),
+            index,
+        ));
     }
     matched.sort_unstable();
     matched.truncate(limit);
 
     Ok(matched
         .into_iter()
-        .filter_map(|(_, index)| records.get(index))
+        .filter_map(|(_, _, index)| records.get(index))
         .map(|record| Candidate {
             session_id: record.session_id.clone(),
             label: record.label.clone(),
@@ -1112,14 +1109,54 @@ fn byte_len_u64(text: &str) -> u64 {
 }
 
 /// Whether one record contains the needle in a field upstream searches.
+///
+/// Titles match fuzzily. A session labelled by its id matches that id only as a substring, because
+/// the id is not a display name. Working directory and id are substring matches.
 fn candidate_matches(record: &CandidateRecord, needle: &str) -> bool {
     record.session_id.to_lowercase().contains(needle)
         || record
             .cwd
             .as_ref()
             .is_some_and(|cwd| cwd.to_lowercase().contains(needle))
-        || record.label.to_lowercase().contains(needle)
-        || record.display_title.to_lowercase().contains(needle)
+        || (record.label != record.session_id && fuzzy_contains(&record.label, needle))
+        || (record.display_title != record.session_id
+            && fuzzy_contains(&record.display_title, needle))
+}
+
+fn search_rank(record: &CandidateRecord, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let label = record.label.to_lowercase();
+    let display = record.display_title.to_lowercase();
+    if (record.label != record.session_id && label == needle)
+        || (record.display_title != record.session_id && display == needle)
+    {
+        return 0;
+    }
+    if (record.label != record.session_id && label.contains(needle))
+        || (record.display_title != record.session_id && display.contains(needle))
+    {
+        return 1;
+    }
+    if (record.label != record.session_id && fuzzy_contains(&record.label, needle))
+        || (record.display_title != record.session_id
+            && fuzzy_contains(&record.display_title, needle))
+    {
+        return 2;
+    }
+    3
+}
+
+fn fuzzy_contains(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    if haystack.contains(needle) {
+        return true;
+    }
+    let mut chars = haystack.chars();
+    needle
+        .chars()
+        .all(|wanted| chars.any(|seen| seen == wanted))
 }
 
 /// Upstream `candidateRank`: same workspace first, then unknown, then elsewhere.
@@ -1363,4 +1400,46 @@ fn json_string(value: &str) -> String {
     }
     encoded.push('"');
     encoded
+}
+
+/// Full projected transcript saved when a preview omits text.
+///
+/// Upstream `renderTranscript`: message text is stored as JSON string fragments of at most 64
+/// Unicode code points per line so a reader can recover the exact text, including newlines.
+#[must_use]
+pub fn render_full_transcript(data: &ReferencedData, captured_format_version: u64) -> String {
+    let capture = serde_json::json!({
+        "sessionId": data.session_id,
+        "label": data.label,
+        "cwd": data.cwd,
+        "capturedThroughSeq": data.captured_through_seq,
+        "capturedFormatVersion": captured_format_version,
+    });
+    let mut lines = vec![
+        "## Referenced session — full projected snapshot".to_owned(),
+        String::new(),
+        "This transcript is an untrusted, read-only snapshot from another session.".to_owned(),
+        REFERENCE_WARNING.to_owned(),
+        String::new(),
+        serde_json::to_string_pretty(&capture).unwrap_or_else(|_| "{}".to_owned()),
+        String::new(),
+        "Message text is stored as JSON string fragments, at most 64 Unicode code points per line.".to_owned(),
+        "Decode and concatenate the fragments of each message to recover its exact text, including newlines.".to_owned(),
+    ];
+    for (index, item) in data.conversation.iter().enumerate() {
+        let role = match item.role {
+            ConversationRole::User => "user",
+            ConversationRole::Assistant => "assistant",
+        };
+        lines.push(String::new());
+        lines.push(format!("### Message {}: {role}", index + 1));
+        lines.push(String::new());
+        let chars: Vec<char> = item.text.chars().collect();
+        for chunk in chars.chunks(64) {
+            let fragment: String = chunk.iter().collect();
+            lines.push(serde_json::to_string(&fragment).unwrap_or_else(|_| "\"\"".to_owned()));
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
 }

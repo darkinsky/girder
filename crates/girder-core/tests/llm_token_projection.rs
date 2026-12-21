@@ -61,7 +61,7 @@ fn logged(id: &str, role: ChatRole, content: Vec<ContentBlock>) -> ChatMessage {
             model: "m".to_owned(),
             replay_state: None,
         },
-        ChatRole::System => MessageSource::SystemPrompt,
+        ChatRole::System => MessageSource::system_prompt(),
         _ => MessageSource::User {
             form: None,
             rpc_id: None,
@@ -579,6 +579,7 @@ fn tools_are_priced_from_the_catalogue_and_zero_when_absent() {
         name: "bash".to_owned(),
         description: "run a command".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
+        defer_loading: false,
     };
     let log = vec![user(0, "hi")];
 
@@ -762,6 +763,7 @@ fn the_newest_context_window_wins_and_a_clearing_record_removes_it() {
                 provider: "p".to_owned(),
                 model: "m".to_owned(),
                 context_window: context,
+                system_prompt_update: None,
             },
             seq,
         )

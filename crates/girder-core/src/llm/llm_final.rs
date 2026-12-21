@@ -80,8 +80,7 @@
 //! - **No `WeakSet` for the agent-loop marker.** Upstream's `markAgentLoopRequest` tags one frozen
 //!   request object. A Rust `LlmRequest` is a value, not an identity, so the marker would have to
 //!   become a field — which is a change to [`crate::llm::LlmRequest`], not a gap in this module.
-//!   [`crate::session::content_projection::TOOL_UPDATE_GAP`] is the same shape of omission for the same
-//!   reason.
+//!   The Host request path freezes a copy instead.
 //! - **No `async`.** Every rule above is a decision over values. The two places upstream awaits —
 //!   `adapter.listModels` and `adapter.prepareCall`, both I/O — arrive here as *answers*
 //!   ([`Runtime::normalize_catalog`] and [`Runtime::resolve_model_info`]) that this module then

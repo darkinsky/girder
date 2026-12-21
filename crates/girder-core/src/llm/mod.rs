@@ -399,6 +399,22 @@ pub enum ContentBlock {
         /// Opaque attachment reference.
         attachment: String,
     },
+
+    /// A tool that became visible on this turn. Upstream `tool-addition`.
+    #[serde(rename = "tool-addition")]
+    ToolAddition {
+        /// The tool that was added.
+        #[serde(rename = "toolName")]
+        tool_name: String,
+    },
+
+    /// A tool that left the visible set. Upstream `tool-removal`.
+    #[serde(rename = "tool-removal")]
+    ToolRemoval {
+        /// The tool that was removed.
+        #[serde(rename = "toolName")]
+        tool_name: String,
+    },
 }
 
 impl ContentBlock {
@@ -411,6 +427,8 @@ impl ContentBlock {
             Self::ToolCall { .. } => "tool-call",
             Self::Image { .. } => "image",
             Self::File { .. } => "file",
+            Self::ToolAddition { .. } => "tool-addition",
+            Self::ToolRemoval { .. } => "tool-removal",
         }
     }
 }
@@ -419,6 +437,10 @@ impl ContentBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// The system prompt, admitted as `system/message` on the derived history.
+    System,
+    /// Tool changes riding a turn. Upstream `developer`.
+    Developer,
     /// The end user.
     User,
     /// The model.
@@ -430,6 +452,11 @@ pub enum Role {
 /// One conversation message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
+    /// Durable identity used by `projectToolUpdates` to match developer messages.
+    ///
+    /// Request-only messages may omit it. Derived history copies the session message id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Who authored it.
     pub role: Role,
     /// Its blocks.
@@ -448,6 +475,7 @@ impl Message {
     #[must_use]
     pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
         Self {
+            id: None,
             role,
             content,
             tool_call_id: None,
@@ -458,11 +486,31 @@ impl Message {
     #[must_use]
     pub fn tool_result(call_id: ToolCallId, content: Vec<ContentBlock>) -> Self {
         Self {
+            id: None,
             role: Role::Tool,
             content,
             tool_call_id: Some(call_id),
         }
     }
+
+    /// Names this request position with a durable message id.
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+}
+
+/// How a model accepts native tool declarations that change mid-conversation.
+///
+/// Upstream `ToolUpdate`. Absent on a route means every request declares the complete current list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolUpdate {
+    /// Additions and removals ride developer messages.
+    InHistory,
+    /// Additions ride developer messages; removals rebuild the declaration list.
+    AdditionOnly,
 }
 
 /// A JSON-schema description of a tool, as sent to the model.
@@ -477,6 +525,48 @@ pub struct ToolSchema {
     pub description: String,
     /// JSON Schema object for the arguments.
     pub parameters: serde_json::Value,
+    /// Requests deferred loading of the tool definition. Upstream `deferLoading`.
+    ///
+    /// Only `true` is meaningful: a deferred declaration stays unavailable until a later
+    /// `tool-addition` activates it. Omitted from the wire when false.
+    #[serde(
+        default,
+        rename = "deferLoading",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub defer_loading: bool,
+}
+
+impl ToolSchema {
+    /// Builds an immediately available tool declaration.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+            defer_loading: false,
+        }
+    }
+
+    /// Marks this declaration as deferred until a later addition activates it.
+    #[must_use]
+    pub fn deferred(mut self) -> Self {
+        self.defer_loading = true;
+        self
+    }
+
+    /// A copy without the deferred-loading flag.
+    #[must_use]
+    pub fn immediate(&self) -> Self {
+        let mut tool = self.clone();
+        tool.defer_loading = false;
+        tool
+    }
 }
 
 /// Why a response stopped.
@@ -777,6 +867,37 @@ pub struct LlmRequest {
     pub reasoning_effort: Option<String>,
     /// Why this call exists. A compaction summary is `"compaction"`; an ordinary turn leaves it empty.
     pub purpose: Option<String>,
+    /// Historical tool declarations for adapter-owned updates. Upstream `Session.toolHistory()`.
+    pub tool_history: Option<ToolHistory>,
+}
+
+impl LlmRequest {
+    /// Detaches a snapshot so later mutation of the source history cannot rewrite this request.
+    ///
+    /// Upstream `deepFreeze`s derived messages at dispatch. Rust request values are owned, so the
+    /// equivalent is a deep copy taken at the same boundary.
+    #[must_use]
+    pub fn freeze(&self) -> Self {
+        self.clone()
+    }
+}
+
+/// Folded request-header tools plus later developer-message updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolHistory {
+    /// Declarations from the header that started the current series.
+    pub tools: Vec<ToolSchema>,
+    /// Later additions resolved against the header named by `developer/message`.
+    pub updates: Vec<ToolHistoryUpdate>,
+}
+
+/// One developer-message update in [`ToolHistory`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolHistoryUpdate {
+    /// The developer message id.
+    pub message_id: String,
+    /// Definitions added by that message.
+    pub additions: Vec<ToolSchema>,
 }
 
 impl LlmRequest {
@@ -791,6 +912,7 @@ impl LlmRequest {
             max_tokens: None,
             reasoning_effort: None,
             purpose: None,
+            tool_history: None,
         }
     }
 
@@ -844,7 +966,9 @@ pub enum LlmError {
     /// A model switch was refused because compaction could not fit the new window.
     ///
     /// The previous request route is left in place. The display text is the sentence clients match.
-    #[error("MODEL_SWITCH_COMPACTION_FAILED: Cannot switch to {provider}/{model}: context compaction failed: {message}. The previous request model is preserved; retry or select a model with a larger context window.")]
+    #[error(
+        "MODEL_SWITCH_COMPACTION_FAILED: Cannot switch to {provider}/{model}: context compaction failed: {message}. The previous request model is preserved; retry or select a model with a larger context window."
+    )]
     ModelSwitchCompactionFailed {
         /// Provider the caller tried to select.
         provider: String,

@@ -1,27 +1,18 @@
 //! `sessionReferenceResolver.candidates`: the sessions a `@`-mention may point at.
 //!
-//! # What upstream has
+//! Upstream `packages/context/session-reference`. A person typing `@` needs a short list of sessions
+//! they might mean, ranked so the ones in the same directory come first. The Remote face returns
+//! `SessionReferenceMentionCandidate[]` as `result.value`, not an object wrapping `candidates`.
 //!
-//! `packages/context/session-reference/src/index.ts` marks one method. A person typing `@` in a
-//! prompt needs a short list of sessions they might mean, ranked so the ones in the same directory
-//! come first -- a mention usually means "that other conversation about this repository".
-//!
-//! Upstream's filter matches four fields: the id, the working directory, the projected label, and
-//! the display title. The ranking is `candidateRank(cwd, targetCwd)` and then the record's index,
-//! which keeps the catalogue's own order among equally-good matches.
-//!
-//! # What this port decides differently
-//!
-//! Upstream's `label` is a projected value a session may have recorded ("this conversation is about
-//! the importer"). This build has session titles but no separate label projection, so `label` and
-//! `displayTitle` come from the same source. Reported rather than faked: a caller that shows both
-//! columns will see the same string twice, and that is the truth about what this build knows.
-
-use std::collections::BTreeMap;
+//! Titles come from a catalog `read`, because [`SessionCatalog::list`] leaves `events` empty. A
+//! session without a title is labelled by its id.
 
 use serde_json::{Value, json};
 
-use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry, SessionCatalog};
+use crate::api::remote::{RemoteCall, RemoteError, RemoteRegistry, SessionCatalog, call_cancel};
+use crate::context::context::{
+    CandidateRecord, DEFAULT_CANDIDATE_LIMIT, format_mention, rank_candidates,
+};
 
 /// The namespace this method registers under, as upstream spells it.
 pub const NAMESPACE: &str = "sessionReferenceResolver";
@@ -31,15 +22,8 @@ pub const CANDIDATES_METHOD: &str = "candidates";
 
 /// How many candidates a caller gets when it names no limit.
 ///
-/// Upstream's `candidateLimit`. A mention picker shows a handful; a list longer than this is one
-/// nobody scans.
-pub const DEFAULT_CANDIDATE_LIMIT: usize = 10;
-
-/// The largest limit a caller may ask for.
-///
-/// Bounded because each candidate costs a catalogue read, and a client asking for a thousand would
-/// turn one keystroke into a directory walk.
-pub const MAX_CANDIDATE_LIMIT: usize = 100;
+/// Upstream `DEFAULT_CANDIDATE_LIMIT`.
+pub const DEFAULT_LIMIT: usize = DEFAULT_CANDIDATE_LIMIT;
 
 /// One session a mention could point at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,38 +38,10 @@ pub struct Candidate {
     pub cwd: Option<String>,
     /// Whether that directory is the caller's.
     pub same_workspace: bool,
-}
-
-/// Ranks a candidate: same workspace first, then catalogue order.
-///
-/// Upstream's `candidateRank`. Expressed as a `u8` so the sort is total: `0` is the caller's own
-/// directory, `1` is any other, and a session with no directory is `2` -- it cannot be the one the
-/// caller means, but it is still a candidate.
-fn rank(candidate: &Candidate) -> u8 {
-    if candidate.same_workspace {
-        0
-    } else if candidate.cwd.is_some() {
-        1
-    } else {
-        2
-    }
-}
-
-/// Whether a candidate matches a lowered needle.
-///
-/// Upstream matches four fields, and each exists for a reason: a person may remember the id from a
-/// log, the directory they were in, what the session was called, or what they wrote about it.
-fn matches(candidate: &Candidate, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    candidate.session_id.to_lowercase().contains(needle)
-        || candidate
-            .cwd
-            .as_deref()
-            .is_some_and(|cwd| cwd.to_lowercase().contains(needle))
-        || candidate.label.to_lowercase().contains(needle)
-        || candidate.display_title.to_lowercase().contains(needle)
+    /// Creation time, milliseconds since the epoch.
+    pub created_at: i64,
+    /// Canonical `@[label](dsh-session:…)` mention.
+    pub mention: String,
 }
 
 /// Renders one candidate for the wire.
@@ -95,6 +51,8 @@ fn to_wire(candidate: &Candidate) -> Value {
         "label": candidate.label,
         "displayTitle": candidate.display_title,
         "sameWorkspace": candidate.same_workspace,
+        "createdAt": candidate.created_at,
+        "mention": candidate.mention,
     });
     if let Some(cwd) = &candidate.cwd {
         value["cwd"] = json!(cwd);
@@ -106,9 +64,7 @@ fn to_wire(candidate: &Candidate) -> Value {
 ///
 /// # Errors
 ///
-/// The invalid limit, which upstream reports as `SESSION_REFERENCE_INVALID_REFERENCE` rather than
-/// clamping: a caller that asked for zero asked for something impossible, and silently answering
-/// with ten would hide the mistake.
+/// The invalid limit, which upstream reports as `SESSION_REFERENCE_INVALID_REFERENCE`.
 pub fn candidates(
     records: &[Value],
     query: &str,
@@ -119,57 +75,111 @@ pub fn candidates(
     if limit <= 0 {
         return Err("candidate limit must be a positive integer".to_owned());
     }
-    let limit = usize::try_from(limit).unwrap_or(MAX_CANDIDATE_LIMIT);
-    if limit > MAX_CANDIDATE_LIMIT {
-        return Err(format!(
-            "candidate limit must be at most {MAX_CANDIDATE_LIMIT}"
-        ));
-    }
-    let needle = query.to_lowercase();
-    let mut found: Vec<(u8, usize, Candidate)> = Vec::new();
-    for (index, record) in records.iter().enumerate() {
-        let session_id = record
-            .get("id")
-            .or_else(|| record.get("sessionId"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if session_id.is_empty() {
-            continue;
-        }
-        // The caller's own session is never a candidate: a mention of yourself resolves to
-        // nothing. The exclusion is by id, which the caller passes separately from its directory --
-        // comparing the id to a path was a mistake in an earlier draft of this function.
-        if exclude == Some(session_id.as_str()) {
-            continue;
-        }
-        let title = record
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(&session_id)
-            .to_owned();
-        let cwd = record.get("cwd").and_then(Value::as_str).map(str::to_owned);
-        let same_workspace = match (&cwd, target_cwd) {
-            (Some(cwd), Some(target)) => cwd == target,
-            _ => false,
+    let limit = usize::try_from(limit).unwrap_or(DEFAULT_LIMIT);
+    let target_id = exclude.unwrap_or("");
+    let labelled: Vec<CandidateRecord> = records
+        .iter()
+        .filter_map(|record| {
+            let session_id = record
+                .get("id")
+                .or_else(|| record.get("sessionId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if session_id.is_empty() {
+                return None;
+            }
+            let title = record
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&session_id)
+                .to_owned();
+            let display_title = record
+                .get("displayTitle")
+                .and_then(Value::as_str)
+                .unwrap_or(&title)
+                .to_owned();
+            Some(CandidateRecord {
+                session_id,
+                label: title,
+                display_title,
+                cwd: record.get("cwd").and_then(Value::as_str).map(str::to_owned),
+                created_at: record.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
+            })
+        })
+        .collect();
+    let ranked = rank_candidates(&labelled, target_id, target_cwd, query, limit)
+        .map_err(|error| error.message().to_owned())?;
+    Ok(ranked
+        .into_iter()
+        .map(|candidate| {
+            let mention = format_mention(
+                &candidate.session_id,
+                Some(candidate.display_title.as_str()),
+            );
+            Candidate {
+                session_id: candidate.session_id,
+                label: candidate.label,
+                display_title: candidate.display_title,
+                cwd: candidate.cwd,
+                same_workspace: candidate.same_workspace,
+                created_at: candidate.created_at,
+                mention,
+            }
+        })
+        .collect())
+}
+
+async fn labelled_records(catalog: &dyn SessionCatalog) -> Vec<Value> {
+    let listed = catalog.list().await;
+    let mut records = Vec::new();
+    for record in listed {
+        let (title, display_title) = if let Some(full) = catalog.read(&record.id).await {
+            let title = full
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    crate::session::SessionEvent::SessionTitle { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| record.id.clone());
+            let subagent = full.events.iter().rev().find_map(|event| match event {
+                crate::session::SessionEvent::SubagentDescriptor(data) => match data {
+                    crate::subagent::descriptor::SubagentDescriptorData::OneShot {
+                        label: Some(label),
+                        ..
+                    } if !label.is_empty() => Some(label.clone()),
+                    crate::subagent::descriptor::SubagentDescriptorData::Continuable {
+                        label,
+                        ..
+                    } if !label.is_empty() => Some(label.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let display_title = subagent.unwrap_or_else(|| title.clone());
+            (title, display_title)
+        } else {
+            (record.id.clone(), record.id.clone())
         };
-        let candidate = Candidate {
-            session_id,
-            // This build has no separate label projection, so the title serves as both.
-            label: title.clone(),
-            display_title: title,
-            cwd,
-            same_workspace,
-        };
-        if !matches(&candidate, &needle) {
-            continue;
+        let cwd = catalog.working_directory(&record.id);
+        let created_at = catalog
+            .created_at(&record.id)
+            .and_then(|value| i64::try_from(value).ok())
+            .unwrap_or(0);
+        let mut value = json!({
+            "id": record.id,
+            "title": title,
+            "displayTitle": display_title,
+            "createdAt": created_at,
+        });
+        if let Some(cwd) = cwd {
+            value["cwd"] = json!(cwd);
         }
-        found.push((rank(&candidate), index, candidate));
+        records.push(value);
     }
-    // Same workspace first, then the catalogue's own order. Sorting on the index rather than the id
-    // keeps a caller's most-recent-first listing intact among equal matches.
-    found.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    Ok(found.into_iter().map(|(_, _, c)| c).take(limit).collect())
+    records
 }
 
 /// Registers `sessionReferenceResolver.candidates`.
@@ -181,47 +191,48 @@ pub fn register_session_reference_methods(
     registry.register(NAMESPACE, CANDIDATES_METHOD, move |call: RemoteCall| {
         let catalog = std::sync::Arc::clone(&listing);
         Box::pin(async move {
+            let cancel = call_cancel();
+            if cancel.is_cancelled() {
+                return Err(RemoteError::Failed(
+                    "SESSION_REFERENCE_CANCELLED: session reference preparation was cancelled"
+                        .to_owned(),
+                ));
+            }
             let query = call.args.get("query").and_then(Value::as_str).unwrap_or("");
-            let target_cwd = call.args.get("cwd").and_then(Value::as_str);
-            // Omitted means "the default", and zero means zero: a caller that sent `0` asked for
-            // something impossible, and `candidates` reports it rather than clamping.
+            let agent_id = call
+                .args
+                .get("agentId")
+                .or_else(|| call.args.get("agent"))
+                .or_else(|| call.args.get("sessionId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            let target_cwd = agent_id
+                .and_then(|id| catalog.working_directory(id))
+                .or_else(|| {
+                    call.args
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
             let limit = call
                 .args
                 .get("limit")
                 .and_then(Value::as_i64)
-                .unwrap_or(i64::try_from(DEFAULT_CANDIDATE_LIMIT).unwrap_or(i64::MAX));
-            let listed = catalog.list().await;
-            // The title lives in the log, not on the record: the newest `session/title` event is
-            // what a picker shows. A session that never had one falls back to its id, which is what
-            // the candidate shape does upstream too.
-            let records: Vec<Value> = listed
-                .iter()
-                .map(|record| {
-                    let title = record
-                        .events
-                        .iter()
-                        .rev()
-                        .find_map(|event| match event {
-                            crate::session::SessionEvent::SessionTitle { title, .. } => {
-                                Some(title.clone())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| record.id.clone());
-                    json!({ "id": record.id, "title": title })
-                })
-                .collect();
-            let found =
-                candidates(&records, query, target_cwd, None, limit).map_err(|message| {
-                    RemoteError::InvalidArguments {
-                        namespace: NAMESPACE.to_owned(),
-                        method: CANDIDATES_METHOD.to_owned(),
-                        message,
-                    }
+                .unwrap_or(i64::try_from(DEFAULT_LIMIT).unwrap_or(50));
+            let records = labelled_records(catalog.as_ref()).await;
+            if cancel.is_cancelled() {
+                return Err(RemoteError::Failed(
+                    "SESSION_REFERENCE_CANCELLED: session reference preparation was cancelled"
+                        .to_owned(),
+                ));
+            }
+            let found = candidates(&records, query, target_cwd.as_deref(), agent_id, limit)
+                .map_err(|message| RemoteError::InvalidArguments {
+                    namespace: NAMESPACE.to_owned(),
+                    method: CANDIDATES_METHOD.to_owned(),
+                    message,
                 })?;
-            Ok(json!({
-                "candidates": found.iter().map(to_wire).collect::<Vec<_>>(),
-            }))
+            Ok(Value::Array(found.iter().map(to_wire).collect()))
         })
     });
     registry.declare(
@@ -232,11 +243,8 @@ pub fn register_session_reference_methods(
 }
 
 /// A lookup from session id to the label a caller would recognise.
-///
-/// Exposed because a resolver that reused this and a picker that did not would disagree about what a
-/// mention is called.
 #[must_use]
-pub fn labels(candidates: &[Candidate]) -> BTreeMap<String, String> {
+pub fn labels(candidates: &[Candidate]) -> std::collections::BTreeMap<String, String> {
     candidates
         .iter()
         .map(|candidate| (candidate.session_id.clone(), candidate.label.clone()))
@@ -249,8 +257,8 @@ mod tests {
 
     fn record(id: &str, title: &str, cwd: Option<&str>) -> Value {
         match cwd {
-            Some(cwd) => json!({ "id": id, "title": title, "cwd": cwd }),
-            None => json!({ "id": id, "title": title }),
+            Some(cwd) => json!({ "id": id, "title": title, "cwd": cwd, "createdAt": 1 }),
+            None => json!({ "id": id, "title": title, "createdAt": 1 }),
         }
     }
 
@@ -264,24 +272,22 @@ mod tests {
         assert_eq!(found[0].session_id, "mine");
         assert!(found[0].same_workspace);
         assert!(!found[1].same_workspace);
+        assert!(found[0].mention.contains("dsh-session:"));
     }
 
     #[test]
-    fn a_session_with_no_directory_ranks_last() {
-        // It cannot be the one the caller means, having recorded no place to be in -- but it is
-        // still a candidate rather than filtered out.
+    fn a_session_with_no_directory_ranks_before_another_workspace() {
         let records = vec![
             record("nowhere", "Nowhere", None),
             record("other", "Other", Some("/elsewhere")),
         ];
         let found = candidates(&records, "", Some("/repo"), None, 10).expect("ok");
-        assert_eq!(found[0].session_id, "other");
-        assert_eq!(found[1].session_id, "nowhere");
+        assert_eq!(found[0].session_id, "nowhere");
+        assert_eq!(found[1].session_id, "other");
     }
 
     #[test]
     fn equal_ranks_keep_the_catalogue_order() {
-        // A caller listing most-recent-first expects that order to survive among equal matches.
         let records = vec![
             record("b", "B", Some("/elsewhere")),
             record("a", "A", Some("/elsewhere")),
@@ -302,7 +308,6 @@ mod tests {
 
     #[test]
     fn the_callers_own_session_is_never_a_candidate() {
-        // A mention of yourself resolves to nothing, so it must not appear in the picker.
         let records = vec![
             record("self", "Me", Some("/repo")),
             record("other", "Other", Some("/repo")),
@@ -314,15 +319,18 @@ mod tests {
 
     #[test]
     fn a_zero_limit_is_refused_rather_than_clamped() {
-        // Answering ten would hide the mistake.
         let error = candidates(&[], "", None, None, 0).expect_err("refused");
         assert!(error.contains("positive"), "{error}");
     }
 
     #[test]
-    fn a_limit_past_the_cap_is_refused() {
-        let error = candidates(&[], "", None, None, 1_000).expect_err("refused");
-        assert!(error.contains("at most"), "{error}");
+    fn the_default_limit_is_fifty() {
+        assert_eq!(DEFAULT_LIMIT, 50);
+        let records: Vec<Value> = (0..60)
+            .map(|index| record(&format!("s{index}"), "t", None))
+            .collect();
+        let found = candidates(&records, "", None, None, 50).expect("ok");
+        assert_eq!(found.len(), 50);
     }
 
     #[test]

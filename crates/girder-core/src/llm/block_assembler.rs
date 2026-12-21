@@ -128,7 +128,10 @@ fn is_placeholder(block: &ContentBlock) -> bool {
         ContentBlock::ToolCall {
             name, arguments, ..
         } => name.is_empty() && arguments.is_empty(),
-        ContentBlock::Image { .. } | ContentBlock::File { .. } => false,
+        ContentBlock::Image { .. }
+        | ContentBlock::File { .. }
+        | ContentBlock::ToolAddition { .. }
+        | ContentBlock::ToolRemoval { .. } => false,
     }
 }
 

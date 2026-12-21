@@ -831,6 +831,63 @@ impl EventBus {
         verdict
     }
 
+    /// Registers a [`Serial`] listener that only receives dispatches in its scope.
+    pub fn on_serial_scoped<E, F>(
+        &self,
+        owner: &'static str,
+        order: Order,
+        scope: ScopeKey,
+        listener: F,
+    ) -> ListenerId
+    where
+        E: Serial,
+        F: Fn(E::Args) -> BoxFut<Option<E::Out>> + Send + Sync + 'static,
+    {
+        let slots = self.slots::<dyn Fn(E::Args) -> BoxFut<Option<E::Out>> + Send + Sync>(E::NAME);
+        let id = self
+            .lock()
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_with_scope(
+                id,
+                owner,
+                order,
+                ListenerScope::Scoped(scope),
+                Arc::new(listener),
+            );
+        self.bump(E::NAME, 1);
+        id
+    }
+
+    /// Dispatches a [`Serial`] event inside a scope.
+    pub async fn serial_scoped<E: Serial>(&self, scope: ScopeKey, args: E::Args) -> Option<E::Out> {
+        let slots = self.slots::<dyn Fn(E::Args) -> BoxFut<Option<E::Out>> + Send + Sync>(E::NAME);
+        let listeners = slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_scoped();
+        let mut verdict = None;
+        for (listener_scope, listener) in listeners {
+            let admitted = crate::core::scoped_events::Admission::scoped(
+                scope,
+                crate::core::scoped_events::Ancestry::Encoded,
+            )
+            .admits(listener_scope);
+            if !admitted {
+                continue;
+            }
+            if let Some(found) = listener(args.clone()).await {
+                verdict = Some(found);
+                break;
+            }
+        }
+        self.announce(E::NAME, &args);
+        verdict
+    }
+
     /// Dispatches a [`Bail`] event: listeners run synchronously until one returns `Some`.
     ///
     /// Returns the first verdict, or `None` when every listener declined.

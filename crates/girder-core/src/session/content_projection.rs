@@ -70,20 +70,16 @@
 //! catch an `offloaded` image, but with the *wrong* text, so a caller that skips step 3 loses the
 //! "omitted to fit request image limits" explanation.
 //!
-//! # What `project_tool_updates` is doing in a content module, and why it is out of scope here
+//! # `project_tool_updates`
 //!
-//! Upstream's fourth projection is not about images or files: it decides which *developer* messages
-//! survive and rebuilds the tool declaration list for a route whose tool-update grammar differs
-//! (`addition-only` versus `in-history`). That needs `ToolUpdate`, a `ToolHistory` folded from
-//! committed headers, and a `developer` role — none of which exist in this crate: [`crate::Role`] has
-//! exactly `User`, `Assistant`, and `Tool`.
-//!
-//! Implementing it would therefore mean either inventing a `ToolHistory` model here that the session
-//! layer has not agreed to, or porting half of it against a role that cannot appear in a message. Both
-//! produce code that looks done and cannot be wired. It is reported as the remaining gap rather than
-//! guessed at; see the module's closing section for the exact contract it needs.
+//! The fourth projection decides which developer messages survive and rebuilds the tool declaration
+//! list for a route whose tool-update grammar is `addition-only` or `in-history`. Deferred
+//! declarations stay unavailable until a later `tool-addition` activates them.
 
-use girder_core::{ContentBlock, Message, MessageId};
+use std::collections::{HashMap, HashSet};
+
+use girder_core::llm::{ToolHistory, ToolSchema, ToolUpdate};
+use girder_core::{ContentBlock, Message, MessageId, Role};
 
 /// The four media types the attachment layer accepts, as the extension each one gets.
 ///
@@ -1029,6 +1025,7 @@ pub fn project_request(
 #[must_use]
 pub fn user_message(content: Vec<ContentBlock>) -> Message {
     Message {
+        id: None,
         role: girder_core::Role::User,
         content,
         tool_call_id: None,
@@ -1053,43 +1050,233 @@ pub fn position_id(index: usize) -> Option<MessageId> {
     MessageId::new(format!("m{index}")).ok()
 }
 
-/// The content projection's remaining gap: `projectToolUpdates`.
+/// Provider declarations and the request history after `projectToolUpdates`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedToolUpdates {
+    /// Messages the route should receive.
+    pub messages: Vec<Message>,
+    /// Declarations the route should receive. `None` preserves an absent tool list.
+    pub tools: Option<Vec<ToolSchema>>,
+}
+
+fn without_developer_messages(messages: &[Message]) -> Vec<Message> {
+    let retained: Vec<Message> = messages
+        .iter()
+        .filter(|message| message.role != Role::Developer)
+        .cloned()
+        .collect();
+    if retained.len() == messages.len() {
+        messages.to_vec()
+    } else {
+        retained
+    }
+}
+
+fn tool_declarations(history: &ToolHistory) -> Vec<ToolSchema> {
+    let mut declarations = Vec::new();
+    let mut seen = HashSet::new();
+    for tool in &history.tools {
+        if seen.insert(tool.name.clone()) {
+            declarations.push(tool.clone());
+        }
+    }
+    for update in &history.updates {
+        for tool in &update.additions {
+            if seen.insert(tool.name.clone()) {
+                declarations.push(tool.clone().deferred());
+            }
+        }
+    }
+    declarations
+}
+
+fn remember_tool(available: &mut Vec<ToolSchema>, tool: ToolSchema) {
+    if let Some(existing) = available.iter_mut().find(|item| item.name == tool.name) {
+        *existing = tool;
+    } else {
+        available.push(tool);
+    }
+}
+
+fn rebase_addition_only_history(
+    history: &ToolHistory,
+    messages: &HashMap<String, Vec<ContentBlock>>,
+) -> ToolHistory {
+    let mut available = history.tools.clone();
+    let mut baseline = history.tools.clone();
+    let mut retained_from = 0;
+    for (index, update) in history.updates.iter().enumerate() {
+        let additions: HashMap<&str, &ToolSchema> = update
+            .additions
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool))
+            .collect();
+        let mut reset = available.is_empty() && !additions.is_empty();
+        if let Some(content) = messages.get(&update.message_id) {
+            for block in content {
+                match block {
+                    ContentBlock::ToolAddition { tool_name } => {
+                        if let Some(tool) = additions.get(tool_name.as_str()) {
+                            remember_tool(&mut available, tool.immediate());
+                        }
+                    }
+                    ContentBlock::ToolRemoval { tool_name } => {
+                        reset = true;
+                        available.retain(|tool| tool.name != *tool_name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if reset {
+            baseline.clone_from(&available);
+            retained_from = index + 1;
+        }
+    }
+    if retained_from == 0 {
+        history.clone()
+    } else {
+        ToolHistory {
+            tools: baseline,
+            updates: history.updates[retained_from..].to_vec(),
+        }
+    }
+}
+
+/// Rebuilds provider declarations from session-folded history.
 ///
-/// Upstream's fourth projection does not touch images or files. It takes the request messages, the
-/// currently active [`girder_core::ToolSchema`] list, a route's `ToolUpdate` mode, and a folded
-/// `ToolHistory`, and returns the declarations a provider should be told about plus the developer
-/// messages that explain them. Its rules — deferred declarations need an addition to activate, a
-/// removal on an `addition-only` route is not expressible in history so it must reset a baseline,
-/// an earlier declaration series does not govern the current tool set — are all observable in the
-/// transcript.
-///
-/// It is not implemented here, for one reason: the inputs do not exist in this crate.
-///
-/// | upstream input | local status |
-/// |---|---|
-/// | `Role` including `developer` | [`girder_core::Role`] has `User`, `Assistant`, `Tool` only |
-/// | `ContentBlock` variants `tool-addition`, `tool-removal` | absent — the local enum is closed and has neither |
-/// | `ToolSchema.deferLoading` | absent |
-/// | `ToolHistory { tools, updates }` | absent; nothing folds committed headers into one |
-///
-/// Porting it against those absences would mean inventing a `ToolHistory` shape the session layer has
-/// not agreed to, and a `developer` role no message can carry. The result would compile, pass tests
-/// written against the invention, and be unusable. The contract this module needs is instead stated
-/// here so the integrator can add it with the rest of the tool-update work:
-///
-/// ```text
-/// fn project_tool_updates(
-///     messages: &[RequestMessage],      // needs Role::Developer and request-position identity
-///     tools: Option<&[ToolSchema]>,     // needs ToolSchema::defer_loading
-///     mode: Option<ToolUpdate>,         // AdditionOnly | InHistory
-///     history: Option<&ToolHistory>,    // needs a fold over committed headers
-/// ) -> ProjectedToolUpdates
-/// ```
-///
-/// Everything in it is a pure function of those four inputs, so it belongs in this module once they
-/// exist — not in a fifth gap module.
-pub const TOOL_UPDATE_GAP: &str = "projectToolUpdates needs Role::Developer, tool-addition/tool-removal \
-     blocks, ToolSchema::defer_loading, and a folded ToolHistory; none exist in girder-core yet";
+/// Aligns with upstream `projectToolUpdates`:
+/// - a route with no update mode gets immediate tools and no developer updates
+/// - missing or incomplete history uses current declarations without developer updates
+/// - deferred declarations need an addition to activate
+/// - addition-only routes rebuild when a tool is removed or tools are added to an empty set
+#[must_use]
+pub fn project_tool_updates(
+    messages: &[Message],
+    tools: Option<&[ToolSchema]>,
+    tool_update: Option<ToolUpdate>,
+    history: Option<&ToolHistory>,
+) -> ProjectedToolUpdates {
+    let Some(tool_update) = tool_update else {
+        let immediate = tools.map(|tools| {
+            if tools.iter().any(|tool| tool.defer_loading) {
+                tools.iter().map(ToolSchema::immediate).collect()
+            } else {
+                tools.to_vec()
+            }
+        });
+        return ProjectedToolUpdates {
+            messages: without_developer_messages(messages),
+            tools: immediate,
+        };
+    };
+
+    let Some(history) = history else {
+        return ProjectedToolUpdates {
+            messages: without_developer_messages(messages),
+            tools: tools.map(<[ToolSchema]>::to_vec),
+        };
+    };
+
+    let updates: HashMap<String, Vec<ContentBlock>> = messages
+        .iter()
+        .filter(|message| message.role == Role::Developer)
+        .filter_map(|message| {
+            message
+                .id
+                .as_ref()
+                .map(|id| (id.clone(), message.content.clone()))
+        })
+        .collect();
+    if history
+        .updates
+        .iter()
+        .any(|update| !updates.contains_key(&update.message_id))
+    {
+        return ProjectedToolUpdates {
+            messages: without_developer_messages(messages),
+            tools: tools.map(<[ToolSchema]>::to_vec),
+        };
+    }
+
+    let projected_history = if tool_update == ToolUpdate::AdditionOnly {
+        rebase_addition_only_history(history, &updates)
+    } else {
+        history.clone()
+    };
+    let declarations = tool_declarations(&projected_history);
+    let declared: HashSet<&str> = declarations.iter().map(|tool| tool.name.as_str()).collect();
+    let update_ids: HashSet<&str> = history
+        .updates
+        .iter()
+        .map(|update| update.message_id.as_str())
+        .collect();
+    let retained_update_ids: HashSet<&str> = projected_history
+        .updates
+        .iter()
+        .map(|update| update.message_id.as_str())
+        .collect();
+    let mut offered: HashSet<String> = projected_history
+        .tools
+        .iter()
+        .filter(|tool| !tool.defer_loading)
+        .map(|tool| tool.name.clone())
+        .collect();
+
+    let mut projected_messages = Vec::new();
+    for message in messages {
+        if message.role != Role::Developer {
+            projected_messages.push(message.clone());
+            continue;
+        }
+        let Some(id) = message.id.as_deref() else {
+            continue;
+        };
+        if !update_ids.contains(id) {
+            continue;
+        }
+        let content: Vec<ContentBlock> = message
+            .content
+            .iter()
+            .filter(|block| match block {
+                ContentBlock::ToolAddition { tool_name } => {
+                    if !retained_update_ids.contains(id) {
+                        return false;
+                    }
+                    if !declared.contains(tool_name.as_str()) || offered.contains(tool_name) {
+                        return false;
+                    }
+                    offered.insert(tool_name.clone());
+                    true
+                }
+                ContentBlock::ToolRemoval { tool_name } => {
+                    if tool_update != ToolUpdate::InHistory {
+                        return false;
+                    }
+                    offered.remove(tool_name)
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        if content.is_empty() {
+            continue;
+        }
+        if content.len() == message.content.len() {
+            projected_messages.push(message.clone());
+        } else {
+            projected_messages.push(Message {
+                content,
+                ..message.clone()
+            });
+        }
+    }
+
+    ProjectedToolUpdates {
+        messages: projected_messages,
+        tools: Some(declarations),
+    }
+}
 
 #[cfg(test)]
 mod offload_tests {

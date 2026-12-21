@@ -115,6 +115,7 @@ fn header_log() -> Vec<SessionEvent> {
             provider: "test".to_owned(),
             model: "test".to_owned(),
             context_window: Some(200_000),
+            system_prompt_update: None,
         },
         SessionEvent::StepStart { turn: 1, step: 1 },
     ]
@@ -872,6 +873,7 @@ fn a_tool_catalogue_header_is_a_different_route_from_a_tool_less_one() {
         name: "read".to_owned(),
         description: "reads".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
+        defer_loading: false,
     }]);
     let state = MeasurementState {
         anchor: Some(MeasurementAnchor {

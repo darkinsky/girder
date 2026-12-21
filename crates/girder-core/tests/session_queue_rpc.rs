@@ -83,8 +83,17 @@ fn message(id: &str, text: &str) -> ChatMessage {
 
 /// Queues messages on the target, asserting the splice was accepted.
 fn queue(agent: &Agent, target: InboxTarget, messages: Vec<ChatMessage>) {
+    let start = match target {
+        InboxTarget::NextTurn => agent.inbox_state().next_turn().len(),
+        InboxTarget::NextStep => agent.inbox_state().next_step().len(),
+    };
     agent
-        .splice_inbox(&Splice::append(target, messages))
+        .splice_inbox(&Splice {
+            target,
+            start,
+            removed: 0,
+            inserted: messages,
+        })
         .expect("the fixture splice is valid");
 }
 

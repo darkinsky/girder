@@ -42,29 +42,21 @@
 //!
 //! The upstream module is 864 lines, and most of what is missing here is Cordis:
 //!
-//! - **Scope resolution.** Upstream resolves a section through a scope chain (the nearest scope and
-//!   the latest registration in it win), because a per-agent `agent.ctx` may override a global
-//!   registration. There is no scope chain in this build, so [`Registry`] is one flat layer and a
-//!   same-name registration replaces the previous one — which is the single-layer case of the same
-//!   rule.
-//! - **Session admission.** `systemUpdates()` compares the captured sections against what the
-//!   session already committed and writes `system/message` events for the difference, with
-//!   supersession notices for a `complete` section entering or leaving. That needs the session
-//!   write path and the `system/message` event, and inventing a different admission protocol would
-//!   be worse than not having one: a client replaying the log would see writes no upstream client
-//!   understands.
-//! - **The cooperative waterfall** and its tool providers, which is how upstream lets a plugin
-//!   transform another plugin's contribution. It is a Cordis listener chain.
+//! - **Cordis scope chain.** [`ScopedRegistry`] is the Host stand-in: a child inherits the parent
+//!   and a same-name local section wins. There is no Cordis fiber.
 //!
-//! [`SectionSpec::complete`], [`SectionSpec::replacement`] and [`SectionSpec::retirement`] are
-//! carried but only `complete` and the retirement flag affect rendering here; the notices they
-//! produce belong to admission.
+//! Session admission is [`Registry::system_updates`]: it compares the captured sections against
+//! what the session already committed and writes incremental `system/message` events, including
+//! `complete` replacement and retirement notices. The loop admits those events before the request,
+//! and derived history folds them into the effective prompt.
 //!
 //! Nothing here reads the clock or the filesystem — assembly is a pure function of what was
 //! registered, so a replayed session renders the same prompt.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 /// The separator between assembled blocks.
 ///
@@ -322,6 +314,13 @@ impl SectionSpec {
         self.complete = true;
         self
     }
+
+    /// Notice sent when no visible registration remains.
+    #[must_use]
+    pub fn retirement(mut self, text: impl Into<String>) -> Self {
+        self.retirement = Some(text.into());
+        self
+    }
 }
 
 /// One dynamic runtime fact — upstream `PromptContext`.
@@ -365,6 +364,66 @@ impl ContextSpec {
         self.required = true;
         self
     }
+}
+
+/// One section of an assembly before interpolation — upstream `AssembledSection`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssembledSection {
+    /// Logical source name.
+    pub name: String,
+    /// Placement in the assembled prompt.
+    pub order: i32,
+    /// Resolved but not yet interpolated text.
+    pub text: String,
+    /// Whether to interpolate prompt variables.
+    #[serde(default = "default_true")]
+    pub interpolate: bool,
+    /// This contribution exclusively supersedes earlier sections.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub complete: bool,
+    /// Notice preceding an ordinary update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
+    /// Notice sent when no visible registration remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<String>,
+    /// This literal text retires a disposed registration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retire: bool,
+}
+
+/// One resolved dynamic context contribution — upstream `AssembledContext`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssembledContext {
+    /// Unique name.
+    pub name: String,
+    /// Placement in the snapshot.
+    pub order: i32,
+    /// Resolved text before interpolation.
+    pub text: String,
+    /// Whether to interpolate prompt variables.
+    #[serde(default = "default_true")]
+    pub interpolate: bool,
+    /// Keep this context when optional runtime context is suppressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Prompt text contributions the assembly waterfall may transform.
+///
+/// Sections and contexts remain uninterpolated until rendered. Tool declarations stay provider-owned.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptPresentation {
+    /// Assembled sections in registration order before the waterfall sorts them.
+    pub sections: Vec<AssembledSection>,
+    /// Assembled contexts.
+    pub contexts: Vec<AssembledContext>,
+    /// Prompt variables visible to interpolation.
+    pub variables: BTreeMap<String, Option<String>>,
 }
 
 /// One named contribution of a rendered snapshot — upstream `ContextSnapshotSection`.
@@ -525,6 +584,25 @@ impl Registry {
         self.sections.is_empty() && self.contexts.is_empty()
     }
 
+    /// Copies another registry's contributions over this one. Same-name sections win from `other`.
+    ///
+    /// Used when a nearer Host scope overrides the loop's assembled prompt.
+    pub fn absorb(&mut self, other: &Registry) {
+        for section in other.sections.values() {
+            self.section(section.clone());
+        }
+        for context in other.contexts.values() {
+            self.contexts
+                .insert(context.name.clone(), context.clone());
+        }
+        for (name, value) in &other.variables {
+            self.variables.insert(name.clone(), value.clone());
+        }
+        if other.suppress_optional_context {
+            self.suppress_optional_context = true;
+        }
+    }
+
     /// The registered sections in render order: ascending `order`, then code-unit name order.
     ///
     /// Code-unit order rather than a locale comparison, as upstream's `compareNames` is: a locale
@@ -547,6 +625,117 @@ impl Registry {
             .collect();
         contexts.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         contexts
+    }
+
+    /// The uninterpolated presentation a `system-prompt/assemble` listener may rewrite.
+    #[must_use]
+    pub fn presentation(&self) -> PromptPresentation {
+        PromptPresentation {
+            sections: self
+                .ordered_sections()
+                .into_iter()
+                .map(|section| AssembledSection {
+                    name: section.name.clone(),
+                    order: section.order,
+                    text: section.text.clone(),
+                    interpolate: section.interpolate,
+                    complete: section.complete,
+                    replacement: section.replacement.clone(),
+                    retirement: section.retirement.clone(),
+                    retire: false,
+                })
+                .collect(),
+            contexts: self
+                .ordered_contexts()
+                .into_iter()
+                .map(|context| AssembledContext {
+                    name: context.name.clone(),
+                    order: context.order,
+                    text: context.text.clone(),
+                    interpolate: context.interpolate,
+                    required: context.required,
+                })
+                .collect(),
+            variables: self.variables.clone(),
+        }
+    }
+
+    /// Replaces this registry's contributions with a transformed presentation.
+    ///
+    /// A registered complete section is restored afterwards by the caller, matching upstream.
+    pub fn apply_presentation(&mut self, presentation: PromptPresentation) {
+        self.sections = presentation
+            .sections
+            .into_iter()
+            .map(|section| {
+                (
+                    section.name.clone(),
+                    SectionSpec {
+                        name: section.name,
+                        order: section.order,
+                        text: section.text,
+                        interpolate: section.interpolate,
+                        complete: section.complete,
+                        replacement: section.replacement,
+                        retirement: section.retirement,
+                    },
+                )
+            })
+            .collect();
+        self.contexts = presentation
+            .contexts
+            .into_iter()
+            .map(|context| {
+                (
+                    context.name.clone(),
+                    ContextSpec {
+                        name: context.name,
+                        order: context.order,
+                        text: context.text,
+                        interpolate: context.interpolate,
+                        required: context.required,
+                    },
+                )
+            })
+            .collect();
+        self.variables = presentation.variables;
+    }
+
+    /// Restores omitted sections so a listener that drops a name leaves its instructions unchanged.
+    #[must_use]
+    pub fn finalize_presentation(
+        &self,
+        original: &PromptPresentation,
+        mut transformed: PromptPresentation,
+    ) -> PromptPresentation {
+        if let Some(complete) = original.sections.iter().find(|section| section.complete) {
+            transformed.sections = vec![complete.clone()];
+        } else {
+            for section in &original.sections {
+                if !transformed
+                    .sections
+                    .iter()
+                    .any(|candidate| candidate.name == section.name)
+                {
+                    transformed.sections.push(section.clone());
+                }
+            }
+            transformed
+                .sections
+                .sort_by(|left, right| left.order.cmp(&right.order).then_with(|| left.name.cmp(&right.name)));
+        }
+        if self.suppress_optional_context {
+            let required: HashSet<&str> = original
+                .contexts
+                .iter()
+                .filter(|context| context.required)
+                .map(|context| context.name.as_str())
+                .collect();
+            transformed
+                .contexts
+                .retain(|context| required.contains(context.name.as_str()));
+        }
+        transformed
     }
 
     /// Renders the system prompt — upstream `renderPrompt`.
@@ -633,10 +822,10 @@ impl Registry {
 
     /// Computes incremental `system/message` admission events against previously committed sections.
     ///
-    /// Aligns with upstream `SystemPrompt.systemUpdates`:
-    /// - Emits a `system/message` whenever the effective rendered prompt changes from `committed`.
-    /// - When a `complete` section enters and specifies `replacement`, prepends its supersession notice.
-    /// - When a previously active `complete` section leaves and had `retirement`, prepends its retirement notice.
+    /// Aligns with upstream `assembleSystemAdmission` / `PromptAssembly.systemUpdates`:
+    /// - The first admission writes every captured section.
+    /// - Later admissions append only new, changed, or retired sections.
+    /// - A `complete` flip or a pending rebuild writes one reset snapshot.
     ///
     /// # Errors
     ///
@@ -647,76 +836,89 @@ impl Registry {
         step: u64,
         committed: &mut CommittedSections,
     ) -> Result<Vec<crate::session::SessionEvent>, PromptError> {
-        let active_complete = self
-            .sections
-            .values()
-            .find(|s| s.complete && !s.text.trim().is_empty())
-            .cloned();
-        let rendered = self.render()?;
+        let rendered = self.rendered_sections()?;
+        let admission = assemble_system_admission(committed, &rendered);
         let mut events = Vec::new();
-        let mut notices = Vec::new();
-
-        match (&committed.active_complete, &active_complete) {
-            (Some(prev), None) => {
-                if let Some(retirement) = &prev.retirement
-                    && !retirement.trim().is_empty()
-                {
-                    notices.push(retirement.clone());
+        match admission {
+            SystemAdmission::Append(messages) => {
+                for (index, draft) in messages.into_iter().enumerate() {
+                    events.push(system_event(turn, step, index, draft));
                 }
             }
-            (prev, Some(next))
-                if prev.as_ref().map(|p| p.name.as_str()) != Some(next.name.as_str()) =>
-            {
-                if let Some(prev) = prev
-                    && let Some(retirement) = &prev.retirement
-                    && !retirement.trim().is_empty()
-                {
-                    notices.push(retirement.clone());
-                }
-                if let Some(replacement) = &next.replacement
-                    && !replacement.trim().is_empty()
-                {
-                    notices.push(replacement.clone());
-                }
+            SystemAdmission::Rebuild(draft) => {
+                events.push(system_event(turn, step, 0, draft));
             }
-            _ => {}
         }
-
-        if committed.last_rendered.as_deref() != Some(rendered.as_str()) || !notices.is_empty() {
-            let mut combined = String::new();
-            for notice in notices {
-                if !combined.is_empty() {
-                    combined.push_str(BLOCK_SEPARATOR);
+        if !events.is_empty() {
+            apply_admission(committed, &events);
+            for section in &rendered {
+                if let Some(committed_section) = committed
+                    .sections
+                    .iter_mut()
+                    .find(|committed_section| committed_section.name == section.name)
+                {
+                    committed_section.retirement = section.retirement.clone();
                 }
-                combined.push_str(notice.trim());
             }
-            if !rendered.is_empty() {
-                if !combined.is_empty() {
-                    combined.push_str(BLOCK_SEPARATOR);
-                }
-                combined.push_str(&rendered);
-            }
-            if !combined.is_empty() {
-                let id = crate::util::brand::MessageId::new(format!("sys-t{turn}-s{step}"))
-                    .unwrap_or_else(|_| {
-                        crate::util::brand::MessageId::new("sys-0").expect("constant is valid")
-                    });
-                let message = crate::session::message::Message::new(
-                    id,
-                    crate::session::message::Role::System,
-                    crate::session::message::MessageSource::SystemPrompt,
-                    vec![crate::llm::ContentBlock::Text { text: combined }],
-                );
-                events.push(crate::session::SessionEvent::SystemMessage {
-                    turn,
-                    step,
-                    message,
+            committed.last_rendered = Some(self.render()?);
+            committed.active_complete = rendered
+                .iter()
+                .find(|section| section.complete && !section.text.trim().is_empty())
+                .map(|section| {
+                    self.sections
+                        .get(&section.name)
+                        .cloned()
+                        .unwrap_or_else(|| SectionSpec::new(&section.name, section.order, &section.text))
                 });
-            }
-            committed.last_rendered = Some(rendered);
-            committed.active_complete = active_complete;
+        } else if committed.sections.is_empty() && committed.last_rendered.is_none() {
+            // First accepted assembly still commits a head, even when every section is empty.
+            let draft = SystemDraft {
+                reset: true,
+                complete: false,
+                content: Vec::new(),
+                sections: Vec::new(),
+            };
+            events.push(system_event(turn, step, 0, draft));
+            apply_admission(committed, &events);
+            committed.last_rendered = Some(String::new());
         }
         Ok(events)
+    }
+
+    fn rendered_sections(&self) -> Result<Vec<RenderedSection>, PromptError> {
+        let ordered = self.ordered_sections();
+        let complete = ordered.iter().find(|section| section.complete).copied();
+        if ordered.iter().filter(|section| section.complete).count() > 1 {
+            let mut names = ordered.iter().filter(|section| section.complete);
+            let first = names.next().expect("counted");
+            let second = names.next().expect("counted");
+            return Err(PromptError::TwoCompleteSections {
+                first: first.name.clone(),
+                second: second.name.clone(),
+            });
+        }
+        let mut rendered = Vec::new();
+        for section in ordered {
+            if complete.is_some_and(|active| active.name != section.name) {
+                continue;
+            }
+            let text = self.resolve(
+                &section.name,
+                &section.text,
+                section.interpolate,
+                "section",
+            )?;
+            rendered.push(RenderedSection {
+                name: section.name.clone(),
+                order: section.order,
+                text: text.trim().to_owned(),
+                replacement: section.replacement.clone(),
+                retirement: section.retirement.clone(),
+                complete: section.complete,
+                retired: false,
+            });
+        }
+        Ok(rendered)
     }
 
     /// Interpolates one contribution, or returns it as written when it is literal.
@@ -735,6 +937,19 @@ impl Registry {
     }
 }
 
+/// One committed system-prompt section recovered from the session log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommittedSection {
+    /// Section name.
+    pub name: String,
+    /// Assembly order.
+    pub order: i32,
+    /// Effective instruction text.
+    pub text: String,
+    /// Retirement notice remembered for a later disposal.
+    pub retirement: Option<String>,
+}
+
 /// Tracks sections already admitted into a session log so [`Registry::system_updates`] emits only
 /// incremental changes and `complete`-section supersession notices.
 #[derive(Clone, Debug, Default)]
@@ -743,6 +958,389 @@ pub struct CommittedSections {
     pub last_rendered: Option<String>,
     /// Active `complete` section at the last admission, if any.
     pub active_complete: Option<SectionSpec>,
+    /// Named sections currently in force.
+    pub sections: Vec<CommittedSection>,
+    /// Whether the committed prompt is a complete replacement.
+    pub complete: bool,
+    /// Whether compaction or a whole-prompt write still requires a rebuild.
+    pub needs_rebuild: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RenderedSection {
+    name: String,
+    order: i32,
+    text: String,
+    replacement: Option<String>,
+    retirement: Option<String>,
+    complete: bool,
+    retired: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SystemDraft {
+    reset: bool,
+    complete: bool,
+    content: Vec<String>,
+    sections: Vec<crate::session::message::SystemPromptSection>,
+}
+
+enum SystemAdmission {
+    Append(Vec<SystemDraft>),
+    Rebuild(SystemDraft),
+}
+
+fn assemble_system_admission(
+    state: &CommittedSections,
+    sections: &[RenderedSection],
+) -> SystemAdmission {
+    let previous: BTreeMap<&str, &CommittedSection> = state
+        .sections
+        .iter()
+        .map(|section| (section.name.as_str(), section))
+        .collect();
+    let mut captured = sections.to_vec();
+    for committed in &state.sections {
+        if !captured.iter().any(|section| section.name == committed.name) {
+            captured.push(RenderedSection {
+                name: committed.name.clone(),
+                order: committed.order,
+                text: committed
+                    .retirement
+                    .clone()
+                    .filter(|notice| !notice.is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "The earlier instructions from {} no longer apply.",
+                            committed.name
+                        )
+                    }),
+                replacement: None,
+                retirement: committed.retirement.clone(),
+                complete: false,
+                retired: true,
+            });
+        }
+    }
+    let eligible: Vec<RenderedSection> = captured
+        .iter()
+        .filter(|section| !section.retired || previous.contains_key(section.name.as_str()))
+        .cloned()
+        .collect();
+    let complete = captured.iter().any(|section| section.complete);
+    if state.needs_rebuild || (state.sections.is_empty() && state.last_rendered.is_none()) {
+        return SystemAdmission::Rebuild(rebuild_system_prompt(&eligible, complete));
+    }
+    if complete != state.complete {
+        return SystemAdmission::Append(vec![replace_system_prompt(
+            state, &captured, &eligible, complete,
+        )]);
+    }
+
+    let mut updates = Vec::new();
+    for section in &eligible {
+        if section.retired {
+            updates.push(section.clone());
+            continue;
+        }
+        match previous.get(section.name.as_str()) {
+            None if complete || !section.text.is_empty() => updates.push(section.clone()),
+            Some(committed)
+                if committed.text != section.text || committed.order != section.order =>
+            {
+                updates.push(section.clone());
+            }
+            _ => {}
+        }
+    }
+    if updates.is_empty() {
+        return SystemAdmission::Append(Vec::new());
+    }
+    if complete {
+        return SystemAdmission::Append(vec![replace_system_prompt(
+            state, &captured, &updates, complete,
+        )]);
+    }
+
+    let mut draft = SystemDraft {
+        reset: false,
+        complete: false,
+        content: Vec::new(),
+        sections: Vec::new(),
+    };
+    for section in &updates {
+        if section.retired {
+            let notice_index = draft.content.len();
+            draft.content.push(section.text.clone());
+            draft.sections.push(crate::session::message::SystemPromptSection {
+                name: section.name.clone(),
+                state: Some("retired".to_owned()),
+                content_index: None,
+                order: Some(section.order),
+                notice_index: vec![notice_index],
+            });
+            continue;
+        }
+        let committed = previous.get(section.name.as_str());
+        let notice = if committed.is_some_and(|prev| prev.text != section.text) {
+            Some(section.replacement.clone().unwrap_or_else(|| {
+                if section.text.is_empty() {
+                    format!(
+                        "The earlier instructions from {} no longer apply.",
+                        section.name
+                    )
+                } else {
+                    format!(
+                        "The following replaces the earlier instructions from {}.",
+                        section.name
+                    )
+                }
+            }))
+        } else {
+            None
+        };
+        let notice_index = notice.as_ref().map(|text| {
+            let index = draft.content.len();
+            draft.content.push(text.trim().to_owned());
+            index
+        });
+        let content_index = draft.content.len();
+        draft.content.push(section.text.clone());
+        draft.sections.push(crate::session::message::SystemPromptSection {
+            name: section.name.clone(),
+            state: Some("active".to_owned()),
+            content_index: Some(content_index),
+            order: Some(section.order),
+            notice_index: notice_index.into_iter().collect(),
+        });
+    }
+    SystemAdmission::Append(vec![draft])
+}
+
+fn replace_system_prompt(
+    state: &CommittedSections,
+    presentation: &[RenderedSection],
+    contributions: &[RenderedSection],
+    complete: bool,
+) -> SystemDraft {
+    let mut draft = SystemDraft {
+        reset: true,
+        complete,
+        content: Vec::new(),
+        sections: Vec::new(),
+    };
+    if !state.sections.is_empty() {
+        let has_instructions = presentation
+            .iter()
+            .any(|section| !section.retired && !section.text.is_empty());
+        let notice = if !has_instructions {
+            "From this point onward, none of the earlier system-prompt sections apply."
+        } else if complete {
+            "From this point onward, the following complete system prompt replaces all earlier system-prompt sections."
+        } else {
+            "From this point onward, the following system-prompt sections replace all earlier system-prompt sections."
+        };
+        draft.content.push(notice.to_owned());
+    }
+    for section in contributions {
+        if section.retired {
+            let notice_index = draft.content.len();
+            draft.content.push(section.text.clone());
+            draft.sections.push(crate::session::message::SystemPromptSection {
+                name: section.name.clone(),
+                state: Some("retired".to_owned()),
+                content_index: None,
+                order: Some(section.order),
+                notice_index: vec![notice_index],
+            });
+            continue;
+        }
+        if complete || !section.text.is_empty() {
+            append_active(&mut draft, section);
+        }
+    }
+    draft
+}
+
+fn rebuild_system_prompt(sections: &[RenderedSection], complete: bool) -> SystemDraft {
+    let mut draft = SystemDraft {
+        reset: true,
+        complete,
+        content: Vec::new(),
+        sections: Vec::new(),
+    };
+    for section in sections {
+        if section.retired {
+            continue;
+        }
+        if complete || !section.text.is_empty() {
+            append_active(&mut draft, section);
+        }
+    }
+    draft
+}
+
+fn append_active(draft: &mut SystemDraft, section: &RenderedSection) {
+    let content_index = draft.content.len();
+    draft.content.push(section.text.clone());
+    draft.sections.push(crate::session::message::SystemPromptSection {
+        name: section.name.clone(),
+        state: Some("active".to_owned()),
+        content_index: Some(content_index),
+        order: Some(section.order),
+        notice_index: Vec::new(),
+    });
+}
+
+fn system_event(
+    turn: u64,
+    step: u64,
+    index: usize,
+    draft: SystemDraft,
+) -> crate::session::SessionEvent {
+    let id = crate::util::brand::MessageId::new(format!("sys-t{turn}-s{step}-{index}"))
+        .unwrap_or_else(|_| crate::util::brand::MessageId::new("sys-0").expect("constant is valid"));
+    let content = draft
+        .content
+        .into_iter()
+        .map(|text| crate::llm::ContentBlock::Text { text })
+        .collect();
+    let message = crate::session::message::Message::new(
+        id,
+        crate::session::message::Role::System,
+        crate::session::message::MessageSource::SystemPrompt {
+            reset: draft.reset,
+            complete: draft.complete,
+            sections: Some(draft.sections),
+        },
+        content,
+    );
+    crate::session::SessionEvent::SystemMessage {
+        turn,
+        step,
+        message,
+    }
+}
+
+fn apply_admission(committed: &mut CommittedSections, events: &[crate::session::SessionEvent]) {
+    for event in events {
+        *committed = fold_admission_event(committed.clone(), event);
+    }
+}
+
+/// Folds committed system sections from a session log.
+#[must_use]
+pub fn fold_admissions(events: &[crate::session::SessionEvent]) -> CommittedSections {
+    let mut state = CommittedSections::default();
+    for event in events {
+        state = fold_admission_event(state, event);
+    }
+    state
+}
+
+fn fold_admission_event(
+    mut state: CommittedSections,
+    event: &crate::session::SessionEvent,
+) -> CommittedSections {
+    match event {
+        crate::session::SessionEvent::CompactionSummary { .. }
+        | crate::session::SessionEvent::CompactionCheckpoint { .. } => {
+            state.needs_rebuild = true;
+            state
+        }
+        crate::session::SessionEvent::SystemMessage { message, .. } => {
+            let crate::session::message::MessageSource::SystemPrompt {
+                reset,
+                complete,
+                sections,
+            } = &message.source
+            else {
+                state.sections.clear();
+                state.needs_rebuild = true;
+                state.last_rendered = Some(message.text());
+                return state;
+            };
+            if sections.is_none() {
+                state.sections.clear();
+                state.complete = false;
+                state.needs_rebuild = true;
+                state.last_rendered = Some(message.text());
+                return state;
+            }
+            if !*reset && sections.as_ref().is_some_and(Vec::is_empty) {
+                return state;
+            }
+            if *reset {
+                state.sections.clear();
+            }
+            for section in sections.as_deref().unwrap_or(&[]) {
+                if section.state.as_deref() == Some("retired") {
+                    state.sections.retain(|committed| committed.name != section.name);
+                    continue;
+                }
+                let text = section
+                    .content_index
+                    .and_then(|index| text_at(message, index))
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(committed) = state
+                    .sections
+                    .iter_mut()
+                    .find(|committed| committed.name == section.name)
+                {
+                    committed.text = text;
+                    if let Some(order) = section.order {
+                        committed.order = order;
+                    }
+                } else {
+                    state.sections.push(CommittedSection {
+                        name: section.name.clone(),
+                        order: section.order.unwrap_or(0),
+                        text,
+                        retirement: None,
+                    });
+                }
+            }
+            state.complete = *complete;
+            state.needs_rebuild = if *reset { false } else { state.needs_rebuild };
+            state.last_rendered = Some(effective_text_from_sections(&state.sections));
+            state
+        }
+        _ => state,
+    }
+}
+
+/// Effective system prompt text after folding `system/message` events.
+#[must_use]
+pub fn effective_system_text(events: &[crate::session::SessionEvent]) -> Option<String> {
+    let mut saw = false;
+    let mut whole = None;
+    for event in events {
+        if let crate::session::SessionEvent::SystemMessage { message, .. } = event {
+            saw = true;
+            if matches!(
+                message.source,
+                crate::session::message::MessageSource::SystemPrompt { sections: None, .. }
+            ) {
+                whole = Some(message.text());
+            } else {
+                whole = None;
+            }
+        }
+    }
+    if !saw {
+        return None;
+    }
+    if let Some(text) = whole {
+        return Some(text);
+    }
+    Some(effective_text_from_sections(&fold_admissions(events).sections))
+}
+
+fn effective_text_from_sections(sections: &[CommittedSection]) -> String {
+    let mut ordered = sections.to_vec();
+    ordered.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+    join_blocks(ordered.into_iter().map(|section| section.text))
 }
 
 /// Nested scope chain of system-prompt registries (aligns with upstream Cordis scope resolution).
@@ -1187,48 +1785,200 @@ pub fn contribute_persona(registry: &mut Registry, prefix: Option<&str>, suffix:
     }
 }
 
+/// Value-bearing paragraphs of the latest nonempty system prompt a session committed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyPrompt {
+    /// Earlier checkout paragraph, when the session admitted one.
+    pub source: Option<String>,
+    /// Earlier Web GUI paragraph, when the session admitted one.
+    pub web: Option<String>,
+}
+
+const LEGACY_SOURCE_PREFIX: &str = "The DeepSeek Harness implementation checkout is at ";
+const LEGACY_SOURCE_SUFFIX: &str = ". The checkout location and current working directory are separate values and may differ; never infer the working directory from this path. Use pwd to determine the current working directory. Use this checkout only to inspect or extend DSH itself.";
+const LEGACY_WEB_PREFIX: &str =
+    "You are interacting with the user through the DeepSeek Harness Web GUI at ";
+const LEGACY_WEB_SUFFIX: &str = ". When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI. The browser provides no implicit DOM, route, or screenshot context. The client-plugin HMR receiver is active, but client-plugin changes reload without a refresh only while `pnpm run dev:web` is also running from this same checkout to rebuild their bundles; verify that watcher before promising automatic updates. Every other change — the apps/web shell and plain packages — requires rebuilding the affected Web artifacts and verifying this existing URL after a page refresh. Starting another server does not update this GUI. The apps/web Vite entry builds the shell but is not a standalone application because only dsh web injects window.__DSH_BOOT__. Do not start a replacement server unless the user asks; if one is needed, use a managed background job and verify its exact URL.";
+
+fn legacy_paragraph(prompt: &str, prefix: &str, suffix: &str) -> Option<String> {
+    let start = prompt.find(prefix)?;
+    let end = prompt[start + prefix.len()..].find(suffix)? + start + prefix.len();
+    let paragraph = prompt[start..end + suffix.len()].to_owned();
+    if paragraph.contains('\n') {
+        None
+    } else {
+        Some(paragraph)
+    }
+}
+
+fn text_at(message: &crate::session::message::Message, index: usize) -> Option<&str> {
+    match message.content.get(index) {
+        Some(crate::llm::ContentBlock::Text { text }) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// Fold `harnessDevLegacyPrompt` across one session event.
+#[must_use]
+pub fn fold_legacy_prompt(
+    mut state: LegacyPrompt,
+    event: &crate::session::SessionEvent,
+) -> LegacyPrompt {
+    let crate::session::SessionEvent::SystemMessage { message, .. } = event else {
+        return state;
+    };
+    let crate::session::message::MessageSource::SystemPrompt { reset, sections, .. } =
+        &message.source
+    else {
+        return state;
+    };
+    if sections.is_none() {
+        let text = message.text();
+        if text.is_empty() {
+            return state;
+        }
+        let source = legacy_paragraph(&text, LEGACY_SOURCE_PREFIX, LEGACY_SOURCE_SUFFIX);
+        let web = legacy_paragraph(&text, LEGACY_WEB_PREFIX, LEGACY_WEB_SUFFIX);
+        if source == state.source && web == state.web {
+            return state;
+        }
+        return LegacyPrompt { source, web };
+    }
+    if *reset {
+        state = LegacyPrompt::default();
+    }
+    for section in sections.as_deref().unwrap_or(&[]) {
+        if section.name != "harness:source" && section.name != "app:web-surface" {
+            continue;
+        }
+        if section.state.as_deref() == Some("retired") {
+            if section.name == "harness:source" {
+                state.source = None;
+            } else {
+                state.web = None;
+            }
+            continue;
+        }
+        let Some(index) = section.content_index else {
+            continue;
+        };
+        let Some(text) = text_at(message, index) else {
+            continue;
+        };
+        if section.name == "harness:source" {
+            state.source = legacy_paragraph(text, LEGACY_SOURCE_PREFIX, LEGACY_SOURCE_SUFFIX);
+        } else {
+            state.web = legacy_paragraph(text, LEGACY_WEB_PREFIX, LEGACY_WEB_SUFFIX);
+        }
+    }
+    state
+}
+
+/// Fold legacy harness-dev paragraphs from a session log.
+#[must_use]
+pub fn legacy_prompt_from_events(events: &[crate::session::SessionEvent]) -> LegacyPrompt {
+    events
+        .iter()
+        .fold(LegacyPrompt::default(), fold_legacy_prompt)
+}
+
+/// Private `harnessDevLegacyPrompt` projection.
+pub struct HarnessDevLegacyPromptProjection;
+
+impl crate::session::projection::Projection for HarnessDevLegacyPromptProjection {
+    fn key(&self) -> &'static str {
+        "harnessDevLegacyPrompt"
+    }
+
+    fn init(&self) -> serde_json::Value {
+        serde_json::json!({ "source": serde_json::Value::Null, "web": serde_json::Value::Null })
+    }
+
+    fn apply(
+        &self,
+        state: serde_json::Value,
+        event: &crate::session::SessionEvent,
+        _seq: crate::session::projection::Seq,
+    ) -> serde_json::Value {
+        let current = LegacyPrompt {
+            source: state
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            web: state
+                .get("web")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        };
+        let next = fold_legacy_prompt(current, event);
+        serde_json::json!({ "source": next.source, "web": next.web })
+    }
+
+    fn in_summary(&self) -> bool {
+        false
+    }
+}
+
 /// Registers harness-source / web-surface guidance when those runtime facts are known.
+///
+/// Upstream `packages/context/harness-dev-context`: the system prompt stays value-free, and the
+/// checkout path and Web GUI URL travel in runtime context so a process started from another
+/// checkout, port, or installation leaves the reusable prompt unchanged.
+///
+/// `legacy` is the session's admitted earlier-format paragraphs. `None` means there is no agent
+/// session, so the current guidance is used.
 pub fn contribute_dev_context(
     registry: &mut Registry,
     harness_checkout: Option<&str>,
     web_url: Option<&str>,
+    legacy: Option<&LegacyPrompt>,
 ) {
+    const HARNESS_SOURCE_GUIDANCE: &str = "The checkout location and current working directory are separate values and may differ; never infer the working directory from the checkout path. Use pwd to determine the current working directory. Use this checkout only to inspect or extend DSH itself.";
+    const WEB_SURFACE_GUIDANCE: &str = "When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI. The browser provides no implicit DOM, route, or screenshot context. The client-plugin HMR receiver is active, but client-plugin changes reload without a refresh only while `pnpm run dev:web` is also running from this same checkout to rebuild their bundles; verify that watcher before promising automatic updates. Every other change — the apps/web shell and plain packages — requires rebuilding the affected Web artifacts and verifying this existing URL after a page refresh. Starting another server does not update this GUI. The apps/web Vite entry builds the shell but is not a standalone application because only dsh web injects window.__DSH_BOOT__. Do not start a replacement server unless the user asks; if one is needed, use a managed background job and verify its exact URL.";
     if let Some(path) = harness_checkout.filter(|t| !t.trim().is_empty()) {
+        let current = format!(
+            "The runtime context names the DeepSeek Harness implementation checkout. {HARNESS_SOURCE_GUIDANCE}"
+        );
+        let text = legacy
+            .and_then(|state| state.source.clone())
+            .unwrap_or(current);
         registry.section(
-            SectionSpec::new(
-                "harness:source",
-                section_order::HARNESS_SOURCE,
-                format!(
-                    "The runtime context names the DeepSeek Harness implementation checkout at `{path}`. The checkout location and current working directory are separate values and may differ; never infer the working directory from the checkout path. Use pwd to determine the current working directory. Use this checkout only to inspect or extend DSH itself."
-                ),
-            )
-            .literal(),
+            SectionSpec::new("harness:source", section_order::HARNESS_SOURCE, text)
+                .literal()
+                .retirement("The harness-development instructions no longer apply."),
         );
         let _ = registry.context(
             crate::core::system_prompt::ContextSpec::new(
                 "harness:source",
                 context_order::HARNESS_SOURCE,
-                format!("Harness checkout: {path}"),
+                format!(
+                    "Current DeepSeek Harness implementation checkout: {}.",
+                    serde_json::to_string(path).unwrap_or_else(|_| format!("\"{path}\""))
+                ),
             )
             .literal(),
         );
     }
     if let Some(url) = web_url.filter(|t| !t.trim().is_empty()) {
+        let current = format!(
+            "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. {WEB_SURFACE_GUIDANCE}"
+        );
+        let text = legacy
+            .and_then(|state| state.web.clone())
+            .unwrap_or(current);
         registry.section(
-            SectionSpec::new(
-                "app:web-surface",
-                section_order::WEB_SURFACE,
-                format!(
-                    "When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI at {url}. The browser provides no implicit DOM, route, or screenshot context."
-                ),
-            )
-            .literal(),
+            SectionSpec::new("app:web-surface", section_order::WEB_SURFACE, text)
+                .literal()
+                .retirement("The Web-client development instructions no longer apply."),
         );
         let _ = registry.context(
             crate::core::system_prompt::ContextSpec::new(
                 "app:web-surface",
                 context_order::WEB_SURFACE,
-                format!("Web GUI: {url}"),
+                format!(
+                    "Current DeepSeek Harness Web GUI URL: {}.",
+                    serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""))
+                ),
             )
             .literal(),
         );

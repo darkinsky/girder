@@ -365,6 +365,14 @@ pub struct Agent {
     activity: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// Receives inbox notices. Absent until the runtime binds the bus.
     bus: std::sync::Mutex<Option<std::sync::Arc<crate::core::events::EventBus>>>,
+    /// Durable log that records `agent/inbox/spliced`. Absent until the runtime binds the session.
+    session: std::sync::Mutex<Option<std::sync::Arc<dyn crate::session::Session>>>,
+    /// Splices waiting to be appended. Flushed by [`Agent::flush_inbox`].
+    pending_splices: std::sync::Mutex<Vec<crate::session::SessionEvent>>,
+    /// In-flight persist tasks started when a session is bound.
+    persist_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Weak self-handle so a splice can persist without waiting for the next loop boundary.
+    handle: std::sync::Mutex<std::sync::Weak<Agent>>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -406,6 +414,124 @@ impl Agent {
             phase_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             activity: std::sync::Mutex::new(None),
             bus: std::sync::Mutex::new(None),
+            session: std::sync::Mutex::new(None),
+            pending_splices: std::sync::Mutex::new(Vec::new()),
+            persist_tasks: std::sync::Mutex::new(Vec::new()),
+            handle: std::sync::Mutex::new(std::sync::Weak::new()),
+        }
+    }
+
+    /// Records the owning [`Arc`] so inbox mutations can persist immediately.
+    pub fn bind_handle(self: &std::sync::Arc<Self>) {
+        *self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Arc::downgrade(self);
+    }
+
+    /// Binds the durable session that records inbox splices.
+    pub fn bind_session(&self, session: std::sync::Arc<dyn crate::session::Session>) {
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+        self.schedule_inbox_persist();
+    }
+
+    /// Restores the inbox from a session log. Invalid splices leave the inbox empty rather than
+    /// applying a prefix the next splice would mis-address.
+    pub fn restore_inbox(&self, events: &[crate::session::SessionEvent]) {
+        if let Ok(inbox) = crate::api::inbox::Inbox::from_events(events) {
+            *self.lock_inbox() = inbox;
+        }
+    }
+
+    /// Appends every queued inbox splice to the bound session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session error when a splice cannot be written. The live inbox already holds the
+    /// edit; a failed flush is retried by the next caller rather than rolled back, because rolling
+    /// back would drop input the user already typed.
+    pub async fn flush_inbox(&self) -> Result<(), crate::session::SessionError> {
+        let inflight = std::mem::take(
+            &mut *self
+                .persist_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for task in inflight {
+            let _ = task.await;
+        }
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(session) = session else {
+            self.pending_splices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            return Ok(());
+        };
+        let pending = std::mem::take(
+            &mut *self
+                .pending_splices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for event in pending {
+            session.append(event).await?;
+        }
+        Ok(())
+    }
+
+    fn queue_splice(&self, splice: &crate::api::inbox::Splice, outcome: Option<&str>) {
+        self.pending_splices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(splice.to_event(outcome));
+        self.schedule_inbox_persist();
+    }
+
+    /// Writes queued splices as soon as a session is available.
+    ///
+    /// Upstream appends `agent/inbox/spliced` on every inbox mutation. A bare [`Agent::new`] that
+    /// later binds a session persists the same way: a runtime schedules the write, and a caller
+    /// without a runtime appends immediately so tests cannot silently lose splices.
+    fn schedule_inbox_persist(&self) {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(session) = session else {
+            return;
+        };
+        let pending = std::mem::take(
+            &mut *self
+                .pending_splices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if pending.is_empty() {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let task = runtime.spawn(async move {
+                for event in pending {
+                    let _ = session.append(event).await;
+                }
+            });
+            self.persist_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(task);
+        } else {
+            for event in pending {
+                let _ = futures::executor::block_on(session.append(event));
+            }
         }
     }
 
@@ -621,6 +747,7 @@ impl Agent {
         splice: &crate::api::inbox::Splice,
     ) -> Result<crate::api::inbox::Inbox, crate::api::inbox::InboxError> {
         let applied = self.lock_inbox().apply(splice)?;
+        self.queue_splice(splice, None);
         if !splice.inserted.is_empty() {
             self.note_inbox(
                 InboxNotice::Inserted,
@@ -653,6 +780,14 @@ impl Agent {
     pub fn take_queued_turn(&self) -> Vec<crate::session::message::Message> {
         let taken = self.lock_inbox().take_turn();
         if !taken.is_empty() {
+            self.queue_splice(
+                &crate::api::inbox::Splice::remove(
+                    crate::api::inbox::Target::NextTurn,
+                    0,
+                    taken.len(),
+                ),
+                Some("claim"),
+            );
             self.note_inbox(InboxNotice::Claimed, "next-turn", taken.len());
             self.poke();
         }
@@ -668,16 +803,44 @@ impl Agent {
     /// Returns the inbox length after the push, which is what a caller needs to render "3 queued".
     pub fn steer(&self, message: crate::session::message::Message) -> usize {
         let mut inbox = self.lock_inbox();
-        let applied = inbox.apply(&crate::api::inbox::Splice::append(
-            crate::api::inbox::Target::NextStep,
-            vec![message],
-        ));
+        let start = inbox.next_step().len();
+        let splice = crate::api::inbox::Splice {
+            target: crate::api::inbox::Target::NextStep,
+            start,
+            removed: 0,
+            inserted: vec![message],
+        };
+        let applied = inbox.apply(&splice);
         let len = inbox.len();
         drop(inbox);
         if applied.is_ok() {
+            self.queue_splice(&splice, None);
             self.note_inbox(InboxNotice::Inserted, "next-step", 1);
         }
         self.poke();
+        len
+    }
+
+    /// Queues a message for the next step without waking the driver.
+    ///
+    /// Upstream `agent.inject()`. The message is durable on the inbox; a running turn sees it at
+    /// the next step boundary, and an idle agent does not start a turn until something else wakes it.
+    pub fn inject(&self, message: crate::session::message::Message) -> usize {
+        let mut inbox = self.lock_inbox();
+        let start = inbox.next_step().len();
+        let splice = crate::api::inbox::Splice {
+            target: crate::api::inbox::Target::NextStep,
+            start,
+            removed: 0,
+            inserted: vec![message],
+        };
+        let applied = inbox.apply(&splice);
+        let len = inbox.len();
+        drop(inbox);
+        if applied.is_ok() {
+            self.queue_splice(&splice, Some("inject"));
+            self.note_inbox(InboxNotice::Inserted, "next-step", 1);
+        }
         len
     }
 
@@ -688,23 +851,75 @@ impl Agent {
     /// because an instruction that arrives mid-tool-call can invalidate work already committed.
     pub fn followup(&self, message: crate::session::message::Message) -> usize {
         let mut inbox = self.lock_inbox();
-        let applied = inbox.apply(&crate::api::inbox::Splice::append(
-            crate::api::inbox::Target::NextTurn,
-            vec![message],
-        ));
+        let start = inbox.next_turn().len();
+        let splice = crate::api::inbox::Splice {
+            target: crate::api::inbox::Target::NextTurn,
+            start,
+            removed: 0,
+            inserted: vec![message],
+        };
+        let applied = inbox.apply(&splice);
         let len = inbox.len();
         drop(inbox);
         if applied.is_ok() {
+            self.queue_splice(&splice, None);
             self.note_inbox(InboxNotice::Inserted, "next-turn", 1);
         }
         self.poke();
         len
     }
 
+    /// Whether the next-step queue still holds input. Upstream continues a turn while this is true.
+    #[must_use]
+    pub fn has_queued_step(&self) -> bool {
+        !self.lock_inbox().next_step().is_empty()
+    }
+
+    /// Whether either inbox queue still holds input. Upstream `inbox.hasPending`.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.lock_inbox().is_empty()
+    }
+
+    /// Claims the batch proposed for one step. Upstream `inbox.claim`.
+    ///
+    /// Every next-step message is taken. A next-turn boundary also takes one queued turn, so two
+    /// follow-ups become two turns rather than one combined batch.
+    pub fn claim(&self, next_turn: bool) -> Vec<crate::session::message::Message> {
+        let mut claimed = self.take_queued_step();
+        if !next_turn {
+            return claimed;
+        }
+        let mut inbox = self.lock_inbox();
+        if inbox.next_turn().is_empty() {
+            return claimed;
+        }
+        let splice =
+            crate::api::inbox::Splice::remove(crate::api::inbox::Target::NextTurn, 0, 1);
+        if let Ok(previous) = inbox.apply(&splice)
+            && let Some(message) = previous.next_turn().first().cloned()
+        {
+            drop(inbox);
+            self.queue_splice(&splice, Some("claim"));
+            self.note_inbox(InboxNotice::Claimed, "next-turn", 1);
+            self.poke();
+            claimed.push(message);
+        }
+        claimed
+    }
+
     /// Takes the queued next-step messages, emptying that queue.
     pub fn take_queued_step(&self) -> Vec<crate::session::message::Message> {
         let taken = self.lock_inbox().take_step();
         if !taken.is_empty() {
+            self.queue_splice(
+                &crate::api::inbox::Splice::remove(
+                    crate::api::inbox::Target::NextStep,
+                    0,
+                    taken.len(),
+                ),
+                Some("claim"),
+            );
             self.note_inbox(InboxNotice::Claimed, "next-step", taken.len());
             self.poke();
         }
@@ -725,6 +940,26 @@ impl Agent {
             let turn = inbox.take_turn();
             let step = inbox.take_step();
             drop(inbox);
+            if !turn.is_empty() {
+                self.queue_splice(
+                    &crate::api::inbox::Splice::remove(
+                        crate::api::inbox::Target::NextTurn,
+                        0,
+                        turn.len(),
+                    ),
+                    Some("discard"),
+                );
+            }
+            if !step.is_empty() {
+                self.queue_splice(
+                    &crate::api::inbox::Splice::remove(
+                        crate::api::inbox::Target::NextStep,
+                        0,
+                        step.len(),
+                    ),
+                    Some("discard"),
+                );
+            }
             self.note_inbox(InboxNotice::Discarded, "next-turn", turn.len());
             self.note_inbox(InboxNotice::Discarded, "next-step", step.len());
             self.poke();

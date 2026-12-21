@@ -458,9 +458,9 @@ fn unavailable_unconfigured(kind: Kind, env_name: &str) -> Value {
 }
 
 fn attach_failure(mut display: Value, result: Option<&ResultView>) -> Value {
-    let Some(failure) = result.and_then(|result| {
-        (result.outcome == "failed").then_some(result.failure.as_ref())
-    }) else {
+    let Some(failure) =
+        result.and_then(|result| (result.outcome == "failed").then_some(result.failure.as_ref()))
+    else {
         return display;
     };
     let Some(failure) = failure else {
@@ -554,50 +554,62 @@ fn present_feishu(
             "buttons": [],
             "notes": [],
         }),
-        FeishuState::Unconfigured => merge(json!({
-            "phase": "disconnected",
-            "status": text.text("status.disconnected", &[]),
-            "badge": text.text("badge.disconnected", &[]),
-            "buttons": [button(text.text("action.linkApp", &[]), start("link-app"), Some("primary"), None)],
-            "connect": start("link-app"),
-            "detail": text.text("detail.no-app", &[]),
-            "notes": [],
-        }), failure),
-        FeishuState::SignedOut => merge(json!({
-            "phase": "disconnected",
-            "status": text.text("status.disconnected", &[]),
-            "badge": text.text("badge.disconnected", &[]),
-            "buttons": [button(text.text("action.signIn", &[]), start("sign-in"), Some("primary"), None)],
-            "connect": start("sign-in"),
-            "detail": text.text("detail.signed-out", &[]),
-            "notes": app_notes(text, app_id),
-        }), failure),
-        FeishuState::Unverified => merge(json!({
-            "phase": "unavailable",
-            "status": text.text("status.unavailable", &[]),
-            "badge": text.text("badge.unavailable", &[]),
-            "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
-            "detail": text.text("detail.unavailable", &[]),
-            "notes": app_notes(text, app_id),
-        }), failure),
+        FeishuState::Unconfigured => merge(
+            json!({
+                "phase": "disconnected",
+                "status": text.text("status.disconnected", &[]),
+                "badge": text.text("badge.disconnected", &[]),
+                "buttons": [button(text.text("action.linkApp", &[]), start("link-app"), Some("primary"), None)],
+                "connect": start("link-app"),
+                "detail": text.text("detail.no-app", &[]),
+                "notes": [],
+            }),
+            failure,
+        ),
+        FeishuState::SignedOut => merge(
+            json!({
+                "phase": "disconnected",
+                "status": text.text("status.disconnected", &[]),
+                "badge": text.text("badge.disconnected", &[]),
+                "buttons": [button(text.text("action.signIn", &[]), start("sign-in"), Some("primary"), None)],
+                "connect": start("sign-in"),
+                "detail": text.text("detail.signed-out", &[]),
+                "notes": app_notes(text, app_id),
+            }),
+            failure,
+        ),
+        FeishuState::Unverified => merge(
+            json!({
+                "phase": "unavailable",
+                "status": text.text("status.unavailable", &[]),
+                "badge": text.text("badge.unavailable", &[]),
+                "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
+                "detail": text.text("detail.unavailable", &[]),
+                "notes": app_notes(text, app_id),
+            }),
+            failure,
+        ),
         FeishuState::Connected => {
             let detail = match user_name {
                 Some(name) => text.text("detail.connectedAs", &[("name", name)]),
                 None => text.text("detail.connected", &[]),
             };
-            merge(json!({
-                "phase": "connected",
-                "status": text.text("status.connected", &[]),
-                "badge": text.text("badge.connected", &[]),
-                "buttons": [button(
-                    text.text("action.signOut", &[]),
-                    start("sign-out"),
-                    None,
-                    Some(confirm(text, "signOut.title", "signOut.body", "action.signOut")),
-                )],
-                "detail": detail,
-                "notes": app_notes(text, app_id),
-            }), failure)
+            merge(
+                json!({
+                    "phase": "connected",
+                    "status": text.text("status.connected", &[]),
+                    "badge": text.text("badge.connected", &[]),
+                    "buttons": [button(
+                        text.text("action.signOut", &[]),
+                        start("sign-out"),
+                        None,
+                        Some(confirm(text, "signOut.title", "signOut.body", "action.signOut")),
+                    )],
+                    "detail": detail,
+                    "notes": app_notes(text, app_id),
+                }),
+                failure,
+            )
         }
     }
 }
@@ -708,14 +720,17 @@ fn present_dingtalk(
     let failure = failure_text(text, fail_key, result);
     let failed = result.is_some_and(|item| item.outcome == "failed");
     let unavailable = |missing: bool| {
-        merge(json!({
-            "phase": "unavailable",
-            "status": text.text("status.unavailable", &[]),
-            "badge": text.text("badge.unavailable", &[]),
-            "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
-            "detail": text.text(if missing { "detail.missing" } else { "detail.unavailable" }, &[]),
-            "notes": [],
-        }), failure.clone())
+        merge(
+            json!({
+                "phase": "unavailable",
+                "status": text.text("status.unavailable", &[]),
+                "badge": text.text("badge.unavailable", &[]),
+                "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
+                "detail": text.text(if missing { "detail.missing" } else { "detail.unavailable" }, &[]),
+                "notes": [],
+            }),
+            failure.clone(),
+        )
     };
     match state {
         DingtalkState::Unchecked if !failed => json!({
@@ -727,37 +742,45 @@ fn present_dingtalk(
         DingtalkState::Unchecked => unavailable(false),
         DingtalkState::NotInstalled => unavailable(true),
         DingtalkState::Unverified => unavailable(false),
-        DingtalkState::SignedOut => merge(json!({
-            "phase": "disconnected",
-            "status": text.text("status.disconnected", &[]),
-            "badge": text.text("badge.disconnected", &[]),
-            "buttons": [button(text.text("action.connect", &[]), start("sign-in"), Some("primary"), None)],
-            "connect": start("sign-in"),
-            "detail": text.text("detail.disconnected", &[]),
-            "notes": [],
-        }), failure),
+        DingtalkState::SignedOut => merge(
+            json!({
+                "phase": "disconnected",
+                "status": text.text("status.disconnected", &[]),
+                "badge": text.text("badge.disconnected", &[]),
+                "buttons": [button(text.text("action.connect", &[]), start("sign-in"), Some("primary"), None)],
+                "connect": start("sign-in"),
+                "detail": text.text("detail.disconnected", &[]),
+                "notes": [],
+            }),
+            failure,
+        ),
         DingtalkState::Connected => {
             let detail = match (user_name, corp_name) {
-                (Some(name), Some(org)) => text.text("detail.connectedIn", &[("name", name), ("org", org)]),
+                (Some(name), Some(org)) => {
+                    text.text("detail.connectedIn", &[("name", name), ("org", org)])
+                }
                 (Some(name), None) => text.text("detail.connectedAs", &[("name", name)]),
                 _ => text.text("detail.connected", &[]),
             };
-            merge(json!({
-                "phase": "connected",
-                "status": text.text("status.connected", &[]),
-                "badge": text.text("badge.connected", &[]),
-                "buttons": [
-                    button(text.text("action.addAccount", &[]), start("sign-in"), None, None),
-                    button(
-                        text.text("action.signOut", &[]),
-                        start("sign-out"),
-                        None,
-                        Some(confirm(text, "signOut.title", "signOut.body", "action.signOut")),
-                    ),
-                ],
-                "detail": detail,
-                "notes": [],
-            }), failure)
+            merge(
+                json!({
+                    "phase": "connected",
+                    "status": text.text("status.connected", &[]),
+                    "badge": text.text("badge.connected", &[]),
+                    "buttons": [
+                        button(text.text("action.addAccount", &[]), start("sign-in"), None, None),
+                        button(
+                            text.text("action.signOut", &[]),
+                            start("sign-out"),
+                            None,
+                            Some(confirm(text, "signOut.title", "signOut.body", "action.signOut")),
+                        ),
+                    ],
+                    "detail": detail,
+                    "notes": [],
+                }),
+                failure,
+            )
         }
     }
 }
@@ -878,41 +901,53 @@ fn present_wecom(
             "buttons": [],
             "notes": notes,
         }),
-        WecomState::Unchecked => merge(json!({
-            "phase": "unavailable",
-            "status": text.text("status.unavailable", &[]),
-            "badge": text.text("badge.unavailable", &[]),
-            "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
-            "detail": text.text("detail.unavailable", &[]),
-            "notes": notes,
-        }), failure),
-        WecomState::Unauthorized => merge(json!({
-            "phase": "disconnected",
-            "status": text.text("status.disconnected", &[]),
-            "badge": text.text("badge.disconnected", &[]),
-            "buttons": [button(text.text("action.connect", &[]), start("connect"), Some("primary"), None)],
-            "connect": start("connect"),
-            "detail": text.text("detail.disconnected", &[]),
-            "notes": notes,
-        }), failure),
+        WecomState::Unchecked => merge(
+            json!({
+                "phase": "unavailable",
+                "status": text.text("status.unavailable", &[]),
+                "badge": text.text("badge.unavailable", &[]),
+                "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
+                "detail": text.text("detail.unavailable", &[]),
+                "notes": notes,
+            }),
+            failure,
+        ),
+        WecomState::Unauthorized => merge(
+            json!({
+                "phase": "disconnected",
+                "status": text.text("status.disconnected", &[]),
+                "badge": text.text("badge.disconnected", &[]),
+                "buttons": [button(text.text("action.connect", &[]), start("connect"), Some("primary"), None)],
+                "connect": start("connect"),
+                "detail": text.text("detail.disconnected", &[]),
+                "notes": notes,
+            }),
+            failure,
+        ),
         WecomState::Authorized => {
             let mut notes = notes;
             if let Some(bot_id) = bot_id {
-                notes.insert(0, json!({ "text": text.text("bot.bound", &[("id", bot_id)]) }));
+                notes.insert(
+                    0,
+                    json!({ "text": text.text("bot.bound", &[("id", bot_id)]) }),
+                );
             }
-            merge(json!({
-                "phase": "connected",
-                "status": text.text("status.connected", &[]),
-                "badge": text.text("badge.connected", &[]),
-                "buttons": [button(
-                    text.text("action.rebind", &[]),
-                    start("connect"),
-                    None,
-                    Some(confirm(text, "rebind.title", "rebind.body", "action.rebind")),
-                )],
-                "detail": text.text("detail.connected", &[]),
-                "notes": notes,
-            }), failure)
+            merge(
+                json!({
+                    "phase": "connected",
+                    "status": text.text("status.connected", &[]),
+                    "badge": text.text("badge.connected", &[]),
+                    "buttons": [button(
+                        text.text("action.rebind", &[]),
+                        start("connect"),
+                        None,
+                        Some(confirm(text, "rebind.title", "rebind.body", "action.rebind")),
+                    )],
+                    "detail": text.text("detail.connected", &[]),
+                    "notes": notes,
+                }),
+                failure,
+            )
         }
     }
 }
@@ -947,14 +982,17 @@ fn present_meeting(
     }
     let failure = failure_text(text, "failed", result);
     let failed = result.is_some_and(|item| item.outcome == "failed");
-    let unavailable = merge(json!({
-        "phase": "unavailable",
-        "status": text.text("status.unavailable", &[]),
-        "badge": text.text("badge.unavailable", &[]),
-        "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
-        "detail": text.text("detail.unavailable", &[]),
-        "notes": notes,
-    }), failure.clone());
+    let unavailable = merge(
+        json!({
+            "phase": "unavailable",
+            "status": text.text("status.unavailable", &[]),
+            "badge": text.text("badge.unavailable", &[]),
+            "buttons": [button(text.text("action.retry", &[]), start("check"), None, None)],
+            "detail": text.text("detail.unavailable", &[]),
+            "notes": notes,
+        }),
+        failure.clone(),
+    );
     match state {
         MeetingState::Unchecked if !failed => json!({
             "phase": "checking",
@@ -963,28 +1001,34 @@ fn present_meeting(
             "notes": notes,
         }),
         MeetingState::Unchecked | MeetingState::Unverified => unavailable,
-        MeetingState::SignedOut => merge(json!({
-            "phase": "disconnected",
-            "status": text.text("status.disconnected", &[]),
-            "badge": text.text("badge.disconnected", &[]),
-            "buttons": [button(text.text("action.connect", &[]), start("sign-in"), Some("primary"), None)],
-            "connect": start("sign-in"),
-            "detail": text.text("detail.disconnected", &[]),
-            "notes": notes,
-        }), failure),
-        MeetingState::Connected => merge(json!({
-            "phase": "connected",
-            "status": text.text("status.connected", &[]),
-            "badge": text.text("badge.connected", &[]),
-            "buttons": [button(
-                text.text("action.signOut", &[]),
-                start("sign-out"),
-                None,
-                Some(confirm(text, "signOut.title", "signOut.body", "action.signOut")),
-            )],
-            "detail": text.text("detail.connected", &[("name", user_name.as_deref().unwrap_or(""))]),
-            "notes": notes,
-        }), failure),
+        MeetingState::SignedOut => merge(
+            json!({
+                "phase": "disconnected",
+                "status": text.text("status.disconnected", &[]),
+                "badge": text.text("badge.disconnected", &[]),
+                "buttons": [button(text.text("action.connect", &[]), start("sign-in"), Some("primary"), None)],
+                "connect": start("sign-in"),
+                "detail": text.text("detail.disconnected", &[]),
+                "notes": notes,
+            }),
+            failure,
+        ),
+        MeetingState::Connected => merge(
+            json!({
+                "phase": "connected",
+                "status": text.text("status.connected", &[]),
+                "badge": text.text("badge.connected", &[]),
+                "buttons": [button(
+                    text.text("action.signOut", &[]),
+                    start("sign-out"),
+                    None,
+                    Some(confirm(text, "signOut.title", "signOut.body", "action.signOut")),
+                )],
+                "detail": text.text("detail.connected", &[("name", user_name.as_deref().unwrap_or(""))]),
+                "notes": notes,
+            }),
+            failure,
+        ),
     }
 }
 
@@ -1025,9 +1069,15 @@ fn present_mcp(
             ));
         }
         let (status_key, detail) = if operation.authorization_url.is_some() {
-            ("status.waiting-browser", phrases.text(&["detail", "waitingBrowser"]))
+            (
+                "status.waiting-browser",
+                phrases.text(&["detail", "waitingBrowser"]),
+            )
         } else {
-            ("status.authorizing", phrases.text(&["detail", "authorizing"]))
+            (
+                "status.authorizing",
+                phrases.text(&["detail", "authorizing"]),
+            )
         };
         return json!({
             "phase": "connecting",
@@ -1085,7 +1135,9 @@ fn present_mcp(
             "buttons": [],
             "notes": [],
         }),
-        McpLinkState::WaitingAuthorization { reason: McpAuthReason::Missing } => merge(
+        McpLinkState::WaitingAuthorization {
+            reason: McpAuthReason::Missing,
+        } => merge(
             json!({
                 "phase": "disconnected",
                 "status": shared.text("status.disconnected", &[]),
@@ -1111,7 +1163,9 @@ fn present_mcp(
         ),
         McpLinkState::Closed => mcp_unavailable(true, &failure),
         McpLinkState::Failed { retryable, .. } => mcp_unavailable(*retryable, &failure),
-        McpLinkState::Disabled | McpLinkState::WaitingCredentials => mcp_unavailable(false, &failure),
+        McpLinkState::Disabled | McpLinkState::WaitingCredentials => {
+            mcp_unavailable(false, &failure)
+        }
     }
 }
 
@@ -1129,7 +1183,12 @@ fn reconnect_detail(phrases: &McpPhrases, reason: McpAuthReason) -> Value {
 fn mcp_unavailable(retryable: bool, failure: &Value) -> Value {
     let shared = copy::mcp_shared();
     let buttons = if retryable {
-        vec![button(shared.text("action.retry", &[]), start("retry"), None, None)]
+        vec![button(
+            shared.text("action.retry", &[]),
+            start("retry"),
+            None,
+            None,
+        )]
     } else {
         Vec::new()
     };

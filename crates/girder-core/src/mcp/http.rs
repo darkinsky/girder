@@ -77,7 +77,8 @@ impl Http {
                 });
             }
         }
-        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(3));
+        let mut builder =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(3));
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }

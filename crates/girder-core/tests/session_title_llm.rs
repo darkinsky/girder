@@ -316,7 +316,7 @@ fn a_non_person_user_role_message_is_not_eligible() {
         message: girder_core::ChatMessage::new(
             girder_core::MessageId::new("m1").expect("valid id"),
             girder_core::ChatRole::User,
-            girder_core::MessageSource::SystemPrompt,
+            girder_core::MessageSource::system_prompt(),
             vec![ContentBlock::Text {
                 text: "you are a helpful assistant".to_owned(),
             }],

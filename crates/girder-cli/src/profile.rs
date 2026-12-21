@@ -445,6 +445,8 @@ async fn drive_headless(
         )
         .with_cwd(cwd),
     ));
+    agent.bind_handle();
+    agent.bind_session(Arc::clone(&session) as Arc<dyn girder_core::Session>);
     let mut context = LoopContext::new(
         provider,
         Arc::clone(&tools) as Arc<dyn ToolRegistryView>,
@@ -455,6 +457,8 @@ async fn drive_headless(
     );
     context.refine_titles = true;
     context.working_directory = directory;
+    context.session_catalog = Some(crate::session_catalog());
+    context.enable_host_context();
     context.plan_sessions = Some(plans);
     context.team_sessions = Some(teams);
     context.max_turns = cli.max_turns;

@@ -16,17 +16,13 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
 
+use crate::CancellationToken;
 use crate::compaction::hook::{CompactionPolicy, Plan};
-use crate::llm::token_meter::{
-    estimate_message, estimate_text, BLOCK_OVERHEAD, ROLE_OVERHEAD,
-};
-use crate::llm::{
-    ContentBlock, FinishReason, Message, Role, StreamChunk, TokenUsage, ToolSchema,
-};
+use crate::llm::token_meter::{BLOCK_OVERHEAD, ROLE_OVERHEAD, estimate_message, estimate_text};
+use crate::llm::{ContentBlock, FinishReason, Message, Role, StreamChunk, TokenUsage, ToolSchema};
 use crate::session::message::MessageSource;
 use crate::session::{Session, SessionEvent, ShadowedRange};
 use crate::util::brand::{MessageId, ToolCallId};
-use crate::CancellationToken;
 
 /// Upstream `DEFAULT_THRESHOLD_RATIO`.
 pub const THRESHOLD_RATIO_NUM: u64 = 80;
@@ -169,7 +165,12 @@ pub struct CompactEnv<'a> {
     /// Tool schemas from the last request, so the summary prefix matches the conversation.
     pub tools: Vec<ToolSchema>,
     /// System prompt held outside the compacted span.
+    ///
+    /// The summary request admits this as a leading `system` message, matching derived history.
+    /// It is not sent as a separate top-level `system_prompt`.
     pub system_prompt: Option<String>,
+    /// Route tool-update mode used to project the summary prefix.
+    pub tool_update: Option<crate::llm::ToolUpdate>,
     /// Cancellation forwarded to the summary call.
     pub cancel: CancellationToken,
     /// Open turn, when this attempt is inside one. Manual compaction passes `None`.
@@ -393,10 +394,13 @@ pub fn envelope_tokens(
     system_prompt: Option<&str>,
     tools: &[ToolSchema],
 ) -> u64 {
-    let mut total = messages
+    let mut total = messages.iter().fold(0_u64, |sum, message| {
+        sum.saturating_add(estimate_message(message))
+    });
+    let has_system = messages
         .iter()
-        .fold(0_u64, |sum, message| sum.saturating_add(estimate_message(message)));
-    if let Some(system_prompt) = system_prompt {
+        .any(|message| message.role == Role::System);
+    if !has_system && let Some(system_prompt) = system_prompt {
         total = total
             .saturating_add(estimate_text(system_prompt))
             .saturating_add(ROLE_OVERHEAD);
@@ -417,7 +421,11 @@ pub fn envelope_tokens(
 /// Upstream `selectCompactableRange`. `pinned` leading messages (a system prefix) stay outside
 /// the range. `retain_tokens == 0` keeps only the tail node the pairing walk stops on.
 #[must_use]
-pub fn select_drop_range(messages: &[Message], retain_tokens: u64, pinned: usize) -> Option<std::ops::Range<usize>> {
+pub fn select_drop_range(
+    messages: &[Message],
+    retain_tokens: u64,
+    pinned: usize,
+) -> Option<std::ops::Range<usize>> {
     if messages.is_empty() {
         return None;
     }
@@ -483,9 +491,9 @@ pub fn framed_tokens(summary: &str) -> u64 {
 /// Heuristic price of the span a summary would replace.
 #[must_use]
 pub fn region_tokens(messages: &[Message]) -> u64 {
-    messages
-        .iter()
-        .fold(0_u64, |sum, message| sum.saturating_add(estimate_message(message)))
+    messages.iter().fold(0_u64, |sum, message| {
+        sum.saturating_add(estimate_message(message))
+    })
 }
 
 /// Refuse a framed summary that does not shrink the replaced span.
@@ -557,8 +565,8 @@ pub fn summary_failure_from_message(message: impl Into<String>) -> SummaryFailur
 
 /// Runs one cache-aligned summary call.
 ///
-/// The instruction is the last user message. System prompt and tools stay on the request so the
-/// prefix matches the conversation. Empty, truncated, and image outputs are rejected.
+/// The instruction is the last user message. A system contract is a leading derived `system`
+/// message, the same admission the agent loop uses. Empty, truncated, and image outputs are rejected.
 ///
 /// # Errors
 ///
@@ -571,10 +579,27 @@ pub async fn summarize_region(
     region: &[Message],
     tools: &[ToolSchema],
     system_prompt: Option<&str>,
+    tool_update: Option<crate::llm::ToolUpdate>,
+    tool_history: Option<&crate::llm::ToolHistory>,
     max_tokens: u32,
     cancel: CancellationToken,
 ) -> Result<SummaryOutput, SummaryFailure> {
     let mut messages = region.to_vec();
+    if !messages
+        .first()
+        .is_some_and(|message| message.role == Role::System)
+        && let Some(system_prompt) = system_prompt.filter(|text| !text.is_empty())
+    {
+        messages.insert(
+            0,
+            Message::new(
+                Role::System,
+                vec![ContentBlock::Text {
+                    text: system_prompt.to_owned(),
+                }],
+            ),
+        );
+    }
     messages.push(Message::new(
         Role::User,
         vec![ContentBlock::Text {
@@ -585,13 +610,21 @@ pub async fn summarize_region(
         .with_purpose("compaction")
         .with_max_tokens(max_tokens)
         .with_tools(tools.to_vec());
-    if let Some(system_prompt) = system_prompt {
-        request = request.with_system_prompt(system_prompt);
+    request.tool_history = tool_history.cloned();
+    let projected = crate::session::content_projection::project_tool_updates(
+        &request.messages,
+        Some(&request.tools),
+        tool_update,
+        request.tool_history.as_ref(),
+    );
+    request.messages = projected.messages;
+    if let Some(tools) = projected.tools {
+        request.tools = tools;
     }
-    let mut stream = provider
-        .stream(request, cancel)
-        .await
-        .map_err(|error| summary_failure_from_message(format!("the summarization request failed: {error}")))?;
+    let request = request.freeze();
+    let mut stream = provider.stream(request, cancel).await.map_err(|error| {
+        summary_failure_from_message(format!("the summarization request failed: {error}"))
+    })?;
     let mut deltas = String::new();
     let mut ended = String::new();
     let mut usage = None;
@@ -678,7 +711,12 @@ pub fn prune_tool_messages(messages: &mut [Message], keys: &[String]) -> Vec<Pru
             .get(index)
             .cloned()
             .filter(|key| !key.is_empty())
-            .or_else(|| message.tool_call_id.as_ref().map(|id| id.as_str().to_owned()))
+            .or_else(|| {
+                message
+                    .tool_call_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned())
+            })
             .unwrap_or_default();
         message.content = pruned.clone();
         if key.is_empty() {
@@ -727,6 +765,26 @@ pub fn unmatched_compaction(events: &[SessionEvent]) -> bool {
     open
 }
 
+fn pinned_system(messages: &[Message]) -> usize {
+    usize::from(messages.first().is_some_and(|message| message.role == Role::System))
+}
+
+fn system_head_text(messages: &[Message]) -> Option<String> {
+    let message = messages
+        .iter()
+        .find(|message| message.role == Role::System)?;
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then_some(text)
+}
+
 /// Latest system prompt text recorded in the log.
 #[must_use]
 pub fn latest_system_prompt(events: &[SessionEvent]) -> Option<String> {
@@ -741,9 +799,9 @@ pub fn latest_system_prompt(events: &[SessionEvent]) -> Option<String> {
 pub fn answered_route(events: &[SessionEvent]) -> Option<(String, String)> {
     events.iter().rev().find_map(|event| match event {
         SessionEvent::AssistantMessage { message } => match &message.source {
-            MessageSource::Model { provider, model, .. }
-                if !provider.is_empty() && !model.is_empty() =>
-            {
+            MessageSource::Model {
+                provider, model, ..
+            } if !provider.is_empty() && !model.is_empty() => {
                 Some((provider.clone(), model.clone()))
             }
             _ => None,
@@ -811,10 +869,7 @@ pub fn surface_generation(events: &[SessionEvent]) -> u64 {
 /// Summary failures leave the message list unreplaced and record `compaction/end` with `error`.
 /// A framed summary that is not smaller is the same failure. Deterministic text is never
 /// substituted for a failed model call.
-pub async fn compact_messages(
-    env: CompactEnv<'_>,
-    messages: &mut Vec<Message>,
-) -> CompactStatus {
+pub async fn compact_messages(env: CompactEnv<'_>, messages: &mut Vec<Message>) -> CompactStatus {
     if messages.is_empty() {
         return CompactStatus {
             kind: CompactKind::Idle,
@@ -849,14 +904,27 @@ async fn compact_with_message_policy(
                 };
             }
             let start = *drop.iter().min().unwrap_or(&0);
-            let end = drop.iter().max().map(|index| index.saturating_add(1)).unwrap_or(start);
+            let end = drop
+                .iter()
+                .max()
+                .map(|index| index.saturating_add(1))
+                .unwrap_or(start);
             if start >= end || end > messages.len() {
                 return CompactStatus {
                     kind: CompactKind::Idle,
                     pruned: false,
                 };
             }
-            match run_transaction(env, messages, &keys, start..end, env.model.clone(), HEADROOM_MAX).await {
+            match run_transaction(
+                env,
+                messages,
+                &keys,
+                start..end,
+                env.model.clone(),
+                HEADROOM_MAX,
+            )
+            .await
+            {
                 Ok(()) => CompactStatus {
                     kind: CompactKind::Compacted,
                     pruned: false,
@@ -920,7 +988,7 @@ async fn compact_with_tokens(
     let attempts = DEFAULT_COMPACTION_RETRIES.saturating_add(1);
     let mut last_error = None;
     for _ in 0..attempts {
-        let Some(range) = select_drop_range(messages, retain, 0) else {
+        let Some(range) = select_drop_range(messages, retain, pinned_system(messages)) else {
             if env.require_below && total >= spec.threshold_tokens {
                 return CompactStatus {
                     kind: CompactKind::Stopped {
@@ -939,7 +1007,16 @@ async fn compact_with_tokens(
         };
         let events = replay(env).await;
         let keys = align_keys(messages, &events);
-        match run_transaction(env, messages, &keys, range, env.model.clone(), spec.max_tokens).await {
+        match run_transaction(
+            env,
+            messages,
+            &keys,
+            range,
+            env.model.clone(),
+            spec.max_tokens,
+        )
+        .await
+        {
             Ok(()) => {
                 total = envelope_tokens(messages, env.system_prompt.as_deref(), &env.tools);
                 if total < spec.threshold_tokens {
@@ -983,7 +1060,7 @@ async fn compact_overflow(env: &CompactEnv<'_>, messages: &mut Vec<Message>) -> 
         .and_then(|window| resolve_spec(window, env.reserved_completion).ok())
         .map(|spec| spec.max_tokens)
         .unwrap_or(HEADROOM_MAX);
-    let Some(range) = select_drop_range(messages, 0, 0) else {
+    let Some(range) = select_drop_range(messages, 0, pinned_system(messages)) else {
         return CompactStatus {
             kind: CompactKind::Idle,
             pruned,
@@ -1043,10 +1120,14 @@ async fn durable_prune(env: &CompactEnv<'_>, messages: &mut [Message]) -> bool {
 }
 
 fn tool_is_error(events: &[SessionEvent], key: &str) -> bool {
-    events.iter().rev().find_map(|event| match event {
-        SessionEvent::ToolResult { id, is_error, .. } if id.as_str() == key => Some(*is_error),
-        _ => None,
-    }).unwrap_or(false)
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::ToolResult { id, is_error, .. } if id.as_str() == key => Some(*is_error),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 async fn run_transaction(
@@ -1076,13 +1157,14 @@ async fn run_transaction(
     }
     let region = messages.get(range.clone()).unwrap_or(&[]).to_vec();
     let source_keys = keys.get(range.clone()).unwrap_or(&[]);
-    let summary = match summarize_with_image_recovery(env, &region, source_keys, &model, max_tokens).await {
-        Ok(summary) => summary,
-        Err(failure) => {
-            close_with_error(env, &compaction_id, &failure.message).await;
-            return Err(failure.message);
-        }
-    };
+    let summary =
+        match summarize_with_image_recovery(env, &region, source_keys, &model, max_tokens).await {
+            Ok(summary) => summary,
+            Err(failure) => {
+                close_with_error(env, &compaction_id, &failure.message).await;
+                return Err(failure.message);
+            }
+        };
     if let Err(error) = must_shrink(&summary.text, &region) {
         close_with_error(env, &compaction_id, &error).await;
         return Err(error);
@@ -1126,10 +1208,7 @@ async fn run_transaction(
     {
         return Err("compaction end could not be saved".to_owned());
     }
-    let summary_message = Message::new(
-        Role::User,
-        vec![ContentBlock::Text { text: framed }],
-    );
+    let summary_message = Message::new(Role::User, vec![ContentBlock::Text { text: framed }]);
     let mut next = messages[..range.start].to_vec();
     next.push(summary_message);
     if range.end <= messages.len() {
@@ -1160,6 +1239,7 @@ async fn summarize_with_image_recovery(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.clone()
         };
+        let history = crate::session::tool_history(&replay(env).await);
         match summarize_region(
             Arc::clone(&env.provider),
             &env.provider_name,
@@ -1167,6 +1247,8 @@ async fn summarize_with_image_recovery(
             &current,
             &env.tools,
             env.system_prompt.as_deref(),
+            env.tool_update,
+            Some(&history),
             max_tokens,
             env.cancel.clone(),
         )
@@ -1192,11 +1274,9 @@ async fn summarize_with_image_recovery(
                     cancel: Some(env.cancel.clone()),
                 };
                 let progressed = if let Some(scope) = env.scope {
-                    bus.waterfall_scoped::<CompactionSummaryError, _>(
-                        scope,
-                        args,
-                        |_| Box::pin(async { false }),
-                    )
+                    bus.waterfall_scoped::<CompactionSummaryError, _>(scope, args, |_| {
+                        Box::pin(async { false })
+                    })
                     .await
                 } else {
                     bus.waterfall::<CompactionSummaryError, _>(args, |_| Box::pin(async { false }))
@@ -1239,9 +1319,8 @@ fn recorded_messages(
                 .get(index)
                 .cloned()
                 .unwrap_or_else(|| format!("m{index}"));
-            let id = MessageId::new(raw).unwrap_or_else(|_| {
-                MessageId::new("m0").expect("a literal id is valid")
-            });
+            let id = MessageId::new(raw)
+                .unwrap_or_else(|_| MessageId::new("m0").expect("a literal id is valid"));
             crate::session::message::Message::new(
                 id,
                 recorded_role(message.role),
@@ -1258,9 +1337,11 @@ fn recorded_messages(
 
 fn recorded_role(role: Role) -> crate::session::message::Role {
     match role {
+        Role::System => crate::session::message::Role::System,
+        Role::Developer => crate::session::message::Role::Developer,
         Role::User => crate::session::message::Role::User,
         Role::Assistant => crate::session::message::Role::Assistant,
-        Role::Tool => crate::session::message::Role::Developer,
+        Role::Tool => crate::session::message::Role::Tool,
     }
 }
 
@@ -1347,7 +1428,8 @@ pub async fn run_manual_with(
     let visible = crate::session::visible_turns(&events);
     let messages: Vec<Message> = visible.iter().map(|turn| turn.message.clone()).collect();
     let keys: Vec<String> = visible.iter().map(|turn| turn.key.clone()).collect();
-    let Some(range) = select_drop_range(&messages, 0, 0) else {
+    let pinned = pinned_system(&messages);
+    let Some(range) = select_drop_range(&messages, 0, pinned) else {
         return ManualOutcome::Success {
             text: NO_COMPACTABLE_HISTORY.to_owned(),
         };
@@ -1372,7 +1454,7 @@ pub async fn run_manual_with(
         return failure("commit", COMMIT_FAILED_TEXT);
     }
     let region = messages.get(range.clone()).unwrap_or(&[]).to_vec();
-    let system = latest_system_prompt(&events);
+    let system = system_head_text(&messages).or_else(|| latest_system_prompt(&events));
     let summary = if let Some(provider) = provider {
         // `mode` is unused here. Manual compaction only needs the summary recovery fields.
         let env = CompactEnv {
@@ -1385,6 +1467,7 @@ pub async fn run_manual_with(
             model: model.to_owned(),
             tools,
             system_prompt: system,
+            tool_update: None,
             cancel: cancel.clone(),
             turn: None,
             window: None,
@@ -1392,8 +1475,7 @@ pub async fn run_manual_with(
             mode: CompactMode::Overflow,
             require_below: false,
         };
-        match summarize_with_image_recovery(&env, &region, &snapshot, model, HEADROOM_MAX).await
-        {
+        match summarize_with_image_recovery(&env, &region, &snapshot, model, HEADROOM_MAX).await {
             Ok(summary) => summary,
             Err(error) => {
                 let _ = session

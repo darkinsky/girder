@@ -71,7 +71,7 @@
 //! |---|---|---|---|
 //! | waterfall (`next`) | 10 | `waterfall_scoped` | `agent/pre-step`, `agent/request`, `agent/request-error`, `approval/request`, `system-prompt/assemble`, `tools/execute`, `tools/post-execute`, `tools/pre-execute`, `tools/ptc-dispatch-log`, `user-questions/request` |
 //! | waterfall (`next`) | unscoped | `waterfall`, or `waterfall_scoped` when the caller has an agent scope | `compaction/summary-error` |
-//! | awaited (`Promise<void> \| void`) | 3 | `parallel_scoped` | `agent/created`, `agent/turn-stopping`, `session/flush` |
+//! | awaited (`Promise<void> \| void`) | 3 | `serial_scoped` / `parallel_scoped` | `agent/created`, `agent/turn-stopping` (serial), `session/flush` |
 //! | notify (`void`/`undefined`) | 14 | `on_scoped`/`emit_scoped` | `agent/assistant-stream`, `agent/disposed`, `agent/error`, `agent/inbox/{claimed,discarded,inserted}`, `agent/status`, `goal/changed`, `session/{created,disposed,event}`, `subagent/{start,end}`, `tools/result` |
 //!
 //! The bus exposes scoped dispatch for notifying events through `on_scoped`/`emit_scoped`, for

@@ -1,6 +1,6 @@
 # Girder 项目状态（DSH 对齐总览）
 
-> 生成日期：2026-12-14。口径见 [goals.md](./goals.md)。  
+> 生成日期：2026-12-21。口径见 [goals.md](./goals.md)。  
 > 本文是**唯一**的对齐现状与验收结论入口；已取代过程性的 package-scope / 功能点对照中间稿。
 
 ## 1. 一句话结论
@@ -30,7 +30,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 提交锚点（master）：`2ecf7d1`（P4）→ `f721f68`（SSH/E2B）→ `c1b58f5`（SSH/E2B 深对齐）。
 
-## 4. 源码对照核验（2026-12-14）
+## 4. 源码对照核验（2026-12-21）
 
 对照仓库：`/data/workspace/github/deepseek-harness/packages/*` ↔ `crates/girder-core/src`（及 rpc/cli）。  
 方式：子 agent 源码巡检 + 关键不变量抽查。
@@ -48,9 +48,9 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 | 域 | DSH | Girder | 判定 | 备注 |
 |---|---|---|---|---|
-| Agent loop | `core/agent-loop` | `core/agent_loop.rs` | partial | 循环/工具/恢复/压缩已接线；无 Cordis hook 同构 |
-| Tools / abort | `core/tools` batch | `ask.rs` + `surface` closers | **correct** | live cancel → `ABORTED*`；crash/fork → `TOOL_NOT_STARTED` / `OUTCOME_UNKNOWN` |
-| System prompt | `core/system-prompt` | `core/system_prompt.rs` | **correct** | 段序+挂载段名金样；标准工具集全文金样 `mounted_toolset_full_prompt_matches_dsh_prose` |
+| Agent loop | `core/agent-loop` | `core/agent_loop.rs` | **correct** | Host 主路径：inbox `claim`（首步取 next-step 全部 + 一条 next-turn）→ resolve tools → assemble → `agent/pre-step` 可改写 → `step/start` → 准入 `system/message` → 再写入 claimed `user/message`。请求由 `deriveMessages` 构成，无顶层 system 字段。`agent/created` / `agent/turn-stopping` 串行；inject 不唤醒；cancel 默认 `keepInbox`；durable create/resume。Cordis fiber / `createScope` 不在范围。 |
+| Tools / abort | `core/tools` | `core/tools.rs` + `ask.rs` + executors | **correct** | restrict / monotonic guard / `when` → `ResolvedToolSet`；preset 选 native 或 PTC；unload fail-closed 不回退。PTC 独占 `run_code`，嵌套调用走同一 pipeline。live cancel → `ABORTED*`；crash/fork → `TOOL_NOT_STARTED` / `OUTCOME_UNKNOWN` |
+| System prompt | `core/system-prompt` | `core/system_prompt.rs` | **correct** | 段序+挂载段名金样；`system_updates` 按 `source.sections` 增量准入、complete 替换与 retirement；派生历史保留增量 `system/message`。Cordis `ScopedLayers` 不在范围。 |
 | Compaction basic | `compaction-basic` | `compaction/basic.rs` + `agent_loop` | **correct** | 生产触发是 token pressure（0.8 / 0.16 / headroom 65536），CLI 与 SDK/RPC 都走这条；`GIRDER_COMPACT_AFTER` 才是消息数覆盖。自动路径 fail-closed（summary 失败不改写表面，`compaction/end.error`）；framed summary 不更小则拒绝；`/compact` 固定英文文案含 `(~T tokens)`。overflow 先 durable prune 再 retain 0，generation 前进才重试。model-switch 失败保留旧 route 并报 `MODEL_SWITCH_COMPACTION_FAILED`。Cordis loader/locale 不在范围。 |
 | Session follow | `api/session-controller` | `api/remote.rs` + session controller | **correct** | 缺失会话返回 `session/not-found`，不空 snapshot |
 | JSONL / SQLite | `session-persistence-*` | `session/*`, `storage/*` | partial | JSONL 权威；SQLite 目录+FTS5；`with_takeover` 有 |
@@ -143,7 +143,8 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|
 | 已关门 | [FULL_ALIGNMENT_PLAN.md](./FULL_ALIGNMENT_PLAN.md) P1–P7（P7 为 opt-in SQLite + 沙箱 fail-closed） |
 | 低 / feature | `otel` / `external-subagent` / `plugin_hot`（默认可不启用） |
-| 范围外子集 | Cordis `context-*` / `binding-invalid` / `provider-mismatch` 热路径（无 Cordis 解析器） |
+| Host 请求上下文 | `packages/context` | `context/*` + `agent_loop` pre-step | **correct** | Host 请求上下文，不是 Cordis 插件加载器。`agent-instructions` 默认挂载，并带按会话隔离的 version-cache（隐藏重复项走元数据、预算省略 scope 在 resume 后仍排除）。`session-reference` / `fileReferences.list` 走官方 `@` 数组契约。`time-context` / `tmux-context` 投影使用事件时间戳。`harness-dev-context` 折叠 `harnessDevLegacyPrompt`，resume 保留已提交的旧段落，直到该 section 变更或退役。Cordis loader / HMR 与客户端 `@` 菜单渲染仍不在范围。 |
+| 范围外子集 | Cordis `binding-invalid` / `provider-mismatch` 热路径（无 Cordis 解析器） |
 
 完全对齐分期与验收见 `docs/FULL_ALIGNMENT_PLAN.md`。
 

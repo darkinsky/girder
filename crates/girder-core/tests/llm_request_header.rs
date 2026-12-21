@@ -51,6 +51,7 @@ fn tool(name: &str, description: &str) -> ToolSchema {
         name: name.to_owned(),
         description: description.to_owned(),
         parameters: json!({ "type": "object" }),
+        defer_loading: false,
     }
 }
 
@@ -287,11 +288,13 @@ fn equals_compares_schemas_by_canonical_json_not_key_order() {
         name: "a".to_owned(),
         description: "d".to_owned(),
         parameters: json!({ "type": "object", "required": ["x"], "properties": { "x": { "type": "string" } } }),
+        defer_loading: false,
     };
     let right = ToolSchema {
         name: "a".to_owned(),
         description: "d".to_owned(),
         parameters: json!({ "properties": { "x": { "type": "string" } }, "required": ["x"], "type": "object" }),
+        defer_loading: false,
     };
     assert!(header_equals(
         &EpochHeader::new(config()).with_tools(vec![left]),
@@ -305,11 +308,13 @@ fn equals_distinguishes_a_nested_schema_change() {
         name: "a".to_owned(),
         description: "d".to_owned(),
         parameters: json!({ "type": "object", "properties": { "x": { "type": "string" } } }),
+        defer_loading: false,
     };
     let changed = ToolSchema {
         name: "a".to_owned(),
         description: "d".to_owned(),
         parameters: json!({ "type": "object", "properties": { "x": { "type": "number" } } }),
+        defer_loading: false,
     };
     assert!(!header_equals(
         &EpochHeader::new(config()).with_tools(vec![base]),
@@ -325,11 +330,13 @@ fn equals_does_not_normalize_numbers() {
         name: "a".to_owned(),
         description: "d".to_owned(),
         parameters: json!({ "minimum": 1 }),
+        defer_loading: false,
     };
     let float = ToolSchema {
         name: "a".to_owned(),
         description: "d".to_owned(),
         parameters: json!({ "minimum": 1.0 }),
+        defer_loading: false,
     };
     assert!(!header_equals(
         &EpochHeader::new(config()).with_tools(vec![integer]),

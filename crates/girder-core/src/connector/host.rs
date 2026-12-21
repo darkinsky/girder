@@ -82,9 +82,15 @@ pub const TENCENT_DOCS_URL: &str = "https://docs.qq.com/openapi/mcp";
 #[must_use]
 pub fn mcp_guidance(kind: Kind) -> Option<&'static str> {
     Some(match kind {
-        Kind::Linear => "Tools named `mcp__linear__*` come from the Linear plugin. In user-facing replies, call it the Linear plugin (Linear 插件 in Chinese), not MCP. If no `mcp__linear__*` tool appears in your tool list, Linear is not connected yet; ask the user to connect it on the Linear plugin page in Plugins.",
-        Kind::Notion => "Tools named `mcp__notion__*` come from the Notion plugin. In user-facing replies, call it the Notion plugin (Notion 插件 in Chinese), not MCP. If no `mcp__notion__*` tool appears in your tool list, Notion is not connected yet; ask the user to connect it on the Notion plugin page in Plugins.",
-        Kind::Docs => "Tools named `mcp__tencent-docs__*` come from the Tencent Docs plugin. In user-facing replies, call it the Tencent Docs plugin (腾讯文档插件 in Chinese), not MCP. If no `mcp__tencent-docs__*` tool appears in your tool list, Tencent Docs is not connected yet; ask the user to connect it on the Tencent Docs plugin page in Plugins.",
+        Kind::Linear => {
+            "Tools named `mcp__linear__*` come from the Linear plugin. In user-facing replies, call it the Linear plugin (Linear 插件 in Chinese), not MCP. If no `mcp__linear__*` tool appears in your tool list, Linear is not connected yet; ask the user to connect it on the Linear plugin page in Plugins."
+        }
+        Kind::Notion => {
+            "Tools named `mcp__notion__*` come from the Notion plugin. In user-facing replies, call it the Notion plugin (Notion 插件 in Chinese), not MCP. If no `mcp__notion__*` tool appears in your tool list, Notion is not connected yet; ask the user to connect it on the Notion plugin page in Plugins."
+        }
+        Kind::Docs => {
+            "Tools named `mcp__tencent-docs__*` come from the Tencent Docs plugin. In user-facing replies, call it the Tencent Docs plugin (腾讯文档插件 in Chinese), not MCP. If no `mcp__tencent-docs__*` tool appears in your tool list, Tencent Docs is not connected yet; ask the user to connect it on the Tencent Docs plugin page in Plugins."
+        }
         _ => return None,
     })
 }
@@ -173,7 +179,9 @@ impl ConnectorConfig {
                 .ok()
                 .and_then(|raw| admit(spec, raw.trim()))
             {
-                config.bindings.insert(spec.kind.package_name().to_owned(), value);
+                config
+                    .bindings
+                    .insert(spec.kind.package_name().to_owned(), value);
             }
         }
         for (key, var) in [
@@ -325,7 +333,8 @@ impl Host {
     }
 
     fn bump(&self) {
-        self.wake.send_modify(|value| *value = value.wrapping_add(1));
+        self.wake
+            .send_modify(|value| *value = value.wrapping_add(1));
     }
 
     /// Every account, in catalog order, as the Plugins page receives it.
@@ -431,12 +440,7 @@ impl Host {
         let Some(key) = mcp_credential_key(account.kind) else {
             return;
         };
-        let grant = self
-            .credentials
-            .read_record(&key)
-            .ok()
-            .flatten()
-            .is_some();
+        let grant = self.credentials.read_record(&key).ok().flatten().is_some();
         let mut session = lock_session(&account.session);
         if session.live.is_some() {
             return;
@@ -564,8 +568,13 @@ impl Host {
             );
             let mut guides = guides;
             let mut release = release;
-            let worked =
-                perform::perform(kind, &operation, &control, guides.as_mut(), release.as_mut());
+            let worked = perform::perform(
+                kind,
+                &operation,
+                &control,
+                guides.as_mut(),
+                release.as_mut(),
+            );
             finish(&session, &cancel, worked.is_ok());
             wake.send_modify(|value| *value = value.wrapping_add(1));
         });
@@ -584,7 +593,8 @@ impl Host {
         if let Some(dir) = &account.skills_dir {
             return Box::new(StaticGuides(upstream::directory_state(dir)));
         }
-        let directory = upstream::pin_directory(&cache_root(), account.kind.short_name(), set.sha256);
+        let directory =
+            upstream::pin_directory(&cache_root(), account.kind.short_name(), set.sha256);
         Box::new(DownloadingGuides {
             directory,
             set,
@@ -601,9 +611,8 @@ impl Host {
             return Box::new(InstalledRelease);
         };
         let skills = dingtalk_skills_dir(account.skills_dir.as_deref());
-        let skills_required = self.download
-            || self.skills_zip.is_some()
-            || account.skills_dir.is_some();
+        let skills_required =
+            self.download || self.skills_zip.is_some() || account.skills_dir.is_some();
         if is_executable(location) && (!skills_required || skills.is_dir()) {
             return Box::new(InstalledRelease);
         }
@@ -712,9 +721,11 @@ impl Host {
                         incoming = receiver => incoming,
                     };
                     let ok = match code {
-                        Ok(Ok(code)) => exchange_and_store(&oauth, &credentials, &short, kind, &code)
-                            .await
-                            .is_ok(),
+                        Ok(Ok(code)) => {
+                            exchange_and_store(&oauth, &credentials, &short, kind, &code)
+                                .await
+                                .is_ok()
+                        }
                         _ => false,
                     };
                     let cancelled = cancel.is_cancelled();
@@ -773,7 +784,10 @@ impl Host {
                 )));
             }
             if let present::Account::Mcp {
-                state: present::McpLinkState::Failed { retryable: false, .. },
+                state:
+                    present::McpLinkState::Failed {
+                        retryable: false, ..
+                    },
             } = &session.account
             {
                 return Err(failed(format!(
@@ -1004,7 +1018,11 @@ fn finish(session: &Mutex<Session>, cancel: &tokio_util::sync::CancellationToken
         id: live.id,
         kind: live.kind,
         outcome,
-        failure: if outcome == "failed" { live.failure } else { None },
+        failure: if outcome == "failed" {
+            live.failure
+        } else {
+            None
+        },
     });
 }
 
@@ -1030,7 +1048,9 @@ fn account_from(spec: &Spec, config: &ConnectorConfig) -> AccountRt {
         (false, None, None)
     };
     let mut account = spec.kind.initial_account();
-    if let present::Account::Wecom { skills, .. } | present::Account::Meeting { skills, .. } = &mut account {
+    if let present::Account::Wecom { skills, .. } | present::Account::Meeting { skills, .. } =
+        &mut account
+    {
         *skills = skills_state(spec.kind, config);
     }
     AccountRt {
@@ -1095,7 +1115,10 @@ impl Guides for DownloadingGuides {
         };
         let set = self.set;
         let directory = self.directory.clone();
-        let fetched = drive(&handle, async move { download_skills(&set, &directory).await });
+        let fetched = drive(
+            &handle,
+            async move { download_skills(&set, &directory).await },
+        );
         if fetched.and_then(std::convert::identity).is_ok() {
             SkillsState::Installed
         } else {
@@ -1139,7 +1162,9 @@ impl Release for DwsRelease {
 impl DwsRelease {
     fn install_executable(&mut self) -> Result<(), String> {
         let Some(pin) = upstream::host_dws_archive() else {
-            return Err("connector/not-configured: this platform has no pinned dws archive".to_owned());
+            return Err(
+                "connector/not-configured: this platform has no pinned dws archive".to_owned(),
+            );
         };
         let bytes = self.asset_bytes(self.archive.clone(), pin)?;
         upstream::verify_asset(&bytes, pin)?;
@@ -1183,12 +1208,8 @@ impl DwsRelease {
         pin: &'static upstream::AssetPin,
     ) -> Result<Vec<u8>, String> {
         if let Some(path) = local {
-            return std::fs::read(&path).map_err(|_| {
-                format!(
-                    "connector/failed: could not read the local {}",
-                    pin.name
-                )
-            });
+            return std::fs::read(&path)
+                .map_err(|_| format!("connector/failed: could not read the local {}", pin.name));
         }
         if !self.download {
             return Err(format!(
@@ -1283,7 +1304,9 @@ fn skill_prefixes() -> Vec<String> {
 
 async fn fetch_limited(url: &str, timeout: Duration, max: u64) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") || url.contains([' ', '@']) {
-        return Err("connector/failed: the download URL is not HTTPS without credentials".to_owned());
+        return Err(
+            "connector/failed: the download URL is not HTTPS without credentials".to_owned(),
+        );
     }
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -1376,7 +1399,9 @@ fn lock_session(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> 
 }
 
 fn lock_session_mutex(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
-    session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Accepts a CLI path or MCP URL the way [`ConnectorConfig::from_env`] does.
@@ -1533,7 +1558,10 @@ fn required(args: &Value, method: &str, field: &str) -> Result<String, RemoteErr
 
 /// Adds MCP naming guidance for connectors whose URL is configured, and CLI path context for
 /// configured executables. Reads the process environment.
-pub fn contribute_prompts(prompt: &mut crate::core::system_prompt::Registry, include_context: bool) {
+pub fn contribute_prompts(
+    prompt: &mut crate::core::system_prompt::Registry,
+    include_context: bool,
+) {
     let mut config = ConnectorConfig::from_env();
     if let Some(mcp) = prompt_mcp_slot()
         .lock()
@@ -1635,10 +1663,7 @@ pub fn register_skills(registry: &crate::skill::Registry, config: &ConnectorConf
             }
             Kind::Wecom | Kind::Meeting | Kind::Dingtalk => {
                 if let Some(dir) = resource_dir(spec.kind, config) {
-                    body.push_str(&format!(
-                        "\n\nResource directory: {}\n",
-                        dir.display()
-                    ));
+                    body.push_str(&format!("\n\nResource directory: {}\n", dir.display()));
                 } else if spec.kind == Kind::Dingtalk {
                     let pin = upstream::dws_skills_pin();
                     body.push_str(&format!(
@@ -1651,7 +1676,8 @@ pub fn register_skills(registry: &crate::skill::Registry, config: &ConnectorConf
             }
             _ => {}
         }
-        let mut summary = crate::skill::Summary::new(entry.name, entry.description, spec.kind.short_name(), 100);
+        let mut summary =
+            crate::skill::Summary::new(entry.name, entry.description, spec.kind.short_name(), 100);
         summary.model_invocable = true;
         summary.user_invocable = true;
         let Some(definition) = crate::skill::Definition::new(summary, body) else {

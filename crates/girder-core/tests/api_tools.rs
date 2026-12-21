@@ -706,14 +706,18 @@ fn the_entry_bound_can_leave_the_index_empty_at_the_root() {
 }
 
 #[test]
-fn a_missing_root_yields_nothing_rather_than_an_error() {
+fn a_missing_root_is_fatal_for_a_global_search() {
     let missing = std::env::temp_dir().join(format!(
         "girder-apitools-absent-{}-none",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&missing);
     let search = WorkspaceFileSearch::new(&missing, Config::default()).expect("valid config");
-    assert!(search.list("rs", &cancel()).is_empty());
+    let error = search
+        .try_list("rs", &cancel())
+        .expect_err("an unreadable root must not publish an empty index");
+    assert!(error.contains("cannot be read"), "{error}");
+    // Directory-scoped listing stays advisory: a missing directory yields no candidates.
     assert!(search.list("src/", &cancel()).is_empty());
     assert!(search.list("", &cancel()).is_empty());
 }
@@ -821,10 +825,7 @@ async fn the_registered_method_answers_with_the_upstream_wire_shape() {
         )
         .await
         .expect("answered");
-    assert_eq!(
-        answer,
-        json!({"candidates": [{"path": "src/main.rs", "kind": "file"}]})
-    );
+    assert_eq!(answer, json!([{"path": "src/main.rs", "kind": "file"}]));
 }
 
 #[tokio::test]
@@ -839,7 +840,7 @@ async fn a_root_the_host_does_not_know_answers_empty_rather_than_failing() {
         )
         .await
         .expect("answered");
-    assert_eq!(answer, json!({"candidates": []}));
+    assert_eq!(answer, json!([]));
 }
 
 #[tokio::test]
@@ -873,11 +874,7 @@ async fn the_method_is_a_declared_read() {
         )
         .await
         .expect("allowed");
-    assert!(
-        answer["candidates"]
-            .as_array()
-            .is_some_and(|list| !list.is_empty())
-    );
+    assert!(answer.as_array().is_some_and(|list| !list.is_empty()));
 }
 
 // Path aliases so a file compiled with #[path] still resolves crate::<domain>::<module>.

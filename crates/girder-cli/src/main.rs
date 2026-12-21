@@ -834,6 +834,11 @@ fn build_routes_with_listing(
                     if entry.id.contains("deepseek") {
                         info = info.with_reasoning();
                     }
+                    info = apply_conversation_modes(
+                        info,
+                        facts.tool_update,
+                        facts.system_prompt_update,
+                    );
                     Some(info)
                 })
                 .collect()
@@ -843,6 +848,12 @@ fn build_routes_with_listing(
         let mut info = girder_core::ModelInfo::text(model.to_owned(), 64_000, 8_192);
         if model.contains("deepseek") {
             info = info.with_reasoning();
+        }
+        if let Some(built) = girder_core::llm::deepseek_options::built_in_models()
+            .into_iter()
+            .find(|entry| entry.id == model)
+        {
+            info = apply_conversation_modes(info, built.tool_update, built.system_prompt_update);
         }
         discovered_models.push(info);
     }
@@ -864,6 +875,28 @@ fn build_routes_with_listing(
         );
     }
     Arc::new(routes)
+}
+
+fn apply_conversation_modes(
+    mut info: girder_core::ModelInfo,
+    tool_update: Option<girder_core::llm::deepseek_files::ToolUpdateMode>,
+    system_prompt_update: Option<girder_core::llm::deepseek_files::SystemPromptMode>,
+) -> girder_core::ModelInfo {
+    if matches!(
+        system_prompt_update,
+        Some(girder_core::llm::deepseek_files::SystemPromptMode::InHistory)
+    ) {
+        info = info.with_system_prompt_update("in-history");
+    }
+    match tool_update {
+        Some(girder_core::llm::deepseek_files::ToolUpdateMode::InHistory) => {
+            info.with_tool_update(girder_core::ToolUpdate::InHistory)
+        }
+        Some(girder_core::llm::deepseek_files::ToolUpdateMode::AdditionOnly) => {
+            info.with_tool_update(girder_core::ToolUpdate::AdditionOnly)
+        }
+        Some(girder_core::llm::deepseek_files::ToolUpdateMode::LeadingOnly) | None => info,
+    }
 }
 
 fn build_routes(model: &str) -> Arc<girder_core::RouteRegistry> {
@@ -1213,6 +1246,15 @@ async fn serve(
     );
 
     girder_core::AgentRuntime::set_routes(&mut runtime, Arc::clone(&routes));
+    let default_model_path = sessions_root().join("agent-default-model.json");
+    let default_model = std::sync::Arc::new(
+        girder_core::AgentDefaultModel::new(girder_core::ModelSelection::new(
+            "deepseek",
+            cli.model.clone(),
+        ))
+        .with_path(default_model_path),
+    );
+    girder_core::AgentRuntime::set_default_model(&mut runtime, default_model);
     girder_core::AgentRuntime::register_provider(&mut runtime, "deepseek", provider);
     // What the model accepts, taken from the catalogue the picker already reads. Without this the loop sends whatever
     // the conversation has accumulated and learns the answer from the provider's error, which names a limit without
@@ -1226,6 +1268,7 @@ async fn serve(
         std::sync::Arc::new(workspace_write_rules()),
     );
     girder_core::AgentRuntime::set_permissions(&mut runtime, session_permissions(&cli.sandbox));
+    girder_core::AgentRuntime::set_session_catalog(&mut runtime, Arc::clone(&catalog));
     if let Some(directory) = directory {
         girder_core::AgentRuntime::set_working_directory(&mut runtime, directory);
     }
@@ -1248,12 +1291,14 @@ async fn serve(
             girder_core::SettingsSchemaRegistry::new(),
         )),
     );
+    let prompt_scope = Arc::new(std::sync::Mutex::new(
+        girder_core::ScopedPromptRegistry::default(),
+    ));
     let _ = cordis.provide::<girder_core::SystemPromptKey>(
         "system-prompt",
-        Arc::new(std::sync::Mutex::new(
-            girder_core::ScopedPromptRegistry::default(),
-        )),
+        Arc::clone(&prompt_scope),
     );
+    girder_core::AgentRuntime::set_prompt_scope(&mut runtime, prompt_scope);
     girder_core::AgentRuntime::set_request_retry(&mut runtime, call_retry_policy(&cli.model));
     girder_core::AgentRuntime::set_refine_titles(&mut runtime, true);
     girder_core::AgentRuntime::set_plan_sessions(&mut runtime, Arc::clone(&plans));
@@ -1316,6 +1361,9 @@ async fn serve(
     // The servers in settings, started once and held so a later restart stops the child that is
     // actually answering. An empty list is a deployment with no MCP, not a failure.
     let (mcp_servers, mcp_live) = mount_mcp(Arc::clone(&tools), settings_store.as_ref()).await;
+    if let Err(error) = select_tool_executor(&tools) {
+        anyhow::bail!("{error}");
+    }
 
     // Workspace registrations: the directories a session may run in, persisted beside sessions.
     let workspaces = Arc::new(girder_core::api::config::WorkspaceRegistry::open(
@@ -2086,8 +2134,8 @@ fn register_workspace_file_surface(
     girder_core::api::tools::register_file_reference_methods(remote, move |agent: &str| {
         file_ref_catalog
             .working_directory(agent)
+            .filter(|cwd| !cwd.is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
     });
     // `mcpManager.{probe, restart}`: the MCP subsystem was already here -- wire layer, stdio framing,
     // child lifecycle, handshake -- and had no endpoint. Configured servers come from settings.
@@ -2778,7 +2826,6 @@ fn register_capability_tools_with(
     tools.register(girder_core::lsp_tool(Arc::new(
         girder_core::discover_lsp_registry(workspace),
     )));
-    girder_core::register_run_code_tool(tools);
 
     // A workflow needs an engine. Without one the run tool reports that rather than accepting work it cannot do.
     girder_core::register_workflow_tools(tools, workflows);
@@ -2786,6 +2833,42 @@ fn register_capability_tools_with(
     girder_core::register_pwsh_tool(tools);
     girder_core::boot::stable_tools::register_load_workspace_dependencies_tool(tools);
     girder_core::boot::stable_tools::register_cordis_inspect_tool(tools);
+}
+
+/// Selects native or PTC execution. PTC fails closed when the TypeScript runtime is missing.
+fn select_tool_executor(tools: &std::sync::Arc<girder_core::ToolRegistry>) -> Result<(), String> {
+    match std::env::var("GIRDER_TOOL_EXECUTOR")
+        .unwrap_or_else(|_| "native".to_owned())
+        .as_str()
+    {
+        "native" => {
+            tools.set_executor(girder_core::ToolExecutorKind::Native);
+            // Keep the reserved transport installed so a later `ptc` preset can select it.
+            girder_core::register_run_code_tool(tools);
+        }
+        "ptc" => {
+            girder_core::require_typescript_runtime()?;
+            tools.set_executor(girder_core::ToolExecutorKind::Ptc);
+            girder_core::register_run_code_tool(tools);
+        }
+        other => {
+            return Err(format!(
+                "GIRDER_TOOL_EXECUTOR must be `native` or `ptc`, not `{other}`"
+            ));
+        }
+    }
+    if let Ok(order) = std::env::var("GIRDER_TOOL_ORDER") {
+        let names: Vec<String> = order
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        tools
+            .set_tool_order(names)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// How the history is compacted.
@@ -3048,10 +3131,15 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     // installs. A one-shot prompt used to keep every message and treat every route as text-only.
     context.permissions = Some(session_permissions(&cli.sandbox));
     context.working_directory = directory;
+    context.session_catalog = Some(session_catalog());
+    context.enable_host_context();
     context.compaction = Some(compaction_policy());
     context.goal = Some(std::sync::Arc::clone(&goals));
     let routes = build_routes(&cli.model);
     girder_core::register_list_subagent_models_tool(&tools, Arc::clone(&routes));
+    if let Err(error) = select_tool_executor(&tools) {
+        anyhow::bail!("{error}");
+    }
     if let Some(limits) = model_limits_for(&routes, &cli.model) {
         context.accepts_images = limits.images;
         context.context_window = limits.window;

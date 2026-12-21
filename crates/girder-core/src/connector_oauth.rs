@@ -133,9 +133,8 @@ impl OAuthRegistry {
     /// the error.
     pub fn complete_with_code(&self, state: &str, code: &str) -> Result<String, String> {
         let pending = self.take_pending(state)?;
-        let acceptable = !code.is_empty()
-            && code.len() <= 2048
-            && !code.chars().any(char::is_control);
+        let acceptable =
+            !code.is_empty() && code.len() <= 2048 && !code.chars().any(char::is_control);
         if let Some(tx) = pending.code_tx {
             let sent = if acceptable {
                 Ok(code.to_owned())
@@ -427,7 +426,11 @@ mod tests {
         let (url, rx) = reg.begin_session("linear", "state-2").unwrap();
         assert!(url.contains("client_id=id"));
         assert!(!url.contains("super-secret-value"));
-        assert_eq!(reg.complete_with_code("state-2", "auth-code-secret").unwrap(), "linear");
+        assert_eq!(
+            reg.complete_with_code("state-2", "auth-code-secret")
+                .unwrap(),
+            "linear"
+        );
         assert_eq!(rx.await.unwrap().unwrap(), "auth-code-secret");
         let error = reg
             .exchange_code("linear", "auth-code-secret")

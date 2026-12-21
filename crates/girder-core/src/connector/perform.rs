@@ -145,7 +145,8 @@ impl Control {
     }
 
     fn touch(&self) {
-        self.wake.send_modify(|value| *value = value.wrapping_add(1));
+        self.wake
+            .send_modify(|value| *value = value.wrapping_add(1));
     }
 
     /// Enters `phase` and clears the current authorization link.
@@ -229,13 +230,7 @@ impl Control {
         } else {
             command::COMMAND_TIMEOUT
         };
-        let result = command::run_command(
-            &self.executable,
-            &owned,
-            timeout,
-            &self.cancel,
-            on_line,
-        );
+        let result = command::run_command(&self.executable, &owned, timeout, &self.cancel, on_line);
         match result {
             Ok(output) => {
                 let mut session = lock(&self.session);
@@ -252,7 +247,9 @@ impl Control {
 }
 
 fn lock(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
-    session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Carries out one page operation.
@@ -345,7 +342,10 @@ fn feishu_sign_in(control: &Control) -> Result<(), ()> {
                 return;
             };
             if value.get("event").and_then(Value::as_str) == Some("device_authorization") {
-                if let Some(url) = value.get("verification_uri_complete").and_then(Value::as_str) {
+                if let Some(url) = value
+                    .get("verification_uri_complete")
+                    .and_then(Value::as_str)
+                {
                     let _ = control.offer(url);
                 }
             }
@@ -355,16 +355,13 @@ fn feishu_sign_in(control: &Control) -> Result<(), ()> {
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
-                let missing = value
-                    .get("missing")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    });
+                let missing = value.get("missing").and_then(Value::as_array).map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
                 if let (Some(open_id), Some(missing)) = (open_id, missing) {
                     complete = Some((open_id, missing));
                 }
@@ -381,7 +378,8 @@ fn feishu_sign_in(control: &Control) -> Result<(), ()> {
     }
     control.stage("verifying")?;
     let checked = feishu_check(control)?;
-    if checked.state != FeishuState::Connected || checked.open_id.as_deref() != Some(open_id.as_str())
+    if checked.state != FeishuState::Connected
+        || checked.open_id.as_deref() != Some(open_id.as_str())
     {
         return Err(());
     }
@@ -422,7 +420,10 @@ fn feishu_check(control: &Control) -> Result<FeishuChecked, ()> {
     let Some(user_status) = user.get("status").and_then(Value::as_str) else {
         return Err(());
     };
-    let available = user.get("available").and_then(Value::as_bool).unwrap_or(false);
+    let available = user
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let verified = user.get("verified").and_then(Value::as_bool);
     let user_name = user
         .get("userName")
@@ -813,4 +814,3 @@ fn meeting_connected(account: &Account) -> bool {
 fn parse_json(text: &str) -> Option<Value> {
     serde_json::from_str(text).ok()
 }
-

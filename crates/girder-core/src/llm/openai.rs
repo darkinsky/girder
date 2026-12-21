@@ -146,14 +146,30 @@ impl OpenAiProvider {
         // The system prompt is a message here, not a top-level field as the Messages API has it.
         // First position because the wire format is order-sensitive: a system turn after a user
         // turn is either rejected or silently treated as conversation.
-        if let Some(system) = request
+        let derived_system = request
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .map(|message| flatten(&message.content))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let system = request
             .system_prompt
             .as_deref()
             .filter(|prompt| !prompt.is_empty())
-        {
+            .map(str::to_owned)
+            .or_else(|| (!derived_system.is_empty()).then_some(derived_system));
+        if let Some(system) = system {
             messages.push(json!({ "role": "system", "content": system }));
         }
-        messages.extend(request.messages.iter().map(message_to_wire));
+        messages.extend(
+            request
+                .messages
+                .iter()
+                .filter(|message| message.role != Role::System)
+                .map(message_to_wire),
+        );
 
         let model = if request.model.is_empty() {
             self.config.default_model.as_str()
@@ -245,7 +261,10 @@ fn message_to_wire(message: &Message) -> Value {
             }
             wire
         }
-        Role::User => json!({ "role": "user", "content": flatten(&message.content) }),
+        Role::User | Role::Developer => {
+            json!({ "role": "user", "content": flatten(&message.content) })
+        }
+        Role::System => json!({ "role": "system", "content": flatten(&message.content) }),
     }
 }
 
@@ -269,6 +288,8 @@ fn block_text(block: &ContentBlock) -> String {
         ContentBlock::Reasoning { .. } | ContentBlock::ToolCall { .. } => String::new(),
         ContentBlock::Image { attachment } => format!("[image {attachment}]"),
         ContentBlock::File { attachment } => format!("[file {attachment}]"),
+        ContentBlock::ToolAddition { tool_name } => format!("tool added: {tool_name}"),
+        ContentBlock::ToolRemoval { tool_name } => format!("tool removed: {tool_name}"),
     }
 }
 

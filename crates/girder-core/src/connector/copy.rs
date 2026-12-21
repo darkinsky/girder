@@ -186,9 +186,11 @@ mod tests {
             assert!(!linear[lang].as_str().unwrap_or("").is_empty(), "{lang}");
             assert!(!shared[lang].as_str().unwrap_or("").is_empty(), "{lang}");
         }
-        assert!(feishu().text("detail.connectedAs", &[("name", "Ada")])["ja"]
-            .as_str()
-            .unwrap()
-            .contains("Ada"));
+        assert!(
+            feishu().text("detail.connectedAs", &[("name", "Ada")])["ja"]
+                .as_str()
+                .unwrap()
+                .contains("Ada")
+        );
     }
 }
