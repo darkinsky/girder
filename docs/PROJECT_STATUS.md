@@ -110,6 +110,23 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | P4 T2「capability / whenAllowed 完成」 | **类型落地 ≠ 授权热路径**（见 §4.2） |
 | SSH `StrictHostKeyChecking=accept-new` | **已改为 `yes`**，与 DSH 一致 |
 
+### 4.7 Connector（Host）
+
+对照 `packages/connector` 的 Host 行为，不是 Cordis 插件加载器，也不是客户端页面。Host 侧约 98%：钉钉 zip、八语页面文案、以及连接器 MCP 的 Streamable HTTP / on-demand / `retry` 已接上现有 `mcp` 模块。下载默认由 `GIRDER_CONNECTOR_DOWNLOAD` 决定（`0` 关闭，未设置或其他值允许）；测试配置默认不下载。`packages/mcp` 的 generation、disabled、凭据模板状态机仍不在这里重写。
+
+| 不变量（DSH） | Girder | 判定 |
+|---|---|---|
+| `connectorAccounts.watch` / `start` / `cancel`；`start` 返回 operation id | `connector::Host` | **correct** |
+| 未配置 CLI / MCP URL → `connector/not-configured` | `ConnectorConfig::from_env` | **correct** |
+| 一次一个账号操作；失败只带 command + exit，不回显输出 | `perform` + `command::run_command` | **correct** |
+| 授权 URL 仅 HTTPS、无凭据、host 或子域 | `accept_authorization_url` | **correct** |
+| Feishu / DingTalk / WeCom / Tencent Meeting 的 argv 与状态 | `perform` | **correct** | 钉钉 `dws` / `dws.exe` 与 `dws-skills.zip` 只在本地文件摘要与 pin 一致，或 `GIRDER_CONNECTOR_DOWNLOAD` 不是 `0` 时安装 |
+| upstream skills 的路径检查、大小、SHA-256、`skills-<digest16>`；钉钉 zip 的 `multi/`、LICENSE、符号链接拒绝 | `connector/upstream.rs` | **correct** | 摘要不符不落盘；wecom / meeting 目录不存在则不注册入口 skill |
+| Linear / Notion / Tencent Docs 的 Streamable HTTP、`toolLoading: on-demand`、`retry` / `restart`、连接状态 | `connector::Host` + `mcp::Http` | **correct** | 无 grant 不探测公网；授权成功记为 `closed`，`retry` 才列工具；cleanup 未完成则 `connector/unavailable` |
+| 八种页面文案（en/zh/ja/es/fr/de/ru/pt）进入 watch / RPC | `connector/copy` | **correct** | 来自各插件 `src/locales.ts`，不是 `locale/*.json` 的包标题 |
+| OAuth client 来自环境变量或凭据引用；错误不含 secret / code | `connector_oauth` | **correct** | 厂商 CLI 登录仍走 CLI，不走这张表 |
+| Cordis loader / HMR、客户端 React 页、厂商交互式 CLI 登录、npm 平台包解析 | — | **out** | Host 只生成 argv 并拉起上游可执行文件 |
+
 ## 5. 明确不做（不是缺口）
 
 - `packages/client`、`apps/web`、`apps/desktop`（可用 `--dist-index` 挂载上游产物）

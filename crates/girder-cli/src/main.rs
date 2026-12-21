@@ -1637,7 +1637,12 @@ fn discovered_skills(workspace: &std::path::Path) -> girder_core::SkillRegistry 
         std::env::var("GIRDER_BUNDLED_SKILL_DIR").ok().as_deref(),
         std::env::var("GIRDER_SKILL_DIRS").ok().as_deref(),
     );
-    girder_core::load_skill_registry(&girder_core::skill_roots(workspace, &homes))
+    let registry = girder_core::load_skill_registry(&girder_core::skill_roots(workspace, &homes));
+    girder_core::connector::register_skills(
+        &registry,
+        &girder_core::connector::ConnectorConfig::from_env(),
+    );
+    registry
 }
 
 fn register_tools(
@@ -2159,11 +2164,18 @@ fn register_workspace_file_surface(
         platform_origin,
         platform_transport,
     );
-    // `connectorAccounts.*`: the Plugins page can list Feishu, DingTalk, WeCom, Tencent Meeting,
-    // Linear, Notion, and Tencent Docs. Unconfigured accounts refuse with `connector/not-configured`.
-    // Configured CLI connectors spawn the vendor binary; MCP connectors probe the URL for check/
-    // connect and still refuse vendor authorization pages with `connector/not-authorized`.
-    girder_core::connector::register_connector_account_methods(remote);
+    // `connectorAccounts.*`: the Plugins page lists Feishu, DingTalk, WeCom, Tencent Meeting,
+    // Linear, Notion, and Tencent Docs. Unconfigured accounts answer `connector/not-configured`.
+    // A configured CLI runs the upstream argv and returns an operation id. An MCP connect without
+    // an OAuth client answers `connector/not-authorized` and does not probe the URL.
+    let connector_oauth = girder_core::connector_oauth::global();
+    let connector_config = girder_core::connector::ConnectorConfig::from_env()
+        .with_credentials(Arc::clone(&credentials))
+        .with_oauth(Arc::clone(connector_oauth))
+        .with_mcp(Arc::clone(mcp_live), Some(Arc::clone(tools)));
+    connector_oauth.load_from_env(connector_config.credentials().as_ref());
+    girder_core::connector::attach_prompt_mcp(Arc::clone(mcp_live));
+    girder_core::connector::register_connector_account_methods_with(remote, &connector_config);
     // `storageDomain.*`: schema-checked domains already open in this process. An empty catalog still
     // registers the methods and answers `domain-not-open` rather than inventing records.
     let storage_domains = Arc::new(girder_core::DomainCatalog::new());
@@ -2355,14 +2367,30 @@ async fn mount_mcp(
     let configs = configured_mcp_servers(settings);
     let registry = Arc::new(girder_core::McpRegistry::new());
     for server in configs.iter().filter(|server| server.enabled) {
-        let transport = Arc::new(girder_core::McpSubprocess::new(
-            server.command.clone(),
-            server.args.clone(),
-        ));
+        let transport: Arc<dyn girder_core::McpTransport> = if let Some(url) = &server.url {
+            match girder_core::McpHttp::with_timeout(
+                server.name.clone(),
+                url.clone(),
+                server.headers.clone(),
+                Some(std::time::Duration::from_secs(20)),
+            ) {
+                Ok(http) => Arc::new(http),
+                Err(error) => {
+                    eprintln!("[mcp] {}: {error}", server.name);
+                    continue;
+                }
+            }
+        } else {
+            Arc::new(girder_core::McpSubprocess::new(
+                server.command.clone(),
+                server.args.clone(),
+            ))
+        };
         if registry.add(server.name.clone(), transport).is_err() {
             eprintln!("[mcp] {} skipped (the name is already used)", server.name);
             continue;
         }
+        registry.set_tool_loading(&server.name, server.tool_loading);
         match registry.start(&server.name).await {
             Ok(catalogue) => {
                 eprintln!("[mcp] {}: {} tool(s)", server.name, catalogue.tools.len());

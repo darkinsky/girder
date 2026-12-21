@@ -1020,8 +1020,9 @@ const DECLARED: &[Declared] = &[
     // The stdio command and these Remote methods share one handler. Nothing here starts a model turn.
     // ---- sdk -------------------------------------------------------------------------------
     // ---- connectorAccounts -----------------------------------------------------------------
-    // watch shows the seven upstream connectors. start refuses until a CLI or MCP location is
-    // configured, and still refuses the vendor command after that location is present.
+    // watch shows the seven upstream connectors. start returns an operation id. An unconfigured
+    // account is `connector/not-configured`. A configured CLI runs the vendor argv. An MCP connect
+    // without an OAuth client is `connector/not-authorized` and does not probe the URL.
     Declared {
         method: "connectorAccounts.watch",
         registration: "register_connector_account_methods",

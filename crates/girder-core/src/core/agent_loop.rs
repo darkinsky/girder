@@ -2605,6 +2605,12 @@ fn turn_stream<'a>(
                     .literal(),
                 );
             }
+            // MCP naming guidance is a section even when runtime context is off. CLI path facts
+            // are context, so they follow the same switch as the working directory.
+            crate::connector::contribute_prompts(
+                &mut prompt,
+                context.prompt_policy.include_runtime_context,
+            );
             // Every section above is literal and no variable is registered, so interpolation — the
             // only thing `render` refuses for — cannot run. An empty prompt stays empty, which is
             // what leaves `system_prompt` unset rather than sending a blank system field.

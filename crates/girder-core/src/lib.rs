@@ -463,8 +463,8 @@ pub use mcp::http::Http as McpHttp;
 pub use mcp::stdio::{FrameBuffer, StdioConfig, decode_frames, encode_frame};
 pub use mcp::subprocess::Subprocess as McpSubprocess;
 pub use mcp::tools::{
-    MAX_BRIDGED_TOOLS, register_mcp_load_tools, register_mcp_resource_tools, register_mcp_tools,
-    render_resource,
+    MAX_BRIDGED_TOOLS, on_demand_catalog, register_mcp_load_tools, register_mcp_loader_for,
+    register_mcp_resource_tools, register_mcp_tools, render_resource,
 };
 pub use mcp::{
     CallResult as McpCallResult, Catalogue as McpCatalogue, McpError, Registry as McpRegistry,

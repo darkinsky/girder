@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::core::tools::{ToolDefinition, ToolResult, ToolRunContext};
-use crate::mcp::{CallResult, McpError, Registry};
+use crate::mcp::{CallResult, Catalogue, McpError, Registry};
 
 /// How many MCP tools one call to the bridge registers.
 ///
@@ -54,85 +54,140 @@ pub fn register_mcp_tools(tools: &crate::core::tools::ToolRegistry, mcp: &Arc<Re
 /// a tool that was never published.
 pub fn register_mcp_load_tools(tools: &Arc<crate::core::tools::ToolRegistry>, mcp: &Arc<Registry>) {
     for server in mcp.names() {
-        let registry = Arc::clone(mcp);
-        let tool_registry = Arc::clone(tools);
-        let server_name = server.clone();
-        tools.register(
-            ToolDefinition::new(
-                format!("mcp__{server}__load_tools"),
-                format!("Load selected tools from MCP server `{server}` into the model tool list."),
-                serde_json::json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["tools"],
-                    "properties": {
-                        "tools": {
-                            "type": "array",
-                            "minItems": 1,
-                            "items": { "type": "string" }
+        register_mcp_loader_for(tools, mcp, &server);
+    }
+}
+
+/// Registers `mcp__<server>__load_tools` for one server.
+///
+/// Connector packages use this when a server is added after the process has already registered
+/// loaders for the servers it knew at startup. Registering the same name again replaces that loader.
+pub fn register_mcp_loader_for(
+    tools: &Arc<crate::core::tools::ToolRegistry>,
+    mcp: &Arc<Registry>,
+    server: &str,
+) {
+    let registry = Arc::clone(mcp);
+    let tool_registry = Arc::clone(tools);
+    let server_name = server.to_owned();
+    let loader = format!("mcp__{server}__load_tools");
+    tools.register(
+        ToolDefinition::new(
+            loader.clone(),
+            format!(
+                "Add tools from MCP server {server} to your tool list. The system prompt lists them under \"On-demand tools from MCP server {server}\"."
+            ),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tools"],
+                "properties": {
+                    "tools": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" }
+                    }
+                }
+            }),
+            Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
+                let registry = Arc::clone(&registry);
+                let tool_registry = Arc::clone(&tool_registry);
+                let server_name = server_name.clone();
+                Box::pin(async move {
+                    let Some(requested) = args
+                        .get("tools")
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|tools| !tools.is_empty())
+                    else {
+                        return Ok(ToolResult::error("tools must list at least one tool name"));
+                    };
+                    let names = requested
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    if names.len() != requested.len() {
+                        return Ok(ToolResult::error("every tool name must be a string"));
+                    }
+                    if !registry
+                        .status(&server_name)
+                        .is_some_and(|status| status.is_ready())
+                    {
+                        return Ok(ToolResult::error(format!(
+                            "MCP server `{server_name}` is not ready"
+                        )));
+                    }
+                    let Some(catalogue) = registry.catalogue(&server_name) else {
+                        return Ok(ToolResult::error(format!(
+                            "no MCP server named `{server_name}`"
+                        )));
+                    };
+                    let mut selected = Vec::new();
+                    let mut missing = Vec::new();
+                    for name in &names {
+                        match catalogue.tool(name) {
+                            Some(tool) => selected.push(tool.clone()),
+                            None => missing.push(name.clone()),
                         }
                     }
-                }),
-                Arc::new(move |args: serde_json::Value, _ctx: ToolRunContext| {
-                    let registry = Arc::clone(&registry);
-                    let tool_registry = Arc::clone(&tool_registry);
-                    let server_name = server_name.clone();
-                    Box::pin(async move {
-                        let Some(requested) = args
-                            .get("tools")
-                            .and_then(serde_json::Value::as_array)
-                            .filter(|tools| !tools.is_empty())
-                        else {
-                            return Ok(ToolResult::error("tools must list at least one tool name"));
-                        };
-                        let names = requested
+                    if !missing.is_empty() {
+                        let listed = missing
                             .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>();
-                        if names.len() != requested.len() {
-                            return Ok(ToolResult::error("every tool name must be a string"));
-                        }
-                        if !registry
-                            .status(&server_name)
-                            .is_some_and(|status| status.is_ready())
-                        {
-                            return Ok(ToolResult::error(format!(
-                                "MCP server `{server_name}` is not ready"
-                            )));
-                        }
-                        let Some(catalogue) = registry.catalogue(&server_name) else {
-                            return Ok(ToolResult::error(format!(
-                                "no MCP server named `{server_name}`"
-                            )));
-                        };
-                        let mut selected = Vec::new();
-                        let mut missing = Vec::new();
-                        for name in &names {
-                            match catalogue.tool(name) {
-                                Some(tool) => selected.push(tool.clone()),
-                                None => missing.push(name.clone()),
-                            }
-                        }
-                        if !missing.is_empty() {
-                            return Ok(ToolResult::error(format!(
-                                "unknown tools on `{server_name}`: {}",
-                                missing.join(", ")
-                            )));
-                        }
-                        let mut loaded = Vec::new();
-                        for tool in selected {
-                            let qualified = tool.qualified(&server_name);
-                            tool_registry.register(bridge(&registry, qualified.clone(), tool));
-                            loaded.push(qualified);
-                        }
-                        Ok(ToolResult::json(serde_json::json!({ "loaded": loaded })))
-                    })
-                }),
-            )
-            .with_call_kind(crate::core::presentation::CallKind::Other),
-        );
+                            .map(|name| format!("\"{name}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Ok(ToolResult::error(format!(
+                            "MCP server {server_name} does not offer {listed}; use names from its on-demand tool list"
+                        )));
+                    }
+                    let mut loaded = Vec::new();
+                    for tool in selected {
+                        let qualified = tool.qualified(&server_name);
+                        tool_registry.register(bridge(&registry, qualified.clone(), tool));
+                        loaded.push(qualified);
+                    }
+                    Ok(ToolResult::json(serde_json::json!({ "loaded": loaded })))
+                })
+            }),
+        )
+        .with_call_kind(crate::core::presentation::CallKind::Other),
+    );
+}
+
+/// The system-prompt catalog for one on-demand server.
+///
+/// Empty when the server has published no tools. Descriptions are the first line, collapsed and
+/// capped at 160 characters, which is the MCP client's default catalog length.
+#[must_use]
+pub fn on_demand_catalog(server: &str, catalogue: &Catalogue) -> String {
+    if catalogue.tools.is_empty() {
+        return String::new();
     }
+    let mut lines = Vec::new();
+    for tool in catalogue.tools() {
+        let summary = catalog_summary(&tool.description, 160);
+        if summary.is_empty() {
+            lines.push(format!("- {}", tool.name));
+        } else {
+            lines.push(format!("- {}: {summary}", tool.name));
+        }
+    }
+    format!(
+        "### On-demand tools from MCP server {server}\n\nThese tools are not in your tool list. Before calling one, load it with mcp__{server}__load_tools.\n\n{}",
+        lines.join("\n")
+    )
+}
+
+fn catalog_summary(description: &str, max: usize) -> String {
+    let first = description.trim().lines().next().unwrap_or("");
+    let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let keep = max.saturating_sub(3);
+    let mut out = line.chars().take(keep).collect::<String>();
+    out.push_str("...");
+    out
 }
 
 /// Registers `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`.

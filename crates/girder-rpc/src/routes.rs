@@ -1226,6 +1226,16 @@ fn pairing_json(
 // 5. MCP OAuth callback: GET /mcp/oauth/callback/{key}
 // ---------------------------------------------------------------------------
 
+fn connector_oauth_fallback(state: &str, code: Option<&str>) -> Response {
+    let Some(code) = code else {
+        return oauth_html(StatusCode::GONE, OAUTH_INCOMPLETE_HTML);
+    };
+    match girder_core::connector_oauth::global().complete_with_code(state, code) {
+        Ok(_) => oauth_html(StatusCode::OK, OAUTH_RECEIVED_HTML),
+        Err(_) => oauth_html(StatusCode::GONE, OAUTH_INCOMPLETE_HTML),
+    }
+}
+
 const OAUTH_RECEIVED_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>DSH</title><style>body{font:15px/1.6 system-ui,sans-serif;max-width:32em;margin:20vh auto;padding:0 1em}</style></head><body><p>已收到授权。可以关闭此页，回到 DSH 查看连接结果。</p><p>Authorization received. You can close this page and check the connection in DSH.</p></body></html>";
 const OAUTH_INCOMPLETE_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>DSH</title><style>body{font:15px/1.6 system-ui,sans-serif;max-width:32em;margin:20vh auto;padding:0 1em}</style></head><body><p>授权未完成。请回到 DSH 重试。</p><p>Authorization was not completed. Return to DSH to try again.</p></body></html>";
 
@@ -1261,7 +1271,8 @@ pub(crate) async fn mcp_oauth_callback(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Some(slot) = slots.get_mut(&key_hash) else {
-            return oauth_html(StatusCode::GONE, OAUTH_INCOMPLETE_HTML);
+            drop(slots);
+            return connector_oauth_fallback(received_state, codes.first().map(String::as_str));
         };
         let state_ok = received_state.len() == slot.expected_state.len()
             && bool::from(

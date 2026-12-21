@@ -52,6 +52,8 @@ pub struct McpOAuthConfig {
     pub client_id: Option<String>,
     pub scope: Option<String>,
     pub request_timeout_ms: u64,
+    /// Upstream `oauth.credentialKey`, for example `mcp-client/linear`.
+    pub credential_key: Option<String>,
 }
 
 impl Default for McpOAuthConfig {
@@ -60,6 +62,7 @@ impl Default for McpOAuthConfig {
             client_id: None,
             scope: None,
             request_timeout_ms: 15_000,
+            credential_key: None,
         }
     }
 }
@@ -110,6 +113,9 @@ pub struct ServerConfig {
 
     /// Optional environment overrides (for stdio servers).
     pub env: BTreeMap<String, String>,
+
+    /// `on-demand` keeps tools out of the model list until they are loaded. Absent means eager.
+    pub tool_loading: ::girder_core::mcp::ToolLoading,
 
     /// Whether [`start_all`] should run it.
     ///
@@ -326,6 +332,7 @@ fn parse_entry(index: usize, entry: &Value) -> Result<ServerConfig, ConfigError>
             headers,
             oauth,
             env: BTreeMap::new(),
+            tool_loading: tool_loading_field(index, entry)?,
             enabled: enabled_field(index, entry)?,
         });
     }
@@ -348,7 +355,27 @@ fn parse_entry(index: usize, entry: &Value) -> Result<ServerConfig, ConfigError>
         headers: BTreeMap::new(),
         oauth: None,
         env: string_map_field(entry, "env"),
+        tool_loading: tool_loading_field(index, entry)?,
         enabled: enabled_field(index, entry)?,
+    })
+}
+
+fn tool_loading_field(
+    index: usize,
+    entry: &Value,
+) -> Result<::girder_core::mcp::ToolLoading, ConfigError> {
+    let Some(raw) = entry.get("toolLoading").or_else(|| entry.get("tool_loading")) else {
+        return Ok(::girder_core::mcp::ToolLoading::Eager);
+    };
+    let Some(text) = raw.as_str() else {
+        return Err(ConfigError::MissingField {
+            index,
+            field: "toolLoading",
+        });
+    };
+    ::girder_core::mcp::ToolLoading::parse(text).ok_or(ConfigError::MissingField {
+        index,
+        field: "toolLoading",
     })
 }
 
@@ -389,10 +416,17 @@ fn parse_oauth_field(entry: &Value) -> Option<McpOAuthConfig> {
         .or_else(|| obj.get("request_timeout_ms"))
         .and_then(Value::as_u64)
         .unwrap_or(15_000);
+    let credential_key = obj
+        .get("credentialKey")
+        .or_else(|| obj.get("credential_key"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     Some(McpOAuthConfig {
         client_id,
         scope,
         request_timeout_ms,
+        credential_key,
     })
 }
 

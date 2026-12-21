@@ -104,6 +104,7 @@ impl Fixture {
             headers: Default::default(),
             oauth: None,
             env: Default::default(),
+            tool_loading: girder_core::mcp::ToolLoading::Eager,
             enabled: true,
         }
     }
@@ -160,6 +161,7 @@ fn a_valid_list_becomes_server_configs() {
                 headers: Default::default(),
                 oauth: None,
                 env: Default::default(),
+                tool_loading: girder_core::mcp::ToolLoading::Eager,
                 enabled: true,
             },
             // No `args` and no `enabled`: an entry that takes no arguments and is not switched off is
@@ -173,6 +175,7 @@ fn a_valid_list_becomes_server_configs() {
                 headers: Default::default(),
                 oauth: None,
                 env: Default::default(),
+                tool_loading: girder_core::mcp::ToolLoading::Eager,
                 enabled: true,
             },
         ]
@@ -396,6 +399,7 @@ fn one_failing_server_does_not_stop_the_others() {
             headers: Default::default(),
             oauth: None,
             env: Default::default(),
+            tool_loading: girder_core::mcp::ToolLoading::Eager,
             enabled: true,
         },
         fixture.config("third"),
@@ -436,6 +440,7 @@ fn a_disabled_server_is_reported_but_not_started() {
         headers: Default::default(),
         oauth: None,
         env: Default::default(),
+        tool_loading: girder_core::mcp::ToolLoading::Eager,
         enabled: false,
     }];
 

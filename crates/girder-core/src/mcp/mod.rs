@@ -274,12 +274,46 @@ pub struct ResourceContent {
     pub text: String,
 }
 
+/// Whether a server's tools are sent with every model request.
+///
+/// Connector packages default to [`ToolLoading::OnDemand`]. A generic `mcp.servers` entry that
+/// omits the field stays [`ToolLoading::Eager`], which is the MCP manager's default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolLoading {
+    /// Register every published tool.
+    Eager,
+    /// Keep the tools out of the model list until `mcp__<server>__load_tools` is called.
+    OnDemand,
+}
+
+impl ToolLoading {
+    /// The wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eager => "eager",
+            Self::OnDemand => "on-demand",
+        }
+    }
+
+    /// Parses `eager` or `on-demand`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "eager" => Some(Self::Eager),
+            "on-demand" => Some(Self::OnDemand),
+            _ => None,
+        }
+    }
+}
+
 /// One configured server.
 struct Server {
     name: String,
     transport: Arc<dyn Transport>,
     status: Status,
     catalogue: Catalogue,
+    tool_loading: ToolLoading,
 }
 
 /// The servers this deployment knows about.
@@ -326,11 +360,53 @@ impl Registry {
                 transport,
                 status: Status::Stopped,
                 catalogue: Catalogue::default(),
+                tool_loading: ToolLoading::Eager,
             },
         );
         drop(servers);
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    /// Replaces a server's transport and clears its catalogue, or adds it when it is new.
+    ///
+    /// A restart builds a fresh HTTP client so the next session does not reuse a dead
+    /// `Mcp-Session-Id`. The previous catalogue is dropped with the old transport.
+    pub fn replace(&self, name: impl Into<String>, transport: Arc<dyn Transport>) {
+        let name = name.into();
+        let mut servers = self.lock();
+        if let Some(server) = servers.get_mut(&name) {
+            server.transport = transport;
+            server.status = Status::Stopped;
+            server.catalogue = Catalogue::default();
+        } else {
+            servers.insert(
+                name.clone(),
+                Server {
+                    name,
+                    transport,
+                    status: Status::Stopped,
+                    catalogue: Catalogue::default(),
+                    tool_loading: ToolLoading::Eager,
+                },
+            );
+        }
+        drop(servers);
+        self.changed.notify_waiters();
+    }
+
+    /// Records how this server's tools are offered to the model.
+    pub fn set_tool_loading(&self, name: &str, loading: ToolLoading) {
+        if let Some(server) = self.lock().get_mut(name) {
+            server.tool_loading = loading;
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// How this server's tools are offered, when the server is configured.
+    #[must_use]
+    pub fn tool_loading(&self, name: &str) -> Option<ToolLoading> {
+        self.lock().get(name).map(|server| server.tool_loading)
     }
 
     /// Wakes every `mcpManager.watch` stream.
@@ -398,16 +474,17 @@ impl Registry {
         }
     }
 
-    /// Every tool across every ready server, qualified.
+    /// Every tool across every ready eager server, qualified.
     ///
     /// Only ready servers contribute: a stopped one has no catalogue, and claiming its tools would offer the
-    /// model something that cannot answer.
+    /// model something that cannot answer. On-demand servers are omitted so a connector catalog is loaded
+    /// through `mcp__<server>__load_tools` rather than dumped into the model list.
     #[must_use]
     pub fn tools(&self) -> Vec<(String, Tool)> {
         let servers = self.lock();
         let mut tools = Vec::new();
         for server in servers.values() {
-            if !server.status.is_ready() {
+            if !server.status.is_ready() || server.tool_loading == ToolLoading::OnDemand {
                 continue;
             }
             for tool in server.catalogue.tools.values() {
@@ -418,12 +495,6 @@ impl Registry {
         tools
     }
 
-    /// Calls a qualified tool.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`McpError::UnknownTool`] for a name no ready server offers, [`McpError::NotReady`] for one a
-    /// non-ready server would offer, and whatever the transport reports.
     /// Lists every resource every ready server publishes, as `(server, uri)`.
     ///
     /// Grouped by server rather than flattened: a URI is meaningful only to the server that published it, so a caller
@@ -506,6 +577,12 @@ impl Registry {
         transport.request(method, params).await
     }
 
+    /// Calls a qualified tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpError::UnknownTool`] for a name no ready server offers, [`McpError::NotReady`] for one a
+    /// non-ready server would offer, and whatever the transport reports.
     pub async fn call(
         &self,
         qualified: &str,

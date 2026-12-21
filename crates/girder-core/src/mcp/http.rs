@@ -39,6 +39,23 @@ impl Http {
         url: impl Into<String>,
         headers: BTreeMap<String, String>,
     ) -> Result<Self, McpError> {
+        Self::with_timeout(name, url, headers, None)
+    }
+
+    /// Same as [`Http::new`] with a limit on each request.
+    ///
+    /// A connector restart uses this so a URL that never answers does not hold the account
+    /// operation open. `None` leaves the client without a timeout.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Http::new`].
+    pub fn with_timeout(
+        name: impl Into<String>,
+        url: impl Into<String>,
+        headers: BTreeMap<String, String>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Self, McpError> {
         let name = name.into();
         let url = url.into();
         if !url.starts_with("https://") && !url.starts_with("http://") {
@@ -60,13 +77,14 @@ impl Http {
                 });
             }
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .build()
-            .map_err(|error| McpError::Transport {
-                name: name.clone(),
-                reason: format!("the HTTP client could not be built: {error}"),
-            })?;
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(3));
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
+        let client = builder.build().map_err(|error| McpError::Transport {
+            name: name.clone(),
+            reason: format!("the HTTP client could not be built: {error}"),
+        })?;
         Ok(Self {
             name,
             url,
