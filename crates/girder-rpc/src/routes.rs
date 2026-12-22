@@ -411,55 +411,38 @@ pub(crate) async fn api_present_open(
     if !server.desktop_environment().available() {
         return plain_text(StatusCode::CONFLICT, "Host desktop unavailable.");
     }
-    let Some(catalog) = server.session_catalog() else {
+    let Some((events, cwd)) = viewed_session_files(&server, session_id).await else {
         return plain_text(StatusCode::NOT_FOUND, "Presented file Session not found.");
     };
-    let Some(record) = catalog.read(session_id).await else {
-        return plain_text(StatusCode::NOT_FOUND, "Presented file Session not found.");
-    };
-    let Some(event) = seq
-        .checked_sub(1)
-        .and_then(|idx| record.events.get(idx))
-        .or_else(|| record.events.get(seq))
-    else {
+    let Some(event) = events.get(seq) else {
         return plain_text(
             StatusCode::NOT_FOUND,
             "Presented file not found in this Session result.",
         );
     };
-    let encoded = serde_json::to_value(event).unwrap_or(Value::Null);
-    let is_presented = encoded
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t == "deliverables/presented")
-        || encoded
-            .get("kind")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t == "deliverables/presented");
-    let file_path = if is_presented {
-        encoded
-            .get("files")
-            .or_else(|| encoded.pointer("/data/files"))
-            .and_then(Value::as_array)
-            .and_then(|files| files.get(index))
-            .and_then(|entry| entry.get("path"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let Some(declared_path) = file_path else {
+    let Some(declared_path) = presented_path_at(event, index) else {
         return plain_text(
             StatusCode::NOT_FOUND,
             "Presented file not found in this Session result.",
         );
     };
-    let cwd = catalog.working_directory(session_id).unwrap_or_default();
-    let resolved = resolve_workspace_file_path(&cwd, declared_path);
-    if !resolved.exists() {
-        return plain_text(StatusCode::NOT_FOUND, "Presented file unavailable.");
-    }
+    let resolved = match girder_core::deliverables::resolve_session_regular_file(
+        cwd.as_deref(),
+        &declared_path,
+    )
+    .await
+    {
+        Ok(path) => path,
+        Err(girder_core::deliverables::SessionFileError::Unmapped) => {
+            return plain_text(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Path has no verified Host path.",
+            );
+        }
+        Err(_) => {
+            return plain_text(StatusCode::NOT_FOUND, "Presented file unavailable.");
+        }
+    };
     let application = params
         .get("application")
         .and_then(|v| v.first())
@@ -497,6 +480,19 @@ pub(crate) async fn api_changes_summary(
             "Invalid change summary coordinates.",
         );
     };
+    if let Some(summary) = live_summary(session_id, seq).await {
+        return no_store_json(
+            StatusCode::OK,
+            json!({
+                "turn": summary.turn,
+                "cwd": summary.cwd,
+                "files": summary.files,
+                "total": summary.total,
+                "added": summary.added,
+                "deleted": summary.deleted,
+            }),
+        );
+    }
     let Some(summary) = server.workspace_changes().get(session_id, seq) else {
         return plain_text(StatusCode::NOT_FOUND, "Change summary unavailable.");
     };
@@ -529,6 +525,23 @@ pub(crate) async fn api_changes_diff(
     let Some((session_id, seq, index)) = parse_changed_coordinates(&params) else {
         return plain_text(StatusCode::BAD_REQUEST, "Invalid changed file coordinates.");
     };
+    if let Some(host) = girder_core::deliverables::workspace_changes_host() {
+        match host.service.diff(session_id, seq, index).await {
+            Ok(Some(diff)) => {
+                return no_store_json(
+                    StatusCode::OK,
+                    serde_json::to_value(diff).unwrap_or(Value::Null),
+                );
+            }
+            Ok(None) => {}
+            Err(_) => {
+                return plain_text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Change comparison unavailable.",
+                );
+            }
+        }
+    }
     let Some(summary) = server.workspace_changes().get(session_id, seq) else {
         return plain_text(StatusCode::NOT_FOUND, "Change comparison unavailable.");
     };
@@ -565,25 +578,51 @@ pub(crate) async fn api_changes_open(
     if !server.desktop_environment().available() {
         return plain_text(StatusCode::CONFLICT, "Host desktop unavailable.");
     }
-    let Some(summary) = server.workspace_changes().get(session_id, seq) else {
-        return plain_text(StatusCode::NOT_FOUND, "Change summary unavailable.");
+    let (cwd, declared_path) = if let Some(summary) = live_summary(session_id, seq).await {
+        let Some(file) = summary.files.get(index) else {
+            return plain_text(
+                StatusCode::NOT_FOUND,
+                "Changed file not found in this summary.",
+            );
+        };
+        (summary.cwd, file.path.clone())
+    } else {
+        let Some(summary) = server.workspace_changes().get(session_id, seq) else {
+            return plain_text(StatusCode::NOT_FOUND, "Change summary unavailable.");
+        };
+        let Some(declared_path) = summary
+            .files
+            .get(index)
+            .and_then(|f| f.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return plain_text(
+                StatusCode::NOT_FOUND,
+                "Changed file not found in this summary.",
+            );
+        };
+        (summary.cwd, declared_path)
     };
-    let Some(declared_path) = summary
-        .files
-        .get(index)
-        .and_then(|f| f.get("path"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return plain_text(
-            StatusCode::NOT_FOUND,
-            "Changed file not found in this summary.",
-        );
+    let cwd_path = (!cwd.is_empty()).then(|| PathBuf::from(&cwd));
+    let resolved = match girder_core::deliverables::resolve_session_regular_file(
+        cwd_path.as_deref(),
+        &declared_path,
+    )
+    .await
+    {
+        Ok(path) => path,
+        Err(girder_core::deliverables::SessionFileError::Unmapped) => {
+            return plain_text(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Path has no verified Host path.",
+            );
+        }
+        Err(_) => {
+            return plain_text(StatusCode::NOT_FOUND, "Changed file unavailable.");
+        }
     };
-    let resolved = resolve_workspace_file_path(&summary.cwd, declared_path);
-    if !resolved.exists() {
-        return plain_text(StatusCode::NOT_FOUND, "Changed file unavailable.");
-    }
     let application = params
         .get("application")
         .and_then(|v| v.first())
@@ -596,18 +635,54 @@ async fn open_or_probe_verified(
     method: Method,
     path: &Path,
     action: &str,
-    _application: Option<&str>,
+    application: Option<&str>,
 ) -> Response {
     if method == Method::GET {
-        let _ = server;
-        let _ = path;
-        return no_store_json(StatusCode::OK, json!({ "applications": [] }));
+        let environment = server.desktop_environment().clone();
+        if !environment.available() {
+            return no_store_json(StatusCode::OK, json!([]));
+        }
+        let path = path.to_path_buf();
+        let applications = tokio::task::spawn_blocking(move || {
+            girder_core::FileApplicationProber::applications(
+                &girder_core::GioFileApplicationProber,
+                &path,
+                &environment,
+            )
+            .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        return no_store_json(
+            StatusCode::OK,
+            serde_json::to_value(applications).unwrap_or_else(|_| json!([])),
+        );
     }
     let Ok(opener) = girder_core::SystemOpener::detect() else {
         return plain_text(StatusCode::CONFLICT, "Host desktop unavailable.");
     };
     let result = if action == "reveal" {
         girder_core::Opener::reveal(&opener, path)
+    } else if let Some(application) = application.filter(|value| !value.trim().is_empty()) {
+        let environment = server.desktop_environment().clone();
+        let registered = tokio::task::spawn_blocking({
+            let path = path.to_path_buf();
+            move || {
+                girder_core::FileApplicationProber::applications(
+                    &girder_core::GioFileApplicationProber,
+                    &path,
+                    &environment,
+                )
+            }
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        if !registered.iter().any(|app| app.id == application) {
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, "Failed to open file.");
+        }
+        girder_core::Opener::open_with_application(&opener, path, application)
     } else {
         girder_core::Opener::open(&opener, path)
     };
@@ -621,21 +696,95 @@ async fn open_or_probe_verified(
     }
 }
 
-fn resolve_workspace_file_path(cwd: &str, declared: &str) -> PathBuf {
-    let p = Path::new(declared);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(cwd).join(p)
+async fn viewed_session_files(
+    server: &RpcServer,
+    session_id: &str,
+) -> Option<(Vec<girder_core::SessionEvent>, Option<PathBuf>)> {
+    if let Some(live) = girder_core::deliverables::live_session(session_id) {
+        let events = live.session.replay().await.ok()?;
+        let cwd = session_cwd(
+            server,
+            session_id,
+            &events,
+            live.cwd.or_else(|| live.session.working_directory()),
+        );
+        return Some((events, cwd));
     }
+    let catalog = server.session_catalog()?;
+    let record = catalog.read(session_id).await?;
+    let cwd = session_cwd(
+        server,
+        session_id,
+        &record.events,
+        catalog.working_directory(session_id),
+    );
+    Some((record.events, cwd))
 }
+
+fn session_cwd(
+    server: &RpcServer,
+    session_id: &str,
+    events: &[girder_core::SessionEvent],
+    recorded: Option<String>,
+) -> Option<PathBuf> {
+    girder_core::deliverables::cwd_from_events(events)
+        .or(recorded)
+        .or_else(|| {
+            server
+                .session_catalog()
+                .and_then(|catalog| catalog.working_directory(session_id))
+        })
+        .filter(|cwd| !cwd.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| server.workspace_root().map(Path::to_path_buf))
+}
+
+fn presented_path_at(event: &girder_core::SessionEvent, index: usize) -> Option<String> {
+    let girder_core::SessionEvent::DeliverablesPresented {
+        turn,
+        call_id,
+        files,
+    } = event
+    else {
+        return None;
+    };
+    if !girder_core::deliverables::is_presented_data(*turn, call_id, files) {
+        return None;
+    }
+    let file = files.get(index)?;
+    if !girder_core::deliverables::is_presented_file(file) {
+        return None;
+    }
+    file.get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+async fn live_summary(
+    session_id: &str,
+    seq: u64,
+) -> Option<girder_core::deliverables::workspace_changes::WorkspaceChangesSummary> {
+    girder_core::deliverables::workspace_changes_host()?
+        .service
+        .summary(session_id, seq)
+        .await
+}
+
+/// Largest integer JavaScript `Number.isSafeInteger` accepts, matching upstream coordinates.
+const MAX_SAFE_COORDINATE: u64 = 9_007_199_254_740_991;
 
 fn parse_coordinate(params: &BTreeMap<String, Vec<String>>, key: &str) -> Option<usize> {
     let raw = params.get(key)?.first()?;
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    raw.parse::<usize>().ok()
+    let value = raw.parse::<u64>().ok()?;
+    if value > MAX_SAFE_COORDINATE {
+        return None;
+    }
+    usize::try_from(value).ok()
 }
 
 fn parse_changed_coordinates<'a>(

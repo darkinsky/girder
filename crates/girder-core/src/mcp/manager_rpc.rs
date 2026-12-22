@@ -290,15 +290,13 @@ pub fn register_mcp_manager_methods(
                     method: "cancelAuthorization".to_owned(),
                     message: "`name` is required".to_owned(),
                 })?;
-            let id = call
-                .args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| crate::api::remote::RemoteError::InvalidArguments {
+            let id = call.args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                crate::api::remote::RemoteError::InvalidArguments {
                     namespace: NAMESPACE.to_owned(),
                     method: "cancelAuthorization".to_owned(),
                     message: "`id` is required".to_owned(),
-                })?;
+                }
+            })?;
             crate::mcp::oauth::cancel_authorization(name, id)
                 .map_err(crate::api::remote::RemoteError::Failed)?;
             Ok(Value::Null)

@@ -2560,6 +2560,18 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
                 })
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let error = row.data.get("error").and_then(|value| {
+                let name = value.get("name").and_then(Value::as_str)?;
+                let code = value.get("code").and_then(Value::as_str)?;
+                Some(crate::core::tools::ToolFailureInfo {
+                    name: name.to_owned(),
+                    code: code.to_owned(),
+                    reason: value
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                })
+            });
             return Ok(vec![SessionEvent::ToolResult {
                 id: tool_id(call)?,
                 content: content_blocks(message.get("content"))?,
@@ -2567,7 +2579,14 @@ fn project_row(row: &Row, rows: &[Row]) -> Result<Vec<SessionEvent>, Failure> {
                     .get("isError")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
+                    || error.is_some()
                     || row.data.get("error").is_some(),
+                error,
+                meta: row
+                    .data
+                    .get("meta")
+                    .cloned()
+                    .filter(|value| !value.is_null()),
             }]);
         }
         "model/selection" => SessionEvent::ModelSelection {

@@ -110,6 +110,8 @@ fn sample_events() -> Vec<SessionEvent> {
                 },
             ],
             is_error: false,
+            error: None,
+            meta: None,
         },
         SessionEvent::StepEnd { turn: 1, step: 1 },
         SessionEvent::TurnEnd {

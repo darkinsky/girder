@@ -41,6 +41,8 @@ fn every_tag_matches_the_upstream_spelling() {
                 id: ToolCallId::new("c").expect("valid"),
                 content: vec![],
                 is_error: false,
+                error: None,
+                meta: None,
             },
             "tool/result",
         ),
@@ -65,6 +67,54 @@ fn a_tag_survives_the_json_round_trip() {
 
     assert!(text.contains(r#""type":"step/start""#), "{text}");
     assert_eq!(serde_json::from_str::<SessionEvent>(&text).unwrap(), event);
+}
+
+#[test]
+fn a_tool_result_without_meta_still_deserializes() {
+    let event: SessionEvent =
+        serde_json::from_str(r#"{"type":"tool/result","id":"c","content":[],"is_error":false}"#)
+            .expect("legacy tool/result");
+    match event {
+        SessionEvent::ToolResult { meta, error, .. } => {
+            assert!(meta.is_none());
+            assert!(error.is_none());
+        }
+        other => panic!("expected tool/result, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_tool_result_meta_round_trips_and_is_omitted_when_absent() {
+    let absent = SessionEvent::ToolResult {
+        id: ToolCallId::new("c").expect("valid"),
+        content: vec![],
+        is_error: false,
+        error: None,
+        meta: None,
+    };
+    let absent_text = serde_json::to_string(&absent).unwrap();
+    assert!(!absent_text.contains("\"meta\""), "{absent_text}");
+    assert_eq!(
+        serde_json::from_str::<SessionEvent>(&absent_text).unwrap(),
+        absent
+    );
+
+    let present = SessionEvent::ToolResult {
+        id: ToolCallId::new("c").expect("valid"),
+        content: vec![],
+        is_error: false,
+        error: None,
+        meta: Some(serde_json::json!({"path": "/w/report.docx"})),
+    };
+    let present_text = serde_json::to_string(&present).unwrap();
+    assert!(
+        present_text.contains(r#""meta":{"path":"/w/report.docx"}"#),
+        "{present_text}"
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionEvent>(&present_text).unwrap(),
+        present
+    );
 }
 
 #[test]

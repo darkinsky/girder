@@ -46,6 +46,8 @@ fn a_failed_tool_result_is_an_error() {
         id: girder_core::ToolCallId::new("call-1").unwrap_or_else(|_| unreachable!()),
         content: Vec::new(),
         is_error: true,
+        error: None,
+        meta: None,
     };
     assert_eq!(severity_of(&event), Severity::Error);
 }
@@ -56,6 +58,8 @@ fn a_successful_tool_result_is_info() {
         id: girder_core::ToolCallId::new("call-1").unwrap_or_else(|_| unreachable!()),
         content: Vec::new(),
         is_error: false,
+        error: None,
+        meta: None,
     };
     assert_eq!(severity_of(&event), Severity::Info);
 }
@@ -526,6 +530,8 @@ fn a_policy_can_escalate_a_record_but_never_downgrade_one() {
             id: girder_core::ToolCallId::new("c").expect("test ids are valid"),
             content: Vec::new(),
             is_error: true,
+            error: None,
+            meta: None,
         },
     );
     assert_eq!(escalate(&failing).severity, Severity::Error);

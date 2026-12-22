@@ -81,6 +81,20 @@ pub enum RemoteError {
     /// The method failed while running.
     #[error("{0}")]
     Failed(String),
+
+    /// A typed Remote failure whose wire code and details are part of the contract.
+    ///
+    /// Used when a client branches on both `code` and `details`, as `document-render/failed`
+    /// does with `details.reason`.
+    #[error("{message}")]
+    Typed {
+        /// Stable wire code, for example `document-render/failed`.
+        code: String,
+        /// Message a client may show.
+        message: String,
+        /// JSON-safe details, for example `{ "reason": "unavailable" }`.
+        details: serde_json::Value,
+    },
 }
 
 impl RemoteError {
@@ -94,7 +108,7 @@ impl RemoteError {
             // Its own code rather than FAILED: a client that branches on this one can stop retrying, which is the whole
             // difference between a permission problem and a transient one.
             Self::Refused { .. } => "REFUSED",
-            Self::Failed(_) => "FAILED",
+            Self::Failed(_) | Self::Typed { .. } => "FAILED",
         }
     }
 
@@ -129,6 +143,17 @@ impl RemoteError {
                 }
                 std::borrow::Cow::Borrowed("gateway/internal")
             }
+            Self::Typed { code, .. } => std::borrow::Cow::Owned(code.clone()),
+        }
+    }
+
+    /// JSON-safe details a client may branch on, when this failure carried any.
+    #[must_use]
+    pub fn wire_details(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Typed { details, .. } => Some(details.clone()),
+            Self::Refused { .. } => self.access_denied_details(),
+            _ => None,
         }
     }
 
@@ -1970,7 +1995,6 @@ impl SessionCatalog for DirectoryCatalog {
         let created = self.root.join(format!("{id}.created"));
         let id = id.to_owned();
         Box::pin(async move {
-            let _ = id;
             let removed = match std::fs::remove_file(&log) {
                 Ok(()) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -1981,6 +2005,9 @@ impl SessionCatalog for DirectoryCatalog {
             let _ = std::fs::remove_file(&header);
             let _ = std::fs::remove_file(&cwd);
             let _ = std::fs::remove_file(&created);
+            if removed {
+                crate::session::notify_session_disposed(&id);
+            }
             Ok(removed)
         })
     }
@@ -3414,7 +3441,9 @@ fn browser_event_data(event_type: &str, mut object: serde_json::Map<String, Valu
             .remove("is_error")
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        return serde_json::json!({
+        let error = object.remove("error");
+        let meta = object.remove("meta");
+        let mut data = serde_json::json!({
             "message": {
                 "id": id,
                 "role": "tool",
@@ -3424,6 +3453,13 @@ fn browser_event_data(event_type: &str, mut object: serde_json::Map<String, Valu
                 "content": content,
             }
         });
+        if let Some(error) = error.filter(|value| !value.is_null()) {
+            data["error"] = error;
+        }
+        if let Some(meta) = meta.filter(|value| !value.is_null()) {
+            data["meta"] = meta;
+        }
+        return data;
     }
     Value::Object(object)
 }

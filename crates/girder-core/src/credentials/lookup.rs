@@ -60,9 +60,8 @@ pub fn read_record(key: &str) -> Result<Option<CredentialRecord>, String> {
 #[must_use]
 pub fn grant_bearer(record_key: &str) -> Option<String> {
     let record = read_record(record_key).ok().flatten()?;
-    crate::credentials::pi_ai_oauth::grant_access_token(&record).or_else(|| {
-        crate::mcp::config::grant_access_token(&record)
-    })
+    crate::credentials::pi_ai_oauth::grant_access_token(&record)
+        .or_else(|| crate::mcp::config::grant_access_token(&record))
 }
 
 /// The live key for `reference`, or `fallback` when no source is installed.

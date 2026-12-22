@@ -107,13 +107,16 @@ impl Hub {
         state: &str,
     ) -> oneshot::Receiver<Result<Callback, String>> {
         let (tx, rx) = oneshot::channel();
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            key_hash.to_owned(),
-            Pending {
-                expected_state: state.to_owned(),
-                sender: Some(tx),
-            },
-        );
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                key_hash.to_owned(),
+                Pending {
+                    expected_state: state.to_owned(),
+                    sender: Some(tx),
+                },
+            );
         rx
     }
 
@@ -284,18 +287,11 @@ pub fn start_authorization(
         server_name: server.name.clone(),
         attempt_id: id.clone(),
     });
-    service
-        .register_flow(flow)
-        .map_err(|error| error.message)?;
+    service.register_flow(flow).map_err(|error| error.message)?;
     let begin_service = Arc::clone(&service);
     let begin_key = key.clone();
     let worker = std::thread::spawn(move || {
-        begin_service.begin(
-            &begin_key,
-            Some("oauth"),
-            Arc::new(SilentDecline),
-            None,
-        )
+        begin_service.begin(&begin_key, Some("oauth"), Arc::new(SilentDecline), None)
     });
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -350,7 +346,10 @@ struct SilentDecline;
 
 impl Interaction for SilentDecline {
     fn notify(&self, _notice: &Notice) {}
-    fn prompt(&self, _prompt: &Prompt) -> Result<String, crate::credentials::authorization::Declined> {
+    fn prompt(
+        &self,
+        _prompt: &Prompt,
+    ) -> Result<String, crate::credentials::authorization::Declined> {
         Err(crate::credentials::authorization::Declined)
     }
 }
@@ -763,8 +762,7 @@ fn oauth_url_allowed(value: &str) -> bool {
     if url.scheme() == "https" {
         return url.host_str().is_some();
     }
-    url.scheme() == "http"
-        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn fail(message: &str) -> AuthorizationError {
@@ -874,7 +872,10 @@ impl ConnectorFlow {
     /// Browser URL published by the running attempt.
     #[must_use]
     pub fn authorization_url(&self) -> Option<String> {
-        self.url.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -993,7 +994,11 @@ pub fn sign_out(server: &ServerConfig, store: &dyn CredentialSource) -> Result<(
     let Some(oauth) = server.oauth.as_ref() else {
         return Err("MCP OAuth is not configured for this server".to_owned());
     };
-    let Some(key) = oauth.credential_key.as_deref().filter(|key| !key.is_empty()) else {
+    let Some(key) = oauth
+        .credential_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    else {
         return Err("MCP OAuth requires oauth.credentialKey".to_owned());
     };
     if let Some(hub) = installed()
@@ -1017,8 +1022,13 @@ pub fn start_connector_authorization(
     connector: &str,
     oauth: Arc<crate::connector_oauth::OAuthRegistry>,
     store: Arc<dyn CredentialSource>,
-) -> Result<(Arc<ConnectorFlow>, std::thread::JoinHandle<Result<Status, AuthorizationError>>), String>
-{
+) -> Result<
+    (
+        Arc<ConnectorFlow>,
+        std::thread::JoinHandle<Result<Status, AuthorizationError>>,
+    ),
+    String,
+> {
     let Some(service) = crate::credentials::authorization::installed() else {
         return Err("Starting MCP OAuth requires the authorization service".to_owned());
     };

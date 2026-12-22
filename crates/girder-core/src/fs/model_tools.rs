@@ -187,6 +187,8 @@ async fn read_image(
         ],
         value: Some(crate::core::tools::ToolValue::Json(value)),
         is_error: false,
+        error: None,
+        meta: None,
     })
 }
 

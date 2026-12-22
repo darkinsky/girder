@@ -30,7 +30,7 @@ use crate::core::events::EventBus;
 use crate::core::scope::BoxFut;
 use crate::core::tools::{
     PostExecuteArgs, PostToolDecision, PreToolDecision, ToolDefinition, ToolExecution,
-    ToolPostExecute, ToolPreExecute, ToolRegistryView, ToolResult, ToolRunContext,
+    ToolFailureInfo, ToolPostExecute, ToolPreExecute, ToolRegistryView, ToolResult, ToolRunContext,
 };
 use crate::llm::{
     AssembleError, AssistantMessage, ContentBlock, FinishReason, LlmProvider, LlmRequest, Message,
@@ -1679,6 +1679,29 @@ pub fn run_blocks(
             }
 
             let _ = context.session.append(SessionEvent::TurnStart { turn }).await;
+            let cwd = recorded_directory(&context).await;
+            crate::deliverables::bind_turn_session(
+                context.agent_id.as_str(),
+                Arc::clone(&context.session),
+                cwd,
+                context
+                    .session_catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.session_header(context.agent_id.as_str()))
+                    .and_then(|header| header.origin),
+                context
+                    .session_catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.session_header(context.agent_id.as_str()))
+                    .map_or(0, |header| header.delegation_depth),
+            );
+            crate::deliverables::on_turn_start(
+                context.bus.as_ref(),
+                context.agent_id.as_str(),
+                Arc::clone(&context.session),
+                turn,
+            )
+            .await;
             yield Ok(LoopStep::TurnStarted { turn });
 
             // The opening prompt is admitted inside the first step, after `system/message`.
@@ -1752,6 +1775,7 @@ pub fn run_blocks(
                 .session
                 .append(SessionEvent::TurnEnd { turn, reason })
                 .await;
+            crate::deliverables::on_turn_end(context.agent_id.as_str(), turn).await;
 
             // Input queued for the next turn continues the conversation even when this turn ended
             // without tools. The next turn's first step claims it, matching upstream `inbox.claim`.
@@ -1836,6 +1860,7 @@ async fn settle_step_error(context: &LoopContext, turn: u64, error: &LoopError) 
                 reason: crate::session::TurnEndReason::Blocked,
             })
             .await;
+        crate::deliverables::on_turn_end(context.agent_id.as_str(), turn).await;
         return true;
     }
     record_turn_failure(context, turn, error).await;
@@ -1873,6 +1898,7 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
                 },
             })
             .await;
+        crate::deliverables::on_turn_end(context.agent_id.as_str(), turn).await;
         return;
     }
 
@@ -1895,6 +1921,7 @@ async fn record_turn_failure(context: &LoopContext, turn: u64, error: &LoopError
             reason: crate::session::TurnEndReason::Failed { message, code },
         })
         .await;
+    crate::deliverables::on_turn_end(context.agent_id.as_str(), turn).await;
 }
 
 fn publish_agent_error(context: &LoopContext, turn: u64, message: &str) {
@@ -2085,6 +2112,11 @@ async fn run_steps(
         if let Some(agent) = &context.agent {
             let _ = agent.flush_inbox().await;
         }
+        crate::document::tools::refresh_activation(
+            context.agent_id.as_str(),
+            context.session.as_ref(),
+        )
+        .await;
         let admitted = admitted_tool_schemas(context);
         let _assembled = assemble_prompt_registry(context, &admitted, &selection).await;
         let decision = context
@@ -2695,6 +2727,8 @@ fn hoist_opening_system(messages: &mut Vec<Message>) {
 /// Admits this step's `system/message` events. Aligns with upstream `assembly.systemUpdates`.
 async fn admit_system_for_step(context: &LoopContext, turn: u64, step: u64) {
     let selection = active_selection(context);
+    crate::document::tools::refresh_activation(context.agent_id.as_str(), context.session.as_ref())
+        .await;
     let tool_schemas = admitted_tool_schemas(context);
     let mut prompt = assemble_prompt_registry(context, &tool_schemas, &selection).await;
     let original = prompt.presentation();
@@ -2825,6 +2859,27 @@ fn active_limits(
         context.max_output_tokens,
         context.accepts_images,
     )
+}
+
+/// Image capability of the model this step is actually calling.
+///
+/// A missing route table falls back to the loop flag. An unresolved route stays unknown so
+/// `office_render` refuses rather than inheriting a stale `accepts_images`.
+fn step_accepts_images(
+    context: &LoopContext,
+    selection: &crate::core::agent::ModelSelection,
+) -> Option<bool> {
+    if let Some(routes) = &context.routes {
+        return routes
+            .resolve(&selection.provider, Some(&selection.model))
+            .ok()
+            .map(|(_route, info)| {
+                info.input_modalities
+                    .iter()
+                    .any(|modality| matches!(modality, crate::llm::providers::Modality::Image))
+            });
+    }
+    Some(context.accepts_images)
 }
 
 /// Whether a failed model call is retried.
@@ -3025,6 +3080,11 @@ fn turn_stream<'a>(
             .cloned()
             .unwrap_or_else(|| Arc::clone(&context.provider));
 
+        crate::document::tools::refresh_activation(
+            context.agent_id.as_str(),
+            context.session.as_ref(),
+        )
+        .await;
         let tool_schemas = admitted_tool_schemas(context);
 
         if let Err(error) =
@@ -3458,6 +3518,10 @@ struct SettledCall {
     shown: Vec<ContentBlock>,
     /// The tool's own verdict.
     is_error: bool,
+    /// Structured failure identity, when the tool named a code.
+    error: Option<ToolFailureInfo>,
+    /// Presentation metadata the tool attached, persisted on `tool/result`.
+    meta: Option<serde_json::Value>,
     /// Additional context reminders contributed by post-execute hooks.
     additional_contexts: Vec<String>,
 }
@@ -3485,10 +3549,20 @@ async fn settle_one(
     // Cancellation after the body ran replaces only a successful outcome — same rule as
     // `ask::finalize_after_cancellation`. A tool-owned error stays; a clean result becomes
     // ABORTED (not ABORTED_BEFORE_DISPATCH), because dispatch already passed the pre-body gate.
+    let attached_meta = result.meta.clone();
     if cancel.is_cancelled() && !result.is_error {
         result = crate::core::ask::to_tool_result(crate::core::ask::aborted_outcome(None));
+        if result.meta.is_none() {
+            result.meta = attached_meta;
+        }
     }
     let is_error = result.is_error;
+    let error = result
+        .error
+        .as_ref()
+        .and_then(|failure| failure.info.clone());
+    let meta = result.meta.clone();
+    crate::deliverables::commit_if_success(context.agent_id.as_str(), id.as_str(), is_error).await;
 
     // An oversized result is saved and replaced by a locator. The decision is made here rather than inside
     // each tool because every tool produces output and only this layer knows what the session can afford:
@@ -3511,6 +3585,8 @@ async fn settle_one(
         blocks,
         shown,
         is_error,
+        error,
+        meta,
         additional_contexts,
     })
 }
@@ -3641,8 +3717,11 @@ fn tool_calls<'a>(
                         id: id.clone(),
                         content: settled.blocks.clone(),
                         is_error: settled.is_error,
+                        error: settled.error.clone(),
+                        meta: settled.meta.clone(),
                     })
                     .await;
+                crate::deliverables::on_tool_result(context.agent_id.as_str()).await;
                 yield Ok(LoopStep::ToolFinished {
                     id: id.to_string(),
                     is_error: settled.is_error,
@@ -3771,8 +3850,11 @@ fn tool_calls<'a>(
                             id: id.clone(),
                             content: call.blocks.clone(),
                             is_error: call.is_error,
+                            error: call.error.clone(),
+                            meta: call.meta.clone(),
                         })
                         .await;
+                    crate::deliverables::on_tool_result(context.agent_id.as_str()).await;
                     yield Ok(LoopStep::ToolFinished {
                         id: id.to_string(),
                         is_error: call.is_error,
@@ -3842,8 +3924,11 @@ fn tool_calls<'a>(
                             id: id.clone(),
                             content: call.blocks.clone(),
                             is_error: call.is_error,
+                            error: call.error.clone(),
+                            meta: call.meta.clone(),
                         })
                         .await;
+                    crate::deliverables::on_tool_result(context.agent_id.as_str()).await;
                     yield Ok(LoopStep::ToolFinished {
                         id: id.to_string(),
                         is_error: call.is_error,
@@ -4067,6 +4152,8 @@ async fn run_with_deadline(
     let session_sandbox = context.session_sandbox;
     let working_directory = context.working_directory.clone();
     let session = Arc::clone(&context.session);
+    let selection = active_selection(context);
+    let accepts_images = step_accepts_images(context, &selection);
     let (workspace, cwd) = match &context.working_directory {
         Some(state) => {
             let guard = state.lock().await;
@@ -4111,6 +4198,7 @@ async fn run_with_deadline(
                             cwd,
                             working_directory,
                             Some(session),
+                            accepts_images,
                         )
                         .await
                     })
@@ -4148,6 +4236,8 @@ async fn dispatch_with_contexts(
     execution: ToolExecution,
     cancel: CancellationToken,
 ) -> Result<(ToolResult, Vec<String>), LoopError> {
+    crate::document::tools::refresh_activation(context.agent_id.as_str(), context.session.as_ref())
+        .await;
     let executor = context.tools.executor_for(Some(context.agent_id.as_str()));
     if executor == crate::core::tools::ToolExecutorKind::Unavailable {
         return Ok((
@@ -4193,6 +4283,15 @@ async fn dispatch_with_contexts(
             .resolve_step(context.agent_id.as_str(), &execution)
         && !resolved.admits(&execution.name)
     {
+        if crate::document::tools::is_office_tool(&execution.name) {
+            return Ok((
+                crate::core::ask::to_tool_result(crate::core::ask::unknown_tool(
+                    &execution.name,
+                    None,
+                )),
+                Vec::new(),
+            ));
+        }
         return Ok((
             ToolResult::error(format!("no tool named `{}`", execution.name)),
             Vec::new(),
@@ -4330,6 +4429,13 @@ async fn dispatch_with_contexts(
         .await
     };
 
+    crate::document::tools::note_skill_result(
+        context.agent_id.as_str(),
+        &execution.name,
+        &execution.arguments,
+        result.is_error,
+    );
+
     let args = PostExecuteArgs {
         execution: execution.clone(),
         result: result.clone(),
@@ -4354,6 +4460,8 @@ async fn dispatch_with_contexts(
                 content: feedback,
                 value: None,
                 is_error: true,
+                error: None,
+                meta: result.meta,
             },
             Vec::new(),
         ),
@@ -4376,6 +4484,7 @@ async fn run_body(
     cwd: Option<std::path::PathBuf>,
     working_directory: Option<Arc<tokio::sync::Mutex<crate::shell::working_dir::WorkingDirectory>>>,
     session: Option<Arc<dyn crate::session::Session>>,
+    accepts_images: Option<bool>,
 ) -> ToolResult {
     if cancel.is_cancelled() {
         return crate::core::ask::to_tool_result(
@@ -4402,6 +4511,7 @@ async fn run_body(
     context.cwd = cwd;
     context.working_directory = working_directory;
     context.session = session;
+    context.accepts_images = accepts_images;
     match (tool.execute)(arguments, context).await {
         Ok(result) => result,
         Err(error) => ToolResult::error(error.to_string()),

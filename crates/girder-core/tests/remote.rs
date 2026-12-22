@@ -889,6 +889,8 @@ fn a_tool_pair_uses_the_browser_field_names() {
             text: "ok".to_owned(),
         }],
         is_error: true,
+        error: None,
+        meta: None,
     };
     let result_wire = girder_core::api::remote::session_wire_record(&result, 5).expect("result");
     let message = &result_wire["event"]["data"]["message"];
@@ -900,6 +902,43 @@ fn a_tool_pair_uses_the_browser_field_names() {
     assert_eq!(message["content"][0]["text"], "ok");
     assert_eq!(result_wire["event"]["surfaceOp"], "append");
     assert!(result_wire["event"]["data"].get("is_error").is_none());
+
+    let coded = SessionEvent::ToolResult {
+        id: girder_core::ToolCallId::new("call-1").expect("id"),
+        content: vec![girder_core::llm::ContentBlock::Text {
+            text: "Cannot present missing: file not found".to_owned(),
+        }],
+        is_error: true,
+        error: Some(girder_core::ToolFailureInfo {
+            name: "FsError".to_owned(),
+            code: "FS_NOT_FOUND".to_owned(),
+            reason: None,
+        }),
+        meta: None,
+    };
+    let coded_wire = girder_core::api::remote::session_wire_record(&coded, 6).expect("coded");
+    assert_eq!(coded_wire["event"]["data"]["error"]["name"], "FsError");
+    assert_eq!(coded_wire["event"]["data"]["error"]["code"], "FS_NOT_FOUND");
+}
+
+#[test]
+fn a_tool_result_follow_event_includes_meta() {
+    let result = SessionEvent::ToolResult {
+        id: girder_core::ToolCallId::new("call-1").expect("id"),
+        content: vec![girder_core::llm::ContentBlock::Text {
+            text: "Converted report.docx".to_owned(),
+        }],
+        is_error: false,
+        error: None,
+        meta: Some(json!({"path": "/w/report.docx", "file": "/tmp/out/report.pdf"})),
+    };
+    let wire = girder_core::api::remote::session_wire_record(&result, 5).expect("result");
+    assert_eq!(wire["event"]["data"]["meta"]["path"], "/w/report.docx");
+    assert_eq!(wire["event"]["data"]["meta"]["file"], "/tmp/out/report.pdf");
+    assert_eq!(
+        wire["event"]["data"]["message"]["content"][0]["text"],
+        "Converted report.docx"
+    );
 }
 
 #[test]
@@ -943,6 +982,8 @@ fn trajectory_events_receive_their_recovered_turn_and_step() {
             id: girder_core::ToolCallId::new("call-1").expect("id"),
             content: vec![],
             is_error: false,
+            error: None,
+            meta: None,
         },
     ];
 

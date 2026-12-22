@@ -1091,6 +1091,7 @@ async fn durable_prune(env: &CompactEnv<'_>, messages: &mut [Message]) -> bool {
     }
     for hit in hits {
         let is_error = tool_is_error(&events, &hit.key);
+        let meta = tool_meta(&events, &hit.key);
         if env
             .session
             .append(SessionEvent::CompactionPrune {
@@ -1115,6 +1116,8 @@ async fn durable_prune(env: &CompactEnv<'_>, messages: &mut [Message]) -> bool {
                 id,
                 content: hit.replacement,
                 is_error,
+                error: None,
+                meta,
             })
             .await;
     }
@@ -1130,6 +1133,13 @@ fn tool_is_error(events: &[SessionEvent], key: &str) -> bool {
             _ => None,
         })
         .unwrap_or(false)
+}
+
+fn tool_meta(events: &[SessionEvent], key: &str) -> Option<serde_json::Value> {
+    events.iter().rev().find_map(|event| match event {
+        SessionEvent::ToolResult { id, meta, .. } if id.as_str() == key => meta.clone(),
+        _ => None,
+    })
 }
 
 async fn run_transaction(

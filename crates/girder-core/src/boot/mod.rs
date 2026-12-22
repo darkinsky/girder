@@ -39,6 +39,7 @@ pub mod plugin_hot;
 pub mod plugin_manager_rpc;
 pub mod plugin_market;
 pub mod plugin_market_rpc;
+pub mod plugin_meta;
 pub mod plugin_runtime;
 pub mod pnpm_host;
 pub mod stable_tools;

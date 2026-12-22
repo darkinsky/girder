@@ -204,12 +204,15 @@ async fn token_pressure_writes_the_upstream_event_shape_and_keeps_the_tail() {
         "summary calls derive system from history: {:?}",
         request.system_prompt
     );
-    assert_eq!(request.messages.first().map(|message| message.role), Some(girder_core::Role::System));
+    assert_eq!(
+        request.messages.first().map(|message| message.role),
+        Some(girder_core::Role::System)
+    );
     assert!(
         request.messages.first().is_some_and(|message| {
-            message.content.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text } if text == "system contract")
-            })
+            message.content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text } if text == "system contract"),
+            )
         }),
         "{:?}",
         request.messages
@@ -625,6 +628,8 @@ async fn prune_is_durable_only_under_pressure_and_records_the_shadow_price() {
                 text: "y".repeat(9_000),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         })
         .await
         .expect("tool");
@@ -1116,6 +1121,8 @@ async fn overflow_prunes_then_retries_when_the_generation_advances() {
                 text: "y".repeat(20_000),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         })
         .await
         .expect("tool");

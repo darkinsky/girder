@@ -44,6 +44,8 @@ fn result(seq: u64, id: &str) -> SurfaceEntry {
                 text: "ok".to_owned(),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         },
     }
 }

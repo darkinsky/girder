@@ -1092,6 +1092,8 @@ pub fn tool_result(cwd: &str) -> ToolResult {
         }],
         value: Some(ToolValue::Json(json!({ "cwd": cwd }))),
         is_error: false,
+        error: None,
+        meta: None,
     }
 }
 

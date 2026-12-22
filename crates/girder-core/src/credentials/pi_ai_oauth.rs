@@ -14,9 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::account::{CredentialRecord, CredentialSource};
-use super::authorization::{
-    AuthorizationError, Flow, Method, Notice, Prompt, Session,
-};
+use super::authorization::{AuthorizationError, Flow, Method, Notice, Prompt, Session};
 
 /// Providers whose catalog login includes OAuth, excluding `openai` (needs an
 /// installation id the Host does not keep). Matches installed pi-ai `auth.oauth`.
@@ -311,7 +309,9 @@ fn run_oauth(provider: &str, session: &Session) -> Result<(), AuthorizationError
         ));
     };
     if !oauth_url_allowed(&client.authorize_url) || !oauth_url_allowed(&client.token_url) {
-        return Err(fail_closed("pi-ai OAuth endpoints must be HTTPS or loopback HTTP"));
+        return Err(fail_closed(
+            "pi-ai OAuth endpoints must be HTTPS or loopback HTTP",
+        ));
     }
     let verifier = base64url(&random_bytes(32).map_err(|error| fail_closed(&error))?);
     let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
@@ -341,7 +341,9 @@ fn run_oauth(provider: &str, session: &Session) -> Result<(), AuthorizationError
         .and_then(Value::as_str)
         .unwrap_or("");
     if access.is_empty() {
-        return Err(fail_closed("pi-ai OAuth token response had no access token"));
+        return Err(fail_closed(
+            "pi-ai OAuth token response had no access token",
+        ));
     }
     let expires = tokens
         .get("expires_in")
@@ -376,7 +378,9 @@ fn wait_for_code(
             Ok(Ok(code)) => return Ok(code),
             Ok(Err(message)) => return Err(fail_closed(&message)),
             Err(oneshot::error::TryRecvError::Closed) => {
-                return Err(fail_closed("pi-ai OAuth callback closed before a code arrived"));
+                return Err(fail_closed(
+                    "pi-ai OAuth callback closed before a code arrived",
+                ));
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
@@ -391,7 +395,11 @@ fn authorize_url(client: &ClientConfig, challenge: &str, state: &str) -> String 
     format!(
         "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
         client.authorize_url,
-        if client.authorize_url.contains('?') { "&" } else { "?" },
+        if client.authorize_url.contains('?') {
+            "&"
+        } else {
+            "?"
+        },
         urlencoding_lite(&client.client_id),
         urlencoding_lite(&client.redirect_uri),
         urlencoding_lite(&client.scopes),
@@ -474,8 +482,7 @@ fn oauth_url_allowed(value: &str) -> bool {
     if url.scheme() == "https" {
         return url.host_str().is_some();
     }
-    url.scheme() == "http"
-        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn fail_closed(message: &str) -> AuthorizationError {
@@ -575,7 +582,11 @@ fn percent_decode(value: &str) -> String {
                 continue;
             }
         }
-        out.push(if bytes[index] == b'+' { b' ' } else { bytes[index] });
+        out.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -615,7 +626,10 @@ mod tests {
                 *self.url.lock().unwrap() = Some(url.clone());
             }
         }
-        fn prompt(&self, _prompt: &Prompt) -> Result<String, crate::credentials::authorization::Declined> {
+        fn prompt(
+            &self,
+            _prompt: &Prompt,
+        ) -> Result<String, crate::credentials::authorization::Declined> {
             Err(crate::credentials::authorization::Declined)
         }
     }
@@ -731,7 +745,10 @@ mod tests {
         let store: Arc<dyn CredentialSource> = Arc::new(MemoryCredentialSource::new());
         let flow = LoginFlow::new("openai-codex", "llm-pi-ai/openai-codex".to_owned(), store);
         assert_eq!(
-            flow.methods().iter().map(|method| method.id.as_str()).collect::<Vec<_>>(),
+            flow.methods()
+                .iter()
+                .map(|method| method.id.as_str())
+                .collect::<Vec<_>>(),
             ["oauth"]
         );
     }

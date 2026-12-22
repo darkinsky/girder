@@ -163,6 +163,11 @@ fn explorer_target(path: &str) -> String {
 pub trait Opener: Send + Sync {
     fn open(&self, path: &Path) -> Result<(), String>;
     fn reveal(&self, path: &Path) -> Result<(), String>;
+    /// Opens `path` with a handler id returned by the file-application query.
+    fn open_with_application(&self, path: &Path, application: &str) -> Result<(), String> {
+        let _ = application;
+        self.open(path)
+    }
 }
 
 /// The real opener: one platform command per action.
@@ -189,6 +194,45 @@ impl Opener for SystemOpener {
 
     fn reveal(&self, path: &Path) -> Result<(), String> {
         launch_plan(self.platform, OpenAction::Reveal, path).run()
+    }
+
+    fn open_with_application(&self, path: &Path, application: &str) -> Result<(), String> {
+        application_launch_plan(self.platform, application, path)?.run()
+    }
+}
+
+/// The platform command that opens `path` with one registered handler.
+///
+/// Linux takes the absolute `.desktop` path `gio launch` expects. Other platforms fall back to
+/// the default opener because this build does not ship their application launchers.
+///
+/// # Errors
+///
+/// Returns a reason when `application` is empty or is not a desktop-entry path on Linux.
+pub fn application_launch_plan(
+    platform: Platform,
+    application: &str,
+    path: &Path,
+) -> Result<LaunchPlan, String> {
+    if application.trim().is_empty() {
+        return Err("`application` must not be empty".to_owned());
+    }
+    let target = path.to_string_lossy().into_owned();
+    match platform {
+        Platform::Linux => {
+            if !application.ends_with(".desktop") || application.contains('\0') {
+                return Err("Application is not registered for this file".to_owned());
+            }
+            Ok(LaunchPlan::new(
+                "gio",
+                vec!["launch".to_owned(), application.to_owned(), target],
+            ))
+        }
+        Platform::MacOs => Ok(LaunchPlan::new(
+            "open",
+            vec!["-a".to_owned(), application.to_owned(), target],
+        )),
+        Platform::Windows => Ok(launch_plan(platform, OpenAction::Open, path)),
     }
 }
 
@@ -227,5 +271,33 @@ impl Opener for UnavailableOpener {
             path.display(),
             self.reason
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Platform, application_launch_plan};
+    use std::path::Path;
+
+    #[test]
+    fn linux_application_launch_uses_gio_and_the_desktop_entry() {
+        let plan = application_launch_plan(
+            Platform::Linux,
+            "/usr/share/applications/player.desktop",
+            Path::new("/tmp/song.mp3"),
+        )
+        .expect("plan");
+        assert_eq!(plan.program, "gio");
+        assert_eq!(
+            plan.args,
+            [
+                "launch",
+                "/usr/share/applications/player.desktop",
+                "/tmp/song.mp3"
+            ]
+        );
+        assert!(
+            application_launch_plan(Platform::Linux, "player", Path::new("/tmp/song.mp3")).is_err()
+        );
     }
 }

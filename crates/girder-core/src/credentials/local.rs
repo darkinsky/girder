@@ -573,10 +573,7 @@ fn publish_reload(shared: &Shared, previous: &Snapshot, next: &Snapshot) {
 }
 
 fn reload_shared(shared: &Shared) {
-    let mut guard = shared
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut guard = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     let previous = guard.clone();
     if reconcile_snapshot(&shared.path, &mut guard).is_ok() && previous.text != guard.text {
         let next = guard.clone();

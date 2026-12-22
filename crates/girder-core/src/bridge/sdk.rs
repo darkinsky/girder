@@ -205,6 +205,7 @@ impl Server {
     #[must_use]
     pub fn new() -> Self {
         let bus = Arc::new(crate::EventBus::new());
+        crate::document::office_kit::bind_output_lifetime(&bus);
         let children = Arc::new(crate::subagent::rpc::RunningChildren::new());
         children.bind_bus(Arc::clone(&bus));
         let server = Self {
@@ -2226,7 +2227,16 @@ async fn run_sdk_prompt(
     tools.register(crate::write_tool(workspace.clone()));
     tools.register(crate::edit_tool(workspace.clone()));
     tools.register(crate::patch_tool(workspace.clone()));
+    tools.register(crate::present_tool(
+        workspace.clone(),
+        Arc::new(std::sync::Mutex::new(crate::DeliverableSet::new())),
+    ));
+    crate::deliverables::ensure_host(bus.as_ref()).await;
     register_durable_goal_tools(&tools, Arc::clone(&goal), Arc::clone(&session), goal_round);
+    crate::document::tools::register_office_tools_with_images(&tools, attachments.clone());
+    let skills = crate::skill::Registry::new();
+    crate::document::skill::register_bundled(&skills);
+    tools.register(crate::skill_tool(Arc::new(skills)));
     if let Some(store) = attachments.clone() {
         crate::fs::model_tools::register_model_tools(&tools, workspace.clone(), store);
     }
@@ -2253,7 +2263,15 @@ async fn run_sdk_prompt(
         model.clone(),
         agent_id.clone(),
     );
-    loop_context.provider_name = provider_name;
+    loop_context.provider_name = provider_name.clone();
+    let route_name = provider_name.clone().unwrap_or_else(|| "sdk".to_owned());
+    if loop_context.provider_name.is_none() {
+        loop_context.provider_name = Some(route_name.clone());
+    }
+    let routes = sdk_routes_for(&route_name, &model);
+    loop_context.accepts_images =
+        sdk_route_accepts_images(&routes, &route_name, &model).unwrap_or(false);
+    loop_context.routes = Some(routes);
     loop_context.live_parents = Some(Arc::clone(&parents));
     loop_context.permissions = Some(Arc::new(
         permissions
@@ -2267,7 +2285,6 @@ async fn run_sdk_prompt(
             .with_approver(approver)
             .with_approval_rules(crate::interaction::approval_rules::Rules::new());
     }
-    loop_context.accepts_images = attachments.is_some();
     loop_context.attachments = attachments;
     loop_context.prompt_policy = prompt_policy;
     loop_context.compaction = compaction;
@@ -2791,6 +2808,54 @@ fn command_name_and_args(command: &NativeCommand, blocks: &[Value]) -> (&'static
     (name, args)
 }
 
+/// Route table the SDK uses to read the calling model's image modality.
+fn sdk_routes_for(provider: &str, model: &str) -> Arc<crate::RouteRegistry> {
+    let mut models = Vec::new();
+    for built in crate::llm::deepseek_options::built_in_models() {
+        let mut info = crate::ModelInfo::text(
+            built.id.clone(),
+            built.context_window.unwrap_or(64_000),
+            built.max_output_tokens.unwrap_or(8_192),
+        );
+        if built
+            .input_modalities
+            .iter()
+            .any(|modality| matches!(modality, crate::llm::deepseek_files::Modality::Image))
+        {
+            info = info.with_images();
+        }
+        models.push(info);
+    }
+    let default_model = if models.iter().any(|entry| entry.id == model) {
+        model.to_owned()
+    } else {
+        "deepseek-flash".to_owned()
+    };
+    let mut routes = crate::RouteRegistry::new();
+    let _ = routes.register(crate::deepseek_route_with_models(
+        provider.to_owned(),
+        default_model,
+        models,
+    ));
+    Arc::new(routes)
+}
+
+/// `Some(true)` when the calling SDK route declares image input. Unknown routes stay `None`.
+fn sdk_route_accepts_images(
+    routes: &crate::RouteRegistry,
+    provider: &str,
+    model: &str,
+) -> Option<bool> {
+    routes
+        .resolve(provider, Some(model))
+        .ok()
+        .map(|(_route, info)| {
+            info.input_modalities
+                .iter()
+                .any(|modality| matches!(modality, crate::Modality::Image))
+        })
+}
+
 /// Upstream `successStatus`: `completed` is ok, `max-tokens` is ok only when the flag is set,
 /// and every other finish is an error.
 #[must_use]
@@ -2812,6 +2877,28 @@ mod outcome_status_tests {
         assert_eq!(outcome_status("max-tokens", true), "ok");
         assert_eq!(outcome_status("max-tokens", false), "error");
         assert_eq!(outcome_status("error", true), "error");
+    }
+}
+
+#[cfg(test)]
+mod sdk_image_route_tests {
+    use super::{sdk_route_accepts_images, sdk_routes_for};
+
+    #[test]
+    fn sdk_image_capability_follows_the_calling_route() {
+        let routes = sdk_routes_for("sdk", "deepseek-flash");
+        assert_eq!(
+            sdk_route_accepts_images(&routes, "sdk", "deepseek-flash"),
+            Some(true)
+        );
+        assert_eq!(
+            sdk_route_accepts_images(&routes, "sdk", "deepseek-v4-pro"),
+            Some(false)
+        );
+        assert_eq!(
+            sdk_route_accepts_images(&routes, "sdk", "unknown-model"),
+            None
+        );
     }
 }
 

@@ -458,12 +458,14 @@ async fn drive_headless(
     ));
     agent.bind_handle();
     agent.bind_session(Arc::clone(&session) as Arc<dyn girder_core::Session>);
+    let bus = Arc::new(EventBus::new());
+    girder_core::document::office_kit::bind_output_lifetime(&bus);
     let mut context = LoopContext::new(
         provider,
         Arc::clone(&tools) as Arc<dyn ToolRegistryView>,
         Arc::clone(&session),
-        Arc::new(EventBus::new()),
-        model,
+        bus,
+        model.clone(),
         agent_key.clone(),
     );
     context.refine_titles = true;
@@ -473,6 +475,14 @@ async fn drive_headless(
     context.plan_sessions = Some(plans);
     context.team_sessions = Some(teams);
     context.max_turns = cli.max_turns;
+    let routes = crate::build_routes(&model);
+    if let Some(limits) = crate::model_limits_for(&routes, &model) {
+        context.accepts_images = limits.images;
+        context.context_window = limits.window;
+        context.max_output_tokens = limits.output;
+    }
+    context.provider_name = Some("deepseek".to_owned());
+    context.routes = Some(routes);
     context = context.with_agent(Arc::clone(&agent));
     let context = Arc::new(context);
     let _parent = parents.publish(agent_key.as_str(), Arc::clone(&context));
@@ -692,4 +702,17 @@ async fn session_seq(session: &dyn girder_core::Session) -> usize {
         .await
         .map(|events| events.len())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn headless_route_limits_follow_built_in_image_modality() {
+        let flash = crate::build_routes("deepseek-flash");
+        let flash_limits = crate::model_limits_for(&flash, "deepseek-flash").expect("flash");
+        assert!(flash_limits.images);
+        let pro = crate::build_routes("deepseek-v4-pro");
+        let pro_limits = crate::model_limits_for(&pro, "deepseek-v4-pro").expect("pro");
+        assert!(!pro_limits.images);
+    }
 }

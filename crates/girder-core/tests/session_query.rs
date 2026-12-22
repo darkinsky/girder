@@ -49,6 +49,8 @@ fn a_tool_result_searches_only_its_text_blocks() {
             text: "the answer".to_owned(),
         }],
         is_error: false,
+        error: None,
+        meta: None,
     };
 
     assert_eq!(searchable_text(&event), "the answer");

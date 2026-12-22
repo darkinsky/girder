@@ -336,9 +336,9 @@ impl LlmProvider for OpenAiProvider {
             let grant = grant_key
                 .as_deref()
                 .and_then(crate::credentials::lookup::grant_bearer);
-            let Some(key) = grant.or_else(|| {
-                crate::credentials::lookup::live_or_fallback(&key_ref, &fallback)
-            }) else {
+            let Some(key) =
+                grant.or_else(|| crate::credentials::lookup::live_or_fallback(&key_ref, &fallback))
+            else {
                 return Err(LlmError::Provider(format!(
                     "{key_ref} is not set; set it to use the live provider"
                 )));

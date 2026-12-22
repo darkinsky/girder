@@ -104,6 +104,8 @@ fn tool_result(seq: u64, text: &str) -> SurfaceEnvelope {
                 text: text.to_owned(),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         },
         seq,
     )

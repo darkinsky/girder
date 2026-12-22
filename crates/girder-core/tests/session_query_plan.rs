@@ -449,6 +449,8 @@ fn a_tool_result_extracts_only_its_text_content() {
             },
         ],
         is_error: true,
+        error: None,
+        meta: None,
     };
     assert_eq!(extract_session_event_text(&event), "failed");
 }

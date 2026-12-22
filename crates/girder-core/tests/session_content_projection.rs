@@ -45,9 +45,9 @@ mod llm {
 
 use content_projection_gap::{
     FileAttachmentRef, ImageAttachmentAccess, ImageAttachmentRef, ImageBlock, ImageRequestBudget,
-    Representation, base64_length, content_has_file, content_has_image, digest,
-    file_handle_text, messages_have_file, messages_have_image, offloaded_image_prefix_count,
-    offloaded_image_text, position_id, project_files_to_text, project_image_blocks_for_text_model,
+    Representation, base64_length, content_has_file, content_has_image, digest, file_handle_text,
+    messages_have_file, messages_have_image, offloaded_image_prefix_count, offloaded_image_text,
+    position_id, project_files_to_text, project_image_blocks_for_text_model,
     project_images_for_text_model, project_offloaded_images, project_request, quoted,
     request_image_handle_text, required_image_offload, required_image_offload_blocks,
     text_only_image_text, tool_message, user_message,
@@ -746,15 +746,20 @@ fn every_message_role_is_projected_not_only_user_turns() {
 #[test]
 fn deferred_tools_activate_only_after_their_addition() {
     use content_projection_gap::project_tool_updates;
-    use girder_core::{ContentBlock, Role, ToolSchema, ToolUpdate};
     use girder_core::llm::{ToolHistory, ToolHistoryUpdate};
+    use girder_core::{ContentBlock, Role, ToolSchema, ToolUpdate};
 
     let search = ToolSchema::new("search", "Search", serde_json::json!({}));
     let deferred = search.clone().deferred();
-    let prompt = user_message(vec![ContentBlock::Text { text: "hi".to_owned() }]).with_id("u");
+    let prompt = user_message(vec![ContentBlock::Text {
+        text: "hi".to_owned(),
+    }])
+    .with_id("u");
     let added = girder_core::Message::new(
         Role::Developer,
-        vec![ContentBlock::ToolAddition { tool_name: "search".to_owned() }],
+        vec![ContentBlock::ToolAddition {
+            tool_name: "search".to_owned(),
+        }],
     )
     .with_id("add");
     let history = ToolHistory {

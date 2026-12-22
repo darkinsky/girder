@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use girder_core::{
-    DesktopEnvironment, EventBus, HostPlatform, PairingDecision, RemoteConnectionConfig,
-    RemoteConnectionService,
+    DesktopEnvironment, EventBus, HostPlatform, MemorySession, PairingDecision,
+    RemoteConnectionConfig, RemoteConnectionService, Session, SessionCatalog, SessionEvent,
+    SessionRecord,
 };
 use girder_rpc::{
     BrowserAuth, McpOAuthCallbacks, PluginDetailFilesStore, RpcServer, StoredChangesSummary,
@@ -226,6 +227,843 @@ async fn deliverables_present_host_and_changes_routes_work() {
     assert_eq!(diff["kind"], "text");
     assert_eq!(diff["path"], "src/lib.rs");
 
+    cancel.cancel();
+}
+
+struct PresentCatalog {
+    record: SessionRecord,
+    cwd: String,
+}
+
+impl SessionCatalog for PresentCatalog {
+    fn list(&self) -> girder_core::BoxFut<Vec<SessionRecord>> {
+        let record = self.record.clone();
+        Box::pin(async move { vec![record] })
+    }
+
+    fn read(&self, id: &str) -> girder_core::BoxFut<Option<SessionRecord>> {
+        let found = (self.record.id == id).then(|| self.record.clone());
+        Box::pin(async move { found })
+    }
+
+    fn create(
+        &self,
+        _id: &str,
+    ) -> girder_core::BoxFut<Result<SessionRecord, girder_core::RemoteError>> {
+        Box::pin(async { Err(girder_core::RemoteError::Failed("read-only".to_owned())) })
+    }
+
+    fn working_directory(&self, id: &str) -> Option<String> {
+        (self.record.id == id).then(|| self.cwd.clone())
+    }
+}
+
+#[tokio::test]
+async fn present_open_uses_exact_seq_and_session_workspace() {
+    let scratch = Scratch::new("present-open");
+    let file = scratch.dir.join("report.md");
+    std::fs::write(&file, "report").unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: scratch.dir.to_string_lossy().into_owned(),
+        record: SessionRecord {
+            id: "owner".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![
+                SessionEvent::TurnStart { turn: 1 },
+                SessionEvent::DeliverablesPresented {
+                    turn: 1,
+                    call_id: "call-1".to_owned(),
+                    files: vec![json!({ "path": file.to_string_lossy() })],
+                },
+            ],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog);
+    let (addr, cancel) = spawn(server).await;
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=1&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=1&index=1",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, _) = send_http(&addr, "GET", "/api/present.open", &[], b"").await;
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=1&index=0&action=delete",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_refuses_symlinks_and_resolves_relative_session_paths() {
+    let scratch = Scratch::new("present-open-symlink");
+    let source = scratch.dir.join("source.txt");
+    std::fs::write(&source, "source").unwrap();
+    std::os::unix::fs::symlink(&source, scratch.dir.join("link.txt")).unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: scratch.dir.to_string_lossy().into_owned(),
+        record: SessionRecord {
+            id: "owner".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![
+                SessionEvent::TurnStart { turn: 1 },
+                SessionEvent::DeliverablesPresented {
+                    turn: 1,
+                    call_id: "call-1".to_owned(),
+                    files: vec![
+                        json!({ "path": "link.txt" }),
+                        json!({ "path": "source.txt" }),
+                    ],
+                },
+            ],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog);
+    let (addr, cancel) = spawn(server).await;
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=1&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=1&index=1",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_uses_the_deployment_root_when_the_session_has_no_cwd() {
+    let scratch = Scratch::new("present-open-root");
+    std::fs::write(scratch.dir.join("report.md"), "report").unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: String::new(),
+        record: SessionRecord {
+            id: "owner".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![
+                SessionEvent::TurnStart { turn: 1 },
+                SessionEvent::DeliverablesPresented {
+                    turn: 1,
+                    call_id: "call-1".to_owned(),
+                    files: vec![json!({ "path": "report.md" })],
+                },
+            ],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog)
+        .with_workspace_root(scratch.dir.clone());
+    let (addr, cancel) = spawn(server).await;
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=1&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_refuses_malformed_delivery_and_unavailable_desktop() {
+    let scratch = Scratch::new("present-open-malformed");
+    std::fs::write(scratch.dir.join("report.md"), "report").unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: scratch.dir.to_string_lossy().into_owned(),
+        record: SessionRecord {
+            id: "owner".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![SessionEvent::DeliverablesPresented {
+                turn: 1,
+                call_id: "call-1".to_owned(),
+                files: vec![json!({ "path": "report.md", "description": 1 })],
+            }],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(Arc::clone(&catalog) as Arc<dyn girder_core::SessionCatalog>);
+    let (addr, cancel) = spawn(server).await;
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+    cancel.cancel();
+
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(false));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog);
+    let (addr, cancel) = spawn(server).await;
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 409);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn changes_routes_serve_a_live_turn_summary_and_diff() {
+    let scratch = Scratch::new("changes-live");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&scratch.dir)
+            .env("GIT_CONFIG_COUNT", "0")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(scratch.dir.join("a.txt"), "before\n").unwrap();
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.email=girder@example.com",
+        "-c",
+        "user.name=girder",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    ]);
+
+    let bus = Arc::new(EventBus::new());
+    girder_core::deliverables::ensure_host(bus.as_ref()).await;
+    let host = girder_core::deliverables::workspace_changes_host().expect("host");
+    let session = Arc::new(MemorySession::new());
+    session
+        .append(SessionEvent::TurnStart { turn: 1 })
+        .await
+        .unwrap();
+    let recorder = host
+        .service
+        .recorder_for(
+            "changes-live",
+            Arc::clone(&session) as Arc<dyn Session>,
+            scratch.dir.to_string_lossy().into_owned(),
+            host.env.clone(),
+        )
+        .await;
+    recorder.start(1).await;
+    std::fs::write(scratch.dir.join("a.txt"), "after\n").unwrap();
+    session
+        .append(SessionEvent::ToolResult {
+            id: girder_core::ToolCallId::new("t1").unwrap(),
+            content: Vec::new(),
+            is_error: false,
+            error: None,
+            meta: None,
+        })
+        .await
+        .unwrap();
+    recorder.observe_tool_result().await;
+    recorder.stopping(1).await;
+    let events = session.replay().await.unwrap();
+    let seq = events
+        .iter()
+        .enumerate()
+        .find_map(|(index, event)| {
+            matches!(event, SessionEvent::WorkspaceChanges { turn: 1 }).then_some(index)
+        })
+        .expect("workspace/changes");
+
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(bus).with_desktop_environment(desktop);
+    let (addr, cancel) = spawn(server).await;
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        &format!("/api/changes.summary?sessionId=changes-live&seq={seq}"),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let summary: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(summary["turn"], 1);
+    assert!(
+        summary["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "a.txt")
+    );
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        &format!("/api/changes.diff?sessionId=changes-live&seq={seq}&index=0"),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let diff: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(diff["kind"], "text");
+    assert_eq!(diff["path"], "a.txt");
+    assert_eq!(diff["hunks"][0]["lines"], json!(["-before", "+after"]));
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        &format!("/api/changes.open?sessionId=changes-live&seq={seq}&index=0"),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.summary?sessionId=changes-live&seq=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    host.service.dispose_session("changes-live").await;
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        &format!("/api/changes.summary?sessionId=changes-live&seq={seq}"),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_rejects_unsafe_coordinates_missing_files_and_directories() {
+    let scratch = Scratch::new("present-open-bounds");
+    std::fs::write(scratch.dir.join("report.md"), "report").unwrap();
+    std::fs::create_dir_all(scratch.dir.join("folder")).unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: scratch.dir.to_string_lossy().into_owned(),
+        record: SessionRecord {
+            id: "owner".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![SessionEvent::DeliverablesPresented {
+                turn: 1,
+                call_id: "call-1".to_owned(),
+                files: vec![
+                    json!({ "path": "missing.md" }),
+                    json!({ "path": "folder" }),
+                    json!({ "path": "report.md" }),
+                ],
+            }],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog);
+    let (addr, cancel) = spawn(server).await;
+
+    for query in [
+        "/api/present.open?sessionId=owner&seq=9007199254740992&index=0",
+        "/api/present.open?sessionId=owner&seq=0&index=9007199254740992",
+        "/api/present.open?sessionId=owner&seq=-1&index=0",
+        "/api/present.open?sessionId=owner&seq=0.1&index=0",
+    ] {
+        let (status, _, _) = send_http(&addr, "GET", query, &[], b"").await;
+        assert_eq!(status, 400, "{query}");
+    }
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=1",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=2",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_resolves_live_session_and_external_paths() {
+    let scratch = Scratch::new("present-open-live");
+    let workspace = scratch.dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let outside = scratch.dir.join("outside.txt");
+    std::fs::write(&outside, "outside").unwrap();
+    std::fs::write(workspace.join("inside.txt"), "inside").unwrap();
+    let session = Arc::new(MemorySession::new());
+    session
+        .append(SessionEvent::DeliverablesPresented {
+            turn: 1,
+            call_id: "call-1".to_owned(),
+            files: vec![
+                json!({ "path": outside.to_string_lossy() }),
+                json!({ "path": "../outside.txt" }),
+                json!({ "path": "inside.txt" }),
+            ],
+        })
+        .await
+        .unwrap();
+    girder_core::deliverables::register_live_session(
+        "live-owner",
+        girder_core::deliverables::LiveSession {
+            session: Arc::clone(&session) as Arc<dyn Session>,
+            cwd: Some(workspace.to_string_lossy().into_owned()),
+            origin: None,
+            delegation_depth: 0,
+        },
+    );
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new())).with_desktop_environment(desktop);
+    let (addr, cancel) = spawn(server).await;
+
+    for index in 0..3 {
+        let (status, _, body) = send_http(
+            &addr,
+            "GET",
+            &format!("/api/present.open?sessionId=live-owner&seq=0&index={index}"),
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "index={index}");
+        let apps: Value = serde_json::from_slice(&body).unwrap();
+        assert!(apps.is_array());
+    }
+
+    girder_core::deliverables::forget_live_session("live-owner");
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=live-owner&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn changes_open_refuses_missing_files_invalid_coordinates_and_unavailable_desktop() {
+    let scratch = Scratch::new("changes-open-bounds");
+    std::fs::write(scratch.dir.join("kept.txt"), "kept").unwrap();
+    let outside = scratch.dir.join("outside.txt");
+    std::fs::write(&outside, "outside").unwrap();
+    let changes = Arc::new(WorkspaceChangesStore::new());
+    changes.insert(
+        "sess-open",
+        3,
+        StoredChangesSummary {
+            turn: 1,
+            cwd: scratch.dir.to_string_lossy().into_owned(),
+            files: vec![
+                json!({ "path": "kept.txt", "display": "kept.txt", "added": 1, "deleted": 0 }),
+                json!({ "path": "gone.txt", "display": "gone.txt", "added": 1, "deleted": 0 }),
+                json!({
+                    "path": outside.to_string_lossy(),
+                    "display": outside.to_string_lossy(),
+                    "added": 1,
+                    "deleted": 0
+                }),
+            ],
+            total: 3,
+            added: 3,
+            deleted: 0,
+            diffs: BTreeMap::new(),
+        },
+    );
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_workspace_changes(changes);
+    let (addr, cancel) = spawn(server).await;
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=1",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=2",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=9&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=other&seq=3&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=0&action=remove",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    cancel.cancel();
+
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(false));
+    let changes = Arc::new(WorkspaceChangesStore::new());
+    changes.insert(
+        "sess-open",
+        3,
+        StoredChangesSummary {
+            turn: 1,
+            cwd: scratch.dir.to_string_lossy().into_owned(),
+            files: vec![
+                json!({ "path": "kept.txt", "display": "kept.txt", "added": 1, "deleted": 0 }),
+            ],
+            total: 1,
+            added: 1,
+            deleted: 0,
+            diffs: BTreeMap::new(),
+        },
+    );
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_workspace_changes(changes);
+    let (addr, cancel) = spawn(server).await;
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 409);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_resolves_inherited_relative_paths_in_the_viewed_fork_workspace() {
+    let scratch = Scratch::new("present-open-fork");
+    let parent = scratch.dir.join("parent");
+    let fork = scratch.dir.join("fork");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::create_dir_all(&fork).unwrap();
+    std::fs::write(parent.join("日记模板.docx"), "parent").unwrap();
+    std::fs::write(fork.join("日记模板.docx"), "child").unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: fork.to_string_lossy().into_owned(),
+        record: SessionRecord {
+            id: "fork".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![SessionEvent::DeliverablesPresented {
+                turn: 1,
+                call_id: "inherited".to_owned(),
+                files: vec![json!({ "path": "日记模板.docx" })],
+            }],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog);
+    let (addr, cancel) = spawn(server).await;
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=fork&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn present_open_queries_applications_only_after_file_authorization() {
+    let scratch = Scratch::new("present-open-apps");
+    std::fs::write(scratch.dir.join("report.md"), "report").unwrap();
+    let catalog = Arc::new(PresentCatalog {
+        cwd: scratch.dir.to_string_lossy().into_owned(),
+        record: SessionRecord {
+            id: "owner".to_owned(),
+            updated_at: 0,
+            blank: false,
+            events: vec![SessionEvent::DeliverablesPresented {
+                turn: 1,
+                call_id: "call-1".to_owned(),
+                files: vec![json!({ "path": "report.md" })],
+            }],
+        },
+    });
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_session_catalog(catalog);
+    let (addr, cancel) = spawn(server).await;
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=9",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/present.open?sessionId=owner&seq=0&index=0&action=reveal",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn changes_open_refuses_symlinks_and_summary_hides_snapshot_ids() {
+    let scratch = Scratch::new("changes-open-symlink");
+    let source = scratch.dir.join("source.txt");
+    std::fs::write(&source, "source").unwrap();
+    std::os::unix::fs::symlink(&source, scratch.dir.join("link.txt")).unwrap();
+    let changes = Arc::new(WorkspaceChangesStore::new());
+    changes.insert(
+        "sess-open",
+        3,
+        StoredChangesSummary {
+            turn: 1,
+            cwd: scratch.dir.to_string_lossy().into_owned(),
+            files: vec![
+                json!({ "path": "link.txt", "display": "link.txt", "added": 1, "deleted": 0 }),
+                json!({ "path": "source.txt", "display": "source.txt", "added": 1, "deleted": 0 }),
+            ],
+            total: 2,
+            added: 2,
+            deleted: 0,
+            diffs: BTreeMap::new(),
+        },
+    );
+    let desktop =
+        Arc::new(DesktopEnvironment::for_host(HostPlatform::Linux, "devbox").with_display(true));
+    let server = RpcServer::new(Arc::new(EventBus::new()))
+        .with_desktop_environment(desktop)
+        .with_workspace_changes(changes);
+    let (addr, cancel) = spawn(server).await;
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.summary?sessionId=sess-open&seq=3",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let summary: Value = serde_json::from_slice(&body).unwrap();
+    assert!(summary.get("snapshot").is_none());
+    assert_eq!(summary["cwd"], scratch.dir.to_string_lossy().as_ref());
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=0",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, _, body) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=1",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let apps: Value = serde_json::from_slice(&body).unwrap();
+    assert!(apps.is_array());
+
+    let (status, _, _) = send_http(
+        &addr,
+        "GET",
+        "/api/changes.open?sessionId=sess-open&seq=3&index=9",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 404);
     cancel.cancel();
 }
 

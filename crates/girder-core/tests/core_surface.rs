@@ -115,6 +115,8 @@ fn result(seq: u64, call: &str, text: &str) -> SurfaceEnvelope {
                 text: text.to_owned(),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         },
         seq,
     )
@@ -493,6 +495,8 @@ fn a_tool_result_replacement_may_prune_content() {
                 text: "pruned".to_owned(),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         },
         3,
         2,
@@ -516,6 +520,8 @@ fn a_tool_result_replacement_may_not_change_its_error_flag() {
                 text: "pruned".to_owned(),
             }],
             is_error: true,
+            error: None,
+            meta: None,
         },
         1,
         0,
@@ -898,6 +904,7 @@ fn an_unanswered_call_gets_an_error_result_before_the_boundary() {
             id,
             is_error,
             content,
+            ..
         } => {
             assert_eq!(id.as_str(), "call-1");
             assert!(is_error, "a recovered result must be flagged as an error");

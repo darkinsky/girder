@@ -488,7 +488,9 @@ async fn a_cancelled_turn_writes_aborted_turn_end() {
             .zip(step_at)
             .zip(system_at)
             .zip(user_at)
-            .is_some_and(|(((turn, step), system), user)| turn < step && step < system && system < user),
+            .is_some_and(|(((turn, step), system), user)| turn < step
+                && step < system
+                && system < user),
         "cancelled log must open the turn, admit the system prompt, then the claimed user: {types:?}"
     );
     assert!(

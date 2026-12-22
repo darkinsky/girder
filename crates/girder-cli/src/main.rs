@@ -817,7 +817,7 @@ fn register_terminal_surface(
 /// `providers` blocks are validated by `pi_ai_apply_gap` before any route registers, so a deployment
 /// whose provider block cannot be honoured learns that at start rather than when a model is first
 /// named. A refused block registers nothing -- half of a provider list is a list nobody wrote.
-fn build_routes_with_listing(
+pub(crate) fn build_routes_with_listing(
     model: &str,
     listing: Option<&girder_core::llm::deepseek_files::ModelListing>,
 ) -> Arc<girder_core::RouteRegistry> {
@@ -875,6 +875,11 @@ fn build_routes_with_listing(
             .into_iter()
             .find(|entry| entry.id == model)
         {
+            if built.input_modalities.iter().any(|modality| {
+                matches!(modality, girder_core::llm::deepseek_files::Modality::Image)
+            }) {
+                info = info.with_images();
+            }
             info = apply_conversation_modes(info, built.tool_update, built.system_prompt_update);
         }
         discovered_models.push(info);
@@ -921,7 +926,7 @@ fn apply_conversation_modes(
     }
 }
 
-fn build_routes(model: &str) -> Arc<girder_core::RouteRegistry> {
+pub(crate) fn build_routes(model: &str) -> Arc<girder_core::RouteRegistry> {
     build_routes_with_listing(model, None)
 }
 
@@ -1594,6 +1599,7 @@ async fn serve(
         .watching(selected)
         .with_remote(Arc::clone(&remote))
         .with_session_catalog(session_catalog())
+        .with_workspace_root(workspace.clone())
         .with_file_uploads(
             session_catalog(),
             Arc::clone(&attachments),
@@ -1623,6 +1629,7 @@ async fn serve(
         rpc_server = rpc_server.with_tls(cert, key);
     }
     rpc_server = rpc_server.with_browser_trust(browser_trust);
+    girder_core::deliverables::ensure_host(bus.as_ref()).await;
     let serve_result = girder_rpc::serve_server(listener, rpc_server, cancel).await;
     cordis.dispose().await;
     serve_result?;
@@ -1725,6 +1732,7 @@ fn discovered_skills(workspace: &std::path::Path) -> girder_core::SkillRegistry 
         &registry,
         &girder_core::connector::ConnectorConfig::from_env(),
     );
+    girder_core::document::skill::register_bundled(&registry);
     registry
 }
 
@@ -1799,10 +1807,13 @@ fn register_tools_with_bus(
     tools.register(girder_core::patch_tool(workspace.to_path_buf()));
     tools.register(girder_core::glob_tool(workspace.to_path_buf()));
     tools.register(girder_core::grep_tool(workspace.to_path_buf()));
-    girder_core::document::tools::register_office_tools(tools);
     let image_store = Arc::new(girder_core::AttachmentFileStore::open(
         girder_core::attachment::file::environment_root(),
     )?);
+    girder_core::document::tools::register_office_tools_with_images(
+        tools,
+        Some(Arc::clone(&image_store) as Arc<girder_core::attachment::FileStore>),
+    );
     girder_core::fs::model_tools::register_model_tools(tools, workspace.to_path_buf(), image_store);
 
     // The deliverable set is shared with the tool so a host can render what a run announced: a tool that kept it
@@ -2139,7 +2150,9 @@ fn register_workspace_file_surface(
             .map(std::path::Path::to_path_buf),
         custom: skill_homes.custom,
         include_defaults: true,
-        bundled: skill_homes.bundled,
+        bundled: skill_homes
+            .bundled
+            .or_else(|| Some(girder_core::document::skill::bundled_root())),
     };
     girder_core::skill::skill_final::register_skill_methods(
         remote,
@@ -2195,6 +2208,7 @@ fn register_workspace_file_surface(
             module_name: "@deepseek-ai/dsh".to_owned(),
             options_id: "@deepseek-ai/dsh".to_owned(),
         });
+        entries.mount_builtin_document();
         entries.set_owner("cli");
         entries.load_enablement(sessions_root().join("plugin-enablement.json"));
         entries.attach_tools(Arc::clone(tools));
@@ -2227,9 +2241,15 @@ fn register_workspace_file_surface(
         remote,
         &plugin_entries,
     );
-    // `officeKit.*`: the rendering generation is answered; `render` refuses with `no_renderer`
-    // because converting a document needs an engine this build does not embed.
-    girder_core::document::office_kit::register_office_kit_methods(remote);
+    // `officeKit.*`: generation is a provider-lifetime string; render authorizes through the same
+    // Session/workspaceFiles scope as file preview and returns PDF bytes.
+    girder_core::document::office_kit::register_office_kit_methods_with_sessions(
+        remote,
+        Some(Arc::clone(workspaces)),
+        Some(session_catalog()),
+        std::env::current_dir().ok(),
+    );
+    girder_core::document::office_kit::bind_output_lifetime(&bus);
     // `account.*`: `getState` comes from the credential store. `GIRDER_PLATFORM_ORIGIN` is the
     // Platform site `startSignIn` posts PKCE to. The browser returns to `/oauth/callback`, which
     // exchanges the code and stores the grant. Without an origin, `startSignIn` rejects so the
@@ -2397,12 +2417,23 @@ struct ResolvedModelLimits {
     images: bool,
 }
 
-fn model_limits_for(
+pub(crate) fn model_limits_for(
     routes: &girder_core::RouteRegistry,
     model: &str,
 ) -> Option<ResolvedModelLimits> {
-    let Ok((_route, resolved)) = routes.resolve(model, None) else {
-        return None;
+    let resolved = if let Ok((_route, info)) = routes.resolve("deepseek", Some(model)) {
+        info
+    } else if let Ok((_route, info)) = routes.resolve(model, None) {
+        info
+    } else {
+        let mut found = None;
+        for name in routes.names() {
+            if let Ok((_route, info)) = routes.resolve(&name, Some(model)) {
+                found = Some(info);
+                break;
+            }
+        }
+        found?
     };
     let output = resolved
         .max_tokens
@@ -3204,11 +3235,13 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     let provider =
         build_provider_with_lookup(&cli, |name| lookup_credential(local_creds.as_deref(), name));
 
+    let bus = Arc::new(EventBus::new());
+    girder_core::document::office_kit::bind_output_lifetime(&bus);
     let mut context = LoopContext::new(
         provider,
         Arc::clone(&tools) as Arc<dyn ToolRegistryView>,
         Arc::clone(&session),
-        Arc::new(EventBus::new()),
+        bus,
         cli.model.clone(),
         AgentId::new("cli").expect("valid test id"),
     );
@@ -3225,6 +3258,7 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     // installs. A one-shot prompt used to keep every message and treat every route as text-only.
     context.permissions = Some(session_permissions(&cli.sandbox));
     context.working_directory = directory;
+    girder_core::deliverables::ensure_host(context.bus.as_ref()).await;
     context.session_catalog = Some(session_catalog());
     context.enable_host_context();
     context.compaction = Some(compaction_policy());
@@ -3239,6 +3273,8 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
         context.context_window = limits.window;
         context.max_output_tokens = limits.output;
     }
+    context.provider_name = Some("deepseek".to_owned());
+    context.routes = Some(Arc::clone(&routes));
     context.refine_titles = true;
     context.plan_sessions = Some(plans);
     context.team_sessions = Some(teams);

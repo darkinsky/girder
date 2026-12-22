@@ -182,6 +182,8 @@ fn all_event_types() -> Vec<SessionEvent> {
                 text: "port = 8080".to_owned(),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         },
         SessionEvent::ModelUsage {
             model: "deepseek-chat".to_owned(),

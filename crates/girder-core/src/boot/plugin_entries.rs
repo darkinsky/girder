@@ -209,6 +209,8 @@ struct Inventory {
     bundles: Vec<BundleRecord>,
     /// The profile directory, when enablement was loaded from one.
     profile: Option<std::path::PathBuf>,
+    /// `girder serve` lists the built-in web bundle and the document rows it mounts.
+    document_builtins: bool,
 }
 
 /// Desired enablement, and the file it is read back from after a restart.
@@ -315,6 +317,36 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .rows
             .push(row);
+    }
+
+    /// Mounts the document plugins `girder serve` actually runs, so the official plugin page can
+    /// join `listBundles` rows with `listPlugins`.
+    ///
+    /// This is an inventory, not a Cordis loader: the three rows are `office-kit`, `skill-office`,
+    /// and `tool-office`, with the upstream module names. Locale titles come from shipped JSON.
+    pub fn mount_builtin_document(&mut self) {
+        let mut inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inventory.document_builtins = true;
+        for (entry_id, module_name) in crate::boot::plugin_meta::DOCUMENT_ROWS {
+            inventory
+                .entries
+                .entry((*entry_id).to_owned())
+                .or_insert(Entry {
+                    entry_id: (*entry_id).to_owned(),
+                    module_name: (*module_name).to_owned(),
+                    options_id: (*entry_id).to_owned(),
+                });
+            if !inventory.rows.iter().any(|row| row.id == *entry_id) {
+                inventory.rows.push(ProfileRow {
+                    id: (*entry_id).to_owned(),
+                    name: (*module_name).to_owned(),
+                    parent: INCLUDE_ROOT.to_owned(),
+                });
+            }
+        }
     }
 
     /// Loads enablement from `path` and writes later changes back there.
@@ -683,7 +715,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let (entries, rows) = {
+        let (entries, rows, directories) = {
             let inventory = self
                 .inventory
                 .lock()
@@ -691,6 +723,7 @@ impl Registry {
             (
                 inventory.entries.values().cloned().collect::<Vec<_>>(),
                 inventory.rows.clone(),
+                bundle_directories(&inventory),
             )
         };
         let enabled = self
@@ -727,12 +760,15 @@ impl Registry {
                     Ok(patch_id) => row["patchId"] = serde_json::json!(patch_id),
                     Err(reason) => row["readOnlyReason"] = serde_json::json!(reason.as_str()),
                 }
+                if let Some(meta) = meta_for_module(&entry.module_name, &directories) {
+                    row["meta"] = meta;
+                }
                 row
             })
             .collect()
     }
 
-    /// The bundles this profile installed, in name order.
+    /// The bundles this profile installed, plus the built-in web bundle when `girder serve` mounted it.
     #[must_use]
     pub fn list_bundles(&self) -> Vec<serde_json::Value> {
         let inventory = self
@@ -745,19 +781,32 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut bundles = inventory.bundles.clone();
         bundles.sort_by(|left, right| left.name.cmp(&right.name));
-        bundles
+        let directories = bundle_directories(&inventory);
+        let mut listed: Vec<serde_json::Value> = bundles
             .into_iter()
-            .map(|bundle| {
-                serde_json::json!({
-                    "name": bundle.name,
-                    "version": bundle.version,
-                    "installed": true,
-                    "enabled": enabled.values.get(&bundle.entry_id).copied().unwrap_or(true),
-                    "source": bundle.spec,
-                    "availability": "profile",
-                })
+            .map(|bundle| installed_bundle_json(&bundle, &enabled, &directories))
+            .collect();
+        if inventory.document_builtins
+            && !listed.iter().any(|bundle| {
+                bundle.get("name").and_then(serde_json::Value::as_str)
+                    == Some(crate::boot::plugin_meta::WEB_APP_BUNDLE)
             })
-            .collect()
+        {
+            listed.push(builtin_web_app_bundle(&enabled, &directories));
+            listed.sort_by(|left, right| {
+                left.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .cmp(&right.get("name").and_then(serde_json::Value::as_str))
+            });
+        }
+        listed
+    }
+
+    fn document_builtins(&self) -> bool {
+        self.inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .document_builtins
     }
 
     /// The same bundles as the facts a market listing compares against.
@@ -1564,6 +1613,10 @@ impl Registry {
                 .map(|bundle| bundle.directory.clone())
         };
         let Some(directory) = directory else {
+            if self.document_builtins() && name == crate::boot::plugin_meta::WEB_APP_BUNDLE {
+                let _ = language_chain(language)?;
+                return Ok(serde_json::json!({ "status": "none" }));
+            }
             return Err(format!(
                 "plugin-manager/unknown-bundle: No such bundle: {name}"
             ));
@@ -1768,6 +1821,117 @@ struct BundleManifest {
     version: String,
     native: bool,
     extension: Option<serde_json::Value>,
+}
+
+fn bundle_directories(inventory: &Inventory) -> BTreeMap<String, std::path::PathBuf> {
+    inventory
+        .bundles
+        .iter()
+        .map(|bundle| {
+            (
+                bundle.name.clone(),
+                std::path::PathBuf::from(&bundle.directory),
+            )
+        })
+        .collect()
+}
+
+fn meta_for_module(
+    module_name: &str,
+    directories: &BTreeMap<String, std::path::PathBuf>,
+) -> Option<serde_json::Value> {
+    let package = crate::boot::plugin_meta::bare_package_name(module_name).unwrap_or(module_name);
+    let directory = directories
+        .get(module_name)
+        .or_else(|| directories.get(package))
+        .map(std::path::PathBuf::as_path);
+    crate::boot::plugin_meta::plugin_meta(module_name, directory)
+}
+
+fn installed_bundle_json(
+    bundle: &BundleRecord,
+    enabled: &Enablement,
+    directories: &BTreeMap<String, std::path::PathBuf>,
+) -> serde_json::Value {
+    let directory = std::path::Path::new(&bundle.directory);
+    let rows = crate::boot::plugin_meta::bundle_rows(directory, &bundle.name, &bundle.entry_id)
+        .into_iter()
+        .map(|(row_id, module_name)| {
+            let mut row = serde_json::json!({
+                "rowId": row_id,
+                "moduleName": module_name,
+                "entryId": bundle.entry_id,
+            });
+            if let Some(meta) = meta_for_module(&module_name, directories) {
+                row["meta"] = meta;
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut listed = serde_json::json!({
+        "name": bundle.name,
+        "version": bundle.version,
+        "installed": true,
+        "enabled": enabled.values.get(&bundle.entry_id).copied().unwrap_or(true),
+        "source": bundle.spec,
+        "availability": "profile",
+        "official": false,
+        "optional": false,
+        "removable": true,
+        "rows": rows,
+        "overrides": [],
+    });
+    if let Some(meta) = meta_for_module(&bundle.name, directories) {
+        listed["meta"] = meta;
+    }
+    listed
+}
+
+fn builtin_web_app_bundle(
+    enabled: &Enablement,
+    directories: &BTreeMap<String, std::path::PathBuf>,
+) -> serde_json::Value {
+    let rows = crate::boot::plugin_meta::DOCUMENT_ROWS
+        .iter()
+        .map(|(row_id, module_name)| {
+            let mut row = serde_json::json!({
+                "rowId": row_id,
+                "moduleName": module_name,
+                "entryId": row_id,
+            });
+            if let Some(meta) = meta_for_module(module_name, directories) {
+                row["meta"] = meta;
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut listed = serde_json::json!({
+        "name": crate::boot::plugin_meta::WEB_APP_BUNDLE,
+        "version": crate::boot::plugin_meta::builtin_version(crate::boot::plugin_meta::WEB_APP_BUNDLE)
+            .unwrap_or(""),
+        "installed": true,
+        "enabled": enabled
+            .values
+            .get(crate::boot::plugin_meta::WEB_APP_BUNDLE)
+            .copied()
+            .unwrap_or(true),
+        "availability": "installation",
+        "official": true,
+        "optional": false,
+        "removable": false,
+        "readOnlyReason": "management-required",
+        "rows": rows,
+        "overrides": [],
+    });
+    if let Some(description) =
+        crate::boot::plugin_meta::builtin_description(crate::boot::plugin_meta::WEB_APP_BUNDLE)
+    {
+        listed["description"] = serde_json::json!(description);
+    }
+    if let Some(meta) = meta_for_module(crate::boot::plugin_meta::WEB_APP_BUNDLE, directories) {
+        listed["meta"] = meta;
+    }
+    listed
 }
 
 fn restore_bundles(inventory: &mut Inventory, bundles: Vec<BundleRecord>) {

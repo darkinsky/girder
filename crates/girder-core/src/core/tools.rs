@@ -90,6 +90,11 @@ pub struct ToolRunContext {
     pub session: Option<Arc<dyn crate::session::Session>>,
     /// The background job registry for tools that support `run_in_background` (`bash`, `pwsh`, `workflow`).
     pub jobs: Option<Arc<crate::jobs::JobRegistry>>,
+    /// Whether the current model route accepts image input.
+    ///
+    /// `Some(false)` refuses `office_render` with `MODEL_DOES_NOT_SUPPORT_IMAGES`. `None` means the
+    /// route is unknown and `office_render` refuses, matching upstream `assertRenderRoute`.
+    pub accepts_images: Option<bool>,
 }
 
 impl std::fmt::Debug for ToolRunContext {
@@ -107,6 +112,7 @@ impl std::fmt::Debug for ToolRunContext {
             .field("escalation", &self.escalation)
             .field("has_session", &self.session.is_some())
             .field("has_jobs", &self.jobs.is_some())
+            .field("accepts_images", &self.accepts_images)
             .finish()
     }
 }
@@ -135,6 +141,7 @@ impl Default for ToolRunContext {
             escalation: None,
             session: None,
             jobs: None,
+            accepts_images: None,
         }
     }
 }
@@ -156,6 +163,7 @@ impl ToolRunContext {
             escalation: None,
             session: None,
             jobs: None,
+            accepts_images: None,
         }
     }
 
@@ -333,6 +341,31 @@ impl ToolValue {
     }
 }
 
+/// Structured identity of a tool failure, matching upstream `error.info`.
+///
+/// Host RPC and tests route on [`Self::code`]. The model-facing [`ToolResult::content`] may
+/// repeat the code, but a Host observer must not have to parse that text to recover it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFailureInfo {
+    /// Error class name, such as `FsError` or `ToolArgsError`.
+    pub name: String,
+    /// Stable code, such as `FS_NOT_FOUND` or `INVALID_ARGS`.
+    pub code: String,
+    /// Optional user-facing detail that is not folded into model text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A structured tool failure carried beside model-facing content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultError {
+    /// Failure message without a presentation envelope.
+    pub message: String,
+    /// Routing identity, when the failure had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<ToolFailureInfo>,
+}
+
 /// A normalized tool outcome.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolResult {
@@ -342,6 +375,12 @@ pub struct ToolResult {
     pub value: Option<ToolValue>,
     /// Whether this is a failure the model should see and react to.
     pub is_error: bool,
+    /// Structured failure, present only when [`Self::is_error`] is true and the tool named a code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ToolResultError>,
+    /// Presentation metadata persisted on `tool/result` for replay. Not model-facing content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 impl ToolResult {
@@ -352,6 +391,8 @@ impl ToolResult {
             content: vec![ContentBlock::Text { text: text.into() }],
             value: None,
             is_error: false,
+            error: None,
+            meta: None,
         }
     }
 
@@ -365,6 +406,8 @@ impl ToolResult {
             content,
             value: Some(ToolValue::Json(value)),
             is_error: false,
+            error: None,
+            meta: None,
         }
     }
 
@@ -375,19 +418,69 @@ impl ToolResult {
             content: vec![ContentBlock::Text { text: text.into() }],
             value: Some(ToolValue::Json(value)),
             is_error: false,
+            error: None,
+            meta: None,
         }
     }
 
     /// A failure the model should see.
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
             content: vec![ContentBlock::Text {
-                text: message.into(),
+                text: message.clone(),
             }],
             value: None,
             is_error: true,
+            error: Some(ToolResultError {
+                message,
+                info: None,
+            }),
+            meta: None,
         }
+    }
+
+    /// A failure with a Host-observable structured code.
+    #[must_use]
+    pub fn error_coded(
+        name: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let message = message.into();
+        Self {
+            content: vec![ContentBlock::Text {
+                text: message.clone(),
+            }],
+            value: None,
+            is_error: true,
+            error: Some(ToolResultError {
+                message,
+                info: Some(ToolFailureInfo {
+                    name: name.into(),
+                    code: code.into(),
+                    reason: None,
+                }),
+            }),
+            meta: None,
+        }
+    }
+
+    /// Attaches presentation metadata persisted with the logged `tool/result`.
+    #[must_use]
+    pub fn with_meta(mut self, meta: serde_json::Value) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    /// The structured failure code, when the tool named one.
+    #[must_use]
+    pub fn error_code(&self) -> Option<&str> {
+        self.error
+            .as_ref()
+            .and_then(|error| error.info.as_ref())
+            .map(|info| info.code.as_str())
     }
 }
 
@@ -460,6 +553,9 @@ pub type ToolBody = Arc<
 /// classifier that awaited would serialize the very decision it is being asked to parallelize.
 pub type ConcurrencyClassifier = Arc<dyn Fn(&serde_json::Value) -> bool + Send + Sync>;
 
+/// Builds the generic call card for one invocation. Upstream `presentCall`.
+pub type PresentCall = Arc<dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync>;
+
 /// One registered tool.
 #[derive(Clone)]
 pub struct ToolDefinition {
@@ -476,6 +572,8 @@ pub struct ToolDefinition {
     pub output_schema: Option<serde_json::Value>,
     /// Optional call-card category from [`crate::core::presentation::CallKind`].
     pub call_kind: Option<crate::core::presentation::CallKind>,
+    /// Optional `presentCall` card: `{ card, title, kind, locations }`.
+    pub present_call: Option<PresentCall>,
     /// The implementation.
     pub execute: ToolBody,
     /// Whether a call may join a parallel group, decided per call.
@@ -521,6 +619,7 @@ impl ToolDefinition {
             parameters,
             output_schema: None,
             call_kind: None,
+            present_call: None,
             execute,
             is_concurrency_safe: None,
             defer_loading: false,
@@ -545,6 +644,13 @@ impl ToolDefinition {
     #[must_use]
     pub fn with_call_kind(mut self, kind: crate::core::presentation::CallKind) -> Self {
         self.call_kind = Some(kind);
+        self
+    }
+
+    /// Declares the `presentCall` card a UI should draw for one invocation.
+    #[must_use]
+    pub fn with_present_call(mut self, present: PresentCall) -> Self {
+        self.present_call = Some(present);
         self
     }
 
@@ -989,11 +1095,24 @@ impl ToolRegistry {
     }
 
     /// Definitions visible to a PTC program (end-capability tools, never `run_code`).
+    ///
+    /// Step activation applies here the same way Native admission does: a tool with a `when`
+    /// predicate stays out of the SDK until that predicate admits the agent.
     #[must_use]
     pub fn sdk_definitions(&self, agent_id: Option<&str>) -> Vec<Arc<ToolDefinition>> {
+        let admitted = agent_id.and_then(|agent_id| {
+            let probe = ToolExecution {
+                call_id: crate::util::brand::ToolCallId::new("sdk").ok()?,
+                name: String::new(),
+                arguments: "{}".to_owned(),
+                agent_id: crate::util::brand::AgentId::new(agent_id).ok()?,
+            };
+            Some(self.resolve(agent_id, &probe))
+        });
         self.visible_names(agent_id)
             .into_iter()
             .filter(|name| name != RUN_CODE_NAME)
+            .filter(|name| admitted.as_ref().is_none_or(|set| set.admits(name)))
             .filter_map(|name| self.get(&name))
             .collect()
     }

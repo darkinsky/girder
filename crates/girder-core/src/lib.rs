@@ -267,7 +267,7 @@ pub use core::observation::{
     Conflict as ObservationConflict, EditError, Observation, Session as ObservationSession,
     Version as FileVersion, replace_exactly_once, replace_lines, version_of,
 };
-pub use core::present_tool::present_tool;
+pub use core::present_tool::{present_tool, present_tool_with_max_files, session_deliverables};
 pub use core::presentation::{CallKind, CallView, ResultView};
 pub use core::registry::{Label, Registry, RegistryContext, RegistryError};
 pub use core::runtime::{
@@ -301,9 +301,9 @@ pub use core::tool_result_pruning::{
 pub use core::tools::{
     NestedToolDispatch, PostExecuteArgs, PostToolDecision, PreToolDecision, RUN_CODE_NAME,
     ResolvedToolSet, TOOL_ORDER_REST, ToolBody, ToolDefinition, ToolError, ToolExecute,
-    ToolExecution, ToolExecutorKind, ToolPostExecute, ToolPreExecute, ToolPtcDispatchLog,
-    ToolRegistry, ToolRegistryError, ToolRegistryView, ToolRestriction, ToolResult, ToolRunContext,
-    ToolValue, ToolsKey,
+    ToolExecution, ToolExecutorKind, ToolFailureInfo, ToolPostExecute, ToolPreExecute,
+    ToolPtcDispatchLog, ToolRegistry, ToolRegistryError, ToolRegistryView, ToolRestriction,
+    ToolResult, ToolResultError, ToolRunContext, ToolValue, ToolsKey,
 };
 pub use credentials::account::{ModelSignInRequired, SessionExpired};
 pub use credentials::permission_presets_rpc::PermissionPresetsCatalogChanged;
@@ -316,6 +316,9 @@ pub use credentials::{
     Store as CredentialStore, valid_environment,
 };
 pub use deliverables::deliverable::{Deliverable, Kind as DeliverableKind, Set as DeliverableSet};
+pub use deliverables::{
+    LiveWorkspaceChanges, commit_if_success as commit_present_delivery, mount_workspace_changes,
+};
 pub use extensions::plugin_events_rpc::{PluginEventsHub, register_plugin_events_methods};
 pub use extensions::registry_probe_rpc::{
     PluginRegistryProbe, register_plugin_registry_probe_methods,
@@ -366,7 +369,7 @@ pub use guard::access::{
     Access, AllowList, Decision as AccessDecision, Declaration, DenyAll, Policy, ReadOnly,
     Request as AccessRequest, Resource as AccessResource,
 };
-pub use host::rpc::{Opener, SystemOpener, UnavailableOpener};
+pub use host::rpc::{Opener, SystemOpener, UnavailableOpener, application_launch_plan};
 pub use identity::{
     ANONYMOUS_USER_ID_FILE_NAME, get_or_create_anonymous_user_id, get_or_create_from_environment,
 };
@@ -794,8 +797,9 @@ pub use workspace::controller::{
     validate_documents_directory_for, workspace_display_title, workspace_id_for_path,
 };
 pub use workspace::desktop_rpc::{
-    DesktopEnvironment, FileApplication, FileApplicationProber, FileManager, HostPlatform,
-    register_workspace_desktop_methods, register_workspace_desktop_methods_with,
+    DesktopEnvironment, FileApplication, FileApplicationProber, FileManager,
+    GioFileApplicationProber, HostPlatform, register_workspace_desktop_methods,
+    register_workspace_desktop_methods_with,
 };
 pub use workspace::files_extra::{
     DEFAULT_READ_BYTES as WORKSPACE_READ_BYTES, DEFAULT_SEARCH_HITS as WORKSPACE_SEARCH_HITS,

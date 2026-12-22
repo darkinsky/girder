@@ -1291,7 +1291,7 @@ async fn send_remote_error(
         "endpoint".to_owned(),
         serde_json::Value::String(format!("{namespace}/{method}")),
     );
-    if let Some(serde_json::Value::Object(extra)) = error.access_denied_details() {
+    if let Some(serde_json::Value::Object(extra)) = error.wire_details() {
         for (key, value) in extra {
             details.insert(key, value);
         }

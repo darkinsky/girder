@@ -466,6 +466,15 @@ pub fn to_tool_result(outcome: Outcome) -> girder_core::ToolResult {
         // produced structured data, and `Text` is for a tool whose value is only a string.
         value: outcome.value.map(girder_core::ToolValue::Json),
         is_error: outcome.is_error,
+        error: outcome.error.map(|failure| girder_core::ToolResultError {
+            message: failure.message,
+            info: failure.info.map(|info| girder_core::ToolFailureInfo {
+                name: info.name,
+                code: info.code,
+                reason: info.reason,
+            }),
+        }),
+        meta: None,
     }
 }
 

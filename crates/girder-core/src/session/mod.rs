@@ -149,6 +149,19 @@ pub(crate) fn notify_session_created(bus: &crate::core::events::EventBus, sessio
     );
 }
 
+/// Publishes `session/disposed` on the bound process bus, when one exists.
+pub fn notify_session_disposed(session_id: &str) {
+    let Some(bus) = SESSION_BUS.get() else {
+        return;
+    };
+    bus.emit_scoped::<SessionDisposed>(
+        crate::core::events::agent_scope(session_id),
+        SessionLifecycleArgs {
+            session_id: session_id.to_owned(),
+        },
+    );
+}
+
 pub(crate) fn notify_appended(session_id: &str, event: &SessionEvent) {
     let Some(bus) = SESSION_BUS.get() else {
         return;
@@ -363,6 +376,18 @@ pub enum SessionEvent {
         content: Vec<ContentBlock>,
         /// Whether it failed.
         is_error: bool,
+        /// Structured failure identity Host RPC and tests match, such as `FS_NOT_FOUND`.
+        ///
+        /// Absent on success and on older logs. The model-facing `content` may repeat the code, but
+        /// a Host observer reads this field rather than parsing that text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<crate::core::tools::ToolFailureInfo>,
+        /// Presentation metadata a tool attached for replay, such as an Office card's openable path.
+        ///
+        /// Absent on older logs and on tools that attach none. Model-facing `content` never carries
+        /// this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
     },
 
     /// The rendered system prompt on the model-visible surface.

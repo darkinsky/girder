@@ -43,6 +43,7 @@ impl Projection for UserQuestionsProjection {
                 id,
                 content,
                 is_error,
+                ..
             } => apply_result(&mut state, id.as_str(), content, *is_error),
             SessionEvent::UserMessage { message } => apply_late_reply(&mut state, message),
             _ => {}
@@ -275,6 +276,8 @@ mod tests {
                 text: text.to_owned(),
             }],
             is_error,
+            error: None,
+            meta: None,
         }
     }
 

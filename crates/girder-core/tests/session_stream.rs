@@ -72,6 +72,8 @@ fn tool_result(call: &str, text: &str) -> SessionEvent {
             text: text.to_owned(),
         }],
         is_error: false,
+        error: None,
+        meta: None,
     }
 }
 

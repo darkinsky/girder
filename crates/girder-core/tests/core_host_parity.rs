@@ -15,9 +15,9 @@ use girder_core::{
     Agent, AgentId, AgentOptions, AgentPreStep, AgentRuntime, AgentSpec, ApprovalAction,
     ApprovalRule, ApprovalRules, ChatMessage, ContentBlock, EventBus, FinishReason, LlmError,
     LlmProvider, LlmRequest, LoopContext, MemorySession, MessageId, Order, PreStepDecision,
-    RuntimeConfig, Session, SessionEvent, SessionId, StreamChunk, ToolDefinition, ToolExecutorKind,
-    ToolRegistry, ToolRegistryView, ToolResult, agent_scope, register_run_code_tool,
-    PromptRegistry, PromptSectionSpec, ScopedPromptRegistry,
+    PromptRegistry, PromptSectionSpec, RuntimeConfig, ScopedPromptRegistry, Session, SessionEvent,
+    SessionId, StreamChunk, ToolDefinition, ToolExecutorKind, ToolRegistry, ToolRegistryView,
+    ToolResult, agent_scope, register_run_code_tool,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -223,9 +223,9 @@ async fn nested_ptc_calls_honour_approval() {
     );
     let events = session.events();
     assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, SessionEvent::PtcDispatchStart { name, .. } if name == "ping")),
+        events.iter().any(
+            |event| matches!(event, SessionEvent::PtcDispatchStart { name, .. } if name == "ping")
+        ),
         "nested ping must enter the shared pipeline and be logged: {events:?}"
     );
 }
@@ -466,10 +466,8 @@ async fn turn_stopping_can_steer_to_continue() {
 
 #[test]
 fn default_model_selection_round_trips() {
-    let store = girder_core::AgentDefaultModel::new(girder_core::ModelSelection::new(
-        "deepseek",
-        "chat",
-    ));
+    let store =
+        girder_core::AgentDefaultModel::new(girder_core::ModelSelection::new("deepseek", "chat"));
     assert_eq!(store.current_selection().model, "chat");
     store
         .save_selection(girder_core::ModelSelection::new("deepseek", "reasoner"))
@@ -500,10 +498,7 @@ async fn when_activation_hides_a_tool_from_the_step() {
     let calls = Arc::new(AtomicUsize::new(0));
     let tools = Arc::new(ToolRegistry::new());
     tools.register(ping_tool(Arc::clone(&calls)));
-    tools.set_activation(
-        "ping",
-        Arc::new(|_probe| false),
-    );
+    tools.set_activation("ping", Arc::new(|_probe| false));
     let provider = ScriptedProvider::new(vec![
         tool_call_chunks("call-1", "ping", "{}"),
         text_chunks("done"),
@@ -841,8 +836,9 @@ async fn assemble_waterfall_rewrites_sections_before_admission() {
                 {
                     section.text = "Rewritten section.".to_owned();
                 } else {
-                    next_args.sections.push(
-                        girder_core::core::system_prompt::AssembledSection {
+                    next_args
+                        .sections
+                        .push(girder_core::core::system_prompt::AssembledSection {
                             name: "deployment:persona-prefix".to_owned(),
                             order: 0,
                             text: "Rewritten section.".to_owned(),
@@ -851,8 +847,7 @@ async fn assemble_waterfall_rewrites_sections_before_admission() {
                             replacement: None,
                             retirement: None,
                             retire: false,
-                        },
-                    );
+                        });
                 }
                 let _ = args;
                 next_args

@@ -1055,6 +1055,8 @@ impl OpenTail {
                         text: result.text.clone(),
                     }],
                     is_error: true,
+                    error: None,
+                    meta: None,
                 })
             })
             .collect()

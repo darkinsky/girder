@@ -1187,11 +1187,13 @@ async fn finish_turn(input: TurnInput) -> Result<Value, Fault> {
         crate::register_mcp_resource_tools(&local_tools, mcp);
     }
     let tools: Arc<dyn crate::ToolRegistryView> = local_tools;
+    let bus = Arc::new(crate::EventBus::new());
+    crate::document::office_kit::bind_output_lifetime(&bus);
     let mut loop_context = crate::LoopContext::new(
         provider,
         tools,
         Arc::clone(&session) as Arc<dyn crate::Session>,
-        Arc::new(crate::EventBus::new()),
+        bus,
         model.clone(),
         agent_id,
     );
@@ -1228,6 +1230,7 @@ async fn finish_turn(input: TurnInput) -> Result<Value, Fault> {
         loop_context.working_directory = Some(Arc::new(tokio::sync::Mutex::new(state)));
     }
     loop_context.enable_host_context();
+    crate::deliverables::ensure_host(loop_context.bus.as_ref()).await;
     let context = Arc::new(loop_context);
     let _parent = parents.publish(session_id.clone(), Arc::clone(&context));
     let mut selection = crate::ModelSelection::new(&provider_name, &model);
@@ -1510,9 +1513,16 @@ fn register_productive_tools(
     tools.register(crate::write_tool(workspace.clone()));
     tools.register(crate::edit_tool(workspace.clone()));
     tools.register(crate::patch_tool(workspace.clone()));
+    tools.register(crate::present_tool(
+        workspace.clone(),
+        std::sync::Arc::new(std::sync::Mutex::new(crate::DeliverableSet::new())),
+    ));
     tools.register(crate::glob_tool(workspace.clone()));
     tools.register(crate::grep_tool(workspace.clone()));
-    crate::document::tools::register_office_tools(tools);
+    crate::document::tools::register_office_tools_with_images(tools, images.clone());
+    let skills = crate::skill::Registry::new();
+    crate::document::skill::register_bundled(&skills);
+    tools.register(crate::skill_tool(Arc::new(skills)));
     if let Some(images) = images {
         crate::fs::model_tools::register_model_tools(tools, workspace.clone(), images);
     }

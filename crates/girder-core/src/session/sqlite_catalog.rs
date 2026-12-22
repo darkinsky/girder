@@ -731,6 +731,7 @@ impl SessionCatalog for SqliteSessionCatalog {
             drop(connection);
             if removed > 0 {
                 catalog.poke();
+                crate::session::notify_session_disposed(&id);
             }
             Ok(removed > 0)
         })

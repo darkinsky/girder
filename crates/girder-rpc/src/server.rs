@@ -89,6 +89,8 @@ pub struct RpcServer {
     desktop: Arc<girder_core::DesktopEnvironment>,
     /// Optional session catalog used by `/api/present.open` (falls back to `file_uploads.catalog`).
     session_catalog: Option<Arc<dyn girder_core::SessionCatalog>>,
+    /// Deployment workspace root used when a viewed Session recorded no working directory.
+    workspace_root: Option<std::path::PathBuf>,
     /// Workspace turn change summaries & diffs served by `/api/changes.*`.
     workspace_changes: Arc<crate::routes::WorkspaceChangesStore>,
     /// Plugin detail image roots served by `/api/plugin-{market,manager}/detail-file`.
@@ -136,6 +138,7 @@ impl RpcServer {
             max_file_bytes: crate::routes::DEFAULT_MAX_FILE_BYTES,
             desktop: Arc::new(girder_core::DesktopEnvironment::detect()),
             session_catalog: None,
+            workspace_root: None,
             workspace_changes: Arc::new(crate::routes::WorkspaceChangesStore::new()),
             plugin_detail_files: Arc::new(crate::routes::PluginDetailFilesStore::new()),
             remote_connection: Arc::new(girder_core::RemoteConnectionService::default()),
@@ -313,6 +316,13 @@ impl RpcServer {
         self
     }
 
+    /// Sets the deployment workspace root used when a Session recorded no directory.
+    #[must_use]
+    pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
     /// Installs the workspace change summary store served by `/api/changes.*`.
     #[must_use]
     pub fn with_workspace_changes(
@@ -365,6 +375,10 @@ impl RpcServer {
         self.session_catalog
             .as_ref()
             .or_else(|| self.file_uploads.as_ref().map(|u| &u.catalog))
+    }
+
+    pub(crate) fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.workspace_root.as_deref()
     }
 
     pub(crate) fn file_uploads(&self) -> Option<&FileUploadsContext> {
@@ -838,7 +852,7 @@ async fn rpc_call(
             rpc_success_response(rpc_id, result.value)
         }
         Ok(Some(result)) => rpc_binary_response(rpc_id, result),
-        Err(error) => rpc_error_response(rpc_id, &error.wire_code(), &error.to_string()),
+        Err(error) => rpc_remote_error(rpc_id, &error),
     }
 }
 
@@ -932,12 +946,30 @@ fn append_multipart_part(
 }
 
 fn rpc_error_response(rpc_id: &str, code: &str, message: &str) -> Response {
+    rpc_error_response_with_details(rpc_id, code, message, serde_json::json!({}))
+}
+
+fn rpc_remote_error(rpc_id: &str, error: &girder_core::RemoteError) -> Response {
+    rpc_error_response_with_details(
+        rpc_id,
+        &error.wire_code(),
+        &error.to_string(),
+        error.wire_details().unwrap_or_else(|| serde_json::json!({})),
+    )
+}
+
+fn rpc_error_response_with_details(
+    rpc_id: &str,
+    code: &str,
+    message: &str,
+    details: serde_json::Value,
+) -> Response {
     axum::Json(serde_json::json!({
         "type": "server-response",
         "rpcId": rpc_id,
         "result": {
             "ok": false,
-            "error": {"code": code, "message": message, "details": {}},
+            "error": {"code": code, "message": message, "details": details},
         },
     }))
     .into_response()
@@ -1751,10 +1783,9 @@ async fn admit_http(
     // applies to matched anonymous and required routes outside `/connect`.
     // OAuth browser redirects carry `Sec-Fetch-Site: cross-site` from the IdP, so only the Host fence applies there.
     if path != "/connect" {
-        let allow_cross_site =
-            path == "/oauth/callback"
-                || path == "/llm-pi-ai/oauth/callback"
-                || path.starts_with("/mcp/oauth/callback/");
+        let allow_cross_site = path == "/oauth/callback"
+            || path == "/llm-pi-ai/oauth/callback"
+            || path.starts_with("/mcp/oauth/callback/");
         if !request_is_trusted(&server, request.headers(), allow_cross_site, false) {
             return plain_webserver_response(403, "forbidden".to_owned());
         }

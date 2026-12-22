@@ -38,8 +38,8 @@
 //!
 //! No renderer, no icons, no card layout, no session wiring. A card is drawn by the client that has
 //! one; this crate can only say what was intended. The upstream `output.presentationMeta` channel —
-//! structured data a tool persists with its result so a *replay* can rebuild the view — is also
-//! absent: it is a session-log field, and belongs with the log rather than with the vocabulary.
+//! structured data a tool persists with its result so a *replay* can rebuild the view — lives on
+//! `tool/result.meta` in the session log, not in this vocabulary.
 
 use serde::{Deserialize, Serialize};
 

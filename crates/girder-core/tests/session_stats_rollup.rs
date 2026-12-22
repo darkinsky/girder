@@ -63,6 +63,8 @@ fn result(id: &str, is_error: bool) -> SessionEvent {
             text: "done".to_owned(),
         }],
         is_error,
+        error: None,
+        meta: None,
     }
 }
 

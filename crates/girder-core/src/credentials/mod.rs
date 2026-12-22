@@ -32,9 +32,9 @@ pub mod authorization;
 pub mod deepseek_auth;
 pub mod local;
 pub mod lookup;
-pub mod pi_ai_oauth;
 pub mod permission_presets_rpc;
 pub mod permissions;
+pub mod pi_ai_oauth;
 
 use std::collections::BTreeMap;
 

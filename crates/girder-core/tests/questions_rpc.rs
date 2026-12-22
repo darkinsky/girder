@@ -810,6 +810,8 @@ async fn a_continued_question_steers_one_late_reply() {
                 text: r#"{"pending":true}"#.to_owned(),
             }],
             is_error: false,
+            error: None,
+            meta: None,
         },
     ];
     let catalog: Arc<dyn girder_core::SessionCatalog> = Arc::new(FixedLog {

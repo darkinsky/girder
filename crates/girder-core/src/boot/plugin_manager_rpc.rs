@@ -541,13 +541,21 @@ pub fn register_plugin_inventory_methods(registry: &mut RemoteRegistry, entries:
                 // The manager is registered beside this inventory, which is the fact the plugins
                 // page reads before it asks for bundles.
                 "managementAvailable": true,
-                "entries": listed.iter().map(|entry| json!({
-                    "entryId": entry["entryId"],
-                    "moduleName": entry["moduleName"],
-                    "enabled": entry["enabled"],
-                    "fiberPhase": entry["fiberPhase"],
-                })).collect::<Vec<_>>(),
-                "presets": [],
+                "entries": listed.iter().map(|entry| {
+                    let mut row = json!({
+                        "entryId": entry["entryId"],
+                        "moduleName": entry["moduleName"],
+                        "enabled": entry["enabled"],
+                        "fiberPhase": entry["fiberPhase"],
+                    });
+                    if let Some(meta) = entry.get("meta") {
+                        row["meta"] = meta.clone();
+                    }
+                    row
+                }).collect::<Vec<_>>(),
+                // Upstream's snapshot field. The mounted plugin page reads `managementAvailable`
+                // and then `listBundles`; preset compositions use this name when a roster is present.
+                "agentPresets": [],
             }))
         })
     });
@@ -853,5 +861,240 @@ mod tests {
         assert_eq!(exact["status"], "accepted");
         assert_eq!(exact["kind"], "registry");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn document_registry() -> Arc<Registry> {
+        let mut entries = Registry::new();
+        entries.insert(crate::boot::plugin_entries::Entry {
+            entry_id: "cli".to_owned(),
+            module_name: "@deepseek-ai/dsh".to_owned(),
+            options_id: "@deepseek-ai/dsh".to_owned(),
+        });
+        entries.mount_builtin_document();
+        Arc::new(entries)
+    }
+
+    fn title_pair(meta: &Value) -> (String, String) {
+        (
+            meta["title"]["zh"].as_str().unwrap_or("").to_owned(),
+            meta["title"]["en"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn document_plugin_lists_carry_locale_titles() {
+        use crate::api::remote::{RemoteCall, RemoteRegistry};
+
+        let entries = document_registry();
+        let mut registry = RemoteRegistry::new();
+        register_plugin_manager_methods(&mut registry, &entries);
+        register_plugin_inventory_methods(&mut registry, &entries);
+        let call = || RemoteCall {
+            args: json!({}),
+            peer: "test".to_owned(),
+        };
+        let plugins = registry
+            .dispatch(NAMESPACE, "listPlugins", call())
+            .await
+            .expect("plugins");
+        let kit = plugins
+            .as_array()
+            .expect("plugin array")
+            .iter()
+            .find(|entry| entry["moduleName"] == "@deepseek-ai/dsh-office-kit")
+            .expect("office-kit");
+        assert_eq!(
+            title_pair(&kit["meta"]),
+            ("Office 套件".to_owned(), "Office kit".to_owned())
+        );
+        let skill = plugins
+            .as_array()
+            .expect("plugin array")
+            .iter()
+            .find(|entry| entry["moduleName"] == "@deepseek-ai/dsh-skill-office")
+            .expect("skill-office");
+        assert_eq!(
+            title_pair(&skill["meta"]),
+            ("Office 技能".to_owned(), "Office skills".to_owned())
+        );
+        let tool = plugins
+            .as_array()
+            .expect("plugin array")
+            .iter()
+            .find(|entry| entry["moduleName"] == "@deepseek-ai/dsh-tool-office")
+            .expect("tool-office");
+        assert_eq!(
+            title_pair(&tool["meta"]),
+            ("Office 工具".to_owned(), "Office tools".to_owned())
+        );
+
+        let bundles = registry
+            .dispatch(NAMESPACE, "listBundles", call())
+            .await
+            .expect("bundles");
+        let web = bundles
+            .as_array()
+            .expect("bundle array")
+            .iter()
+            .find(|bundle| bundle["name"] == "@deepseek-ai/dsh-web-app")
+            .expect("web-app");
+        let rows = web["rows"].as_array().expect("rows");
+        for (module, zh, en) in [
+            ("@deepseek-ai/dsh-office-kit", "Office 套件", "Office kit"),
+            (
+                "@deepseek-ai/dsh-skill-office",
+                "Office 技能",
+                "Office skills",
+            ),
+            (
+                "@deepseek-ai/dsh-tool-office",
+                "Office 工具",
+                "Office tools",
+            ),
+        ] {
+            let row = rows
+                .iter()
+                .find(|row| row["moduleName"] == module)
+                .unwrap_or_else(|| panic!("missing row {module}"));
+            assert_eq!(row["meta"]["title"]["zh"], zh, "{row}");
+            assert_eq!(row["meta"]["title"]["en"], en, "{row}");
+        }
+
+        let inventory = registry
+            .dispatch("pluginInventory", "list", call())
+            .await
+            .expect("inventory");
+        assert!(inventory.get("presets").is_none(), "{inventory}");
+        assert!(
+            inventory["agentPresets"]
+                .as_array()
+                .expect("agentPresets")
+                .is_empty()
+        );
+        let inventory_kit = inventory["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["moduleName"] == "@deepseek-ai/dsh-office-kit")
+            .expect("inventory office-kit");
+        assert_eq!(inventory_kit["meta"]["title"]["zh"], "Office 套件");
+        assert_eq!(inventory_kit["meta"]["title"]["en"], "Office kit");
+    }
+
+    #[tokio::test]
+    async fn malformed_locale_keeps_the_plugin_row() {
+        use crate::api::remote::{RemoteCall, RemoteRegistry};
+
+        let dir = std::env::temp_dir().join(format!(
+            "girder-plugin-meta-rpc-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = dir.join("pkg");
+        std::fs::create_dir_all(package.join("locale")).expect("package");
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"broken-locale","version":"1.0.0","dsh":{"bundle":{}}}"#,
+        )
+        .expect("manifest");
+        std::fs::write(package.join("locale").join("en.json"), "{").expect("locale");
+        let mut entries = Registry::new();
+        entries.load_enablement(dir.join("plugin-enablement.json"));
+        let installed = entries.install_bundle(&package.display().to_string());
+        assert_eq!(installed["application"], "applied", "{installed}");
+        let entries = Arc::new(entries);
+        let mut registry = RemoteRegistry::new();
+        register_plugin_manager_methods(&mut registry, &entries);
+        register_plugin_inventory_methods(&mut registry, &entries);
+        let call = || RemoteCall {
+            args: json!({}),
+            peer: "test".to_owned(),
+        };
+        let plugins = registry
+            .dispatch(NAMESPACE, "listPlugins", call())
+            .await
+            .expect("plugins");
+        let row = plugins
+            .as_array()
+            .expect("plugin array")
+            .iter()
+            .find(|entry| entry["moduleName"] == "broken-locale")
+            .expect("broken plugin stays listed");
+        assert!(
+            row["meta"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Plugin metadata for broken-locale"),
+            "{row}"
+        );
+        let bundles = registry
+            .dispatch(NAMESPACE, "listBundles", call())
+            .await
+            .expect("bundles");
+        let bundle = bundles
+            .as_array()
+            .expect("bundle array")
+            .iter()
+            .find(|bundle| bundle["name"] == "broken-locale")
+            .expect("broken bundle stays listed");
+        assert!(
+            bundle["meta"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Plugin metadata for broken-locale"),
+            "{bundle}"
+        );
+        let inventory = registry
+            .dispatch("pluginInventory", "list", call())
+            .await
+            .expect("inventory");
+        let listed = inventory["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["moduleName"] == "broken-locale")
+            .expect("inventory keeps the row");
+        assert!(listed["meta"]["error"].as_str().is_some(), "{listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_package_does_not_crash_the_list() {
+        use crate::api::remote::{RemoteCall, RemoteRegistry};
+
+        let mut entries = Registry::new();
+        entries.insert(crate::boot::plugin_entries::Entry {
+            entry_id: "ghost".to_owned(),
+            module_name: "no-such-girder-plugin".to_owned(),
+            options_id: "ghost".to_owned(),
+        });
+        let entries = Arc::new(entries);
+        let mut registry = RemoteRegistry::new();
+        register_plugin_manager_methods(&mut registry, &entries);
+        register_plugin_inventory_methods(&mut registry, &entries);
+        let call = || RemoteCall {
+            args: json!({}),
+            peer: "test".to_owned(),
+        };
+        let plugins = registry
+            .dispatch(NAMESPACE, "listPlugins", call())
+            .await
+            .expect("plugins");
+        assert_eq!(plugins[0]["moduleName"], "no-such-girder-plugin");
+        assert!(plugins[0].get("meta").is_none(), "{plugins}");
+        let inventory = registry
+            .dispatch("pluginInventory", "list", call())
+            .await
+            .expect("inventory");
+        assert_eq!(
+            inventory["entries"][0]["moduleName"],
+            "no-such-girder-plugin"
+        );
+        let bundles = registry
+            .dispatch(NAMESPACE, "listBundles", call())
+            .await
+            .expect("bundles");
+        assert!(bundles.as_array().expect("bundles").is_empty());
     }
 }
