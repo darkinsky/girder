@@ -1,8 +1,7 @@
-//! Optional E2B tool-chain mount (`dsh-e2b` / fs / subprocess wiring).
+//! E2B tool-chain mount (`dsh-e2b` / fs / subprocess wiring).
 //!
-//! When `E2B_API_KEY` (or an explicit config) is present, [`try_mount`] builds a shared
-//! [`Runtime`] plus filesystem and subprocess adapters. Without a key it returns `None`
-//! (fail-closed: the local tool chain stays mounted; E2B is simply absent).
+//! Mounting is an explicit Host selection equivalent to loading `@deepseek-ai/dsh-e2b` +
+//! `dsh-fs-e2b` + `dsh-subprocess-e2b`. A present `E2B_API_KEY` alone does **not** mount.
 
 use std::sync::Arc;
 
@@ -40,31 +39,35 @@ impl E2BMount {
         }
     }
 
-    /// Ensures the sandbox exists (lazy create) so the first tool call is warm.
+    /// Ensures the sandbox exists so the first tool call is warm.
     pub async fn warm(&self) -> Result<(), E2BError> {
         let _ = self.runtime.get_sandbox().await?;
         Ok(())
     }
 
-    /// Disposes the shared sandbox.
+    /// Disposes the shared sandbox. A missing sandbox is quiescence.
     pub async fn dispose(&self) -> Result<(), E2BError> {
         self.runtime.dispose().await
     }
 }
 
-/// Attempts to mount E2B from config / environment.
+/// Mounts E2B because the Host explicitly selected it.
 ///
-/// Returns `Ok(None)` when no API key is configured (local tools remain the default).
-/// Returns `Err` only when a key is present but the runtime cannot be constructed.
-pub fn try_mount(config: Config) -> Result<Option<E2BMount>, E2BError> {
-    if config.resolved_api_key().is_none() {
-        return Ok(None);
-    }
+/// Missing/blank key, relative cwd, or non-positive timeout fail immediately.
+pub fn mount_selected(config: Config) -> Result<E2BMount, E2BError> {
     let runtime = Arc::new(Runtime::new(config)?);
-    Ok(Some(E2BMount::from_runtime(runtime)))
+    Ok(E2BMount::from_runtime(runtime))
 }
 
-/// Mounts from the environment (`E2B_API_KEY`).
+/// Legacy helper: never mounts from a key alone. Prefer [`mount_selected`].
+///
+/// Returns `Ok(None)` so callers that have not selected E2B stay local even when
+/// `E2B_API_KEY` is set.
+pub fn try_mount(_config: Config) -> Result<Option<E2BMount>, E2BError> {
+    Ok(None)
+}
+
+/// Does not mount from the environment key. Selection is explicit.
 pub fn try_mount_from_env() -> Result<Option<E2BMount>, E2BError> {
     try_mount(Config::default())
 }
@@ -74,15 +77,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn without_key_returns_none() {
+    fn key_alone_does_not_mount() {
+        let config = Config {
+            api_key: Some("present-but-not-selected".to_owned()),
+            ..Config::default()
+        };
+        let mounted = try_mount(config).expect("ok");
+        assert!(mounted.is_none());
+    }
+
+    #[test]
+    fn selected_empty_key_fails_with_upstream_text() {
         let config = Config {
             api_key: Some(String::new()),
             ..Config::default()
         };
-        // May still see a real env key; assert the helper error constant instead when forced.
-        if config.resolved_api_key().is_none() {
-            let mounted = try_mount(config).expect("ok");
-            assert!(mounted.is_none());
-        }
+        let error = mount_selected(config).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "dsh-e2b: configure apiKey or set E2B_API_KEY"
+        );
     }
 }

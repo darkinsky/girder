@@ -95,8 +95,10 @@ pub enum FsType {
     File,
     /// A directory.
     Directory,
-    /// A device, socket, pipe, or symlink — anything a tool must not read as text.
+    /// A device, socket, or pipe — anything a tool must not read as text.
     Other,
+    /// A symbolic link observed by `lstat` without following the final component.
+    Symlink,
 }
 
 /// One authoritative observation of a target.

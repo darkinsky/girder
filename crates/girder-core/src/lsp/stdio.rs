@@ -61,11 +61,21 @@ const CANDIDATES: &[Candidate] = &[
 ];
 
 /// Registers every known language server whose program is on `PATH`.
+///
+/// When E2B is selected, discovery resolves each candidate on the sandbox `PATH`
+/// and registers only servers whose program exists there.
 #[must_use]
 pub fn discover_registry(workspace: &Path) -> Registry {
     let registry = Registry::new();
+    let remote = crate::e2b::host::current_world_blocking().is_some();
     for candidate in CANDIDATES {
-        if !crate::shell::exec::has_program(candidate.command) {
+        let present = if remote {
+            crate::e2b::host::block_on(crate::e2b::tool_io::resolve_executable(candidate.command))
+                .is_ok()
+        } else {
+            crate::shell::exec::has_program(candidate.command)
+        };
+        if !present {
             continue;
         }
         let provider = Arc::new(StdioServer::new(candidate, workspace));
@@ -86,10 +96,26 @@ pub fn commands_present(mut present: impl FnMut(&str) -> bool) -> Vec<&'static s
 
 struct PooledClient {
     workspace: PathBuf,
-    _child: Child,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::process::ChildStdout,
+    io: ClientIo,
     next_id: u64,
+}
+
+enum ClientIo {
+    Local {
+        child: Child,
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::process::ChildStdout,
+    },
+    Remote(crate::e2b::lsp_stdio::E2bStdio),
+}
+
+impl ClientIo {
+    fn exited(&mut self) -> bool {
+        match self {
+            Self::Local { child, .. } => child.try_wait().ok().flatten().is_some(),
+            Self::Remote(remote) => remote.finished(),
+        }
+    }
 }
 
 struct StdioServer {
@@ -169,26 +195,50 @@ async fn spawn_initialized_client(
     options.confine = Some(crate::shell::SandboxMode::WorkspaceWrite);
     let (program, launch_args) =
         crate::shell::exec::launch_argv(command, args, &options).map_err(|e| e.to_string())?;
-    let mut child = Command::new(program)
-        .args(launch_args)
-        .current_dir(workspace)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "the language server has no stdin".to_owned())?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "the language server has no stdout".to_owned())?;
+    let mut io = if let Some(world) = crate::e2b::host::current_world_blocking() {
+        let resolved = world
+            .mount
+            .subprocess
+            .resolve_executable(command, None)
+            .await
+            .unwrap_or_else(|_| command.to_owned());
+        let mut argv = vec![resolved];
+        argv.extend(args.iter().cloned());
+        let remote = crate::e2b::lsp_stdio::E2bStdio::spawn(
+            Arc::clone(&world.mount.runtime),
+            &argv,
+            world.mount.runtime.cwd(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        ClientIo::Remote(remote)
+    } else {
+        let mut child = Command::new(program)
+            .args(launch_args)
+            .current_dir(workspace)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "the language server has no stdin".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "the language server has no stdout".to_owned())?;
+        ClientIo::Local {
+            child,
+            stdin,
+            stdout,
+        }
+    };
     let root = file_uri(workspace);
     write_message(
-        &mut stdin,
+        &mut io,
         &json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -202,17 +252,15 @@ async fn spawn_initialized_client(
         }),
     )
     .await?;
-    let _ = read_response(&mut stdin, &mut stdout, 1).await?;
+    let _ = read_response(&mut io, 1).await?;
     write_message(
-        &mut stdin,
+        &mut io,
         &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
     )
     .await?;
     Ok(PooledClient {
         workspace: workspace.to_path_buf(),
-        _child: child,
-        stdin,
-        stdout,
+        io,
         next_id: 2,
     })
 }
@@ -223,11 +271,20 @@ async fn exchange_pooled(
     request: &Request,
 ) -> Result<Answer, String> {
     let path_uri = file_uri(&request.path);
-    let text = std::fs::read_to_string(&request.path).unwrap_or_default();
+    let text = if let Some(world) = crate::e2b::host::current_world_blocking() {
+        world
+            .mount
+            .fs
+            .read_text_path(&request.path.to_string_lossy())
+            .await
+            .unwrap_or_default()
+    } else {
+        std::fs::read_to_string(&request.path).unwrap_or_default()
+    };
     let req_id = client.next_id;
     client.next_id += 1;
     write_message(
-        &mut client.stdin,
+        &mut client.io,
         &json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
@@ -243,7 +300,7 @@ async fn exchange_pooled(
     )
     .await?;
     write_message(
-        &mut client.stdin,
+        &mut client.io,
         &json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -256,9 +313,9 @@ async fn exchange_pooled(
         }),
     )
     .await?;
-    let response = read_response(&mut client.stdin, &mut client.stdout, req_id).await?;
+    let response = read_response(&mut client.io, req_id).await?;
     let _ = write_message(
-        &mut client.stdin,
+        &mut client.io,
         &json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didClose",
@@ -282,9 +339,7 @@ async fn query_stdio_pooled(
     let name = command.to_owned();
     let mut guard = pool.lock().await;
     let needs_spawn = match guard.as_mut() {
-        Some(client) if client.workspace == workspace => {
-            client._child.try_wait().ok().flatten().is_some()
-        }
+        Some(client) if client.workspace == workspace => client.io.exited(),
         _ => true,
     };
     if needs_spawn {
@@ -327,28 +382,29 @@ async fn query_stdio_pooled(
     }
 }
 
-async fn write_message(
-    stdin: &mut tokio::process::ChildStdin,
-    message: &Value,
-) -> Result<(), String> {
+async fn write_message(io: &mut ClientIo, message: &Value) -> Result<(), String> {
     let body = serde_json::to_vec(message).map_err(|error| error.to_string())?;
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    stdin
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|error| error.to_string())?;
-    stdin
-        .write_all(&body)
-        .await
-        .map_err(|error| error.to_string())?;
+    match io {
+        ClientIo::Local { stdin, .. } => {
+            stdin
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|error| error.to_string())?;
+            stdin
+                .write_all(&body)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        ClientIo::Remote(remote) => {
+            remote.write_all(header.as_bytes()).await?;
+            remote.write_all(&body).await?;
+        }
+    }
     Ok(())
 }
 
-async fn read_response(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut tokio::process::ChildStdout,
-    id: u64,
-) -> Result<Value, String> {
+async fn read_response(io: &mut ClientIo, id: u64) -> Result<Value, String> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
@@ -357,7 +413,7 @@ async fn read_response(
             Frame::Response(result) => return Ok(result),
             Frame::ServerRequest(request_id) => {
                 write_message(
-                    stdin,
+                    io,
                     &json!({"jsonrpc": "2.0", "id": request_id, "result": null}),
                 )
                 .await?;
@@ -365,10 +421,13 @@ async fn read_response(
             }
             Frame::Ignore => continue,
         }
-        let read = stdout
-            .read(&mut chunk)
-            .await
-            .map_err(|error| error.to_string())?;
+        let read = match io {
+            ClientIo::Local { stdout, .. } => stdout
+                .read(&mut chunk)
+                .await
+                .map_err(|error| error.to_string())?,
+            ClientIo::Remote(remote) => remote.read(&mut chunk).await?,
+        };
         if read == 0 {
             return Err("the language server closed stdout".to_owned());
         }

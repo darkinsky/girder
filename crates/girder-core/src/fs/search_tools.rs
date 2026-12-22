@@ -36,18 +36,20 @@ fn has_rg() -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("rg").is_file()))
 }
 
-fn resolve_search_root(
+async fn resolve_search_root(
     args: &Value,
     base: &Path,
     workspace: &Path,
     allow_outside: bool,
 ) -> Result<PathBuf, String> {
+    let workspace = crate::e2b::tool_io::execution_path(workspace);
+    let base = crate::e2b::tool_io::execution_path(base);
     match args.get("path") {
         None | Some(Value::Null) => {
-            if crate::workspace::path::contains(workspace, base) {
-                Ok(base.to_path_buf())
+            if crate::workspace::path::contains(&workspace, &base) {
+                Ok(base)
             } else {
-                Ok(workspace.to_path_buf())
+                Ok(workspace)
             }
         }
         Some(Value::String(raw)) => {
@@ -55,15 +57,17 @@ fn resolve_search_root(
                 return Err("`path` must not be empty".to_owned());
             }
             let lexical = crate::workspace::path::normalize(&crate::workspace::path::resolve(
-                Some(base),
+                Some(&base),
                 raw,
             ));
-            if !allow_outside && !crate::workspace::path::contains(workspace, &lexical) {
+            if !allow_outside && !crate::workspace::path::contains(&workspace, &lexical) {
                 return Err(format!("`path` = `{raw}` is outside the workspace"));
             }
-            if !allow_outside
+            if !allow_outside && crate::e2b::host::e2b_active() {
+                crate::e2b::tool_io::assert_search_contained(&workspace, &lexical, raw).await?;
+            } else if !allow_outside
                 && let (Ok(root), Ok(real)) = (
-                    std::fs::canonicalize(workspace),
+                    std::fs::canonicalize(&workspace),
                     std::fs::canonicalize(&lexical),
                 )
                 && !crate::workspace::path::contains(&root, &real)
@@ -79,6 +83,7 @@ fn resolve_search_root(
 /// Builds the `glob` tool.
 #[must_use]
 pub fn glob_tool(workspace: PathBuf) -> ToolDefinition {
+    crate::e2b::host::remember_host_workspace(&workspace);
     ToolDefinition::new(
         "glob",
         "Finds files whose path matches a glob pattern, sorted by modification time",
@@ -100,14 +105,14 @@ pub fn glob_tool(workspace: PathBuf) -> ToolDefinition {
             let workspace = ctx.workspace_root(&workspace).to_path_buf();
             let base = ctx.path_base(&workspace).to_path_buf();
             let allow_outside = ctx.allows_outside_workspace();
-            Box::pin(async move { Ok(glob(&args, &base, &workspace, allow_outside)) })
+            Box::pin(async move { Ok(glob(&args, &base, &workspace, allow_outside).await) })
         }),
     )
     .concurrency_safe()
     .with_call_kind(crate::core::presentation::CallKind::Search)
 }
 
-fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
+async fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
     let pattern = args
         .get("pattern")
         .and_then(Value::as_str)
@@ -115,24 +120,40 @@ fn glob(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> Too
     if pattern.trim().is_empty() {
         return ToolResult::error("`pattern` is required");
     }
-    let root = match resolve_search_root(args, base, workspace, allow_outside) {
+    let workspace = crate::e2b::tool_io::execution_path(workspace);
+    let root = match resolve_search_root(args, base, &workspace, allow_outside).await {
         Ok(root) => root,
         Err(error) => return ToolResult::error(error),
     };
     let root_str = root.display().to_string();
 
-    if !root.exists() {
+    let root_exists = if crate::e2b::host::e2b_active() {
+        crate::e2b::tool_io::exists(&root).await
+    } else {
+        root.exists()
+    };
+    if !root_exists {
         return ToolResult::error(format!("search path `{root_str}` does not exist"));
     }
 
     let boundary = if allow_outside {
         None
+    } else if crate::e2b::host::e2b_active() {
+        Some(crate::e2b::tool_io::sandbox_boundary(&workspace).await)
     } else {
-        Some(std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()))
+        Some(std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone()))
     };
 
-    let mut matched = run_rg_glob(&root, pattern, boundary.as_deref())
-        .unwrap_or_else(|| fallback_glob(&root, pattern, boundary.as_deref()));
+    let mut matched = if crate::e2b::host::e2b_active() {
+        match run_rg_glob_sandbox(&root, pattern, boundary.as_deref()).await {
+            Ok(Some(found)) => found,
+            Ok(None) => fallback_glob_sandbox(&root, pattern, boundary.as_deref()).await,
+            Err(error) => return ToolResult::error(error),
+        }
+    } else {
+        run_rg_glob(&root, pattern, boundary.as_deref())
+            .unwrap_or_else(|| fallback_glob(&root, pattern, boundary.as_deref()))
+    };
 
     // Sort newest modified first (when rg wasn't used or to guarantee deterministic tie-breaking).
     matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -335,7 +356,7 @@ fn walk_files(
     }
 }
 
-fn validate_include_glob(raw: &str) -> Result<Option<&str>, String> {
+pub(crate) fn validate_include_glob(raw: &str) -> Result<Option<&str>, String> {
     if raw.is_empty() {
         return Ok(None);
     }
@@ -364,6 +385,7 @@ fn validate_include_glob(raw: &str) -> Result<Option<&str>, String> {
 /// Builds the `grep` tool.
 #[must_use]
 pub fn grep_tool(workspace: PathBuf) -> ToolDefinition {
+    crate::e2b::host::remember_host_workspace(&workspace);
     ToolDefinition::new(
         "grep",
         "Searches file contents using a regular expression pattern (case-sensitive by default)",
@@ -380,7 +402,7 @@ pub fn grep_tool(workspace: PathBuf) -> ToolDefinition {
             let workspace = ctx.workspace_root(&workspace).to_path_buf();
             let base = ctx.path_base(&workspace).to_path_buf();
             let allow_outside = ctx.allows_outside_workspace();
-            Box::pin(async move { Ok(grep(&args, &base, &workspace, allow_outside)) })
+            Box::pin(async move { Ok(grep(&args, &base, &workspace, allow_outside).await) })
         }),
     )
     .concurrency_safe()
@@ -393,7 +415,7 @@ struct GrepMatch {
     line: String,
 }
 
-fn grep(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
+async fn grep(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> ToolResult {
     // Upstream only rejects length 0; whitespace-only regex patterns are allowed.
     let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
         return ToolResult::error("`pattern` is required");
@@ -411,24 +433,43 @@ fn grep(args: &Value, base: &Path, workspace: &Path, allow_outside: bool) -> Too
         Some(_) => return ToolResult::error("`include` must be a string"),
     };
 
-    let root = match resolve_search_root(args, base, workspace, allow_outside) {
+    let workspace = crate::e2b::tool_io::execution_path(workspace);
+    let root = match resolve_search_root(args, base, &workspace, allow_outside).await {
         Ok(root) => root,
         Err(error) => return ToolResult::error(error),
     };
-    if !root.exists() {
+    let root_exists = if crate::e2b::host::e2b_active() {
+        crate::e2b::tool_io::exists(&root).await
+    } else {
+        root.exists()
+    };
+    if !root_exists {
         return ToolResult::error(format!("search path `{}` does not exist", root.display()));
     }
 
     let boundary = if allow_outside {
         None
+    } else if crate::e2b::host::e2b_active() {
+        Some(crate::e2b::tool_io::sandbox_boundary(&workspace).await)
     } else {
-        Some(std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()))
+        Some(std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone()))
     };
 
-    let (matches, truncated) = match run_rg_grep(&root, pattern, include, boundary.as_deref()) {
-        Ok(Some(res)) => res,
-        Ok(None) => fallback_grep(&root, workspace, pattern, include, boundary.as_deref()),
-        Err(error) => return ToolResult::error(error),
+    let (matches, truncated) = if crate::e2b::host::e2b_active() {
+        match run_rg_grep_sandbox(&root, pattern, include, boundary.as_deref()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => {
+                fallback_grep_sandbox(&root, &workspace, pattern, include, boundary.as_deref())
+                    .await
+            }
+            Err(error) => return ToolResult::error(error),
+        }
+    } else {
+        match run_rg_grep(&root, pattern, include, boundary.as_deref()) {
+            Ok(Some(res)) => res,
+            Ok(None) => fallback_grep(&root, &workspace, pattern, include, boundary.as_deref()),
+            Err(error) => return ToolResult::error(error),
+        }
     };
 
     if matches.is_empty() {
@@ -612,4 +653,259 @@ fn fallback_grep(
     }
 
     (matches, truncated)
+}
+
+async fn run_rg_glob_sandbox(
+    root: &Path,
+    pattern: &str,
+    boundary: Option<&Path>,
+) -> Result<Option<Vec<(PathBuf, u128)>>, String> {
+    let mut command = String::from("rg --files --sort=modified --no-ignore --hidden");
+    for vcs in VCS_DIRS {
+        command.push_str(" --glob ");
+        command.push_str(&crate::e2b::quote_e2b_shell_arg(&format!("!{vcs}")));
+        command.push_str(" --glob ");
+        command.push_str(&crate::e2b::quote_e2b_shell_arg(&format!("!{vcs}/**")));
+    }
+    command.push_str(" --glob ");
+    command.push_str(&crate::e2b::quote_e2b_shell_arg(pattern));
+    command.push_str(" .");
+    let (code, stdout, stderr) = crate::e2b::tool_io::run_search(&command, root).await?;
+    if code == Some(2) {
+        let text = stderr.trim();
+        return Err(if text.is_empty() {
+            "invalid glob pattern".to_owned()
+        } else {
+            text.to_owned()
+        });
+    }
+    if code != Some(0) && code != Some(1) {
+        return Ok(None);
+    }
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        let path = root.join(rel);
+        if let Some(bound) = boundary {
+            let real = crate::e2b::tool_io::sandbox_real(&path).await;
+            if !crate::workspace::path::contains(bound, &real) {
+                continue;
+            }
+        }
+        let mtime = crate::e2b::tool_io::mtime_nanos(&path).await;
+        results.push((path, mtime));
+    }
+    Ok(Some(results))
+}
+
+async fn fallback_glob_sandbox(
+    root: &Path,
+    pattern: &str,
+    boundary: Option<&Path>,
+) -> Vec<(PathBuf, u128)> {
+    let patterns = expand_braces(&pattern.replace('\\', "/"));
+    let mut found = Vec::new();
+    walk_files_sandbox(root, 0, boundary, &mut |path| {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if patterns.iter().any(|pat| {
+            if pat.contains('/') {
+                glob_match_path(pat, &rel)
+            } else {
+                glob_match_segment(pat, &name)
+            }
+        }) {
+            found.push((path.to_path_buf(), 0));
+        }
+    })
+    .await;
+    for item in &mut found {
+        item.1 = crate::e2b::tool_io::mtime_nanos(&item.0).await;
+    }
+    found
+}
+
+async fn run_rg_grep_sandbox(
+    root: &Path,
+    pattern: &str,
+    include: Option<&str>,
+    boundary: Option<&Path>,
+) -> Result<Option<(Vec<GrepMatch>, bool)>, String> {
+    let mut command = String::from("rg --json --no-ignore --hidden");
+    for vcs in VCS_DIRS {
+        command.push_str(" --glob ");
+        command.push_str(&crate::e2b::quote_e2b_shell_arg(&format!("!{vcs}")));
+        command.push_str(" --glob ");
+        command.push_str(&crate::e2b::quote_e2b_shell_arg(&format!("!{vcs}/**")));
+    }
+    if let Some(inc) = include {
+        command.push_str(" --glob ");
+        command.push_str(&crate::e2b::quote_e2b_shell_arg(inc));
+    }
+    command.push_str(" --regexp ");
+    command.push_str(&crate::e2b::quote_e2b_shell_arg(pattern));
+    command.push(' ');
+    command.push_str(&crate::e2b::quote_e2b_shell_arg(&root.to_string_lossy()));
+    let (code, stdout, stderr) = crate::e2b::tool_io::run_command(&command).await?;
+    if code == Some(2) {
+        let text = stderr.trim();
+        return Err(if text.is_empty() {
+            "invalid regex pattern".to_owned()
+        } else {
+            text.to_owned()
+        });
+    }
+    if code != Some(0) && code != Some(1) {
+        return Ok(None);
+    }
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for raw in stdout.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) != Some("match") {
+            continue;
+        }
+        let Some(data) = event.get("data") else {
+            continue;
+        };
+        let Some(file_str) = data
+            .get("path")
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let file_path = PathBuf::from(file_str);
+        if let Some(bound) = boundary {
+            let real = crate::e2b::tool_io::sandbox_real(&file_path).await;
+            if !crate::workspace::path::contains(bound, &real) {
+                continue;
+            }
+        }
+        let line_number =
+            usize::try_from(data.get("line_number").and_then(Value::as_u64).unwrap_or(1))
+                .unwrap_or(1);
+        let line_text = data
+            .get("lines")
+            .and_then(|l| l.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches.len() >= GREP_MAX_RESULTS {
+            truncated = true;
+            break;
+        }
+        matches.push(GrepMatch {
+            path: crate::workspace::path::display(Some(root), &file_path),
+            line_number,
+            line: truncate_preview(line_text),
+        });
+    }
+    Ok(Some((matches, truncated)))
+}
+
+async fn fallback_grep_sandbox(
+    root: &Path,
+    workspace: &Path,
+    pattern: &str,
+    include: Option<&str>,
+    boundary: Option<&Path>,
+) -> (Vec<GrepMatch>, bool) {
+    let include_pats = include.map(|s| expand_braces(&s.replace('\\', "/")));
+    let mut files = Vec::new();
+    if crate::e2b::tool_io::is_dir(root).await {
+        walk_files_sandbox(root, 0, boundary, &mut |path| {
+            files.push(path.to_path_buf());
+        })
+        .await;
+    } else {
+        files.push(root.to_path_buf());
+    }
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for path in files {
+        if truncated {
+            break;
+        }
+        if let Some(pats) = &include_pats {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !pats.iter().any(|p| {
+                if p.contains('/') {
+                    glob_match_path(p, &rel)
+                } else {
+                    glob_match_segment(p, &name)
+                }
+            }) {
+                continue;
+            }
+        }
+        let Ok(text) = crate::e2b::tool_io::read_to_string(&path).await else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                if matches.len() >= GREP_MAX_RESULTS {
+                    truncated = true;
+                    break;
+                }
+                matches.push(GrepMatch {
+                    path: crate::workspace::path::display(Some(workspace), &path),
+                    line_number: idx + 1,
+                    line: truncate_preview(line),
+                });
+            }
+        }
+    }
+    (matches, truncated)
+}
+
+async fn walk_files_sandbox(
+    directory: &Path,
+    depth: usize,
+    boundary: Option<&Path>,
+    visit: &mut (dyn FnMut(&Path) + Send),
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(names) = crate::e2b::tool_io::list_dir(directory).await else {
+        return;
+    };
+    for name in names {
+        if is_vcs_dir(&name) {
+            continue;
+        }
+        let path = directory.join(&name);
+        let real = crate::e2b::tool_io::sandbox_real(&path).await;
+        if let Some(bound) = boundary
+            && !crate::workspace::path::contains(bound, &real)
+        {
+            continue;
+        }
+        if crate::e2b::tool_io::is_dir(&path).await {
+            Box::pin(walk_files_sandbox(&path, depth + 1, boundary, visit)).await;
+        } else if crate::e2b::tool_io::exists(&path).await {
+            visit(&path);
+        }
+    }
 }

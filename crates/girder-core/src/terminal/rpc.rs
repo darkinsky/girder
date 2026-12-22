@@ -207,7 +207,7 @@ pub fn register_terminal_methods_with_sessions(
     });
 
     registry.register(NAMESPACE, METHOD_SHELLS, move |_call: RemoteCall| {
-        Box::pin(async move { Ok(crate::terminal::rpc_extra::shells_array()) })
+        Box::pin(async move { Ok(crate::terminal::rpc_extra::shells_array().await) })
     });
 
     let env_sessions = sessions;
@@ -567,18 +567,49 @@ async fn create(
     spec = spec.with_size(size).with_max_bytes(max_bytes);
 
     let requested_shell = inner.shell_path.or(inner.shell);
+    let e2b = girder_core::e2b::host::e2b_active();
     let shell_meta = if let Some(ref shell_path) = requested_shell {
-        spec = spec.with_shell(shell_path.clone());
-        let name = std::path::Path::new(shell_path)
+        let resolved = if e2b {
+            crate::terminal::rpc_extra::resolve_shell_for_execution(shell_path)
+                .await
+                .ok_or_else(|| {
+                    RemoteError::Failed(format!(
+                        "Selected shell is not available in this execution environment: `{shell_path}`"
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            shell_path.clone()
+        };
+        spec = spec.with_shell(resolved.clone());
+        let name = std::path::Path::new(&resolved)
             .file_name()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .unwrap_or("sh")
             .to_owned();
         crate::terminal::ShellMetadata {
-            path: shell_path.clone(),
+            path: resolved,
             args: Vec::new(),
             name,
+        }
+    } else if e2b {
+        let Some(first) = crate::terminal::rpc_extra::discover_shells_for_execution()
+            .await
+            .into_iter()
+            .next()
+        else {
+            return Err(RemoteError::Failed(
+                "no shell is available in this execution environment".to_owned(),
+            ));
+        };
+        let path = first.path.to_string_lossy().into_owned();
+        spec = spec.with_shell(path.clone());
+        crate::terminal::ShellMetadata {
+            path,
+            args: Vec::new(),
+            name: first.name,
         }
     } else if let Some(first) = crate::terminal::rpc_extra::discover_shells(
         &std::env::var("SHELL")

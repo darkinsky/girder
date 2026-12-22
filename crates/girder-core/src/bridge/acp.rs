@@ -289,6 +289,10 @@ impl Server {
                 children.drain_descendants(id);
             }
         }
+        *self
+            .notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// A bridge whose admitted prompts run on `provider`.
@@ -1533,6 +1537,7 @@ fn register_productive_tools(
         tools.register(crate::search_tool(web));
     }
     tools.register(crate::todo_tool(workspace.join(".girder-todos.json")));
+    crate::e2b_overlay_tools(tools, workspace);
 }
 
 /// Upstream `turnEndToStopReason`, for the endings this loop actually records.
@@ -1551,6 +1556,9 @@ fn stop_reason(reason: &crate::TurnEndReason) -> &'static str {
 }
 
 fn workspace_cwd(params: &Value) -> Result<String, Fault> {
+    if let Some(world) = crate::e2b::host::current_world_blocking() {
+        return Ok(world.mount.runtime.cwd().to_owned());
+    }
     let cwd = absolute_cwd(params.get("cwd").and_then(Value::as_str))?;
     match params.get("additionalDirectories") {
         None | Some(Value::Null) => Ok(cwd),
@@ -2563,6 +2571,11 @@ fn listable_stored(stored: &StoredSession) -> bool {
 }
 
 fn canonical_cwd(raw: &str) -> String {
+    if crate::e2b::host::e2b_active() {
+        return crate::e2b::tool_io::session_cwd_spelling(Path::new(raw))
+            .to_string_lossy()
+            .into_owned();
+    }
     match std::fs::canonicalize(raw) {
         Ok(path) => path.to_string_lossy().into_owned(),
         Err(_) => lexical_absolute(raw),
@@ -2570,6 +2583,9 @@ fn canonical_cwd(raw: &str) -> String {
 }
 
 fn same_directory(left: &str, right: &str) -> bool {
+    if crate::e2b::host::e2b_active() {
+        return lexical_absolute(left) == lexical_absolute(right);
+    }
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => lexical_absolute(left) == lexical_absolute(right),

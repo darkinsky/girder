@@ -182,7 +182,23 @@ pub struct Environment {
 /// — and it means "offer the user a text field", not "this call failed".
 #[must_use]
 pub fn detect_shells() -> Vec<Shell> {
+    if girder_core::e2b::host::e2b_active() {
+        return girder_core::e2b::host::block_on(async { sandbox_shells().await });
+    }
     shells_from(Path::new(SHELLS_FILE), process_shell().as_deref())
+}
+
+async fn sandbox_shells() -> Vec<Shell> {
+    let discovered = girder_core::discover_shells_for_execution().await;
+    discovered
+        .into_iter()
+        .enumerate()
+        .map(|(index, shell)| Shell {
+            path: shell.path.to_string_lossy().into_owned(),
+            name: shell.name,
+            is_default: index == 0,
+        })
+        .collect()
 }
 
 /// Probes the environment a client renders a terminal in.

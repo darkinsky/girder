@@ -11,7 +11,9 @@ use std::sync::Arc;
 use crate::core::events::EventBus;
 use crate::session::Session;
 
-pub use files::{SessionFileError, cwd_from_events, resolve_session_regular_file};
+pub use files::{
+    SessionFileError, cwd_from_events, resolve_session_regular_file, session_regular_file_size,
+};
 pub use live::{
     LiveSession, eligible_cwd, forget_live_session, live_session, note_live_cwd,
     register_live_session,

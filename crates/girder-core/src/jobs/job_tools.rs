@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::core::tools::{ToolDefinition, ToolResult, ToolRunContext};
-use crate::jobs::{Job, JobError, JobId, JobRegistry, spawn_job_owned};
+use crate::jobs::{Channel, Job, JobError, JobId, JobRegistry, spawn_job_owned, wait_for_stop};
 use crate::shell::exec::{ExecOptions, prepare_spawn};
 
 const KIND: &str = "shell";
@@ -54,7 +54,7 @@ fn job_detail_text(job: &Job) -> Option<String> {
 }
 
 /// Spawns a shell background job owned by the calling agent (used by `bash` / `pwsh` `run_in_background`).
-pub(crate) fn spawn_background_shell_job(
+pub(crate) async fn spawn_background_shell_job(
     registry: &Arc<JobRegistry>,
     program: &str,
     program_args: &[String],
@@ -63,6 +63,18 @@ pub(crate) fn spawn_background_shell_job(
     owner: Option<&str>,
 ) -> Result<JobId, String> {
     let id = next_id().ok_or_else(|| "could not allocate a job id".to_owned())?;
+    if crate::e2b::host::e2b_active() {
+        return spawn_e2b_background_job(
+            registry,
+            id,
+            program,
+            program_args,
+            label,
+            options,
+            owner,
+        )
+        .await;
+    }
     let options = prepare_spawn(program, program_args, options)
         .map_err(|error| error.to_string())?
         .with_timeout(Duration::from_secs(JOB_TIMEOUT_SECONDS));
@@ -76,6 +88,129 @@ pub(crate) fn spawn_background_shell_job(
     )
     .map(|_handle| id)
     .map_err(|error| format!("cannot start background job: {error}"))
+}
+
+async fn spawn_e2b_background_job(
+    registry: &Arc<JobRegistry>,
+    id: JobId,
+    program: &str,
+    program_args: &[String],
+    label: &str,
+    options: &ExecOptions,
+    owner: Option<&str>,
+) -> Result<JobId, String> {
+    let cwd = options
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from("/home/user/workspace"));
+    let cwd = crate::e2b::tool_io::execution_path(&cwd);
+    let resolved = if program.starts_with('/') {
+        program.to_owned()
+    } else {
+        crate::e2b::tool_io::resolve_executable(program).await?
+    };
+    let mut argv = vec![resolved];
+    argv.extend(program_args.iter().cloned());
+    registry
+        .register_owned(&id, KIND, label_for(label), owner)
+        .map_err(|error| format!("cannot start background job: {error}"))?;
+    registry.forget_settled(crate::jobs::SETTLED_KEPT);
+    let handle = match crate::e2b::tool_io::spawn_argv(argv, &cwd).await {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = registry.fail(id.as_str(), None, now_millis());
+            return Err(format!("cannot start background job: {error}"));
+        }
+    };
+    let registry = Arc::clone(registry);
+    let id_for_task = id.clone();
+    tokio::spawn(async move {
+        drive_e2b_job(registry, id_for_task, handle).await;
+    });
+    Ok(id)
+}
+
+async fn drive_e2b_job(
+    registry: Arc<JobRegistry>,
+    id: JobId,
+    handle: crate::e2b::subprocess::SpawnHandle,
+) {
+    let mut stdout_seen = 0usize;
+    let mut stderr_seen = 0usize;
+    loop {
+        append_new_output(&registry, &id, &handle, &mut stdout_seen, &mut stderr_seen).await;
+        if registry
+            .get(id.as_str())
+            .is_ok_and(|job| job.status == crate::jobs::Status::Stopping)
+        {
+            let _ = handle.terminate().await;
+            let _ = handle.wait().await;
+            append_new_output(&registry, &id, &handle, &mut stdout_seen, &mut stderr_seen).await;
+            let _ = registry.confirm_killed(id.as_str(), now_millis());
+            return;
+        }
+        tokio::select! {
+            () = wait_for_stop(&registry, &id) => {
+                let _ = handle.terminate().await;
+                let _ = handle.wait().await;
+                append_new_output(&registry, &id, &handle, &mut stdout_seen, &mut stderr_seen).await;
+                let _ = registry.confirm_killed(id.as_str(), now_millis());
+                return;
+            }
+            waited = handle.wait() => {
+                append_new_output(&registry, &id, &handle, &mut stdout_seen, &mut stderr_seen).await;
+                let requested_stop = registry
+                    .get(id.as_str())
+                    .is_ok_and(|job| job.status == crate::jobs::Status::Stopping);
+                if requested_stop {
+                    let _ = registry.confirm_killed(id.as_str(), now_millis());
+                } else {
+                    match waited {
+                        Ok(Some(0)) => {
+                            let _ = registry.complete(id.as_str(), 0, now_millis());
+                        }
+                        Ok(Some(code)) => {
+                            let _ = registry.fail(id.as_str(), Some(code), now_millis());
+                        }
+                        Ok(None) | Err(_) => {
+                            let _ = registry.fail(id.as_str(), None, now_millis());
+                        }
+                    }
+                }
+                return;
+            }
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+}
+
+async fn append_new_output(
+    registry: &JobRegistry,
+    id: &JobId,
+    handle: &crate::e2b::subprocess::SpawnHandle,
+    stdout_seen: &mut usize,
+    stderr_seen: &mut usize,
+) {
+    let stdout = handle.stdout().await;
+    if stdout.len() > *stdout_seen {
+        let chunk = String::from_utf8_lossy(&stdout[*stdout_seen..]).into_owned();
+        *stdout_seen = stdout.len();
+        let _ = registry.append(id.as_str(), chunk, Channel::Stdout);
+    }
+    let stderr = handle.stderr().await;
+    if stderr.len() > *stderr_seen {
+        let chunk = String::from_utf8_lossy(&stderr[*stderr_seen..]).into_owned();
+        *stderr_seen = stderr.len();
+        let _ = registry.append(id.as_str(), chunk, Channel::Stderr);
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// Builds the `job_list` tool.

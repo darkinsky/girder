@@ -264,6 +264,12 @@ impl Transport for Subprocess {
         let child_slot = std::sync::Arc::clone(&self.child);
         let next_id = std::sync::Arc::clone(&self.next_id);
         Box::pin(async move {
+            if crate::e2b::host::e2b_active() {
+                return Err(McpError::Transport {
+                    name: program.clone(),
+                    reason: "MCP stdio cannot start a Host process when E2B is selected".to_owned(),
+                });
+            }
             let mut command = Command::new(&program);
             command
                 .args(&arguments)

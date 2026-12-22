@@ -23,7 +23,12 @@ pub fn is_inside(root: &Path, path: &Path) -> bool {
 /// Canonical spellings of the temporary directories a workspace-write sandbox grants.
 pub async fn temporary_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for root in [PathBuf::from("/tmp"), std::env::temp_dir()] {
+    let candidates = if crate::e2b::host::e2b_active() {
+        vec![PathBuf::from("/tmp")]
+    } else {
+        vec![PathBuf::from("/tmp"), std::env::temp_dir()]
+    };
+    for root in candidates {
         if !roots.iter().any(|existing| existing == &root) {
             roots.push(root.clone());
         }
@@ -37,6 +42,49 @@ pub async fn temporary_roots() -> Vec<PathBuf> {
 
 /// Symlink-resolved path. A missing path is resolved through its nearest existing ancestor.
 pub async fn canonical_path(path: &Path) -> PathBuf {
+    if crate::e2b::host::e2b_active() {
+        return canonical_e2b_path(path).await;
+    }
+    canonical_host_path(path).await
+}
+
+async fn canonical_e2b_path(path: &Path) -> PathBuf {
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return path.to_path_buf();
+    };
+    let mut missing = Vec::new();
+    let mut head = path.to_path_buf();
+    loop {
+        let spelled = head.to_string_lossy();
+        match world.mount.fs.lstat(&spelled, None).await {
+            Ok(Some(_)) => {
+                let resolved = match world.mount.fs.resolve_target(&spelled, None).await {
+                    Ok(target) => PathBuf::from(crate::e2b::E2BFileSystem::process_path(&target)),
+                    Err(_) => head.clone(),
+                };
+                let mut out = resolved;
+                for part in missing.iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            _ => {
+                let Some(parent) = head.parent() else {
+                    return path.to_path_buf();
+                };
+                if parent == head {
+                    return path.to_path_buf();
+                }
+                if let Some(name) = head.file_name() {
+                    missing.push(name.to_os_string());
+                }
+                head = parent.to_path_buf();
+            }
+        }
+    }
+}
+
+async fn canonical_host_path(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut head = path.to_path_buf();
     loop {

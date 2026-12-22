@@ -29,22 +29,31 @@ pub async fn capture_file(
     directory: &Path,
     max_bytes: u64,
 ) -> Result<Option<Capture>, String> {
-    let metadata = match tokio::fs::symlink_metadata(absolute).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some(Capture::Absent));
+    let bytes = if crate::e2b::host::e2b_active() {
+        match capture_e2b_bytes(absolute, max_bytes).await? {
+            E2bCapture::Absent => return Ok(Some(Capture::Absent)),
+            E2bCapture::Skip => return Ok(None),
+            E2bCapture::Oversized => return Ok(Some(Capture::Oversized)),
+            E2bCapture::Bytes(bytes) => bytes,
         }
-        Err(error) => return Err(error.to_string()),
-    };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let bytes = match tokio::fs::read(absolute).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some(Capture::Absent));
+    } else {
+        let metadata = match tokio::fs::symlink_metadata(absolute).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(Capture::Absent));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if !metadata.is_file() {
+            return Ok(None);
         }
-        Err(error) => return Err(error.to_string()),
+        match tokio::fs::read(absolute).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(Capture::Absent));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
     };
     if bytes.len() as u64 > max_bytes {
         return Ok(Some(Capture::Oversized));
@@ -75,6 +84,51 @@ pub async fn capture_file(
         file,
         binary: bytes[..probe].contains(&0),
     }))
+}
+
+enum E2bCapture {
+    Absent,
+    Skip,
+    Oversized,
+    Bytes(Vec<u8>),
+}
+
+async fn capture_e2b_bytes(absolute: &Path, max_bytes: u64) -> Result<E2bCapture, String> {
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return Err("E2B filesystem is unavailable".to_owned());
+    };
+    let spelled = absolute.to_string_lossy();
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(info) = listed else {
+        return Ok(E2bCapture::Absent);
+    };
+    if info.file_type != crate::fs::FsType::File {
+        return Ok(E2bCapture::Skip);
+    }
+    if info.size > max_bytes {
+        return Ok(E2bCapture::Oversized);
+    }
+    match crate::e2b::host::sandbox_read_bytes(&spelled, max_bytes).await {
+        Ok(bytes) => Ok(E2bCapture::Bytes(bytes)),
+        Err(_) => {
+            let again = world
+                .mount
+                .fs
+                .lstat(&spelled, None)
+                .await
+                .map_err(|error| error.to_string())?;
+            if again.is_none() {
+                Ok(E2bCapture::Absent)
+            } else {
+                Err(format!("cannot read `{spelled}` from the sandbox"))
+            }
+        }
+    }
 }
 
 /// Whether two captures are known to hold the same content.

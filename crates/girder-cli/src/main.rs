@@ -67,6 +67,14 @@ struct Cli {
     #[arg(long, default_value = "bash")]
     tool: String,
 
+    /// Select the E2B remote execution world (`dsh-e2b` + fs + subprocess).
+    ///
+    /// Default remains local. A present `E2B_API_KEY` alone does **not** select E2B.
+    /// Equivalent env: `GIRDER_E2B=1`. When selected, missing key / relative cwd / bad timeout
+    /// fail startup before tools run.
+    #[arg(long, global = true)]
+    e2b: bool,
+
     /// How many nested subagent delegations are allowed.
     #[arg(long, default_value_t = 2)]
     max_depth: u32,
@@ -231,6 +239,7 @@ async fn main() -> Result<()> {
     // The result is discarded here: this call exists so a malformed route fails *any* mode's
     // startup, including `serve`, which never builds a loop context to put routes on.
     validate_subagent_models(&cli.subagent_models)?;
+    install_e2b_if_selected(cli.e2b).await?;
 
     let mode = match (cli.command.take(), cli.prompt.clone()) {
         (
@@ -306,6 +315,9 @@ async fn main() -> Result<()> {
         (None, None) => {
             use clap::CommandFactory as _;
             Cli::command().print_help()?;
+            girder_core::e2b_dispose_installed()
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
             return Ok(());
         }
     };
@@ -400,6 +412,9 @@ async fn main() -> Result<()> {
                     girder_core::bridge::serve_acp_stdio_persistent(sessions).context("acp")?;
                 }
             }
+            girder_core::e2b_dispose_installed()
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
             return Ok(());
         }
         Mode::Sdk => {
@@ -445,6 +460,9 @@ async fn main() -> Result<()> {
                     .context("sdk")?;
                 }
             }
+            girder_core::e2b_dispose_installed()
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
             return Ok(());
         }
         Mode::Prompt(_) | Mode::Serve { .. } | Mode::Plugin(_) | Mode::TypertGenerate { .. } => {}
@@ -457,10 +475,16 @@ async fn main() -> Result<()> {
     match mode {
         Mode::Plugin(spec) => {
             explain_spec(&spec)?;
+            girder_core::e2b_dispose_installed()
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
             return Ok(());
         }
         Mode::TypertGenerate { out } => {
             generate_typert(out.as_deref())?;
+            girder_core::e2b_dispose_installed()
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
             return Ok(());
         }
         Mode::Serve {
@@ -796,7 +820,9 @@ fn register_terminal_surface(
     workspace: std::path::PathBuf,
 ) {
     let launcher: Arc<dyn girder_core::TerminalLauncher> =
-        Arc::new(girder_core::LocalLauncher::new());
+        girder_core::e2b::host::current_world_blocking()
+            .map(|world| world.terminal_launcher())
+            .unwrap_or_else(|| Arc::new(girder_core::LocalLauncher::new()));
     let terminals = Arc::new(girder_core::TerminalRegistry::new());
     girder_core::register_terminal_rpc_methods_with_sessions(
         remote,
@@ -1209,7 +1235,9 @@ async fn serve(
     let provider = build_provider_with_lookup(&cli, |name| {
         lookup_credential(local_credentials.as_deref(), name)
     });
-    let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let workspace = girder_core::e2b_execution_cwd(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    );
 
     let live_schedules = Arc::new(
         match std::env::var("GIRDER_SESSION_SQLITE") {
@@ -1427,7 +1455,10 @@ async fn serve(
         });
     girder_core::register_workspace_methods(&mut remote, &workspaces);
     // Browsing a workspace: the same filesystem the tools use, so a client sees what a model sees.
-    let fs: Arc<dyn girder_core::FileSystem> = Arc::new(girder_core::LocalFileSystem);
+    let fs: Arc<dyn girder_core::FileSystem> = girder_core::e2b_current_world()
+        .await
+        .map(|world| world.filesystem())
+        .unwrap_or_else(|| Arc::new(girder_core::LocalFileSystem));
     let presets = web
         .presets
         .clone()
@@ -1632,7 +1663,9 @@ async fn serve(
     girder_core::deliverables::ensure_host(bus.as_ref()).await;
     let serve_result = girder_rpc::serve_server(listener, rpc_server, cancel).await;
     cordis.dispose().await;
+    let dispose_result = girder_core::e2b_dispose_installed().await;
     serve_result?;
+    dispose_result.map_err(|error| anyhow::anyhow!(error))?;
     Ok(())
 }
 
@@ -1676,6 +1709,13 @@ fn sdk_session_catalog() -> std::sync::Arc<dyn girder_core::SessionCatalog> {
         return std::sync::Arc::new(catalog);
     }
     std::sync::Arc::new(girder_core::DirectoryCatalog::new(sessions_root()))
+}
+
+pub(crate) async fn install_e2b_if_selected(flag: bool) -> Result<()> {
+    match girder_core::e2b_install_from_cli(flag).await {
+        Ok(_) => Ok(()),
+        Err(error) => anyhow::bail!("{error}"),
+    }
 }
 
 fn sessions_root() -> std::path::PathBuf {
@@ -1784,13 +1824,18 @@ fn register_tools_with_bus(
 )> {
     // Persistent bash carries cwd/env across foreground, unconfined calls — matching DSH
     // `tool-bash-persistent`. Start failure falls back to one-shot bash rather than refusing boot.
-    let persistent_bash = match girder_core::PersistentShell::start(
-        girder_core::PersistentShellConfig::new(workspace),
-    ) {
-        Ok(shell) => Some(Arc::new(tokio::sync::Mutex::new(shell))),
-        Err(error) => {
-            eprintln!("warning: persistent bash unavailable ({error}); using one-shot bash");
-            None
+    // E2B owns the execution world, so a local persistent shell must not start.
+    let persistent_bash = if girder_core::e2b::host::current_world_blocking().is_some() {
+        None
+    } else {
+        match girder_core::PersistentShell::start(girder_core::PersistentShellConfig::new(
+            workspace,
+        )) {
+            Ok(shell) => Some(Arc::new(tokio::sync::Mutex::new(shell))),
+            Err(error) => {
+                eprintln!("warning: persistent bash unavailable ({error}); using one-shot bash");
+                None
+            }
         }
     };
     tools.register(girder_core::bash_tool_with_persistent_shell(
@@ -1807,6 +1852,7 @@ fn register_tools_with_bus(
     tools.register(girder_core::patch_tool(workspace.to_path_buf()));
     tools.register(girder_core::glob_tool(workspace.to_path_buf()));
     tools.register(girder_core::grep_tool(workspace.to_path_buf()));
+    girder_core::e2b_overlay_tools(tools, workspace.to_path_buf());
     let image_store = Arc::new(girder_core::AttachmentFileStore::open(
         girder_core::attachment::file::environment_root(),
     )?);
@@ -1855,20 +1901,30 @@ fn register_tools_with_bus(
     ));
     let teams = Arc::new(girder_core::team::tools::TeamSessions::new());
     girder_core::team::tools::register_team_tools(tools, &teams);
+    girder_core::e2b_overlay_tools(tools, workspace.to_path_buf());
     Ok((directory, plans, teams))
 }
 
 /// The directory a session starts in, shared by the tool and the loop.
 ///
 /// Absolute, because a relative fallback would resolve against whatever directory the process
-/// happened to have. Canonical when the path exists, so a later `cd` compares the same spelling.
+/// happened to have. Local sessions canonicalize when the path exists. E2B keeps the remote spelling.
 fn session_directory(
     workspace: &std::path::Path,
 ) -> Option<Arc<tokio::sync::Mutex<girder_core::shell::working_dir::WorkingDirectory>>> {
-    let absolute = match workspace.canonicalize() {
-        Ok(path) => path,
-        Err(_) if workspace.is_absolute() => workspace.to_path_buf(),
-        Err(_) => return None,
+    let absolute = if girder_core::e2b::host::e2b_active() {
+        let spelled = girder_core::e2b::tool_io::session_cwd_spelling(workspace);
+        if spelled.is_absolute() {
+            spelled
+        } else {
+            return None;
+        }
+    } else {
+        match workspace.canonicalize() {
+            Ok(path) => path,
+            Err(_) if workspace.is_absolute() => workspace.to_path_buf(),
+            Err(_) => return None,
+        }
     };
     let state = girder_core::shell::working_dir::WorkingDirectory::new(
         absolute.to_string_lossy().into_owned(),
@@ -2159,10 +2215,11 @@ fn register_workspace_file_surface(
         Arc::new(
             girder_core::skill::skill_final::FilesystemHost::new(
                 Arc::new(CatalogSkillSessions(skill_catalog)),
-                std::env::current_dir().map_or_else(
-                    |_| ".".to_owned(),
-                    |path| path.to_string_lossy().into_owned(),
-                ),
+                girder_core::e2b_execution_cwd(
+                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                )
+                .to_string_lossy()
+                .into_owned(),
             )
             .with_roots(skill_root_config),
         ),
@@ -2375,7 +2432,9 @@ fn register_workspace_file_surface(
     );
     let file_sessions = session_catalog();
     // Upstream's sandbox policy uses the process directory when a session never recorded one.
-    let file_fallback = std::env::current_dir().ok();
+    let file_fallback = std::env::current_dir()
+        .ok()
+        .map(|cwd| girder_core::e2b_execution_cwd(&cwd));
     girder_core::register_workspace_file_methods_with_sessions(
         remote,
         fs,
@@ -3186,7 +3245,9 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
     // The same tool set the server offers, from one function: a prompt run through the CLI used to have three tools
     // while the server had twenty-seven, and nothing reported the difference -- every tool name answered "no tool
     // named", which reads as a broken build rather than a missing registration.
-    let workspace = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let workspace = girder_core::e2b_execution_cwd(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    );
     // Kept concrete until the subagent tools have registered against it: `register_subagent_tools` takes
     // `&ToolRegistry`, and converting first would leave the traced `subagent` tool unregistered while the plain one it
     // replaces is absent too.
@@ -3347,9 +3408,12 @@ async fn run_prompt(cli: Cli, prompt: String) -> Result<()> {
         }
     }
 
+    let dispose_result = girder_core::e2b_dispose_installed().await;
+
     if let Some(error) = failed {
         return Err(anyhow::anyhow!(error));
     }
+    dispose_result.map_err(|error| anyhow::anyhow!(error))?;
 
     Ok(())
 }

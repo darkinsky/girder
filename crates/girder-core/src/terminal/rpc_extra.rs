@@ -101,7 +101,7 @@ pub fn register_terminal_extra_methods_with_sessions(
         )
     });
     registry.register(NAMESPACE, SHELLS_METHOD, |_call: RemoteCall| {
-        Box::pin(async { Ok(shells_array()) })
+        Box::pin(async { Ok(shells_array().await) })
     });
 
     registry.declare(NAMESPACE, ENVIRONMENT_METHOD, declaration());
@@ -161,10 +161,9 @@ pub(crate) fn environment_for(
     }))
 }
 
-/// Answers which programs on this host can be run as a shell (matching `TerminalShell[]`).
-pub(crate) fn shells_array() -> Value {
-    let default = default_program();
-    let discovered = discover_shells(&default, CANDIDATES);
+/// Answers which programs the selected execution world can run as a shell (matching `TerminalShell[]`).
+pub(crate) async fn shells_array() -> Value {
+    let discovered = discover_shells_for_execution().await;
     let entries: Vec<Value> = discovered
         .iter()
         .map(|shell| {
@@ -177,6 +176,90 @@ pub(crate) fn shells_array() -> Value {
         .collect();
 
     Value::Array(entries)
+}
+
+/// Shells the current execution world can launch.
+///
+/// Local mode keeps Host `PATH` and `$SHELL`. When E2B is selected, every candidate is resolved
+/// through the sandbox subprocess seam, so a Host-only path is neither offered nor launched.
+pub async fn discover_shells_for_execution() -> Vec<TerminalShell> {
+    if girder_core::e2b::host::e2b_active() {
+        return discover_sandbox_shells().await;
+    }
+    discover_shells(&default_program(), CANDIDATES)
+}
+
+/// Resolves one shell path or name in the selected execution world.
+pub async fn resolve_shell_for_execution(program: &str) -> Option<PathBuf> {
+    if girder_core::e2b::host::e2b_active() {
+        return resolve_sandbox_shell(program).await;
+    }
+    resolve(program)
+}
+
+async fn discover_sandbox_shells() -> Vec<TerminalShell> {
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return Vec::new();
+    };
+    let mut programs: Vec<String> = Vec::new();
+    programs.push(sandbox_preferred_shell(&world).await);
+    programs.extend(CANDIDATES.iter().map(|program| (*program).to_owned()));
+    if let Ok(listing) = world.mount.fs.read_text_path("/etc/shells").await {
+        for line in listing.lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                programs.push(line.to_owned());
+            }
+        }
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut found: Vec<TerminalShell> = Vec::new();
+    for program in programs {
+        let Some(path) = resolve_sandbox_shell(&program).await else {
+            continue;
+        };
+        let name = file_name(&path);
+        if seen.insert(kind(&name)) {
+            found.push(TerminalShell { path, name });
+        }
+    }
+    found
+}
+
+async fn sandbox_preferred_shell(world: &girder_core::e2b::HostWorld) -> String {
+    if let Ok(info) = world.mount.runtime.get_sandbox().await
+        && let Ok(raw) = girder_core::e2b::environment::read_remote_environment(
+            world.mount.runtime.as_ref(),
+            &info,
+        )
+        .await
+        && let Some(shell) = shell_from_environment(&raw)
+    {
+        return shell;
+    }
+    "/bin/sh".to_owned()
+}
+
+fn shell_from_environment(raw: &str) -> Option<String> {
+    raw.split('\0').find_map(|entry| {
+        entry
+            .strip_prefix("SHELL=")
+            .map(str::trim)
+            .filter(|shell| !shell.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+async fn resolve_sandbox_shell(program: &str) -> Option<PathBuf> {
+    let world = girder_core::e2b::host::current_world().await?;
+    world
+        .mount
+        .subprocess
+        .resolve_executable(program, None)
+        .await
+        .ok()
+        .map(PathBuf::from)
 }
 
 /// One shell this host can run.

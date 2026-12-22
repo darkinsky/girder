@@ -579,6 +579,16 @@ impl Server {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
+    /// Stops SDK work and drops the stdio notification sink so the writer can finish after stdin EOF.
+    pub(crate) fn shutdown(&self) {
+        self.shut_down.store(true, Ordering::Relaxed);
+        self.finish();
+        *self
+            .notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     pub(crate) fn resolve_response(
         &self,
         id: &Value,
@@ -1362,7 +1372,7 @@ impl Server {
         let cwd = header
             .cwd
             .as_deref()
-            .filter(|cwd| Path::new(cwd).is_dir())
+            .filter(|cwd| directory_exists(Path::new(cwd)))
             .map(PathBuf::from)
             .map(|cwd| canonical_directory(&cwd).unwrap_or(cwd))
             .unwrap_or_else(|| {
@@ -1480,7 +1490,7 @@ impl Server {
                 session.cwd.join(path)
             };
             let next = normalize_path(&next);
-            if !next.is_dir() {
+            if !directory_exists(&next) {
                 return Err(Fault::internal(format!(
                     "working directory is not a directory: {}",
                     next.display()
@@ -1655,13 +1665,16 @@ impl Server {
     }
 
     fn open_lane(&self, session_id: &str, log: Arc<dyn crate::Session>) -> Arc<Lane> {
-        let workspace = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(session_id)
-            .map(|session| session.cwd.clone())
-            .unwrap_or_default();
+        let workspace = crate::e2b::host::current_world_blocking()
+            .map(|world| world.cwd_path())
+            .unwrap_or_else(|| {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(session_id)
+                    .map(|session| session.cwd.clone())
+                    .unwrap_or_default()
+            });
         let lane = Arc::new(Lane {
             gate: Mutex::new(Gate {
                 queue: VecDeque::new(),
@@ -2254,6 +2267,7 @@ async fn run_sdk_prompt(
             Some(Arc::clone(&bus)),
         ));
     }
+    crate::e2b_overlay_tools(&tools, workspace.clone());
     let tools = Arc::new(tools);
     let mut loop_context = crate::LoopContext::new(
         provider,
@@ -2592,12 +2606,17 @@ fn resolve_directory(raw: &str) -> Result<PathBuf, Fault> {
     let path = PathBuf::from(raw);
     let absolute = if path.is_absolute() {
         path
+    } else if crate::e2b::host::e2b_active() {
+        crate::e2b::host::execution_cwd(Path::new(".")).join(path)
     } else {
         std::env::current_dir()
             .map_err(|_| Fault::internal("protocol"))?
             .join(path)
     };
     let absolute = normalize_path(&absolute);
+    if crate::e2b::host::e2b_active() {
+        return Ok(crate::e2b::tool_io::session_cwd_spelling(&absolute));
+    }
     Ok(canonical_directory(&absolute).unwrap_or(absolute))
 }
 
@@ -2616,9 +2635,20 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn canonical_directory(path: &Path) -> Option<PathBuf> {
+    if crate::e2b::host::e2b_active() {
+        return Some(crate::e2b::tool_io::session_cwd_spelling(path));
+    }
     path.is_dir()
         .then(|| std::fs::canonicalize(path).ok())
         .flatten()
+}
+
+fn directory_exists(path: &Path) -> bool {
+    if crate::e2b::host::e2b_active() {
+        let path = path.to_path_buf();
+        return crate::e2b::host::block_on(async move { crate::e2b::tool_io::is_dir(&path).await });
+    }
+    path.is_dir()
 }
 
 fn query_content(value: Option<&Value>) -> Result<(), Fault> {

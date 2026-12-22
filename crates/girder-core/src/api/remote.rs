@@ -2432,10 +2432,12 @@ fn register_create(
                             if let Some(existing_cwd) =
                                 header.as_ref().and_then(|h| h.cwd.as_deref())
                             {
-                                let req_canon = std::fs::canonicalize(req_cwd)
-                                    .unwrap_or_else(|_| std::path::PathBuf::from(req_cwd));
-                                let ex_canon = std::fs::canonicalize(existing_cwd)
-                                    .unwrap_or_else(|_| std::path::PathBuf::from(existing_cwd));
+                                let req_canon = crate::e2b::tool_io::session_cwd_spelling(
+                                    std::path::Path::new(req_cwd),
+                                );
+                                let ex_canon = crate::e2b::tool_io::session_cwd_spelling(
+                                    std::path::Path::new(existing_cwd),
+                                );
                                 if req_canon != ex_canon {
                                     return Err(create_invalid(format!(
                                         "session `{}` belongs to `{existing_cwd}`, not `{req_cwd}`",

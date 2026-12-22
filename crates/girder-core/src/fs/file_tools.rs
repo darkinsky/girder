@@ -39,6 +39,7 @@ fn sandbox_escalation_properties() -> Value {
 /// Builds the `read` tool.
 #[must_use]
 pub fn read_tool(workspace: PathBuf) -> ToolDefinition {
+    crate::e2b::host::remember_host_workspace(&workspace);
     ToolDefinition::new(
         "read",
         "Reads a file, returning its lines with one-based line numbers",
@@ -109,13 +110,10 @@ async fn read(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    let workspace = ctx.workspace_root(workspace);
-    let path = match resolve(
-        args,
-        workspace,
-        ctx.path_base(workspace),
-        ctx.allows_outside_workspace(),
-    ) {
+    let workspace = crate::e2b::tool_io::execution_path(ctx.workspace_root(workspace));
+    let base = crate::e2b::tool_io::execution_path(ctx.path_base(&workspace));
+    let path = match resolve_in_world(args, &workspace, &base, ctx.allows_outside_workspace()).await
+    {
         Ok(path) => path,
         Err(error) => {
             if let Some(attachment_path) = resolve_read_only_attachment(args).await {
@@ -136,7 +134,7 @@ async fn read(
             Err(error) => return Ok(ToolResult::error(error)),
         };
 
-    let text = match tokio::fs::read_to_string(&path).await {
+    let text = match crate::e2b::tool_io::read_to_string(&path).await {
         Ok(text) => text,
         Err(error) => {
             return Ok(ToolResult::error(format!(
@@ -232,6 +230,7 @@ async fn read(
 /// Builds the `write` tool.
 #[must_use]
 pub fn write_tool(workspace: PathBuf) -> ToolDefinition {
+    crate::e2b::host::remember_host_workspace(&workspace);
     let mut props = serde_json::Map::new();
     props.insert(
         "file_path".to_owned(),
@@ -265,7 +264,7 @@ async fn write(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    let workspace = ctx.workspace_root(workspace);
+    let workspace = crate::e2b::tool_io::execution_path(ctx.workspace_root(workspace));
     let escalated = match escalate_fs("write", args, ctx).await {
         Ok(mode) => mode,
         Err(message) => return Ok(ToolResult::error(message)),
@@ -277,7 +276,8 @@ async fn write(
     }
     let allow_outside =
         ctx.allows_outside_workspace() || escalated == Some(crate::shell::SandboxMode::Full);
-    let path = match resolve(args, workspace, ctx.path_base(workspace), allow_outside) {
+    let base = crate::e2b::tool_io::execution_path(ctx.path_base(&workspace));
+    let path = match resolve_in_world(args, &workspace, &base, allow_outside).await {
         Ok(path) => path,
         Err(error) => return Ok(ToolResult::error(error)),
     };
@@ -297,16 +297,16 @@ async fn write(
         )));
     }
 
-    let existed = tokio::fs::try_exists(&path).await.unwrap_or(false);
+    let existed = crate::e2b::tool_io::exists(&path).await;
     let before = if existed {
-        tokio::fs::read_to_string(&path).await.ok()
+        crate::e2b::tool_io::read_to_string(&path).await.ok()
     } else {
         None
     };
 
     if let Some(parent) = path.parent()
-        && !parent.is_dir()
-        && let Err(error) = tokio::fs::create_dir_all(parent).await
+        && !crate::e2b::tool_io::is_dir(parent).await
+        && let Err(error) = crate::e2b::tool_io::create_dir_all(parent).await
     {
         return Ok(ToolResult::error(format!(
             "cannot create `{}`: {error}",
@@ -314,30 +314,8 @@ async fn write(
         )));
     }
 
-    let target = path.clone();
-    let body = content.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        crate::util::atomic_write::write_atomic(
-            &target,
-            body.as_bytes(),
-            crate::util::atomic_write::Mode::PRIVATE,
-        )
-    })
-    .await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return Ok(ToolResult::error(format!(
-                "cannot write `{}`: {error}",
-                path.display()
-            )));
-        }
-        Err(error) => {
-            return Ok(ToolResult::error(format!(
-                "cannot write `{}`: the write task failed: {error}",
-                path.display()
-            )));
-        }
+    if let Err(error) = write_tool_file(&path, &content).await {
+        return Ok(ToolResult::error(error));
     }
 
     ctx.observe(
@@ -366,6 +344,7 @@ async fn write(
 /// Builds the `edit` tool.
 #[must_use]
 pub fn edit_tool(workspace: PathBuf) -> ToolDefinition {
+    crate::e2b::host::remember_host_workspace(&workspace);
     let mut props = serde_json::Map::new();
     props.insert(
         "file_path".to_owned(),
@@ -407,7 +386,7 @@ async fn edit(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    let workspace = ctx.workspace_root(workspace);
+    let workspace = crate::e2b::tool_io::execution_path(ctx.workspace_root(workspace));
     let escalated = match escalate_fs("edit", args, ctx).await {
         Ok(mode) => mode,
         Err(message) => return Ok(ToolResult::error(message)),
@@ -419,7 +398,8 @@ async fn edit(
     }
     let allow_outside =
         ctx.allows_outside_workspace() || escalated == Some(crate::shell::SandboxMode::Full);
-    let path = match resolve(args, workspace, ctx.path_base(workspace), allow_outside) {
+    let base = crate::e2b::tool_io::execution_path(ctx.path_base(&workspace));
+    let path = match resolve_in_world(args, &workspace, &base, allow_outside).await {
         Ok(path) => path,
         Err(error) => return Ok(ToolResult::error(error)),
     };
@@ -443,7 +423,7 @@ async fn edit(
         Some(_) => return Ok(ToolResult::error("`replace_all` must be a boolean")),
     };
 
-    let text = match tokio::fs::read_to_string(&path).await {
+    let text = match crate::e2b::tool_io::read_to_string(&path).await {
         Ok(text) => text,
         Err(error) => {
             return Ok(ToolResult::error(format!(
@@ -490,30 +470,8 @@ async fn edit(
         }
     };
 
-    let target = path.clone();
-    let body = edited.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        crate::util::atomic_write::write_atomic(
-            &target,
-            body.as_bytes(),
-            crate::util::atomic_write::Mode::PRIVATE,
-        )
-    })
-    .await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return Ok(ToolResult::error(format!(
-                "cannot write `{}`: {error}",
-                path.display()
-            )));
-        }
-        Err(error) => {
-            return Ok(ToolResult::error(format!(
-                "cannot write `{}`: the write task failed: {error}",
-                path.display()
-            )));
-        }
+    if let Err(error) = write_tool_file(&path, &edited).await {
+        return Ok(ToolResult::error(error));
     }
 
     ctx.observe(
@@ -540,6 +498,7 @@ async fn edit(
 /// Builds the `apply_patch` tool.
 #[must_use]
 pub fn patch_tool(workspace: PathBuf) -> ToolDefinition {
+    crate::e2b::host::remember_host_workspace(&workspace);
     let mut props = serde_json::Map::new();
     props.insert(
         "input".to_owned(),
@@ -578,7 +537,8 @@ async fn apply(
     workspace: &Path,
     ctx: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    let workspace = ctx.workspace_root(workspace);
+    let workspace = crate::e2b::tool_io::execution_path(ctx.workspace_root(workspace));
+    let base = crate::e2b::tool_io::execution_path(ctx.path_base(&workspace));
     let text = args
         .get("input")
         .and_then(Value::as_str)
@@ -609,12 +569,12 @@ async fn apply(
     let mut planned: Vec<PlannedOp> = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         let path = crate::workspace::path::normalize(&crate::workspace::path::resolve(
-            Some(ctx.path_base(workspace)),
+            Some(&base),
             operation.path(),
         ));
         match operation {
             crate::fs::patch::Operation::Add { content, .. } => {
-                let before = tokio::fs::read_to_string(&path).await.ok();
+                let before = crate::e2b::tool_io::read_to_string(&path).await.ok();
                 planned.push(PlannedOp {
                     index,
                     kind: "add",
@@ -625,7 +585,7 @@ async fn apply(
                 });
             }
             crate::fs::patch::Operation::Delete { .. } => {
-                let before = tokio::fs::read_to_string(&path).await.ok();
+                let before = crate::e2b::tool_io::read_to_string(&path).await.ok();
                 planned.push(PlannedOp {
                     index,
                     kind: "delete",
@@ -636,7 +596,7 @@ async fn apply(
                 });
             }
             crate::fs::patch::Operation::Update { hunks, move_to, .. } => {
-                let existing = match tokio::fs::read_to_string(&path).await {
+                let existing = match crate::e2b::tool_io::read_to_string(&path).await {
                     Ok(existing) => existing,
                     Err(error) => {
                         return Ok(ToolResult::error(format!(
@@ -665,7 +625,7 @@ async fn apply(
                 }
                 let dest = move_to.as_ref().map(|d| {
                     crate::workspace::path::normalize(&crate::workspace::path::resolve(
-                        Some(ctx.path_base(workspace)),
+                        Some(&base),
                         d,
                     ))
                 });
@@ -685,19 +645,38 @@ async fn apply(
         ctx.allows_outside_workspace() || escalated == Some(crate::shell::SandboxMode::Full);
     if !allow_outside {
         for op in &planned {
-            if !crate::workspace::path::contains(workspace, &op.path) {
+            if !crate::workspace::path::contains(&workspace, &op.path) {
                 return Ok(ToolResult::error(format!(
                     "`{}` is outside the workspace",
                     op.path.display()
                 )));
             }
             if let Some(dest) = &op.destination
-                && !crate::workspace::path::contains(workspace, dest)
+                && !crate::workspace::path::contains(&workspace, dest)
             {
                 return Ok(ToolResult::error(format!(
                     "`{}` is outside the workspace",
                     dest.display()
                 )));
+            }
+            if crate::e2b::host::e2b_active() {
+                let root = crate::e2b::tool_io::sandbox_boundary(&workspace).await;
+                let real = crate::e2b::tool_io::sandbox_real(&op.path).await;
+                if !crate::workspace::path::contains(&root, &real) {
+                    return Ok(ToolResult::error(format!(
+                        "`{}` is outside the workspace",
+                        op.path.display()
+                    )));
+                }
+                if let Some(dest) = &op.destination {
+                    let real_dest = crate::e2b::tool_io::sandbox_real(dest).await;
+                    if !crate::workspace::path::contains(&root, &real_dest) {
+                        return Ok(ToolResult::error(format!(
+                            "`{}` is outside the workspace",
+                            dest.display()
+                        )));
+                    }
+                }
             }
         }
     }
@@ -734,11 +713,11 @@ async fn apply(
                 }
                 let content = op.after.as_deref().unwrap_or_default();
                 if let Some(parent) = op.path.parent()
-                    && !parent.is_dir()
+                    && !crate::e2b::tool_io::is_dir(parent).await
                 {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                    let _ = crate::e2b::tool_io::create_dir_all(parent).await;
                 }
-                if let Err(error) = tokio::fs::write(&op.path, content).await {
+                if let Err(error) = crate::e2b::tool_io::write_text(&op.path, content).await {
                     return Ok(ToolResult::error(format!(
                         "cannot write `{}`: {error}",
                         op.path.display()
@@ -764,7 +743,7 @@ async fn apply(
                 if let Err(reason) = ctx.filesystem_intent("delete", &op.path).await {
                     return Ok(ToolResult::error(reason));
                 }
-                let _ = tokio::fs::remove_file(&op.path).await;
+                let _ = crate::e2b::tool_io::remove_file(&op.path).await;
                 ctx.forget(&op.path);
                 let p = op.path.display().to_string();
                 summary_lines.push(format!("D {p}"));
@@ -783,7 +762,7 @@ async fn apply(
                     return Ok(ToolResult::error(reason));
                 }
                 let content = op.after.as_deref().unwrap_or_default();
-                if let Err(error) = tokio::fs::write(&op.path, content).await {
+                if let Err(error) = crate::e2b::tool_io::write_text(&op.path, content).await {
                     return Ok(ToolResult::error(format!(
                         "cannot write `{}`: {error}",
                         op.path.display()
@@ -817,18 +796,18 @@ async fn apply(
                 }
                 let content = op.after.as_deref().unwrap_or_default();
                 if let Some(parent) = dest.parent()
-                    && !parent.is_dir()
+                    && !crate::e2b::tool_io::is_dir(parent).await
                 {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                    let _ = crate::e2b::tool_io::create_dir_all(parent).await;
                 }
-                if let Err(error) = tokio::fs::write(&dest, content).await {
+                if let Err(error) = crate::e2b::tool_io::write_text(&dest, content).await {
                     return Ok(ToolResult::error(format!(
                         "cannot write `{}`: {error}",
                         dest.display()
                     )));
                 }
                 if dest != op.path {
-                    let _ = tokio::fs::remove_file(&op.path).await;
+                    let _ = crate::e2b::tool_io::remove_file(&op.path).await;
                     ctx.forget(&op.path);
                 }
                 ctx.observe(
@@ -892,6 +871,9 @@ pub(crate) fn resolve(
     if allow_outside {
         return Ok(lexical);
     }
+    if crate::e2b::host::e2b_active() {
+        return Ok(lexical);
+    }
     if let Ok(root) = workspace.canonicalize() {
         let mut probe = lexical.clone();
         let mut suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -923,7 +905,53 @@ pub(crate) fn resolve(
     Ok(lexical)
 }
 
-async fn resolve_read_only_attachment(args: &Value) -> Option<PathBuf> {
+/// Resolves `file_path` in the selected execution world, including sandbox realpath containment.
+pub(crate) async fn resolve_in_world(
+    args: &Value,
+    workspace: &Path,
+    base: &Path,
+    allow_outside: bool,
+) -> Result<PathBuf, String> {
+    let workspace = crate::e2b::tool_io::execution_path(workspace);
+    let base = crate::e2b::tool_io::execution_path(base);
+    let path = resolve(args, &workspace, &base, allow_outside)?;
+    if !allow_outside && crate::e2b::host::e2b_active() {
+        let raw = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        crate::e2b::tool_io::assert_file_contained(&workspace, &path, raw).await?;
+    }
+    Ok(path)
+}
+
+async fn write_tool_file(path: &Path, content: &str) -> Result<(), String> {
+    if crate::e2b::host::e2b_active() {
+        return crate::e2b::tool_io::write_text(path, content)
+            .await
+            .map_err(|error| format!("cannot write `{}`: {error}", path.display()));
+    }
+    let target = path.to_path_buf();
+    let body = content.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::util::atomic_write::write_atomic(
+            &target,
+            body.as_bytes(),
+            crate::util::atomic_write::Mode::PRIVATE,
+        )
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("cannot write `{}`: {error}", path.display())),
+        Err(error) => Err(format!(
+            "cannot write `{}`: the write task failed: {error}",
+            path.display()
+        )),
+    }
+}
+
+pub(crate) async fn resolve_read_only_attachment(args: &Value) -> Option<PathBuf> {
     let raw = args.get("file_path").and_then(Value::as_str)?;
     let requested = Path::new(raw);
     if !requested.is_absolute() {

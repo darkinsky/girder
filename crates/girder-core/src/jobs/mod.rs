@@ -890,7 +890,7 @@ pub fn spawn_job_owned(
 ///
 /// The registry remains the state. The notify only wakes this read; it does not carry a second copy
 /// of the stop.
-async fn wait_for_stop(registry: &JobRegistry, id: &JobId) {
+pub(crate) async fn wait_for_stop(registry: &JobRegistry, id: &JobId) {
     loop {
         let notified = registry.notified();
         tokio::pin!(notified);

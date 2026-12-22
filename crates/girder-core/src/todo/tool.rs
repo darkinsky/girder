@@ -119,7 +119,9 @@ pub fn todo_tool_with_options(path: PathBuf, allow_parallel_in_progress: bool) -
                 _ => path.clone(),
             };
             Box::pin(async move {
-                let (result, written) = record(&args, &path, allow_parallel_in_progress);
+                let persist_sidecar = crate::e2b::host::current_world_blocking().is_none();
+                let (result, written) =
+                    record(&args, &path, allow_parallel_in_progress, persist_sidecar);
                 if let (Some(todos), Some(session)) = (written, ctx.session.as_ref()) {
                     let _ = session
                         .append(crate::session::SessionEvent::TodoWrite { todos })
@@ -136,6 +138,7 @@ fn record(
     args: &serde_json::Value,
     path: &Path,
     allow_parallel_in_progress: bool,
+    persist_sidecar: bool,
 ) -> (ToolResult, Option<Vec<Todo>>) {
     let Some(raw) = args.get("todos") else {
         return (ToolResult::error("`todos` is required"), None);
@@ -227,7 +230,7 @@ fn record(
             );
         }
     };
-    if let Err(error) = write_text_atomic(path, &text, Mode::PRIVATE) {
+    if persist_sidecar && let Err(error) = write_text_atomic(path, &text, Mode::PRIVATE) {
         return (
             ToolResult::error(format!("cannot write `{}`: {error}", path.display())),
             None,

@@ -1,11 +1,11 @@
 # Girder 项目状态（DSH 对齐总览）
 
-> 生成日期：2026-12-21。口径见 [goals.md](./goals.md)。  
+> 生成日期：2026-12-22。口径见 [goals.md](./goals.md)。  
 > 本文是**唯一**的对齐现状与验收结论入口；已取代过程性的 package-scope / 功能点对照中间稿。
 
 ## 1. 一句话结论
 
-Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 Web UI；缺依赖一律 **fail-closed**（不伪造成功）。计划内里程碑（P0–P4、SSH/E2B 深对齐）已关门。剩余差异是**长期子集**或**明确不做**，不是未完成的必做任务。
+Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 Web UI；缺依赖一律 **fail-closed**（不伪造成功）。P0–P4 已关门。E2B 在显式选择后，官方 UI 执行世界路径跟随 sandbox；模型可见的 `read`/`write`/`edit`/`apply_patch`/`glob`/`grep`/`read_image`/`bash`/`str_replace_editor` 使用本地工具策略，IO 进入 sandbox。全权限路径如 `/etc/passwd` 也走 sandbox。Host 回落只留给附件对象库，以及 Host 发现阶段的全局 skill/instruction 架。`bash`/`pwsh` 的绝对 sandbox `workdir`（含 `/etc`）保持该路径；只有 Host 工作区拼写才 remap 到 remote cwd。`bash`/`pwsh` 的 `run_in_background` 作业在 sandbox 内启动，运行中的 `job_output` 返回已产出输出，`job_kill` 终止该远程进程。`run_code` / PTC worker 与 workflow 脚本在 sandbox 内跑 `node`。ACP/serve 的 MCP stdio 在选中 E2B 后 fail-closed，不在 Host 上按 remote cwd 拉起进程。无 Host mapping 的桌面打开（含 `POST /open-in-app/open`）按上游拒绝。官方 UI 的 `workspace.initializeDefault` 在选中 E2B 后把默认工作区登记为 remote cwd，不创建 Host Documents 目录。`terminal.shells` 与默认 `terminal.create` 通过 sandbox `resolveExecutable` 选 shell；`skills.list` 在会话无 cwd 时回落到 remote cwd，sandbox skill 路径保持 sandbox 拼写；嵌套 AGENTS.md scope 按 sandbox realpath 计算。本文不宣称 E2B 100%。SSH 见 §4.4。Cordis / Node E2B SDK 仍不做。
 
 ## 2. 仓库与口径
 
@@ -26,7 +26,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 | P2 协议边角 | **完成** | 无官方 UI 主路径阻断项 |
 | P3 A–E | **完成** | 可关闭缺口已关 |
 | P4 T0–T7 | **完成** | FTS5 / takeover / ZIP / capability / PTC 池 / OTLP / ConPTY / OS picker / OAuth / plugin_hot / typert generate / external-subagent |
-| SSH/E2B | **完成（深对齐）** | OpenSSH + helper RPC/lease/PTY；E2B staging/PTY/mount；无密钥/无二进制 fail-closed |
+| SSH/E2B | **E2B 官方 UI 路径与所列模型工具策略按 §4.5** | OpenSSH + helper RPC/lease/PTY 见 §4.4。E2B：显式选择、sandbox FS/subprocess/PTY、present.open/changes.open/`open-in-app` 422、officeKit/changes/fileReferences/`/api/file` 读 sandbox；模型工具保留本地 schema/越界/只读/read 窗口/bash 取消与只读拒绝；全权限模型路径含 `/etc` 走 sandbox；bash/pwsh 绝对 sandbox `workdir` 保持原路径；后台 bash/pwsh 作业、`run_code` worker 与 workflow `node` 在 sandbox 内运行；MCP stdio 选中 E2B 后 fail-closed；`workspace.initializeDefault` 登记 remote cwd；`terminal.shells` / 默认 `terminal.create` 解析 sandbox shell；`skills.list` 无 cwd 时用 remote cwd。无密钥 fail-closed。Cordis / Node SDK 不做。不宣称 100%。 |
 
 提交锚点（master）：`2ecf7d1`（P4）→ `f721f68`（SSH/E2B）→ `c1b58f5`（SSH/E2B 深对齐）。
 
@@ -92,14 +92,46 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 
 ### 4.5 E2B
 
-| 不变量（DSH） | Girder | 判定 |
-|---|---|---|
-| 无密钥错误文案 `dsh-e2b: configure apiKey or set E2B_API_KEY` | `E2BError::MissingApiKey` | **correct** |
-| 共享 sandbox + cwd + `.dsh-e2b` | `Runtime` + `ensure_cwd` | **correct** | cwd+runtimeRoot MakeDir；runtimeRoot `chmod 700` |
-| 原子 staging 写 | `E2BFileSystem::write_*` | **correct** | `withLock`；`canonical_path`；`dsh-version`；`.dsh-*.tmp`+chmod；`createIfAbsent`/`ln -T` |
-| 命令 / PTY | `subprocess` + `process.Process/*` | **correct** | Start 流 + Connect 重连；SendInput；Update；SendSignal |
-| 工具链挂载 | `try_mount` → `None` 若无密钥 | **correct** |
-| Cordis Service 同构 | **out** / partial | Girder 原生模块，非 Cordis |
+对照基线是 `c49db8bc8c^:packages/e2b`（`dsh-e2b` / `fs-e2b` / `subprocess-e2b`），不是磁盘上残留的 `lib/`。传输是 REST + envd。默认仍走本地；只有显式 `--e2b` 或 `GIRDER_E2B=1` 才进入远程世界。仅有 `E2B_API_KEY` 不会挂载 E2B。默认测试用本地 control-plane + envd mock，不需要真实账号。
+
+| 不变量（DSH） | Girder | 判定 | 备注 |
+|---|---|---|---|
+| 显式选择才挂载；密钥单独存在保持本地 | `--e2b` / `GIRDER_E2B=1`；`try_mount` 恒为 `None` | **correct** | clap `--e2b` 为 global：`serve --e2b` / `acp --e2b` / `sdk --e2b` 与 `girder --e2b …` 等效；`install_from_cli`；one-shot / `serve` / profiles 共用 |
+| 选中后缺/空密钥文案 `dsh-e2b: configure apiKey or set E2B_API_KEY` | `E2BError::MissingApiKey` | **correct** | 配置空 key 不回落到环境变量 |
+| 默认 cwd `/home/user/workspace`；cwd 绝对路径；`timeoutMs` 正有限 | `Runtime::new` | **correct** | 相对 cwd / 非正 timeout 启动失败 |
+| create `secure: true` 且 `lifecycle.onTimeout=kill` | `Runtime::create_sandbox` | **correct** | |
+| 共享 sandbox + cwd + `{cwd}/.dsh-e2b`；runtime root 真目录非 symlink 后 `chmod 700`；setup 失败 kill 回滚 | `Runtime::ensure_cwd` | **correct** | |
+| disposing 文案 `E2B sandbox service is disposing`；缺失 sandbox 视为 quiescence | `E2BError::Disposed` / `dispose` | **correct** | `dispose` 在 `Opening` 时等待 in-flight open，再删除已创建的 sandbox |
+| 控制面 URL：`E2B_API_URL` → `E2B_DEBUG` → domain；loopback 直连 | `e2b_api_url` / `proxy_route_for` | **correct** | |
+| `quoteE2BShellArg`；`e2bControlEnvs` 的 HOME 不可覆盖 | `mod.rs` | **correct** | |
+| `E2BFileSystem` 实现 `FileSystem`；工具与 workspace file RPC 走同一 sandbox | `fs.rs` + 本地工具 IO + `files_extra`/`files_rpc` | **correct** | list/stat/read/readBytes 已用 mock 证明；`lstat` 报告 symlink；`listDir` 先 stat 并拒绝非目录；search 在 sandbox 内跑与本地相同的 `rg` 规则 |
+| resolve = POSIX + remote realpath；严格 base64 + NUL framing | `canonical_path` / `resolve_target` | **correct** | trait `resolve` 仍是同步 POSIX 拼写；工具、RPC 与 `FileSystem` 读写在模型/UI 可见前走 remote realpath |
+| 原子 staging：锁、0700、`dsh-version`、保留 mode、`ln -T`、`replaceIfVersion`、CRLF edit | `write_with_intent` / `edit_text` | **correct** | staging `chmod` 非零退出 fail-closed；commit 版本取 rename/`ln` 返回的 entry，不再依赖随后可能失败的 stat；无上游没有的静默 `mv` fallback |
+| 读路径：binary/UTF-8、maxBytes、stream、byte range、abort | `E2BFileSystem` | **correct** | `GET /files` 走流并在 stream 上执行 maxBytes/range/abort；Girder seam 映射为 `Missing`/`NotText`/`TooLarge`/`Cancelled`；permission 走 `Io(PermissionDenied)` |
+| subprocess：async spawn、resolveExecutable、env scrub、`env -i`、TERM→KILL、poll 20ms | `subprocess.rs` | **correct** | wrapper 对齐退役 `process.ts`：Node base64 encoder、`!dsh-e2b-output-complete!`、stdout/stderr spill、私有文件 `chmod 600`、`env/setsid/bash/node/ps/tr/tee/head/rm` 工具门；API key 不进入 sandbox |
+| PTY：bootstrap runner、marker、SendInput、foreground signal、Connect 失败上抛 | `pty.rs` + terminal launcher | **correct** | `terminate` 遵守完整 grace、轮询，组或 pid 仍在则失败；私有目录 `chmod 700` 与文件 `chmod 600` 非零退出 fail-closed |
+| LSP 进程在 sandbox 内；Connect 失败上抛 | `lsp/stdio.rs` + `lsp_stdio.rs` | **correct** | headless/ACP/SDK 本地入口本来就不注册 `lsp` 工具，本次不补。`serve` 的 `lsp` 工具在发 stdio 查询前用 sandbox 文本校验行列。发现阶段只注册 sandbox `PATH` 上能解析到的 server，与本地 discovery 相同 |
+| 进程退出 dispose sandbox | CLI / profile `dispose_installed` | **correct** | clap `acp`/`sdk` 返回前 dispose；stdio stdin EOF 会丢掉 notification sink，writer 才能结束并走到 dispose。dispose 失败按其他 CLI 关机错误上抛 |
+| 选中 E2B 后 `present` / `office_*` / `todo_write` 跟随执行世界 | `deliverables/files.rs` + `document/tools.rs` + `todo/tool.rs` | **correct** | `present` 用 sandbox `lstat`/`resolve`/`stat`/`processPath`；`office_render` 读 sandbox 字节；convert/recalculate 返回 `OFFICE_UNSUPPORTED_REMOTE_WORKSPACE` 与上游文案；`todo_write` 保留 session `todo/write`，不把 `.girder-todos.json` 写到宿主执行路径 |
+| Host `/api/present.open` 与 `/api/changes.open` | resolve 走 sandbox；无 Host mapping 时 HTTP 422 `Path has no verified Host path.` | **correct** | `E2BFileSystem` 没有 `processPathFromHostPath`。即使宿主存在同名文件也不调用本机 opener。sandbox 缺文件仍 404 |
+| `officeKit.render` 预览源 | `office_kit.rs` 经 workspace 授权后 `fs.readBytes` | **correct** | 选中 E2B 后读 sandbox 源字节，Office engine 仍在 Host 转换。同路径宿主诱饵不会被预览 |
+| workspace changes capture / summary / diff | `capture.rs` / `recorder.rs` / `git.rs` / `paths.rs` | **correct** | 选中 E2B 后 capture 读 sandbox 字节，git 在 sandbox 内跑。宿主独有文件不进入变更列表 |
+| `session.openWorkspacePath` 与 `session.workspacePathApplications` | `open_rpc.rs` / `desktop_rpc.rs` | **correct** | 选中 E2B 后先按 sandbox 做存在与 containment，再返回 `Path has no verified Host path`，不调用 opener / prober |
+| `fileReferences.list` | `api/tools.rs` | **correct** | 选中 E2B 后 `@` 完成列出 sandbox 工作目录；会话 cwd 是 remote cwd |
+| 会话工作区 skill / AGENTS.md / 指令 version-cache | `skill/*` + `context/inject.rs` + `instructions.rs` | **correct** | 启动发现把 CLI 工作区 remap 到 remote cwd 后，项目 skill 架读 sandbox。`skills.list` 在会话没有 cwd 时回落到 remote cwd。sandbox skill 路径保持 sandbox 拼写，不因 Host 同路径 symlink 改写成 Host realpath。嵌套 AGENTS.md scope 用 sandbox realpath/containment，不跟 Host symlink decoy。sandbox home 的祖先路径如 `/home` 也按 sandbox 计算，避免 Host `/home` realpath 改写 containment。宿主全局 skill/instruction 根仍留在 Host。install 会探测 runtime `HOME`，但只在 sandbox 文件系统确实有该目录时采用。本地 mock 的 envd 在 Host 上跑 `getent`，报的是 Host home，sandbox 没有该目录，因此保持文档默认 `/home/user`。发现阶段的 `reads_sandbox` 只覆盖 remote cwd、sandbox home 和 seam 路径，不把整个 `/home` 或宿主家目录如 `/home/jacksonyhe` 当成 sandbox |
+| `terminal.shells` 与默认 `terminal.create` | `terminal/rpc.rs` + `terminal/rpc_extra.rs` + `terminal/env.rs` | **correct** | 选中 E2B 后通过 sandbox `resolveExecutable` 发现并启动 shell。Host-only 路径不会进入 picker，也不会作为默认 shell 启动。PTY argv 是 sandbox 可执行文件 |
+| 模型工具保留本地 schema、策略与结果形状 | `file_tools` / `search_tools` / `model_tools` / `shell/exec.rs`；overlay 只重挂本地工具 | **correct** | 选中 E2B 后不再换成简化远程工具。越界拒绝与本地相同：`` `file_path` = `{path}` is outside the workspace ``。只读会话拒绝 write/edit/apply_patch 与 bash。`read` 遵守 offset/limit、默认 2000 行、`MAX_LINE_LENGTH`、`MAX_READ_BYTES`。模型 `tool_io` 的 read/write/exists/mtime/list_dir/`exists_blocking` 走 sandbox，包括全权限 `/etc/passwd`；Host 回落只留给附件对象库。`read_image` 与 `read` 同一规则：sandbox 路径读 sandbox 字节，Host 附件图片读 Host 对象库。bash 在策略通过后才进 sandbox，取消返回 `cancelled`。全权限 `bash`/`pwsh` 的绝对 sandbox `workdir`（含 `/etc`）保持该路径，不会被改写成 remote cwd；只有不是 sandbox 路径的 Host 工作区拼写才 remap。glob/grep 结果形状与本地相同；sandbox glob 按 sandbox mtime 做 newest-first，与本地工具一致 |
+| 会话 cwd 保持 remote 拼写 | `session_directory` / `api/config.rs` / `api/remote.rs` / `bridge/acp.rs` / `bridge/sdk.rs` | **correct** | 选中 E2B 后不对 `/home/user/workspace` 做 Host `canonicalize`。ACP `session/new` 与 SDK `initialize` / `working_directory` 保持 remote 拼写；宿主即使存在同名目录或 symlink，也不改写成 Host realpath |
+| `workspace.initializeDefault` | `workspace/controller.rs` | **correct** | 选中 E2B 后不创建、不登记 Host Documents 默认目录。默认工作区路径是 remote cwd，该目录在 sandbox 中存在。`session.create` 使用该 remote 拼写；相对模型路径在 sandbox 工作区内解析。未选 E2B 时仍走 Documents 首次使用目录 |
+| workflow `node` 脚本 | `workflow/node.rs` | **correct** | 选中 E2B 后在 sandbox 解析并执行 `node`；sandbox 没有该程序则 fail-closed。脚本 cwd 是 remote cwd，不读写碰巧同名的 Host 目录 |
+| `run_code` / PTC worker | `code_runtime/worker.rs` / `ptc/worker.rs` | **correct** | 选中 E2B 后 Node worker 经 sandbox subprocess/stdio seam 启动，程序读到的工作区文件是 sandbox 字节。协议无法在远程跑通则 fail-closed，不回落到 Host `node`。宿主同路径诱饵不会被读取 |
+| MCP stdio | `mcp/subprocess.rs` / `bridge/acp.rs` / CLI `mount_mcp` | **correct** | 选中 E2B 后 stdio 启动 fail-closed，错误说明不能在 Host 上拉起进程。不按 remote cwd 在 Host `current_dir`。上游 mcp-client 不经 subprocess seam 拉起进程，因此保持 fail-closed，而不是把 MCP 改到 E2B subprocess seam |
+| `POST /open-in-app/open` | `girder-rpc` `open_in_app_open` | **correct** | 选中 E2B 后 sandbox 目录没有已验证的 Host mapping。路由在 Host `stat` 与启动应用之前返回 HTTP 422 `Path has no verified Host path.`。宿主即使存在同路径目录也不打开、不启动应用 |
+| E2B `bash` `run_in_background` | `shell/exec.rs` / `jobs/job_tools.rs` / `e2b/subprocess.rs` | **correct** | 选中 E2B 后后台 bash 用 sandbox `spawn`/`stdout`/`terminate`，不走 Host `prepare_spawn`。Start 流到达即解码并写入 job ring，运行中的 `job_output` 能读到已产出的 stdout/stderr，不必等进程退出。`job_kill` 终止 sandbox 进程组。后台 ack 在 spawn 返回后立即给出。宿主同路径诱饵不会被该作业读写 |
+| E2B `pwsh` | `shell/exec.rs` `register_pwsh_tool` | **correct** | 选中 E2B 后在 sandbox 解析并执行 `pwsh`；sandbox 没有该程序则 fail-closed。不会按 remote cwd 拼写在 Host 上启动。CLI 仍只在 Windows 注册该工具 |
+| Host `GET/HEAD /api/file` | `girder-rpc` `api_file` 走 `ctx.fs` 等价的 sandbox resolve/stat/readBytes | **correct** | 上游 `media-references.ts` 通过执行世界文件系统读远程文件。选中 E2B 后返回 sandbox 字节；宿主同名或宿主独有文件不会被当作该路径内容 |
+| Cordis Service / fiber / `ctx.e2b` | **out** | Girder 原生模块，非 Cordis | |
+| Node E2B SDK | **out** | REST + envd | |
 
 ### 4.6 文档谎言（已清理 / 已记账）
 
@@ -107,7 +139,7 @@ Girder 在 **A/B 口径**下，稳定区后端主路径已对齐并可联官方 
 |---|---|
 | package-scope：`api/terminal-controller`「无 ConPTY」 | 已有 `terminal/conpty.rs`（T4）；过程稿已删 |
 | package-scope P2「不追求 ConPTY / picker」 | 已被 P4 关门覆盖；过程稿已删 |
-| 「E2B / SSH 刻意不做」 | 已改为深对齐（helper-runtime / Cordis 仍不做） |
+| 「E2B / SSH 刻意不做」 | E2B Host 执行世界按 §4.5 源码核验；helper-runtime / Cordis 仍不做。里程碑行不再写「SSH/E2B 完成（深对齐）」，也不宣称 100% |
 | P4 T1「完整 FTS5 / ZIP 含 media」 | **已接线**：ZIP 含 header/`subagents`/`media`/`files`/`attachments-missing.txt`（见 §4.2） |
 | P4 T2「capability / whenAllowed 完成」 | **类型落地 ≠ 授权热路径**（见 §4.2） |
 | SSH `StrictHostKeyChecking=accept-new` | **已改为 `yes`**，与 DSH 一致 |

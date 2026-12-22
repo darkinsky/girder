@@ -47,7 +47,8 @@ async fn run(args: &Value, registry: &Registry, workspace: Option<&std::path::Pa
     let scoped;
     let effective = match workspace {
         Some(ws) => {
-            let root = crate::skill::skill_final::project_root(ws);
+            let ws = crate::e2b::host::execution_cwd(ws);
+            let root = crate::skill::skill_final::project_root_async(&ws).await;
             let roots = crate::skill::catalog::skill_roots(
                 &root,
                 &crate::skill::catalog::SkillHomes::default(),
@@ -56,7 +57,7 @@ async fn run(args: &Value, registry: &Registry, workspace: Option<&std::path::Pa
                 .into_iter()
                 .filter(|r| matches!(r.source, "project-dsh" | "project-agents"))
                 .collect();
-            let project = crate::skill::catalog::load_skill_registry(&project_roots);
+            let project = crate::skill::catalog::load_skill_registry_async(project_roots).await;
             let combined = Registry::new();
             let mut layer = 1000u32;
             if let Ok(entries) = project.catalog().await {

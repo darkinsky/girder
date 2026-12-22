@@ -61,6 +61,9 @@ impl GitRunner {
         stdin: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<GitRunResult, String> {
+        if crate::e2b::host::e2b_active() {
+            return self.run_e2b(args, cwd, env, stdin, max_bytes).await;
+        }
         let mut command = Command::new(&self.executable);
         command
             .args(args)
@@ -111,6 +114,69 @@ impl GitRunner {
             exit_code: output.status.code(),
             stdout: String::from_utf8_lossy(stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            truncated,
+        })
+    }
+
+    async fn run_e2b(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        stdin: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> Result<GitRunResult, String> {
+        let Some(world) = crate::e2b::host::current_world().await else {
+            return Err("E2B git runner is unavailable".to_owned());
+        };
+        let mut argv = vec!["git".to_owned()];
+        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+        let mut overlays = vec![
+            ("GIT_CONFIG_COUNT".to_owned(), Some("0".to_owned())),
+            ("GIT_TERMINAL_PROMPT".to_owned(), Some("0".to_owned())),
+            ("GIT_OPTIONAL_LOCKS".to_owned(), Some("0".to_owned())),
+            ("LC_ALL".to_owned(), Some("C".to_owned())),
+        ];
+        for (key, value) in env {
+            overlays.push((key.clone(), Some(value.clone())));
+        }
+        let handle = world
+            .mount
+            .subprocess
+            .spawn(crate::e2b::SpawnSpec {
+                argv,
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                env: overlays,
+                stdin: stdin.map(|text| text.as_bytes().to_vec()),
+                grace_ms: 1_000,
+                spill_bytes: None,
+            })
+            .await
+            .map_err(|error| format!("git {} failed to spawn: {error}", args.join(" ")))?;
+        let timeout = Duration::from_millis(self.limits.timeout_ms.max(1));
+        let exit = tokio::time::timeout(timeout, handle.wait())
+            .await
+            .map_err(|_| {
+                format!(
+                    "git {} timed out after {}ms",
+                    args.join(" "),
+                    self.limits.timeout_ms
+                )
+            })?
+            .map_err(|error| error.to_string())?;
+        let stdout_bytes = handle.stdout().await;
+        let stderr_bytes = handle.stderr().await;
+        let cap = max_bytes.unwrap_or(self.limits.output_max_bytes);
+        let truncated = stdout_bytes.len() > cap;
+        let stdout_slice = if truncated {
+            &stdout_bytes[..cap]
+        } else {
+            stdout_bytes.as_slice()
+        };
+        Ok(GitRunResult {
+            exit_code: exit,
+            stdout: String::from_utf8_lossy(stdout_slice).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
             truncated,
         })
     }
@@ -189,9 +255,7 @@ pub async fn locate_git_workspace(
     let repository_objects = lines[2].clone();
     let directory = canonical_path(scratch).await;
     let objects = directory.join("objects");
-    tokio::fs::create_dir_all(&objects)
-        .await
-        .map_err(|error| error.to_string())?;
+    create_dir_all(&objects).await?;
     let excludes = if is_inside(&root, &directory) {
         vec![to_posix(
             &directory
@@ -227,11 +291,9 @@ pub async fn snapshot_tree(git: &GitRunner, workspace: &GitWorkspace) -> Result<
         std::process::id(),
         crate::now_millis()
     ));
-    tokio::fs::create_dir_all(&scratch)
-        .await
-        .map_err(|error| error.to_string())?;
+    create_dir_all(&scratch).await?;
     let result = snapshot_tree_in(git, workspace, &scratch).await;
-    let _ = tokio::fs::remove_dir_all(&scratch).await;
+    let _ = remove_dir_all(&scratch).await;
     result
 }
 
@@ -242,10 +304,8 @@ async fn snapshot_tree_in(
 ) -> Result<String, String> {
     let index = scratch.join("index");
     let repo_index = workspace.git_dir.join("index");
-    if tokio::fs::try_exists(&repo_index).await.unwrap_or(false) {
-        tokio::fs::copy(&repo_index, &index)
-            .await
-            .map_err(|error| error.to_string())?;
+    if path_exists(&repo_index).await {
+        copy_file(&repo_index, &index).await?;
     }
     let mut env = workspace.env.clone();
     env.insert(
@@ -438,8 +498,120 @@ pub async fn ignored_paths(
         .collect())
 }
 
+async fn create_dir_all(path: &Path) -> Result<(), String> {
+    if crate::e2b::host::e2b_active() {
+        let Some(world) = crate::e2b::host::current_world().await else {
+            return Err("E2B filesystem is unavailable".to_owned());
+        };
+        let spelled = path.to_string_lossy();
+        let result = world
+            .mount
+            .subprocess
+            .run_control(&format!(
+                "mkdir -p -- {}",
+                crate::e2b::quote_e2b_shell_arg(&spelled)
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        if result.exit_code != Some(0) {
+            return Err(format!(
+                "cannot create `{spelled}`: {}",
+                result.stderr.trim()
+            ));
+        }
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn remove_dir_all(path: &Path) -> Result<(), String> {
+    if crate::e2b::host::e2b_active() {
+        let Some(world) = crate::e2b::host::current_world().await else {
+            return Err("E2B filesystem is unavailable".to_owned());
+        };
+        let spelled = path.to_string_lossy();
+        let result = world
+            .mount
+            .subprocess
+            .run_control(&format!(
+                "rm -rf -- {}",
+                crate::e2b::quote_e2b_shell_arg(&spelled)
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        if result.exit_code != Some(0) {
+            return Err(format!(
+                "cannot remove `{spelled}`: {}",
+                result.stderr.trim()
+            ));
+        }
+        return Ok(());
+    }
+    tokio::fs::remove_dir_all(path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn path_exists(path: &Path) -> bool {
+    if crate::e2b::host::e2b_active() {
+        let Some(world) = crate::e2b::host::current_world().await else {
+            return false;
+        };
+        return world
+            .mount
+            .fs
+            .exists(&path.to_string_lossy())
+            .await
+            .unwrap_or(false);
+    }
+    tokio::fs::try_exists(path).await.unwrap_or(false)
+}
+
+async fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+    if crate::e2b::host::e2b_active() {
+        let Some(world) = crate::e2b::host::current_world().await else {
+            return Err("E2B filesystem is unavailable".to_owned());
+        };
+        let result = world
+            .mount
+            .subprocess
+            .run_control(&format!(
+                "cp -- {} {}",
+                crate::e2b::quote_e2b_shell_arg(&from.to_string_lossy()),
+                crate::e2b::quote_e2b_shell_arg(&to.to_string_lossy())
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        if result.exit_code != Some(0) {
+            return Err(format!(
+                "cannot copy `{}` to `{}`: {}",
+                from.display(),
+                to.display(),
+                result.stderr.trim()
+            ));
+        }
+        return Ok(());
+    }
+    tokio::fs::copy(from, to)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Resolve the git executable. On macOS the Xcode stub counts as absent until developer tools exist.
 pub async fn resolve_git() -> Option<PathBuf> {
+    if crate::e2b::host::e2b_active() {
+        let world = crate::e2b::host::current_world().await?;
+        return world
+            .mount
+            .subprocess
+            .resolve_executable("git", None)
+            .await
+            .ok()
+            .map(PathBuf::from);
+    }
     let path = which_git()?;
     if cfg!(target_os = "macos") && path == Path::new("/usr/bin/git") {
         let probe = Command::new("/usr/bin/xcode-select")

@@ -375,6 +375,10 @@ impl Protocol for SdkServer {
         self.handle(method, params)
     }
 
+    fn shutdown(&self) {
+        SdkServer::shutdown(self);
+    }
+
     fn set_notification_sink(&self, sink: mpsc::Sender<String>) {
         self.attach_notification_sink(sink);
     }

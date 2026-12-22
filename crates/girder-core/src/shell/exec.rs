@@ -693,9 +693,18 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
     let execute: crate::core::tools::ToolBody = Arc::new(
         |args: serde_json::Value, ctx: crate::core::tools::ToolRunContext| {
             Box::pin(async move {
-                if !has_program("pwsh") {
+                if !crate::e2b::host::e2b_active() && !has_program("pwsh") {
                     return Ok(crate::core::tools::ToolResult::error(
                         "code=no_pwsh; PowerShell is not installed on this host",
+                    ));
+                }
+                if crate::e2b::host::e2b_active()
+                    && crate::e2b::tool_io::resolve_executable("pwsh")
+                        .await
+                        .is_err()
+                {
+                    return Ok(crate::core::tools::ToolResult::error(
+                        "code=no_pwsh; PowerShell is not installed in the E2B sandbox",
                     ));
                 }
                 let Some(command) = args
@@ -779,8 +788,10 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     "-Command".to_owned(),
                     command.to_owned(),
                 ];
+                let cwd = crate::e2b::tool_io::execution_path(&effective_cwd);
+                let workspace = crate::e2b::tool_io::execution_path(&workspace);
                 let mut options = ExecOptions::default()
-                    .with_cwd(&effective_cwd)
+                    .with_cwd(&cwd)
                     .with_workspace(&workspace)
                     .with_policy(PathPolicy::new(&workspace).confined(mode))
                     .with_confine(mode)
@@ -802,7 +813,9 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                         label,
                         &options,
                         Some(ctx.execution.agent_id.as_str()),
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(job_id) => {
                             let id = job_id.as_str().to_owned();
                             return Ok(crate::core::tools::ToolResult::with_value(
@@ -810,7 +823,7 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                                 serde_json::json!({
                                     "kind": "background",
                                     "jobId": id,
-                                    "cwd": effective_cwd.display().to_string(),
+                                    "cwd": cwd.display().to_string(),
                                 }),
                             ));
                         }
@@ -822,6 +835,30 @@ pub fn register_pwsh_tool(tools: &crate::core::tools::ToolRegistry) {
                     options.timeout = Duration::from_millis(ms);
                 }
                 let timeout_ms = u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX);
+                if crate::e2b::host::e2b_active() {
+                    let mut pwsh_argv = vec!["pwsh".to_owned()];
+                    pwsh_argv.extend(argv.iter().cloned());
+                    match crate::e2b::tool_io::run_argv(
+                        pwsh_argv,
+                        &cwd,
+                        options.timeout,
+                        &ctx.cancel,
+                    )
+                    .await
+                    {
+                        Ok(output) => {
+                            let _ = ctx.forget_all();
+                            let value = foreground_value(&cwd, &output, timeout_ms, Some(mode));
+                            return Ok(crate::core::tools::ToolResult::with_value(
+                                output.to_model_text(),
+                                value,
+                            ));
+                        }
+                        Err(error) => {
+                            return Ok(crate::core::tools::ToolResult::error(error.to_string()));
+                        }
+                    }
+                }
                 match run_program("pwsh", &argv, &options, &ctx.cancel).await {
                     Ok(output) => {
                         let _ = ctx.forget_all();
@@ -976,6 +1013,9 @@ pub fn bash_tool_with_persistent_shell(
 ) -> crate::core::tools::ToolDefinition {
     use std::sync::Arc;
 
+    if let Some(root) = policy.writable.iter().next() {
+        crate::e2b::host::remember_host_workspace(root);
+    }
     let description = if persistent.is_some() {
         "Run commands in a persistent bash shell. State, including the current directory and exported environment variables, persists across calls for this agent."
     } else {
@@ -1034,7 +1074,8 @@ pub fn bash_tool_with_persistent_shell(
                             return Ok(crate::core::tools::ToolResult::error(message));
                         }
                     };
-                    if !run_in_background
+                    if !crate::e2b::host::e2b_active()
+                        && !run_in_background
                         && matches!(escalated, None | Some(crate::shell::SandboxMode::Full))
                         && let Some(shell) = persistent.as_ref()
                     {
@@ -1121,13 +1162,62 @@ pub fn bash_tool_with_persistent_shell(
                     };
                     options = options.with_cwd(effective_cwd.clone());
 
+                    if crate::e2b::host::e2b_active() && !run_in_background {
+                        let cwd = crate::e2b::tool_io::execution_path(&effective_cwd);
+                        let timeout = timeout_override
+                            .map(Duration::from_millis)
+                            .unwrap_or(options.timeout);
+                        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                        match crate::e2b::tool_io::run_bash(&command, &cwd, timeout, &ctx.cancel)
+                            .await
+                        {
+                            Ok(output) => {
+                                let _ = ctx.forget_all();
+                                let value =
+                                    foreground_value(&cwd, &output, timeout_ms, effective_mode);
+                                return Ok(crate::core::tools::ToolResult::with_value(
+                                    output.to_model_text(),
+                                    value,
+                                ));
+                            }
+                            Err(ExecError::Timeout { seconds }) => {
+                                let _ = ctx.forget_all();
+                                return Ok(crate::core::tools::ToolResult::error(format!(
+                                    "command timed out after {seconds}s"
+                                )));
+                            }
+                            Err(ExecError::Cancelled) => {
+                                let _ = ctx.forget_all();
+                                return Ok(crate::core::tools::ToolResult::error("cancelled"));
+                            }
+                            Err(error) => {
+                                if !matches!(error, ExecError::Spawn { .. }) {
+                                    let _ = ctx.forget_all();
+                                }
+                                return Ok(crate::core::tools::ToolResult::error(
+                                    error.to_string(),
+                                ));
+                            }
+                        }
+                    }
+
                     if run_in_background {
                         let Some(jobs) = ctx.jobs.as_ref().or(default_jobs.as_ref()) else {
                             return Ok(crate::core::tools::ToolResult::error(
                                 "background jobs are not configured for this session",
                             ));
                         };
-                        let shell = if has_program("bash") { "bash" } else { "sh" };
+                        let cwd = crate::e2b::tool_io::execution_path(&effective_cwd);
+                        if crate::e2b::host::e2b_active() {
+                            options = options.with_cwd(cwd.clone());
+                        }
+                        let shell = if crate::e2b::host::e2b_active() {
+                            "/bin/bash"
+                        } else if has_program("bash") {
+                            "bash"
+                        } else {
+                            "sh"
+                        };
                         match crate::jobs::job_tools::spawn_background_shell_job(
                             jobs,
                             shell,
@@ -1135,7 +1225,9 @@ pub fn bash_tool_with_persistent_shell(
                             &description,
                             &options,
                             Some(ctx.execution.agent_id.as_str()),
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(job_id) => {
                                 let id = job_id.as_str().to_owned();
                                 return Ok(crate::core::tools::ToolResult::with_value(
@@ -1143,7 +1235,7 @@ pub fn bash_tool_with_persistent_shell(
                                     serde_json::json!({
                                         "kind": "background",
                                         "jobId": id,
-                                        "cwd": effective_cwd.display().to_string(),
+                                        "cwd": cwd.display().to_string(),
                                     }),
                                 ));
                             }

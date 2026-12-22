@@ -520,6 +520,13 @@ fn register_path_applications(
             }
 
             let target = confine(&root, requested, PATH_APPLICATIONS_METHOD).await?;
+            if girder_core::e2b::host::e2b_active() {
+                let _ = target;
+                return Err(invalid(
+                    PATH_APPLICATIONS_METHOD,
+                    "Path has no verified Host path",
+                ));
+            }
             // Off the reactor: the probe reads the XDG database and starts `gio`. A file manager query
             // that takes a moment must not stall unrelated calls.
             let applications = tokio::task::spawn_blocking(move || {
@@ -558,12 +565,18 @@ async fn confine(root: &Path, requested: &str, method: &str) -> Result<PathBuf, 
         return Err(invalid(method, "`path` contains a NUL byte"));
     }
 
+    let root_buf = girder_core::e2b::host::execution_cwd(root);
+    let root = root_buf.as_path();
     let lexical = normalize_path(&resolve_in_workspace(Some(root), requested));
     if !workspace_contains(root, &lexical) {
         return Err(refused(
             method,
             format!("`{requested}` is outside the workspace root"),
         ));
+    }
+
+    if girder_core::e2b::host::e2b_active() {
+        return confine_e2b(root, requested, method, &lexical).await;
     }
 
     let canonical_root = tokio::fs::canonicalize(root).await.map_err(|error| {
@@ -599,6 +612,51 @@ async fn confine(root: &Path, requested: &str, method: &str) -> Result<PathBuf, 
     }
 
     Ok(canonical_target)
+}
+
+async fn confine_e2b(
+    root: &Path,
+    requested: &str,
+    method: &str,
+    lexical: &Path,
+) -> Result<PathBuf, RemoteError> {
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return Err(failed("E2B filesystem is unavailable".to_owned()));
+    };
+    let spelled = lexical.to_string_lossy();
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|error| failed(format!("`{spelled}` could not be resolved: {error}")))?;
+    if listed.is_none() {
+        return Err(invalid(
+            method,
+            format!("`{requested}` does not exist in the workspace"),
+        ));
+    }
+    let canonical = world
+        .mount
+        .fs
+        .resolve_target(&spelled, None)
+        .await
+        .map(|target| PathBuf::from(girder_core::e2b::E2BFileSystem::process_path(&target)))
+        .unwrap_or_else(|_| lexical.to_path_buf());
+    let canonical_root = world
+        .mount
+        .fs
+        .resolve_target(&root.to_string_lossy(), None)
+        .await
+        .map(|target| PathBuf::from(girder_core::e2b::E2BFileSystem::process_path(&target)))
+        .unwrap_or_else(|_| root.to_path_buf());
+    if !workspace_contains(&canonical_root, &canonical) {
+        return Err(refused(
+            method,
+            format!("`{requested}` resolves outside the workspace root"),
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Reads a required string field, naming `method` in the refusal.

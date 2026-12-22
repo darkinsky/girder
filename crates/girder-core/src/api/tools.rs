@@ -713,11 +713,223 @@ impl WorkspaceFileSearch {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(indexed.clone());
         Ok(indexed)
     }
+
+    async fn try_list_e2b(
+        &self,
+        raw_query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Candidate>, String> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let query = raw_query.replace('\\', "/");
+        match query.rfind('/') {
+            None if query.is_empty() => Ok(self.list_directory_e2b("", "", cancel).await),
+            None => {
+                let indexed = self.index_e2b(cancel).await?;
+                Ok(rank(
+                    indexed
+                        .into_iter()
+                        .filter(|candidate| visible_for_global_query(&candidate.path, &query))
+                        .collect(),
+                    &query,
+                    self.config.max_results,
+                ))
+            }
+            Some(slash) => {
+                let directory = query.get(..=slash).unwrap_or_default();
+                let fragment = query.get(slash + 1..).unwrap_or_default();
+                Ok(self.list_directory_e2b(directory, fragment, cancel).await)
+            }
+        }
+    }
+
+    async fn list_directory_e2b(
+        &self,
+        display_directory: &str,
+        fragment: &str,
+        cancel: &CancellationToken,
+    ) -> Vec<Candidate> {
+        if display_directory
+            .split('/')
+            .any(|segment| self.excludes(segment))
+        {
+            return Vec::new();
+        }
+        let Some(absolute) = self
+            .resolve_display_directory_e2b(display_directory, cancel)
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (name, kind) in read_sorted_e2b(&absolute, cancel).await {
+            if name.starts_with('.') && !fragment.starts_with('.') {
+                continue;
+            }
+            if kind == Kind::Directory && self.excludes(&name) {
+                continue;
+            }
+            candidates.push(Candidate::new(format!("{display_directory}{name}"), kind));
+        }
+        rank(candidates, fragment, self.config.max_results)
+    }
+
+    async fn resolve_display_directory_e2b(
+        &self,
+        display_directory: &str,
+        cancel: &CancellationToken,
+    ) -> Option<PathBuf> {
+        let Some(world) = girder_core::e2b::host::current_world().await else {
+            return None;
+        };
+        let root_text = normalize_text(&self.root);
+        let joined = if display_directory.is_empty() {
+            root_text.clone()
+        } else if display_directory.starts_with('/') {
+            collapse(display_directory)
+        } else {
+            collapse(&format!(
+                "{}/{display_directory}",
+                root_text.trim_end_matches('/')
+            ))
+        };
+        let relative = joined.strip_prefix(&root_text)?;
+        if !relative.is_empty() && !relative.starts_with('/') {
+            return None;
+        }
+        let relative = relative.strip_prefix('/').unwrap_or(relative);
+        let mut current = self.root.clone();
+        for segment in relative.split('/').filter(|segment| !segment.is_empty()) {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            current.push(segment);
+            let listed = world
+                .mount
+                .fs
+                .lstat(&current.to_string_lossy(), None)
+                .await
+                .ok()
+                .flatten()?;
+            if listed.file_type != girder_core::fs::FsType::Directory {
+                return None;
+            }
+        }
+        Some(current)
+    }
+
+    async fn index_e2b(&self, cancel: &CancellationToken) -> Result<Vec<Candidate>, String> {
+        if let Some(cached) = self
+            .cached_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(cached);
+        }
+        let mut indexed: Vec<Candidate> = Vec::new();
+        let mut queue: Vec<(PathBuf, String)> = vec![(self.root.clone(), String::new())];
+        let mut cursor = 0;
+        while cursor < queue.len() && indexed.len() < self.config.max_entries {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Some((absolute, relative)) = queue.get(cursor).cloned() else {
+                break;
+            };
+            let is_root = cursor == 0;
+            cursor += 1;
+            let entries = if is_root {
+                match read_root_e2b(&absolute).await {
+                    Ok(entries) => entries,
+                    Err(()) => {
+                        return Err(format!(
+                            "workspace root `{}` cannot be read",
+                            absolute.display()
+                        ));
+                    }
+                }
+            } else {
+                read_sorted_e2b(&absolute, cancel).await
+            };
+            for (name, kind) in entries {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let path = if relative.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{relative}/{name}")
+                };
+                if kind == Kind::Directory {
+                    if self.excludes(&name) {
+                        continue;
+                    }
+                    indexed.push(Candidate::new(path.clone(), kind));
+                    queue.push((absolute.join(&name), path));
+                } else {
+                    indexed.push(Candidate::new(path, kind));
+                }
+                if indexed.len() >= self.config.max_entries {
+                    break;
+                }
+            }
+        }
+        *self
+            .cached_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(indexed.clone());
+        Ok(indexed)
+    }
+}
+
+async fn read_sorted_e2b(absolute: &Path, cancel: &CancellationToken) -> Vec<(String, Kind)> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    read_root_e2b(absolute).await.unwrap_or_default()
+}
+
+async fn read_root_e2b(absolute: &Path) -> Result<Vec<(String, Kind)>, ()> {
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return Err(());
+    };
+    let target = world
+        .mount
+        .fs
+        .resolve_target(&absolute.to_string_lossy(), None)
+        .await
+        .map_err(|_| ())?;
+    let entries = world
+        .mount
+        .fs
+        .list_dir_entries(&target)
+        .await
+        .map_err(|_| ())?;
+    let mut out: Vec<(String, Kind)> = Vec::new();
+    for entry in entries {
+        let child = absolute.join(&entry.name);
+        let listed = world
+            .mount
+            .fs
+            .lstat(&child.to_string_lossy(), None)
+            .await
+            .ok()
+            .flatten();
+        match listed.map(|info| info.file_type) {
+            Some(girder_core::fs::FsType::Directory) => out.push((entry.name, Kind::Directory)),
+            Some(girder_core::fs::FsType::File) => out.push((entry.name, Kind::File)),
+            _ => {}
+        }
+    }
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(out)
 }
 
 struct CachedSearch {
     cwd: PathBuf,
-    search: WorkspaceFileSearch,
+    search: Arc<WorkspaceFileSearch>,
 }
 
 fn search_cache() -> &'static Mutex<HashMap<String, CachedSearch>> {
@@ -745,7 +957,13 @@ fn cached_search(agent_id: &str, root: PathBuf) -> Result<(), String> {
         _ => {
             let search = WorkspaceFileSearch::new(root.clone(), Config::default())
                 .map_err(|error| error.message().to_owned())?;
-            cache.insert(agent_id.to_owned(), CachedSearch { cwd: root, search });
+            cache.insert(
+                agent_id.to_owned(),
+                CachedSearch {
+                    cwd: root,
+                    search: Arc::new(search),
+                },
+            );
             Ok(())
         }
     }
@@ -1051,20 +1269,29 @@ where
             let Some(root) = resolver(&request.agent_id) else {
                 return Ok(Value::Array(Vec::new()));
             };
+            let root = girder_core::e2b::host::execution_cwd(&root);
             cached_search(&request.agent_id, root).map_err(|error| {
                 RemoteError::Failed(format!(
                     "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
                 ))
             })?;
-            let cache = search_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(cached) = cache.get(&request.agent_id) else {
+            let search = {
+                let cache = search_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache
+                    .get(&request.agent_id)
+                    .map(|cached| Arc::clone(&cached.search))
+            };
+            let Some(search) = search else {
                 return Ok(Value::Array(Vec::new()));
             };
-            let candidates: Vec<Value> = cached
-                .search
-                .try_list(&request.query, &cancel)
+            let listed = if girder_core::e2b::host::e2b_active() {
+                search.try_list_e2b(&request.query, &cancel).await
+            } else {
+                search.try_list(&request.query, &cancel)
+            };
+            let candidates: Vec<Value> = listed
                 .map_err(|error| {
                     RemoteError::Failed(format!(
                         "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
@@ -1094,11 +1321,17 @@ pub fn list(root: &Path, request: &ListRequest) -> Result<Vec<Candidate>, Remote
             error.message()
         ))
     })?;
-    search
-        .try_list(&request.query, &CancellationToken::new())
-        .map_err(|error| {
-            RemoteError::Failed(format!(
-                "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
-            ))
+    let listed = if girder_core::e2b::host::e2b_active() {
+        let query = request.query.clone();
+        girder_core::e2b::host::block_on(async move {
+            search.try_list_e2b(&query, &CancellationToken::new()).await
         })
+    } else {
+        search.try_list(&request.query, &CancellationToken::new())
+    };
+    listed.map_err(|error| {
+        RemoteError::Failed(format!(
+            "`{NAMESPACE}.{LIST_METHOD}` could not index the workspace: {error}"
+        ))
+    })
 }

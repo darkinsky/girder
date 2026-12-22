@@ -319,6 +319,12 @@ pub use deliverables::deliverable::{Deliverable, Kind as DeliverableKind, Set as
 pub use deliverables::{
     LiveWorkspaceChanges, commit_if_success as commit_present_delivery, mount_workspace_changes,
 };
+pub use e2b::host::{
+    current_world as e2b_current_world, dispose_installed as e2b_dispose_installed,
+    execution_cwd as e2b_execution_cwd, install_from_cli as e2b_install_from_cli,
+    overlay_tools as e2b_overlay_tools, selected_from_env as e2b_selected,
+};
+pub use e2b::{Config as E2BConfig, E2BError, E2BFileSystem, E2BMount, Runtime as E2BRuntime};
 pub use extensions::plugin_events_rpc::{PluginEventsHub, register_plugin_events_methods};
 pub use extensions::registry_probe_rpc::{
     PluginRegistryProbe, register_plugin_registry_probe_methods,
@@ -721,8 +727,8 @@ pub use terminal::rpc::{
     register_terminal_rename_method, register_terminal_retain_method,
 };
 pub use terminal::rpc_extra::{
-    TerminalShell, discover_shells, register_terminal_extra_methods,
-    register_terminal_extra_methods_with_sessions,
+    TerminalShell, discover_shells, discover_shells_for_execution, register_terminal_extra_methods,
+    register_terminal_extra_methods_with_sessions, resolve_shell_for_execution,
 };
 pub use terminal::tool::{TerminalLauncher, UnavailableLauncher};
 pub use terminal::{

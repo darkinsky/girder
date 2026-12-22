@@ -12,7 +12,7 @@
 //! one also answers `workspacePathApplications`, which lists what could open the path, and that needs a platform probe
 //! this build does not have. It is declared a gap rather than answered with a guess.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -39,7 +39,7 @@ pub fn register_open_workspace_path(
     registry.register(NAMESPACE, METHOD, move |call: RemoteCall| {
         let workspace = workspace.clone();
         let opener = Arc::clone(&opener);
-        Box::pin(async move { open(&call.args, &workspace, &opener) })
+        Box::pin(async move { open(&call.args, &workspace, &opener).await })
     });
     // Declared as a write: opening a path is not a read of the harness's data, and a read-only policy that refused it
     // is refusing the desktop handoff rather than a listing.
@@ -51,7 +51,11 @@ pub fn register_open_workspace_path(
 }
 
 /// Runs one open request.
-fn open(args: &Value, workspace: &Path, opener: &Arc<dyn Opener>) -> Result<Value, RemoteError> {
+async fn open(
+    args: &Value,
+    workspace: &Path,
+    opener: &Arc<dyn Opener>,
+) -> Result<Value, RemoteError> {
     let req = args.get("request").unwrap_or(args);
     let path = req
         .get("path")
@@ -93,13 +97,18 @@ fn open(args: &Value, workspace: &Path, opener: &Arc<dyn Opener>) -> Result<Valu
 
     // The same two-layer containment check the host methods use, through the same helper: a path this method accepted
     // and `host.openPath` refused would be a boundary that depends on which name a client happened to call.
-    let resolved = crate::workspace::path::resolve(Some(workspace), path);
-    if !crate::workspace::path::contains(workspace, &crate::workspace::path::normalize(&resolved)) {
+    let workspace = crate::e2b::host::execution_cwd(workspace);
+    let resolved = crate::workspace::path::resolve(Some(&workspace), path);
+    if !crate::workspace::path::contains(&workspace, &crate::workspace::path::normalize(&resolved))
+    {
         return Err(RemoteError::Refused {
             namespace: NAMESPACE.to_owned(),
             method: METHOD.to_owned(),
             reason: format!("`{path}` is outside the workspace"),
         });
+    }
+    if crate::e2b::host::e2b_active() {
+        return refuse_unmapped_e2b_path(&workspace, path, &resolved).await;
     }
     if !resolved.exists() {
         return Err(RemoteError::InvalidArguments {
@@ -111,7 +120,7 @@ fn open(args: &Value, workspace: &Path, opener: &Arc<dyn Opener>) -> Result<Valu
     // Canonicalised so a symlink inside the workspace cannot smuggle a target outside it past the lexical check above.
     let canonical =
         std::fs::canonicalize(&resolved).map_err(|error| RemoteError::Failed(error.to_string()))?;
-    if !crate::workspace::path::contains(workspace, &canonical) {
+    if !crate::workspace::path::contains(&workspace, &canonical) {
         return Err(RemoteError::Refused {
             namespace: NAMESPACE.to_owned(),
             method: METHOD.to_owned(),
@@ -133,4 +142,49 @@ fn open(args: &Value, workspace: &Path, opener: &Arc<dyn Opener>) -> Result<Valu
         // the caller's spelling would let two different inputs claim the same outcome.
         "path": canonical.display().to_string(),
     }))
+}
+
+async fn refuse_unmapped_e2b_path(
+    workspace: &Path,
+    requested: &str,
+    resolved: &Path,
+) -> Result<Value, RemoteError> {
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return Err(RemoteError::Failed(
+            "E2B filesystem is unavailable".to_owned(),
+        ));
+    };
+    let spelled = resolved.to_string_lossy();
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|error| RemoteError::Failed(error.to_string()))?;
+    if listed.is_none() {
+        return Err(RemoteError::InvalidArguments {
+            namespace: NAMESPACE.to_owned(),
+            method: METHOD.to_owned(),
+            message: format!("`{requested}` does not exist"),
+        });
+    }
+    let canonical = world
+        .mount
+        .fs
+        .resolve_target(&spelled, None)
+        .await
+        .map(|target| PathBuf::from(crate::e2b::E2BFileSystem::process_path(&target)))
+        .unwrap_or_else(|_| resolved.to_path_buf());
+    if !crate::workspace::path::contains(workspace, &canonical) {
+        return Err(RemoteError::Refused {
+            namespace: NAMESPACE.to_owned(),
+            method: METHOD.to_owned(),
+            reason: format!("`{requested}` resolves outside the workspace"),
+        });
+    }
+    Err(RemoteError::InvalidArguments {
+        namespace: NAMESPACE.to_owned(),
+        method: METHOD.to_owned(),
+        message: "Path has no verified Host path".to_owned(),
+    })
 }

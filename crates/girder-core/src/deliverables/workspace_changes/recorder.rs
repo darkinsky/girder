@@ -116,6 +116,7 @@ struct Inner {
     host: Option<(PathBuf, Vec<PathBuf>)>,
     repositories: HashMap<PathBuf, Repository>,
     scratch: Option<PathBuf>,
+    git_scratch: Option<PathBuf>,
     records: HashMap<u64, TurnRecord>,
 }
 
@@ -140,6 +141,7 @@ impl TurnRecorder {
                 host: None,
                 repositories: HashMap::new(),
                 scratch: None,
+                git_scratch: None,
                 records: HashMap::new(),
             }),
             disposed: AtomicBool::new(false),
@@ -335,6 +337,19 @@ impl TurnRecorder {
         if let Some(scratch) = inner.scratch.take() {
             let _ = tokio::fs::remove_dir_all(scratch).await;
         }
+        if let Some(scratch) = inner.git_scratch.take()
+            && let Some(world) = crate::e2b::host::current_world().await
+        {
+            let spelled = scratch.to_string_lossy();
+            let _ = world
+                .mount
+                .subprocess
+                .run_control(&format!(
+                    "rm -rf -- {}",
+                    crate::e2b::quote_e2b_shell_arg(&spelled)
+                ))
+                .await;
+        }
     }
 
     async fn scratch_dir(&self, inner: &mut Inner) -> Result<PathBuf, String> {
@@ -359,6 +374,45 @@ impl TurnRecorder {
         Ok(dir)
     }
 
+    async fn git_scratch_dir(&self, inner: &mut Inner) -> Result<PathBuf, String> {
+        if crate::e2b::host::e2b_active() {
+            let Some(world) = crate::e2b::host::current_world().await else {
+                return Err("E2B filesystem is unavailable".to_owned());
+            };
+            if let Some(scratch) = &inner.git_scratch {
+                return Ok(scratch.clone());
+            }
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = PathBuf::from(format!(
+                "{}/workspace-changes-{}-{}-{}",
+                world.mount.runtime.runtime_root(),
+                std::process::id(),
+                crate::now_millis(),
+                n
+            ));
+            let spelled = dir.to_string_lossy();
+            let created = world
+                .mount
+                .subprocess
+                .run_control(&format!(
+                    "mkdir -p -- {}",
+                    crate::e2b::quote_e2b_shell_arg(&spelled)
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            if created.exit_code != Some(0) {
+                return Err(format!(
+                    "cannot create sandbox git scratch `{spelled}`: {}",
+                    created.stderr.trim()
+                ));
+            }
+            inner.git_scratch = Some(dir.clone());
+            return Ok(dir);
+        }
+        self.scratch_dir(inner).await
+    }
+
     async fn locate(&self, inner: &mut Inner, cwd: &Path) -> Result<Option<Repository>, String> {
         if let Some(found) = inner.repositories.get(cwd) {
             return Ok(Some(found.clone()));
@@ -366,7 +420,7 @@ impl TurnRecorder {
         let Some(git) = self.env.git.clone() else {
             return Ok(None);
         };
-        let scratch = self.scratch_dir(inner).await?;
+        let scratch = self.git_scratch_dir(inner).await?;
         let Some(workspace) = locate_git_workspace(&git, cwd, &scratch).await? else {
             return Ok(None);
         };
@@ -693,6 +747,9 @@ fn changed_file(
 }
 
 fn dirs_home() -> PathBuf {
+    if crate::e2b::host::e2b_active() {
+        return PathBuf::from("/home/user");
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))

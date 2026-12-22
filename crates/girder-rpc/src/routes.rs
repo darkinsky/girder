@@ -231,6 +231,10 @@ pub(crate) async fn api_file(
     if path_str.contains('\0') || !Path::new(path_str).is_absolute() {
         return plain_file_error(method, StatusCode::BAD_REQUEST, "absolute path required");
     }
+    if girder_core::e2b::host::e2b_active() {
+        let requested_version = params.get("v").and_then(|v| v.first()).map(String::as_str);
+        return api_file_e2b(method, path_str, requested_version, server.max_file_bytes()).await;
+    }
     let meta = match tokio::fs::metadata(path_str).await {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -316,6 +320,124 @@ pub(crate) async fn api_file(
         .header("content-security-policy", FILE_CSP)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn api_file_e2b(
+    method: Method,
+    path_str: &str,
+    requested_version: Option<&str>,
+    max_bytes: u64,
+) -> Response {
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return plain_file_error(method, StatusCode::INTERNAL_SERVER_ERROR, "FS_ERROR");
+    };
+    let target = match world.mount.fs.resolve_target(path_str, None).await {
+        Ok(target) => target,
+        Err(error) => return api_file_fs_error(method, error),
+    };
+    let spelled = girder_core::e2b::E2BFileSystem::process_path(&target);
+    let info = match world.mount.fs.lstat(spelled, None).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return plain_file_error(method, StatusCode::NOT_FOUND, "not found"),
+        Err(_) => {
+            return plain_file_error(method, StatusCode::INTERNAL_SERVER_ERROR, "FS_ERROR");
+        }
+    };
+    if info.file_type != girder_core::FsType::File {
+        return plain_file_error(method, StatusCode::FORBIDDEN, "not a regular file");
+    }
+    if info.size > max_bytes {
+        return plain_file_error(
+            method,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file exceeds byte limit",
+        );
+    }
+    let version = info.version.0;
+    if requested_version != Some(version.as_str()) {
+        let mut qs = url::form_urlencoded::Serializer::new(String::new());
+        qs.append_pair("path", path_str);
+        qs.append_pair("v", &version);
+        let location = format!("?{}", qs.finish());
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, location)
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header("x-content-type-options", "nosniff")
+            .header("content-security-policy", FILE_CSP)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let content_type = mime_for_path(Path::new(path_str));
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, info.size.to_string())
+            .header(
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            )
+            .header("x-content-type-options", "nosniff")
+            .header("content-security-policy", FILE_CSP)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let bytes = match world
+        .mount
+        .fs
+        .read_bytes_limited(&target, max_bytes, None)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => return api_file_fs_error(method, error),
+    };
+    if bytes.len() as u64 > max_bytes {
+        return plain_file_error(
+            method,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file exceeds byte limit",
+        );
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", FILE_CSP)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn api_file_fs_error(method: Method, error: girder_core::FsError) -> Response {
+    match error {
+        girder_core::FsError::Missing { .. } => {
+            plain_file_error(method, StatusCode::NOT_FOUND, "not found")
+        }
+        girder_core::FsError::WrongType { .. } => {
+            plain_file_error(method, StatusCode::FORBIDDEN, "not a regular file")
+        }
+        girder_core::FsError::TooLarge { .. } => plain_file_error(
+            method,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file exceeds byte limit",
+        ),
+        girder_core::FsError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            plain_file_error(method, StatusCode::FORBIDDEN, "FS_PERMISSION_DENIED")
+        }
+        girder_core::FsError::Cancelled => plain_file_error(
+            method,
+            StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
+            "FS_ABORTED",
+        ),
+        _ => plain_file_error(method, StatusCode::INTERNAL_SERVER_ERROR, "FS_ERROR"),
+    }
 }
 
 fn plain_file_error(method: Method, status: StatusCode, text: &'static str) -> Response {
@@ -443,6 +565,13 @@ pub(crate) async fn api_present_open(
             return plain_text(StatusCode::NOT_FOUND, "Presented file unavailable.");
         }
     };
+    if !girder_core::e2b::host::has_verified_host_mapping() {
+        let _ = resolved;
+        return plain_text(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Path has no verified Host path.",
+        );
+    }
     let application = params
         .get("application")
         .and_then(|v| v.first())
@@ -623,6 +752,13 @@ pub(crate) async fn api_changes_open(
             return plain_text(StatusCode::NOT_FOUND, "Changed file unavailable.");
         }
     };
+    if !girder_core::e2b::host::has_verified_host_mapping() {
+        let _ = resolved;
+        return plain_text(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Path has no verified Host path.",
+        );
+    }
     let application = params
         .get("application")
         .and_then(|v| v.first())

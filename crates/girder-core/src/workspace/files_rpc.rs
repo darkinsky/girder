@@ -201,6 +201,25 @@ async fn confine(root: &Path, requested: &str, method: &str) -> Result<Confined,
         ));
     }
 
+    if girder_core::e2b::host::current_world_blocking().is_some() {
+        let canonical_root = e2b_canonical_or_self(root).await;
+        let canonical_target = e2b_canonical_if_present(&lexical).await;
+        if let Some(resolved) = &canonical_target {
+            if !workspace_contains(&canonical_root, resolved) {
+                return Err(invalid(
+                    method,
+                    format!("`{requested}` resolves outside the workspace root"),
+                ));
+            }
+        }
+        let relative = relative_of(root, &lexical);
+        return Ok(Confined {
+            root: canonical_root,
+            target: canonical_target.unwrap_or(lexical),
+            relative,
+        });
+    }
+
     let canonical_root = tokio::fs::canonicalize(root).await.map_err(|error| {
         invalid(
             method,
@@ -226,6 +245,28 @@ async fn confine(root: &Path, requested: &str, method: &str) -> Result<Confined,
         target: canonical_target.unwrap_or(lexical),
         relative,
     })
+}
+
+async fn e2b_canonical_or_self(path: &Path) -> PathBuf {
+    e2b_canonical_if_present(path)
+        .await
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+async fn e2b_canonical_if_present(path: &Path) -> Option<PathBuf> {
+    let world = girder_core::e2b::host::current_world_blocking()?;
+    let spelled = path.to_string_lossy();
+    match world.mount.fs.lstat(&spelled, None).await {
+        Ok(None) => None,
+        Ok(Some(_)) => world
+            .mount
+            .fs
+            .resolve_target(&spelled, None)
+            .await
+            .ok()
+            .map(|target| PathBuf::from(target.key.0)),
+        Err(_) => None,
+    }
 }
 
 /// The workspace-relative display form of `target`, `/` separated.
@@ -344,7 +385,8 @@ pub async fn tree(
     const METHOD: &str = "tree";
 
     let workspace_id = required_str(&call.args, "workspaceId", METHOD)?;
-    let workspace = registered(workspaces, workspace_id, METHOD)?;
+    let mut workspace = registered(workspaces, workspace_id, METHOD)?;
+    workspace.path = girder_core::e2b::host::execution_cwd(&workspace.path);
     let requested = optional_str(&call.args, "path").unwrap_or("");
     let depth = depth_arg(&call.args)?;
     let limit = limit_arg(&call.args)?;
@@ -407,6 +449,9 @@ async fn read_file(
     let requested = required_path(&call.args, METHOD)?;
     let options = call.args.get("options").unwrap_or(&call.args);
     let target = resolve_binary_target(&root, requested, options, METHOD).await?;
+    if girder_core::e2b::host::current_world_blocking().is_some() {
+        return read_file_e2b(requested, &target, options).await;
+    }
     let link_metadata = tokio::fs::symlink_metadata(&target)
         .await
         .map_err(|error| {
@@ -523,6 +568,9 @@ async fn resolve_binary_target(
         root.join(requested)
     };
     let normalized = normalize_path(&path);
+    if girder_core::e2b::host::current_world_blocking().is_some() {
+        return resolve_binary_target_e2b(&normalized, requested).await;
+    }
     let link_metadata = tokio::fs::symlink_metadata(&normalized)
         .await
         .map_err(|error| {
@@ -578,9 +626,8 @@ const fn kind_name(kind: FsType) -> &'static str {
     match kind {
         FsType::File => "file",
         FsType::Directory => "directory",
-        // Not "symlink": this layer cannot tell a link from a device or a socket, and claiming one
-        // would be a guess presented as a fact.
         FsType::Other => "other",
+        FsType::Symlink => "symlink",
     }
 }
 
@@ -698,6 +745,10 @@ async fn follow_changes(
             return;
         }
     };
+    if girder_core::e2b::host::current_world_blocking().is_some() {
+        follow_changes_e2b(open, &root).await;
+        return;
+    }
     let requested = optional_str(&open.call.args, "path").unwrap_or(".");
     let initial = target_info(&root.join(requested));
     let plan =
@@ -894,4 +945,239 @@ fn missing(relative: &str, workspace_id: &str) -> RemoteError {
         "`{}` does not exist in workspace `{workspace_id}`",
         display_of(relative)
     ))
+}
+
+async fn resolve_binary_target_e2b(path: &Path, requested: &str) -> Result<PathBuf, RemoteError> {
+    let Some(world) = girder_core::e2b::host::current_world_blocking() else {
+        return Ok(path.to_path_buf());
+    };
+    let spelled = path.to_string_lossy();
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|error| {
+            failed(format!(
+                "workspace-file/not-found: cannot resolve `{requested}`: {error}"
+            ))
+        })?;
+    let Some(info) = listed else {
+        return Err(failed(format!(
+            "workspace-file/not-found: cannot resolve `{requested}`: missing"
+        )));
+    };
+    if info.file_type != FsType::File {
+        return Ok(path.to_path_buf());
+    }
+    match world.mount.fs.resolve_target(&spelled, None).await {
+        Ok(target) => Ok(PathBuf::from(target.key.0)),
+        Err(_) => Ok(path.to_path_buf()),
+    }
+}
+
+async fn read_file_e2b(
+    requested: &str,
+    target: &Path,
+    options: &Value,
+) -> Result<BinaryRemoteResult, RemoteError> {
+    const METHOD: &str = "readBytes";
+    let Some(world) = girder_core::e2b::host::current_world_blocking() else {
+        return Err(failed(
+            "workspace-file/not-found: E2B is not selected".to_owned(),
+        ));
+    };
+    let spelled = target.to_string_lossy();
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|error| {
+            failed(format!(
+                "workspace-file/not-found: cannot stat `{}`: {error}",
+                target.display()
+            ))
+        })?;
+    if listed
+        .as_ref()
+        .is_none_or(|info| info.file_type != FsType::File)
+    {
+        return Err(failed(format!(
+            "workspace-file/not-regular-file: `{}` is not a regular file",
+            target.display()
+        )));
+    }
+    let resolved = world
+        .mount
+        .fs
+        .resolve_target(&spelled, None)
+        .await
+        .map_err(|error| {
+            failed(format!(
+                "workspace-file/not-found: cannot stat `{}`: {error}",
+                target.display()
+            ))
+        })?;
+    let info = FileSystem::stat(&world.mount.fs, &resolved, CancellationToken::new())
+        .await
+        .map_err(|error| {
+            failed(format!(
+                "workspace-file/not-found: cannot stat `{}`: {error}",
+                target.display()
+            ))
+        })?
+        .ok_or_else(|| {
+            failed(format!(
+                "workspace-file/not-found: cannot stat `{}`: missing",
+                target.display()
+            ))
+        })?;
+    let size = info.size;
+    let max_file_bytes = options
+        .get("maxFileBytes")
+        .or_else(|| options.get("maxBytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_PREVIEW_BYTES);
+    if max_file_bytes == 0 || max_file_bytes > MAX_PREVIEW_BYTES {
+        return Err(invalid(
+            METHOD,
+            format!("`maxFileBytes` must be between 1 and {MAX_PREVIEW_BYTES}"),
+        ));
+    }
+    let range = options.get("range");
+    let (offset, eof, bytes) = if let Some(range) = range {
+        let offset = range.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let length = range
+            .get("length")
+            .and_then(Value::as_u64)
+            .unwrap_or(max_file_bytes);
+        if length > max_file_bytes {
+            return Err(invalid(
+                METHOD,
+                format!("`range.length` must be at most {max_file_bytes}"),
+            ));
+        }
+        let bytes = world
+            .mount
+            .fs
+            .read_byte_range(
+                &resolved,
+                usize::try_from(offset).unwrap_or(usize::MAX),
+                usize::try_from(length).unwrap_or(usize::MAX),
+                None,
+            )
+            .await
+            .map_err(|error| {
+                failed(format!(
+                    "workspace-file/read-failed: cannot read `{}`: {error}",
+                    target.display()
+                ))
+            })?;
+        let eof = offset.saturating_add(bytes.len() as u64) >= size;
+        (offset, eof, bytes)
+    } else {
+        if size > max_file_bytes {
+            return Err(failed(format!(
+                "workspace-file/too-large: `{requested}` exceeds the {max_file_bytes}-byte full-file cap"
+            )));
+        }
+        let bytes = world
+            .mount
+            .fs
+            .read_bytes_limited(&resolved, max_file_bytes, None)
+            .await
+            .map_err(|error| {
+                failed(format!(
+                    "workspace-file/read-failed: cannot read `{}`: {error}",
+                    target.display()
+                ))
+            })?;
+        (0, true, bytes)
+    };
+    let value = json!({
+        "absolutePath": target.to_string_lossy().replace('\\', "/"),
+        "version": info.version.0,
+        "bytes": size,
+        "offset": offset,
+        "data": Value::Null,
+        "eof": eof,
+    });
+    Ok(BinaryRemoteResult {
+        value,
+        attachments: vec![RemoteAttachment {
+            path: vec![RemoteAttachmentSegment::Key("data".to_owned())],
+            bytes,
+        }],
+    })
+}
+
+async fn follow_changes_e2b(open: girder_core::StreamOpen, root: &Path) {
+    let requested = optional_str(&open.call.args, "path").unwrap_or(".");
+    let watched = if requested == "." || requested.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    if !open.push(json!({ "kind": "ready" })).await {
+        return;
+    }
+    let mut previous = e2b_fingerprint(&watched).await;
+    let mut uplink_open = true;
+    loop {
+        tokio::select! {
+            () = open.cancel.cancelled() => return,
+            incoming = open.uplink.recv(), if uplink_open => {
+                match incoming {
+                    Ok(Some(_)) => {}
+                    Ok(None) => uplink_open = false,
+                    Err(_) => return,
+                }
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                let next = e2b_fingerprint(&watched).await;
+                if next == previous {
+                    continue;
+                }
+                previous = next.clone();
+                let reported = watched.to_string_lossy().replace('\\', "/");
+                let frame = match next {
+                    Some(version) => json!({
+                        "kind": "change",
+                        "change": {
+                            "absolutePath": reported,
+                            "version": version,
+                        },
+                    }),
+                    None => json!({
+                        "kind": "change",
+                        "change": {
+                            "absolutePath": reported,
+                            "absent": true,
+                        }
+                    }),
+                };
+                if !open.push(frame).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn e2b_fingerprint(path: &Path) -> Option<String> {
+    let world = girder_core::e2b::host::current_world_blocking()?;
+    let spelled = path.to_string_lossy();
+    let info = world.mount.fs.lstat(&spelled, None).await.ok()??;
+    if info.file_type == FsType::Directory {
+        let resolved = world.mount.fs.resolve_target(&spelled, None).await.ok()?;
+        let entries = world.mount.fs.list_dir_entries(&resolved).await.ok()?;
+        let mut children = entries
+            .into_iter()
+            .map(|entry| format!("{}:{}", entry.name, entry.size.unwrap_or(0)))
+            .collect::<Vec<_>>();
+        children.sort();
+        return Some(children.join("\n"));
+    }
+    Some(info.version.0)
 }

@@ -462,7 +462,7 @@ impl WorkspaceRegistry {
             if !path.is_absolute() {
                 continue;
             }
-            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let canonical = crate::e2b::tool_io::session_cwd_spelling(path);
             let created_at = header
                 .as_ref()
                 .map(|h| h.created_at)

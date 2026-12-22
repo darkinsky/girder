@@ -270,6 +270,9 @@ impl WorkerThreadCodeRuntime {
     }
 
     async fn execute(&self, request: CodeRunRequest) -> Result<CodeRunResult, CodeRuntimeError> {
+        if crate::e2b::host::e2b_active() {
+            return self.execute_remote(request).await;
+        }
         let script = worker_script_path()?;
         let mut command = Command::new("node");
         command
@@ -287,7 +290,7 @@ impl WorkerThreadCodeRuntime {
             };
             CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {detail}"))
         })?;
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: node has no stdin")))?;
@@ -297,21 +300,71 @@ impl WorkerThreadCodeRuntime {
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(drain_stderr(stderr));
         }
-        let boot = boot_line(&request.program, &request.bindings, &self.inner.config);
-        stdin
-            .write_all(boot.as_bytes())
-            .await
-            .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
-        stdin
-            .write_all(b"\n")
-            .await
-            .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+        let mut pipes = WorkerPipes::Local {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+        };
+        if let Err(error) = pipes.write_boot(&request, &self.inner.config).await {
+            pipes.shutdown().await;
+            return Err(error);
+        }
+        drive_worker(self, &request, pipes).await
+    }
 
-        drive_worker(self, &request, &mut child, stdin, stdout).await
+    async fn execute_remote(
+        &self,
+        request: CodeRunRequest,
+    ) -> Result<CodeRunResult, CodeRuntimeError> {
+        let Some(world) = crate::e2b::host::current_world().await else {
+            return Err(CodeRuntimeError::new(format!(
+                "{RUNTIME_PREFIX}: E2B filesystem is unavailable"
+            )));
+        };
+        let script = format!(
+            "{}/code-runtime-worker.cjs",
+            world.mount.runtime.runtime_root()
+        );
+        world
+            .mount
+            .fs
+            .write_text(&script, WORKER_HOST)
+            .await
+            .map_err(|error| {
+                CodeRuntimeError::new(format!(
+                    "{RUNTIME_PREFIX}: cannot place the worker in the sandbox: {error}"
+                ))
+            })?;
+        let node = world
+            .mount
+            .subprocess
+            .resolve_executable("node", None)
+            .await
+            .map_err(|error| {
+                CodeRuntimeError::new(format!(
+                    "{RUNTIME_PREFIX}: sandbox cannot run node: {error}"
+                ))
+            })?;
+        let remote = crate::e2b::lsp_stdio::E2bStdio::spawn(
+            Arc::clone(&world.mount.runtime),
+            &[node, script],
+            world.mount.runtime.cwd(),
+        )
+        .await
+        .map_err(|error| {
+            CodeRuntimeError::new(format!(
+                "{RUNTIME_PREFIX}: sandbox worker failed to start: {error}"
+            ))
+        })?;
+        let mut pipes = WorkerPipes::Remote {
+            io: Arc::new(remote),
+            pending: Vec::new(),
+        };
+        if let Err(error) = pipes.write_boot(&request, &self.inner.config).await {
+            pipes.shutdown().await;
+            return Err(error);
+        }
+        drive_worker(self, &request, pipes).await
     }
 }
 
@@ -432,19 +485,116 @@ enum Stop {
     Fail(CodeRuntimeError),
 }
 
+enum WorkerPipes {
+    Local {
+        child: Child,
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    },
+    Remote {
+        io: Arc<crate::e2b::lsp_stdio::E2bStdio>,
+        pending: Vec<u8>,
+    },
+}
+
+impl WorkerPipes {
+    async fn write_boot(
+        &mut self,
+        request: &CodeRunRequest,
+        config: &ValidatedConfig,
+    ) -> Result<(), CodeRuntimeError> {
+        let boot = boot_line(&request.program, &request.bindings, config);
+        self.write_line(&boot).await
+    }
+
+    async fn write_line(&mut self, line: &str) -> Result<(), CodeRuntimeError> {
+        match self {
+            Self::Local { stdin, .. } => {
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+                stdin
+                    .write_all(b"\n")
+                    .await
+                    .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+            }
+            Self::Remote { io, .. } => {
+                io.write_all(line.as_bytes())
+                    .await
+                    .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+                io.write_all(b"\n")
+                    .await
+                    .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_line(&mut self) -> Result<Option<String>, CodeRuntimeError> {
+        match self {
+            Self::Local { stdout, .. } => stdout
+                .next_line()
+                .await
+                .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}"))),
+            Self::Remote { io, pending } => loop {
+                if let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+                    let mut line = pending.drain(..=index).collect::<Vec<_>>();
+                    if line.last() == Some(&b'\n') {
+                        line.pop();
+                    }
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                }
+                let mut buf = [0_u8; 4096];
+                let read = io
+                    .read(&mut buf)
+                    .await
+                    .map_err(|error| CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")))?;
+                if read == 0 {
+                    if pending.is_empty() {
+                        return Ok(None);
+                    }
+                    let rest = std::mem::take(pending);
+                    return Ok(Some(String::from_utf8_lossy(&rest).into_owned()));
+                }
+                pending.extend_from_slice(&buf[..read]);
+            },
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Local {
+                mut child, stdin, ..
+            } => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            Self::Remote { io, .. } => {
+                io.terminate().await;
+            }
+        }
+    }
+}
+
 async fn drive_worker(
     runtime: &WorkerThreadCodeRuntime,
     request: &CodeRunRequest,
-    child: &mut Child,
-    mut stdin: tokio::process::ChildStdin,
-    stdout: tokio::process::ChildStdout,
+    mut pipes: WorkerPipes,
 ) -> Result<CodeRunResult, CodeRuntimeError> {
     let config = runtime.inner.config;
     let mut ledger = OutputLedger::new(config.max_output_bytes);
     let mut logs = Vec::new();
     let mut stray = Vec::new();
     let mut answered = HashSet::new();
-    let mut lines = BufReader::new(stdout).lines();
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
     let settled = Arc::new(AtomicBool::new(false));
     let mut deadline: Option<TokioInstant> = None;
@@ -493,13 +643,11 @@ async fn drive_worker(
             reply = reply_rx.recv() => {
                 if let Some(line) = reply {
                     if !settled.load(Ordering::Relaxed) {
-                        let _ = stdin.write_all(line.as_bytes()).await;
-                        let _ = stdin.write_all(b"\n").await;
-                        let _ = stdin.flush().await;
+                        let _ = pipes.write_line(&line).await;
                     }
                 }
             }
-            line = lines.next_line() => {
+            line = pipes.next_line() => {
                 let line = match line {
                     Ok(Some(line)) => line,
                     Ok(None) => {
@@ -515,7 +663,7 @@ async fn drive_worker(
                         };
                     }
                     Err(error) => {
-                        break Stop::Fail(CodeRuntimeError::new(format!("{RUNTIME_PREFIX}: {error}")));
+                        break Stop::Fail(error);
                     }
                 };
                 if line.is_empty() {
@@ -545,9 +693,7 @@ async fn drive_worker(
         }
     };
     settled.store(true, Ordering::Relaxed);
-    drop(stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    pipes.shutdown().await;
     match stop {
         Stop::Result(result) => Ok(result),
         Stop::Fail(error) => Err(error),

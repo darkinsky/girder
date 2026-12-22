@@ -954,7 +954,9 @@ fn rpc_remote_error(rpc_id: &str, error: &girder_core::RemoteError) -> Response 
         rpc_id,
         &error.wire_code(),
         &error.to_string(),
-        error.wire_details().unwrap_or_else(|| serde_json::json!({})),
+        error
+            .wire_details()
+            .unwrap_or_else(|| serde_json::json!({})),
     )
 }
 
@@ -1362,6 +1364,15 @@ async fn open_in_app_open(
             serde_json::json!({
                 "code": "bad-request",
                 "message": "path must be an absolute directory path",
+            }),
+        );
+    }
+    if !girder_core::e2b::host::has_verified_host_mapping() {
+        return open_in_app_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "code": "unprocessable",
+                "message": "Path has no verified Host path.",
             }),
         );
     }

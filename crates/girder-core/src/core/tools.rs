@@ -290,7 +290,7 @@ impl ToolRunContext {
             Some(Observation::Present(expected)) => {
                 // The file on disk is what a write would replace, so the check compares against it rather than
                 // against a cached copy.
-                let Ok(text) = std::fs::read_to_string(path) else {
+                let Some(text) = crate::e2b::tool_io::read_to_string_blocking(path) else {
                     return Err(Conflict::Deleted);
                 };
                 // Both sides are built by `version_of` on purpose. It stamps the current time while a read recorded
@@ -308,7 +308,7 @@ impl ToolRunContext {
                 }
             }
             Some(Observation::Absent) => {
-                if path.exists() {
+                if crate::e2b::tool_io::exists_blocking(path) {
                     Err(Conflict::Created)
                 } else {
                     Ok(())

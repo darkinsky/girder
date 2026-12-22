@@ -298,6 +298,7 @@ async fn render_remote(
     let source_path = PathBuf::from(&authorized.absolute_path);
     let expected_version = authorized.version.clone();
     let max_bytes = host.limits.max_input_bytes;
+    let remote_source = authorized.remote;
     let cancel_for_read = cancel.clone();
     let converted = tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
@@ -312,7 +313,7 @@ async fn render_remote(
                 priority,
                 authorized.bytes,
                 &cancel_for_read,
-                move || read_authorized(&source_path, &expected_version, max_bytes),
+                move || read_authorized(&source_path, &expected_version, max_bytes, remote_source),
             )
         }
     })
@@ -359,6 +360,7 @@ struct AuthorizedSource {
     absolute_path: String,
     version: String,
     bytes: Option<u64>,
+    remote: bool,
 }
 
 async fn authorize_source(
@@ -369,6 +371,9 @@ async fn authorize_source(
     requested: &str,
 ) -> Result<AuthorizedSource, RemoteError> {
     let root = workspace_file_root(workspaces, sessions, fallback, args, "render")?;
+    if crate::e2b::host::e2b_active() {
+        return authorize_e2b_source(&root, requested).await;
+    }
     let target = resolve_preview_path(&root, requested).await?;
     let link = tokio::fs::symlink_metadata(&target)
         .await
@@ -418,6 +423,73 @@ async fn authorize_source(
         absolute_path: canonical.to_string_lossy().replace('\\', "/"),
         version: file_version(&metadata),
         bytes: Some(metadata.len()),
+        remote: false,
+    })
+}
+
+async fn authorize_e2b_source(
+    root: &Path,
+    requested: &str,
+) -> Result<AuthorizedSource, RemoteError> {
+    let Some(world) = crate::e2b::host::current_world_blocking() else {
+        return Err(RemoteError::Failed(
+            "workspace-file/not-found: E2B filesystem is unavailable".to_owned(),
+        ));
+    };
+    let target = resolve_preview_path(root, requested).await?;
+    let spelled = target.to_string_lossy().replace('\\', "/");
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|error| {
+            RemoteError::Failed(format!(
+                "workspace-file/not-found: cannot stat `{spelled}`: {error}"
+            ))
+        })?;
+    let Some(info) = listed else {
+        return Err(RemoteError::Failed(format!(
+            "workspace-file/not-found: cannot stat `{spelled}`: not found"
+        )));
+    };
+    if info.file_type != crate::fs::FsType::File {
+        return Err(RemoteError::Failed(format!(
+            "workspace-file/not-regular-file: `{spelled}` is not a regular file"
+        )));
+    }
+    let resolved = world
+        .mount
+        .fs
+        .resolve_target(&spelled, None)
+        .await
+        .map_err(|error| {
+            RemoteError::Failed(format!(
+                "workspace-file/not-found: cannot resolve `{requested}`: {error}"
+            ))
+        })?;
+    let canonical = PathBuf::from(crate::e2b::E2BFileSystem::process_path(&resolved));
+    if !crate::workspace::path::contains(root, &canonical) {
+        return Err(RemoteError::Failed(format!(
+            "workspace-file/outside-workspace: `{requested}` is outside the workspace"
+        )));
+    }
+    let bytes = world
+        .mount
+        .fs
+        .read_bytes_limited(&resolved, info.size.saturating_add(1).max(1), None)
+        .await
+        .map_err(|error| {
+            RemoteError::Failed(format!(
+                "workspace-file/read-failed: cannot read `{}`: {error}",
+                canonical.display()
+            ))
+        })?;
+    Ok(AuthorizedSource {
+        absolute_path: canonical.to_string_lossy().replace('\\', "/"),
+        version: info.version.0,
+        bytes: Some(bytes.len() as u64),
+        remote: true,
     })
 }
 
@@ -443,8 +515,73 @@ fn read_authorized(
     path: &Path,
     expected_version: &str,
     max_bytes: u64,
+    remote: bool,
 ) -> Result<(Vec<u8>, String), EngineError> {
+    if remote {
+        return crate::e2b::host::block_on(read_e2b_authorized(
+            path.to_path_buf(),
+            expected_version.to_owned(),
+            max_bytes,
+        ));
+    }
     office_engine::read_authorized_bytes(path, expected_version, max_bytes)
+}
+
+async fn read_e2b_authorized(
+    path: PathBuf,
+    expected_version: String,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, String), EngineError> {
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return Err(EngineError {
+            code: "source-changed",
+            message: "The source changed while waiting for conversion.".to_owned(),
+        });
+    };
+    let spelled = path.to_string_lossy();
+    let listed = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|_| source_changed_engine())?;
+    let Some(info) = listed else {
+        return Err(source_changed_engine());
+    };
+    if info.file_type != crate::fs::FsType::File || info.version.0 != expected_version {
+        return Err(source_changed_engine());
+    }
+    if info.size > max_bytes {
+        return Err(EngineError {
+            code: "input-too-large",
+            message: "The source exceeds its reserved read capacity.".to_owned(),
+        });
+    }
+    let bytes = crate::e2b::host::sandbox_read_bytes(&spelled, max_bytes)
+        .await
+        .map_err(|_| source_changed_engine())?;
+    let again = world
+        .mount
+        .fs
+        .lstat(&spelled, None)
+        .await
+        .map_err(|_| source_changed_engine())?;
+    match again {
+        Some(after)
+            if after.file_type == crate::fs::FsType::File
+                && after.version.0 == expected_version =>
+        {
+            Ok((bytes, expected_version))
+        }
+        _ => Err(source_changed_engine()),
+    }
+}
+
+fn source_changed_engine() -> EngineError {
+    EngineError {
+        code: "source-changed",
+        message: "The source changed while waiting for conversion.".to_owned(),
+    }
 }
 
 fn file_version(metadata: &std::fs::Metadata) -> String {

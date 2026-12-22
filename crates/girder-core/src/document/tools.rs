@@ -445,11 +445,14 @@ async fn execute_office(
     }
     let cancel = context.cancel.clone();
     let args_owned = args.clone();
-    let source_path = source.path.clone();
-    let version = source.version.clone();
+    let max_bytes = OfficeHost::shared().limits().max_input_bytes;
+    let (source_path, version, temp_copy) =
+        match materialize_office_source(&source, max_bytes).await {
+            Ok(ready) => ready,
+            Err(result) => return Ok(result),
+        };
     let bytes = source.bytes;
     let session_id = output_owner(&context);
-    let max_bytes = OfficeHost::shared().limits().max_input_bytes;
     let outcome = tokio::task::spawn_blocking(move || {
         dispatch(
             name,
@@ -469,18 +472,15 @@ async fn execute_office(
             message: "the Office kit task was cancelled".to_owned(),
         })
     });
+    if let Some(temp) = temp_copy {
+        let _ = std::fs::remove_file(&temp);
+        if let Some(parent) = temp.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
     match outcome {
         Ok(value) => {
-            let after = std::fs::symlink_metadata(&source.path).ok();
-            let canonical = std::fs::canonicalize(&source.path)
-                .ok()
-                .map(|path| process_path(&path));
-            if after.as_ref().is_none_or(|meta| {
-                meta.file_type().is_symlink()
-                    || !meta.is_file()
-                    || file_version(meta) != source.version
-            }) || canonical.as_deref() != Some(source.display.as_str())
-            {
+            if source_changed_after(&source).await {
                 return Ok(coded(
                     "OfficeToolError",
                     "OFFICE_SOURCE_CHANGED",
@@ -506,6 +506,7 @@ struct AuthorizedInput {
     display: String,
     version: String,
     bytes: Option<u64>,
+    remote: bool,
 }
 
 async fn authorize_input(
@@ -513,6 +514,9 @@ async fn authorize_input(
     input: &str,
     context: &ToolRunContext,
 ) -> Result<AuthorizedInput, ToolResult> {
+    if crate::e2b::host::current_world_blocking().is_some() {
+        return authorize_e2b_input(name, input, context).await;
+    }
     let root = context
         .workspace
         .clone()
@@ -563,7 +567,209 @@ async fn authorize_input(
         path: canonical,
         version,
         bytes: Some(after.len()),
+        remote: false,
     })
+}
+
+async fn authorize_e2b_input(
+    name: &str,
+    input: &str,
+    context: &ToolRunContext,
+) -> Result<AuthorizedInput, ToolResult> {
+    let Some(world) = crate::e2b::host::current_world_blocking() else {
+        return Err(coded(
+            "FsError",
+            "FS_NOT_FOUND",
+            format!("cannot read \"{input}\": not found"),
+        ));
+    };
+    let cwd = context
+        .cwd
+        .clone()
+        .or_else(|| context.workspace.clone())
+        .unwrap_or_else(|| world.cwd_path());
+    let display = world
+        .mount
+        .fs
+        .resolve_display(input, Some(&cwd.to_string_lossy()))
+        .map_err(|_| {
+            coded(
+                "FsError",
+                "FS_NOT_FOUND",
+                format!("cannot read \"{input}\": not found"),
+            )
+        })?;
+    if !context.allows_outside_workspace() {
+        let root = context
+            .workspace
+            .clone()
+            .unwrap_or_else(|| world.cwd_path());
+        if !display.starts_with(root.to_string_lossy().as_ref()) {
+            return Err(invalid_args(format!(
+                "`input` = `{input}` is outside the workspace"
+            )));
+        }
+    }
+    let listed = world.mount.fs.lstat(&display, None).await.map_err(|_| {
+        coded(
+            "FsError",
+            "FS_NOT_FOUND",
+            format!("cannot read \"{input}\": not found"),
+        )
+    })?;
+    let Some(info) = listed else {
+        return Err(coded(
+            "FsError",
+            "FS_NOT_FOUND",
+            format!("cannot read \"{input}\": not found"),
+        ));
+    };
+    if info.file_type != crate::fs::FsType::File {
+        return Err(coded(
+            "FsError",
+            "FS_NOT_REGULAR_FILE",
+            format!("cannot read \"{display}\": not a regular file"),
+        ));
+    }
+    let target = world
+        .mount
+        .fs
+        .resolve_target(&display, None)
+        .await
+        .map_err(|_| {
+            coded(
+                "FsError",
+                "FS_NOT_FOUND",
+                format!("cannot read \"{input}\": not found"),
+            )
+        })?;
+    let process = crate::e2b::E2BFileSystem::process_path(&target).to_owned();
+    world
+        .mount
+        .fs
+        .read_byte_range(&target, 0, 1, Some(&context.cancel))
+        .await
+        .map_err(|_| {
+            coded(
+                "FsError",
+                "FS_NOT_FOUND",
+                format!("cannot read \"{input}\": not found"),
+            )
+        })?;
+    let after = world.mount.fs.lstat(&process, None).await.ok().flatten();
+    if after.as_ref().is_none_or(|current| {
+        current.file_type != crate::fs::FsType::File || current.version != info.version
+    }) {
+        return Err(coded(
+            "OfficeToolError",
+            "OFFICE_SOURCE_CHANGED",
+            format!(
+                "cannot {} \"{}\": The source changed.",
+                operation_verb(name),
+                process
+            ),
+        ));
+    }
+    Ok(AuthorizedInput {
+        path: PathBuf::from(&process),
+        display: process,
+        version: info.version.0,
+        bytes: Some(info.size),
+        remote: true,
+    })
+}
+
+async fn materialize_office_source(
+    source: &AuthorizedInput,
+    max_bytes: u64,
+) -> Result<(PathBuf, String, Option<PathBuf>), ToolResult> {
+    if !source.remote {
+        return Ok((source.path.clone(), source.version.clone(), None));
+    }
+    let Some(world) = crate::e2b::host::current_world_blocking() else {
+        return Err(coded(
+            "FsError",
+            "FS_NOT_FOUND",
+            format!("cannot read \"{}\": not found", source.display),
+        ));
+    };
+    let target = world
+        .mount
+        .fs
+        .resolve_target(&source.display, None)
+        .await
+        .map_err(|_| {
+            coded(
+                "FsError",
+                "FS_NOT_FOUND",
+                format!("cannot read \"{}\": not found", source.display),
+            )
+        })?;
+    let bytes = world
+        .mount
+        .fs
+        .read_bytes_limited(&target, max_bytes, None)
+        .await
+        .map_err(|error| {
+            coded(
+                "FsError",
+                "FS_NOT_FOUND",
+                format!("cannot read \"{}\": {error}", source.display),
+            )
+        })?;
+    let dir = std::env::temp_dir().join(format!(
+        "girder-e2b-office-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        coded(
+            "OfficeToolError",
+            "OFFICE_UNAVAILABLE",
+            format!("cannot stage remote office source: {error}"),
+        )
+    })?;
+    let name = source
+        .path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("source.bin"));
+    let staged = dir.join(name);
+    std::fs::write(&staged, &bytes).map_err(|error| {
+        coded(
+            "OfficeToolError",
+            "OFFICE_UNAVAILABLE",
+            format!("cannot stage remote office source: {error}"),
+        )
+    })?;
+    let version = std::fs::symlink_metadata(&staged)
+        .map(|meta| file_version(&meta))
+        .unwrap_or_else(|_| source.version.clone());
+    Ok((staged.clone(), version, Some(staged)))
+}
+
+async fn source_changed_after(source: &AuthorizedInput) -> bool {
+    if source.remote {
+        let Some(world) = crate::e2b::host::current_world_blocking() else {
+            return true;
+        };
+        return match world.mount.fs.lstat(&source.display, None).await {
+            Ok(Some(info)) => {
+                info.file_type != crate::fs::FsType::File || info.version.0 != source.version
+            }
+            _ => true,
+        };
+    }
+    let after = std::fs::symlink_metadata(&source.path).ok();
+    let canonical = std::fs::canonicalize(&source.path)
+        .ok()
+        .map(|path| process_path(&path));
+    after.as_ref().is_none_or(|meta| {
+        meta.file_type().is_symlink() || !meta.is_file() || file_version(meta) != source.version
+    }) || canonical.as_deref() != Some(source.display.as_str())
 }
 
 fn process_path(path: &Path) -> String {
@@ -925,6 +1131,9 @@ fn present_call_card(name: &str, args: &Value) -> Value {
 }
 
 fn remote_workspace(context: &ToolRunContext) -> bool {
+    if crate::e2b::host::current_world_blocking().is_some() {
+        return true;
+    }
     let Some(workspace) = context.workspace.as_ref() else {
         return false;
     };

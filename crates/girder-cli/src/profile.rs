@@ -24,12 +24,24 @@ pub fn is_bundle_profile(profile: &str) -> bool {
 
 /// Run one bundle profile on the caller's runtime. The value is the process exit code.
 pub async fn run(profile: &str, args: &[String]) -> i32 {
-    match profile {
+    let selected = args.iter().any(|arg| arg == "--e2b");
+    if let Err(error) = crate::install_e2b_if_selected(selected).await {
+        eprintln!("{error}");
+        return 1;
+    }
+    let code = match profile {
         "headless" => run_headless(args).await,
         "web" => run_web(args).await,
         "acp" | "sdk" | "sdk-minimal" => run_stdio(profile, args),
         _ => 2,
+    };
+    if let Err(error) = girder_core::e2b_dispose_installed().await {
+        eprintln!("{error}");
+        if code == 0 {
+            return 1;
+        }
     }
+    code
 }
 
 fn run_stdio(profile: &str, args: &[String]) -> i32 {
@@ -404,7 +416,7 @@ async fn drive_headless(
         girder_core::headless::assert_adoptable(&log.header, &log.events, session_id, cwd)
             .map_err(|issue| anyhow::anyhow!(issue.message))?;
     }
-    let workspace = PathBuf::from(cwd);
+    let workspace = girder_core::e2b_execution_cwd(&PathBuf::from(cwd));
     let mode = startup
         .permission_mode
         .clone()
@@ -431,6 +443,7 @@ async fn drive_headless(
         sandbox: mode.clone(),
         verbose: false,
         tool: "bash".to_owned(),
+        e2b: false,
         max_depth: 2,
         subagent_models: Vec::new(),
     };
@@ -454,7 +467,7 @@ async fn drive_headless(
             session_brand,
             girder_core::AgentOptions::new("deepseek", &model),
         )
-        .with_cwd(cwd),
+        .with_cwd(workspace.display().to_string()),
     ));
     agent.bind_handle();
     agent.bind_session(Arc::clone(&session) as Arc<dyn girder_core::Session>);

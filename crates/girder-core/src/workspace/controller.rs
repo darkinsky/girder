@@ -1155,6 +1155,43 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// First-use workspace directory in the selected execution world.
+///
+/// Local mode keeps the Documents leaf. When E2B is selected the default workspace is the remote
+/// cwd, created in the sandbox, and the Host Documents directory is left untouched.
+async fn first_use_workspace_path(
+    documents: &dyn DocumentsDirectory,
+) -> Result<PathBuf, RemoteError> {
+    if girder_core::e2b::host::e2b_active() {
+        let Some(world) = girder_core::e2b::host::current_world().await else {
+            return Err(RemoteError::Failed(format!(
+                "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` E2B filesystem is unavailable"
+            )));
+        };
+        let cwd = world.mount.runtime.cwd().to_owned();
+        world.mount.fs.make_dir(&cwd).await.map_err(|error| {
+            RemoteError::Failed(format!(
+                "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot create `{cwd}`: {error}"
+            ))
+        })?;
+        return Ok(PathBuf::from(cwd));
+    }
+    let root = documents.resolve().map_err(|reason| {
+        RemoteError::Failed(format!(
+            "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot locate a Documents \
+             directory: {reason}"
+        ))
+    })?;
+    let path = default_workspace_path(&root);
+    tokio::fs::create_dir_all(&path).await.map_err(|error| {
+        RemoteError::Failed(format!(
+            "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot create `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(path)
+}
+
 /// Registers `workspace.initializeDefault`.
 ///
 /// Ineligible while the registry already holds a row, which is the upstream rule: first use means
@@ -1182,19 +1219,7 @@ pub fn register_initialize_default(
                 if !workspaces.list().is_empty() {
                     return Ok(json!({ "workspace": Value::Null }));
                 }
-                let root = documents.resolve().map_err(|reason| {
-                    RemoteError::Failed(format!(
-                        "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot locate a Documents \
-                         directory: {reason}"
-                    ))
-                })?;
-                let path = default_workspace_path(&root);
-                tokio::fs::create_dir_all(&path).await.map_err(|error| {
-                    RemoteError::Failed(format!(
-                        "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot create `{}`: {error}",
-                        path.display()
-                    ))
-                })?;
+                let path = first_use_workspace_path(documents.as_ref()).await?;
                 let spelling = path.display().to_string();
                 let id = workspace_id_for_path(&spelling);
                 let now = now_millis();
@@ -1261,20 +1286,12 @@ pub fn register_initialize_default_with_sessions(
                         return Ok(None);
                     }
                 }
-                let root = documents.resolve().map_err(|reason| {
-                    RemoteError::Failed(format!(
-                        "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot locate a Documents \
-                         directory: {reason}"
-                    ))
-                })?;
-                let path = default_workspace_path(&root);
-                tokio::fs::create_dir_all(&path).await.map_err(|error| {
-                    RemoteError::Failed(format!(
-                        "`{NAMESPACE}.{INITIALIZE_DEFAULT_METHOD}` cannot create `{}`: {error}",
-                        path.display()
-                    ))
-                })?;
-                let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let path = first_use_workspace_path(documents.as_ref()).await?;
+                let canonical = if girder_core::e2b::host::e2b_active() {
+                    path.clone()
+                } else {
+                    std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+                };
                 let path_text = canonical.display().to_string();
                 let mut hash: u32 = 2_166_136_261;
                 for byte in path_text.as_bytes() {

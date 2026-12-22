@@ -443,6 +443,41 @@ pub struct RootConfig {
 /// strictly shorter, and at the last step `parent() == None`.
 #[must_use]
 pub fn project_root(cwd: &Path) -> PathBuf {
+    if girder_core::e2b::host::reads_sandbox(cwd) {
+        let cwd = cwd.to_path_buf();
+        return girder_core::e2b::host::block_on(async move { project_root_async(&cwd).await });
+    }
+    project_root_host(cwd)
+}
+
+/// Project root walk against the execution world.
+pub async fn project_root_async(cwd: &Path) -> PathBuf {
+    if !girder_core::e2b::host::reads_sandbox(cwd) {
+        return project_root_host(cwd);
+    }
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return cwd.to_path_buf();
+    };
+    let mut current = cwd.to_path_buf();
+    loop {
+        let marker = current.join(".git");
+        if world
+            .mount
+            .fs
+            .exists(&marker.to_string_lossy())
+            .await
+            .unwrap_or(false)
+        {
+            return current;
+        }
+        match current.parent() {
+            Some(parent) => current = parent.to_path_buf(),
+            None => return cwd.to_path_buf(),
+        }
+    }
+}
+
+fn project_root_host(cwd: &Path) -> PathBuf {
     let mut current = cwd.to_path_buf();
     loop {
         if std::fs::metadata(current.join(".git")).is_ok() {
@@ -467,6 +502,45 @@ pub fn roots(config: &RootConfig) -> Vec<RootSpec> {
         && let Some(cwd) = &config.cwd
     {
         let project = project_root(cwd);
+        roots.push(RootSpec::new(
+            project.join(".dsh/skills"),
+            Source::ProjectDsh,
+        ));
+        roots.push(RootSpec::new(
+            project.join(".agents/skills"),
+            Source::ProjectAgents,
+        ));
+    }
+
+    for path in &config.custom {
+        roots.push(RootSpec::new(path, Source::Custom));
+    }
+
+    if config.include_defaults {
+        if let Some(home) = &config.dsh_home {
+            roots.push(RootSpec::new(home.join("skills"), Source::UserDsh).skipping_system());
+        }
+        if let Some(home) = &config.agents_home {
+            roots.push(RootSpec::new(home.join("skills"), Source::UserAgents));
+        }
+    }
+
+    if let Some(bundled) = &config.bundled {
+        roots.push(RootSpec::new(bundled, Source::Bundled));
+    }
+
+    roots
+}
+
+/// Roots for one lookup, walking the sandbox project chain when E2B is selected.
+pub async fn roots_async(config: &RootConfig) -> Vec<RootSpec> {
+    let mut roots: Vec<RootSpec> = Vec::new();
+
+    if config.include_defaults
+        && let Some(cwd) = &config.cwd
+    {
+        let cwd = girder_core::e2b::host::execution_cwd(cwd);
+        let project = project_root_async(&cwd).await;
         roots.push(RootSpec::new(
             project.join(".dsh/skills"),
             Source::ProjectDsh,
@@ -617,6 +691,94 @@ pub fn discover_roots(roots: &[RootSpec], provider: &str) -> Vec<Candidate> {
         .collect()
 }
 
+/// Scans roots, reading project shelves from the sandbox when E2B is selected.
+pub async fn discover_roots_async(roots: &[RootSpec], provider: &str) -> Vec<Candidate> {
+    let mut found = Vec::new();
+    for root in roots {
+        if girder_core::e2b::host::reads_sandbox(&root.path) {
+            found.extend(discover_sandbox(root, provider).await);
+        } else {
+            found.extend(discover(root, provider));
+        }
+    }
+    found
+}
+
+async fn discover_sandbox(root: &RootSpec, provider: &str) -> Vec<Candidate> {
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return Vec::new();
+    };
+    let Ok(target) = world
+        .mount
+        .fs
+        .resolve_target(&root.path.to_string_lossy(), None)
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = world.mount.fs.list_dir_entries(&target).await else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .into_iter()
+        .map(|entry| root.path.join(entry.name))
+        .collect();
+    paths.sort();
+    let mut found = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if root.skip_system && name == ".system" {
+            continue;
+        }
+        if name.starts_with('.') && name != ".system" {
+            continue;
+        }
+        let spelled = path.to_string_lossy();
+        let Ok(Some(info)) = world.mount.fs.lstat(&spelled, None).await else {
+            continue;
+        };
+        let metadata = if info.file_type == girder_core::fs::FsType::Symlink {
+            match world.mount.fs.resolve_target(&spelled, None).await {
+                Ok(resolved) => world
+                    .mount
+                    .fs
+                    .lstat(
+                        girder_core::e2b::E2BFileSystem::process_path(&resolved),
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            }
+        } else {
+            Some(info)
+        };
+        let Some(metadata) = metadata else {
+            continue;
+        };
+        let file = if metadata.file_type == girder_core::fs::FsType::Directory {
+            path.join(SKILL_FILE)
+        } else if metadata.file_type == girder_core::fs::FsType::File && is_markdown(&name) {
+            path
+        } else {
+            continue;
+        };
+        let Ok(text) =
+            girder_core::e2b::host::sandbox_read_to_string(&file.to_string_lossy()).await
+        else {
+            continue;
+        };
+        if let Some(candidate) = parse_skill(&text, &file, root, provider) {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
 /// An absolute form of `path`.
 ///
 /// [`std::fs::canonicalize`] is upstream's `realpath`, and it is what makes a symlinked root report
@@ -624,6 +786,12 @@ pub fn discover_roots(roots: &[RootSpec], provider: &str) -> Vec<Candidate> {
 /// is why the un-canonicalized join is the fallback: a path that is merely not canonical is still a
 /// usable answer, and refusing to report the skill would lose it to a race.
 fn absolutize(path: &Path) -> String {
+    if girder_core::e2b::host::reads_sandbox(path) {
+        let spelled = path.to_string_lossy().into_owned();
+        return girder_core::e2b::host::block_on(async move {
+            girder_core::e2b::host::sandbox_canonical(&spelled).await
+        });
+    }
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
@@ -782,7 +950,9 @@ impl Host for FilesystemHost {
             cwd: cwd.map(PathBuf::from),
             ..self.config.clone()
         };
-        Box::pin(async move { discover_roots(&roots(&config), FILESYSTEM_PROVIDER) })
+        Box::pin(async move {
+            discover_roots_async(&roots_async(&config).await, FILESYSTEM_PROVIDER).await
+        })
     }
 }
 
@@ -852,7 +1022,12 @@ pub async fn list(args: &Value, host: &dyn Host) -> Result<Value, RemoteError> {
         // A blank recorded directory is treated as none, which is the same reading
         // `girder_core::util::paths` applies to a blank environment override: empty is not a path.
         SessionScope::Known { cwd: Some(cwd) } if !cwd.trim().is_empty() => cwd,
-        SessionScope::Known { .. } => host.default_directory().to_owned(),
+        SessionScope::Known { .. } => {
+            let fallback = host.default_directory();
+            girder_core::e2b::host::execution_cwd(Path::new(fallback))
+                .to_string_lossy()
+                .into_owned()
+        }
     };
     let candidates = host.discover(Some(&cwd)).await;
     Ok(list_value(&entries(&merge(&candidates))))

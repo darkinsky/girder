@@ -302,8 +302,8 @@ fn pathdiff(cwd: &Path, root: &Path) -> String {
 }
 
 fn pathdiff_relative(from: &Path, to: &Path) -> Option<String> {
-    let from = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
-    let to = to.canonicalize().unwrap_or_else(|_| to.to_path_buf());
+    let from = world_realpath(from);
+    let to = world_realpath(to);
     let mut from_parts = from.components();
     let mut to_parts = to.components();
     loop {
@@ -339,6 +339,63 @@ fn pathdiff_relative(from: &Path, to: &Path) -> Option<String> {
 ///
 /// [`InstructionError::RootMarker`] when a marker probe is unavailable.
 pub fn find_project_root(cwd: &Path, markers: &[String]) -> Result<PathBuf, InstructionError> {
+    if crate::e2b::host::sandbox_instruction_path(cwd) {
+        let cwd = cwd.to_path_buf();
+        let markers = markers.to_vec();
+        return crate::e2b::host::block_on(
+            async move { find_project_root_async(&cwd, &markers).await },
+        );
+    }
+    find_project_root_host(cwd, markers)
+}
+
+/// Project-root walk against the execution world.
+pub async fn find_project_root_async(
+    cwd: &Path,
+    markers: &[String],
+) -> Result<PathBuf, InstructionError> {
+    if !crate::e2b::host::sandbox_instruction_path(cwd) {
+        return find_project_root_host(cwd, markers);
+    }
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return Ok(cwd.to_path_buf());
+    };
+    let mut current = match world
+        .mount
+        .fs
+        .resolve_target(&cwd.to_string_lossy(), None)
+        .await
+    {
+        Ok(target) => PathBuf::from(crate::e2b::E2BFileSystem::process_path(&target)),
+        Err(_) => cwd.to_path_buf(),
+    };
+    loop {
+        for marker in markers {
+            let candidate = current.join(marker);
+            match world
+                .mount
+                .fs
+                .lstat(&candidate.to_string_lossy(), None)
+                .await
+            {
+                Ok(Some(_)) => return Ok(current),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(InstructionError::RootMarker(error.to_string()));
+                }
+            }
+        }
+        let Some(parent) = current.parent() else {
+            return Ok(cwd.to_path_buf());
+        };
+        if parent == current {
+            return Ok(cwd.to_path_buf());
+        }
+        current = parent.to_path_buf();
+    }
+}
+
+fn find_project_root_host(cwd: &Path, markers: &[String]) -> Result<PathBuf, InstructionError> {
     let mut current = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     loop {
         for marker in markers {
@@ -361,10 +418,20 @@ pub fn find_project_root(cwd: &Path, markers: &[String]) -> Result<PathBuf, Inst
     }
 }
 
+fn world_realpath(path: &Path) -> PathBuf {
+    if crate::e2b::host::sandbox_instruction_path(path) {
+        let spelled = path.to_string_lossy().into_owned();
+        return PathBuf::from(crate::e2b::host::block_on(async move {
+            crate::e2b::host::sandbox_canonical(&spelled).await
+        }));
+    }
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn ancestor_chain(root: &Path, cwd: &Path) -> Vec<PathBuf> {
     let mut chain = Vec::new();
-    let mut current = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut current = world_realpath(cwd);
+    let resolved_root = world_realpath(root);
     while current != resolved_root {
         chain.push(current.clone());
         let Some(parent) = current.parent() else {
@@ -383,13 +450,14 @@ fn ancestor_chain(root: &Path, cwd: &Path) -> Vec<PathBuf> {
 /// Descendant directories crossed between a cwd and a touched file.
 #[must_use]
 pub fn descendant_dirs_between(root: &Path, touched: &Path) -> Vec<PathBuf> {
-    let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let resolved_root = world_realpath(root);
     let target = if touched.is_absolute() {
-        touched.to_path_buf()
+        world_realpath(touched)
     } else {
         resolved_root.join(touched)
     };
     let target_dir = target.parent().unwrap_or(&target).to_path_buf();
+    let target_dir = world_realpath(&target_dir);
     let Ok(relative) = target_dir.strip_prefix(&resolved_root) else {
         return Vec::new();
     };
@@ -420,6 +488,57 @@ fn escape_project_display_path(relative: &str) -> String {
 }
 
 fn probe_file(path: &Path) -> Result<bool, InstructionError> {
+    if crate::e2b::host::sandbox_instruction_path(path) {
+        let path = path.to_path_buf();
+        return crate::e2b::host::block_on(async move { probe_file_async(&path).await });
+    }
+    probe_file_host(path)
+}
+
+async fn probe_file_async(path: &Path) -> Result<bool, InstructionError> {
+    if !crate::e2b::host::sandbox_instruction_path(path) {
+        return probe_file_host(path);
+    }
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return Ok(false);
+    };
+    match world.mount.fs.lstat(&path.to_string_lossy(), None).await {
+        Ok(Some(info)) => Ok(info.file_type == crate::fs::FsType::File),
+        Ok(None) => Ok(false),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Reads one instruction file from the execution world.
+pub async fn read_instruction_bytes(path: &Path, max_bytes: u64) -> Option<String> {
+    read_instruction_source(path, max_bytes).await
+}
+
+async fn read_instruction_source(path: &Path, max_bytes: u64) -> Option<String> {
+    if crate::e2b::host::sandbox_instruction_path(path) {
+        let listed = crate::e2b::host::current_world()
+            .await?
+            .mount
+            .fs
+            .lstat(&path.to_string_lossy(), None)
+            .await
+            .ok()
+            .flatten()?;
+        if listed.file_type != crate::fs::FsType::File || listed.size > max_bytes {
+            return None;
+        }
+        return crate::e2b::host::sandbox_read_to_string(&path.to_string_lossy())
+            .await
+            .ok();
+    }
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    tokio::fs::read_to_string(path).await.ok()
+}
+
+fn probe_file_host(path: &Path) -> Result<bool, InstructionError> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(meta.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1035,14 +1154,13 @@ pub async fn render(
     }
     let mut loaded = Vec::new();
     for file in files {
-        match tokio::fs::read_to_string(&file.absolute_path).await {
-            Ok(content) => loaded.push(LoadedInstruction {
+        match read_instruction_source(&file.absolute_path, u64::MAX).await {
+            Some(content) => loaded.push(LoadedInstruction {
                 absolute_path: file.absolute_path.clone(),
                 display_path: file.display_path.clone(),
                 content,
             }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            None => continue,
         }
     }
     Ok(render_loaded(&loaded, limits, false))
@@ -1116,13 +1234,9 @@ pub async fn load_baseline(
         if cancel.is_cancelled() {
             return Err(InstructionError::Cancelled);
         }
-        let Ok(meta) = tokio::fs::metadata(&file.absolute_path).await else {
-            continue;
-        };
-        if meta.len() > limits.max_source_bytes {
-            continue;
-        }
-        let Ok(content) = tokio::fs::read_to_string(&file.absolute_path).await else {
+        let Some(content) =
+            read_instruction_source(&file.absolute_path, limits.max_source_bytes).await
+        else {
             continue;
         };
         if content.len() as u64 > limits.max_source_bytes {
@@ -1382,6 +1496,26 @@ pub struct ReconcileOptions<'a> {
 /// Opaque local-file version from identity and freshness metadata.
 #[must_use]
 pub fn file_version(path: &Path) -> Option<String> {
+    if crate::e2b::host::sandbox_instruction_path(path) {
+        let path = path.to_path_buf();
+        return crate::e2b::host::block_on(async move { file_version_e2b(&path).await });
+    }
+    file_version_host(path)
+}
+
+async fn file_version_e2b(path: &Path) -> Option<String> {
+    let world = crate::e2b::host::current_world().await?;
+    let info = world
+        .mount
+        .fs
+        .lstat(&path.to_string_lossy(), None)
+        .await
+        .ok()
+        .flatten()?;
+    (info.file_type == crate::fs::FsType::File).then_some(info.version.0)
+}
+
+fn file_version_host(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -1579,9 +1713,15 @@ enum ScopeProbe {
 
 fn probe_scope_instruction(scope: &str, project_root: &Path, homes: &ResolvedHomes) -> ScopeProbe {
     let file = scope_instruction_file(scope, project_root, homes);
+    if crate::e2b::host::sandbox_instruction_path(&file.absolute_path) {
+        let path = file.absolute_path.clone();
+        return crate::e2b::host::block_on(async move {
+            probe_scope_instruction_e2b(file, &path).await
+        });
+    }
     match std::fs::metadata(&file.absolute_path) {
         Ok(meta) if meta.is_file() => {
-            let Some(version) = file_version(&file.absolute_path) else {
+            let Some(version) = file_version_host(&file.absolute_path) else {
                 return ScopeProbe::Unavailable;
             };
             ScopeProbe::Present {
@@ -1593,6 +1733,21 @@ fn probe_scope_instruction(scope: &str, project_root: &Path, homes: &ResolvedHom
         Ok(_) => ScopeProbe::Absent,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ScopeProbe::Absent,
         Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => ScopeProbe::Absent,
+        Err(_) => ScopeProbe::Unavailable,
+    }
+}
+
+async fn probe_scope_instruction_e2b(file: InstructionFile, path: &Path) -> ScopeProbe {
+    let Some(world) = crate::e2b::host::current_world().await else {
+        return ScopeProbe::Unavailable;
+    };
+    match world.mount.fs.lstat(&path.to_string_lossy(), None).await {
+        Ok(Some(info)) if info.file_type == crate::fs::FsType::File => ScopeProbe::Present {
+            file,
+            version: info.version.0,
+            size: info.size,
+        },
+        Ok(Some(_)) | Ok(None) => ScopeProbe::Absent,
         Err(_) => ScopeProbe::Unavailable,
     }
 }
@@ -1937,7 +2092,11 @@ pub async fn reconcile_instruction_context(
                             );
                             break;
                         }
-                        let Ok(content) = tokio::fs::read_to_string(&file.absolute_path).await
+                        let Some(content) = read_instruction_source(
+                            &file.absolute_path,
+                            options.limits.max_source_bytes,
+                        )
+                        .await
                         else {
                             rollback_group(
                                 &mut items,

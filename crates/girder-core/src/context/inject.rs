@@ -410,13 +410,10 @@ async fn load_observed_instructions(
         if cancel.is_cancelled() {
             return Err(LoopError::Cancelled);
         }
-        let Ok(meta) = tokio::fs::metadata(&file.absolute_path).await else {
-            continue;
-        };
-        if meta.len() > limits.max_source_bytes {
-            continue;
-        }
-        let Ok(content) = tokio::fs::read_to_string(&file.absolute_path).await else {
+        let Some(content) =
+            instructions::read_instruction_bytes(&file.absolute_path, limits.max_source_bytes)
+                .await
+        else {
             continue;
         };
         loaded.push(instructions::LoadedInstruction {
@@ -614,7 +611,9 @@ async fn session_cwd(context: &LoopContext) -> Option<std::path::PathBuf> {
     if let Some(state) = &context.working_directory {
         let current = state.lock().await.current().to_owned();
         if !current.is_empty() {
-            return Some(std::path::PathBuf::from(current));
+            return Some(crate::e2b::host::execution_cwd(std::path::Path::new(
+                &current,
+            )));
         }
     }
     None

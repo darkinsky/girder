@@ -86,6 +86,110 @@ pub struct SkillMeta {
 /// Symlinks are followed, so a shared skill directory can be linked into a project root.
 #[must_use]
 pub fn discover(roots: &[PathBuf]) -> Vec<SkillMeta> {
+    discover_host(roots)
+}
+
+/// Discovers skills, reading sandbox shelves when E2B owns those roots.
+pub async fn discover_async(roots: &[PathBuf]) -> Vec<SkillMeta> {
+    let mut skills: Vec<SkillMeta> = Vec::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    for root in roots {
+        if girder_core::e2b::host::reads_sandbox(root) {
+            discover_sandbox_root(root, &mut skills, &mut claimed).await;
+            continue;
+        }
+        for meta in discover_host(std::slice::from_ref(root)) {
+            if claimed.insert(meta.name.clone()) {
+                skills.push(meta);
+            }
+        }
+    }
+    skills
+}
+
+async fn discover_sandbox_root(
+    root: &PathBuf,
+    skills: &mut Vec<SkillMeta>,
+    claimed: &mut HashSet<String>,
+) {
+    let Some(world) = girder_core::e2b::host::current_world().await else {
+        return;
+    };
+    let Ok(target) = world
+        .mount
+        .fs
+        .resolve_target(&root.to_string_lossy(), None)
+        .await
+    else {
+        return;
+    };
+    let Ok(entries) = world.mount.fs.list_dir_entries(&target).await else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .into_iter()
+        .map(|entry| root.join(entry.name))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let spelled = path.to_string_lossy();
+        let Ok(Some(info)) = world.mount.fs.lstat(&spelled, None).await else {
+            continue;
+        };
+        let followed = if info.file_type == girder_core::fs::FsType::Symlink {
+            match world.mount.fs.resolve_target(&spelled, None).await {
+                Ok(target) => world
+                    .mount
+                    .fs
+                    .lstat(girder_core::e2b::E2BFileSystem::process_path(&target), None)
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            }
+        } else {
+            Some(info)
+        };
+        let Some(metadata) = followed else {
+            continue;
+        };
+        let file = if metadata.file_type == girder_core::fs::FsType::Directory {
+            path.join(SKILL_FILE)
+        } else if metadata.file_type == girder_core::fs::FsType::File && is_markdown(&path) {
+            path
+        } else {
+            continue;
+        };
+        let Ok(text) =
+            girder_core::e2b::host::sandbox_read_to_string(&file.to_string_lossy()).await
+        else {
+            continue;
+        };
+        let Some((name, description)) = parse_frontmatter(&text) else {
+            continue;
+        };
+        if !claimed.insert(name.clone()) {
+            continue;
+        }
+        let (model_invocable, user_invocable) = parse_invocation(&text);
+        skills.push(SkillMeta {
+            name,
+            description,
+            path: file,
+            model_invocable,
+            user_invocable,
+        });
+    }
+}
+
+fn discover_host(roots: &[PathBuf]) -> Vec<SkillMeta> {
     let mut skills: Vec<SkillMeta> = Vec::new();
     let mut claimed: HashSet<String> = HashSet::new();
     for root in roots {
@@ -264,6 +368,11 @@ pub fn skill_roots(workspace: &std::path::Path, homes: &SkillHomes) -> Vec<Skill
 /// Loads every shelf into one registry. A project skill keeps a name a user skill also uses.
 #[must_use]
 pub fn load_skill_registry(roots: &[SkillRoot]) -> crate::skill::Registry {
+    girder_core::e2b::host::block_on(load_skill_registry_async(roots.to_vec()))
+}
+
+/// Loads skill shelves, reading project roots from the sandbox when E2B is selected.
+pub async fn load_skill_registry_async(roots: Vec<SkillRoot>) -> crate::skill::Registry {
     let registry = crate::skill::Registry::new();
     let mut index = 0;
     while index < roots.len() {
@@ -275,9 +384,27 @@ pub fn load_skill_registry(roots: &[SkillRoot]) -> crate::skill::Registry {
             index += 1;
         }
         let mut provider = crate::skill::Static::new(source, layer);
-        for meta in discover(&paths) {
-            let Ok(text) = std::fs::read_to_string(&meta.path) else {
-                continue;
+        let metas = if paths
+            .iter()
+            .any(|path| girder_core::e2b::host::reads_sandbox(path))
+        {
+            discover_async(&paths).await
+        } else {
+            discover(&paths)
+        };
+        for meta in metas {
+            let text = if girder_core::e2b::host::reads_sandbox(&meta.path) {
+                match girder_core::e2b::host::sandbox_read_to_string(&meta.path.to_string_lossy())
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                }
+            } else {
+                let Ok(text) = std::fs::read_to_string(&meta.path) else {
+                    continue;
+                };
+                text
             };
             let mut summary =
                 crate::skill::Summary::new(meta.name, meta.description, source, layer);

@@ -18,6 +18,7 @@ const MAX_VIEW_CHARS: usize = 16_000;
 
 /// Registers `read_image` and `str_replace_editor`.
 pub fn register_model_tools(tools: &ToolRegistry, workspace: PathBuf, images: Arc<FileStore>) {
+    crate::e2b::host::remember_host_workspace(&workspace);
     tools.register(read_image_tool(workspace.clone(), images));
     tools.register(str_replace_editor_tool(workspace));
 }
@@ -60,20 +61,30 @@ async fn read_image(
         ));
     };
     let path_args = json!({"file_path": file_path});
-    let root = context.workspace_root(workspace);
-    let path = match crate::fs::file_tools::resolve(
+    let root = crate::e2b::tool_io::execution_path(context.workspace_root(workspace));
+    let path = match crate::fs::file_tools::resolve_in_world(
         &path_args,
-        root,
-        context.path_base(root),
+        &root,
+        &crate::e2b::tool_io::execution_path(context.path_base(&root)),
         context.allows_outside_workspace(),
-    ) {
+    )
+    .await
+    {
         Ok(path) => path,
-        Err(error) => return Ok(ToolResult::error(error)),
+        Err(error) => {
+            if let Some(attachment_path) =
+                crate::fs::file_tools::resolve_read_only_attachment(&path_args).await
+            {
+                attachment_path
+            } else {
+                return Ok(ToolResult::error(error));
+            }
+        }
     };
     if context.cancel.is_cancelled() {
         return Ok(ToolResult::error("cancelled before the image was read"));
     }
-    let data = match tokio::fs::read(&path).await {
+    let data = match crate::e2b::tool_io::read_bytes(&path, MAX_IMAGE_BYTES as u64).await {
         Ok(data) => data,
         Err(error) => {
             return Ok(ToolResult::error(format!(
@@ -230,12 +241,15 @@ async fn str_replace_editor(
     };
     let raw_path = args.get("path").and_then(Value::as_str).unwrap_or_default();
     let path_args = json!({"file_path": raw_path});
-    let path = match crate::fs::file_tools::resolve(
+    let root = crate::e2b::tool_io::execution_path(context.workspace_root(workspace));
+    let path = match crate::fs::file_tools::resolve_in_world(
         &path_args,
-        context.workspace_root(workspace),
-        context.path_base(context.workspace_root(workspace)),
+        &root,
+        &crate::e2b::tool_io::execution_path(context.path_base(&root)),
         context.allows_outside_workspace(),
-    ) {
+    )
+    .await
+    {
         Ok(path) => path,
         Err(error) => return Ok(ToolResult::error(error)),
     };
@@ -255,8 +269,8 @@ async fn view(
     args: &Value,
     context: &ToolRunContext,
 ) -> Result<ToolResult, crate::core::tools::ToolError> {
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(metadata) => metadata,
+    let is_dir = match crate::e2b::tool_io::metadata_is_dir(path).await {
+        Ok(is_dir) => is_dir,
         Err(error) => {
             return Ok(ToolResult::error(format!(
                 "cannot view `{}`: {error}",
@@ -264,8 +278,8 @@ async fn view(
             )));
         }
     };
-    if metadata.is_dir() {
-        let mut entries = match tokio::fs::read_dir(path).await {
+    if is_dir {
+        let listed = match crate::e2b::tool_io::list_dir(path).await {
             Ok(entries) => entries,
             Err(error) => {
                 return Ok(ToolResult::error(format!(
@@ -274,13 +288,12 @@ async fn view(
                 )));
             }
         };
-        let mut names = Vec::new();
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') && name != "node_modules" && name != "__pycache__" {
-                names.push(name);
-            }
-        }
+        let mut names: Vec<String> = listed
+            .into_iter()
+            .filter(|name| {
+                !name.starts_with('.') && name != "node_modules" && name != "__pycache__"
+            })
+            .collect();
         names.sort();
         return Ok(ToolResult::text(format!(
             "{}\n{}",
@@ -288,7 +301,7 @@ async fn view(
             names.join("\n")
         )));
     }
-    let content = match tokio::fs::read_to_string(path).await {
+    let content = match crate::e2b::tool_io::read_to_string(path).await {
         Ok(content) => content,
         Err(error) => {
             return Ok(ToolResult::error(format!(
@@ -362,7 +375,7 @@ async fn create(
     if let Some(reason) = context.refuses_writes() {
         return Ok(ToolResult::error(reason));
     }
-    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+    if crate::e2b::tool_io::exists(path).await {
         return Ok(ToolResult::error(format!(
             "file already exists: `{}`",
             path.display()
@@ -375,7 +388,7 @@ async fn create(
     if let Err(reason) = context.filesystem_intent("write", path).await {
         return Ok(ToolResult::error(reason));
     }
-    if let Err(error) = tokio::fs::write(path, content).await {
+    if let Err(error) = crate::e2b::tool_io::write_text(path, content).await {
         return Ok(ToolResult::error(format!(
             "cannot create `{}`: {error}",
             path.display()
@@ -463,7 +476,7 @@ async fn mutate(
     if let Some(reason) = context.refuses_writes() {
         return Ok(ToolResult::error(reason));
     }
-    let content = match tokio::fs::read_to_string(path).await {
+    let content = match crate::e2b::tool_io::read_to_string(path).await {
         Ok(content) => content,
         Err(error) => {
             return Ok(ToolResult::error(format!(
@@ -486,7 +499,7 @@ async fn mutate(
         Ok(changed) => changed,
         Err(error) => return Ok(ToolResult::error(format!("`{}`: {error}", path.display()))),
     };
-    if let Err(error) = tokio::fs::write(path, &changed).await {
+    if let Err(error) = crate::e2b::tool_io::write_text(path, &changed).await {
         return Ok(ToolResult::error(format!(
             "cannot write `{}`: {error}",
             path.display()

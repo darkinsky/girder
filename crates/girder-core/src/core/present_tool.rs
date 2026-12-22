@@ -11,7 +11,9 @@ use crate::core::tools::{ToolDefinition, ToolResult, ToolRunContext};
 use crate::deliverables::deliverable::{
     Deliverable, Kind as DeliverableKind, Set as DeliverableSet,
 };
-use crate::deliverables::files::{SessionFileError, resolve_session_regular_file};
+use crate::deliverables::files::{
+    SessionFileError, resolve_session_regular_file, session_regular_file_size,
+};
 use crate::deliverables::present::{self, PresentedFile};
 
 /// Default per-call delivery limit. Upstream `maxFiles` default.
@@ -206,10 +208,7 @@ async fn present(
                 ));
             }
         };
-        let bytes = tokio::fs::metadata(&real)
-            .await
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let bytes = session_regular_file_size(&real).await;
         let description = match item.get("description") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) => Some(text.clone()),

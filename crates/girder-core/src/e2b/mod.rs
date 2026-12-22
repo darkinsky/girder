@@ -1,27 +1,38 @@
 //! E2B cloud sandbox owner (`@deepseek-ai/dsh-e2b` alignment).
 //!
-//! One lazily created sandbox is shared by [`fs`] and [`subprocess`] adapters. Without
-//! `E2B_API_KEY` (or an explicit config key) every operation fails closed — never a fake success.
+//! One shared sandbox is created when the Host **explicitly** selects E2B. A present
+//! `E2B_API_KEY` alone does not move Girder onto E2B — that matches published upstream
+//! compositions, which did not enable the E2B family by default.
 //!
-//! Control plane: `POST/DELETE {api}/v2/sandboxes`. Envd file I/O: `GET/POST https://sandbox.{domain}/files`
-//! with `E2b-Sandbox-Id` / `E2b-Sandbox-Port` / `X-Access-Token`. Commands use Connect
-//! `process.Process/Start` on the same sandbox host.
+//! Control plane: `POST /v2/sandboxes` and `DELETE /sandboxes/{id}`. Envd file I/O and
+//! `process.Process/*` run on the sandbox host. REST + envd is the allowed transport.
 
+pub mod envd;
+pub mod environment;
 pub mod fs;
+pub mod host;
+pub mod lsp_stdio;
+pub mod mock;
 pub mod mount;
+pub mod output;
 pub mod pty;
 pub mod subprocess;
+pub mod tool_io;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 pub use fs::{E2BFileSystem, WriteIntent};
-pub use mount::{E2BMount, try_mount, try_mount_from_env};
+pub use host::{
+    HostWorld, current_world, execution_cwd, install_config, install_from_cli, selected_from_env,
+};
+pub use mount::{E2BMount, mount_selected, try_mount, try_mount_from_env};
 pub use pty::{E2BPty, PtySpawn};
-pub use subprocess::{CommandResult, E2BSubprocess};
+pub use subprocess::{CommandResult, E2BSubprocess, SpawnHandle, SpawnSpec};
 
 /// Default E2B domain (overridable via `E2B_DOMAIN`).
 pub const DEFAULT_DOMAIN: &str = "e2b.app";
@@ -32,6 +43,12 @@ pub const DEFAULT_TEMPLATE: &str = "base";
 /// Default envd port inside the sandbox.
 pub const ENVD_PORT: u16 = 49983;
 
+/// Retired upstream default remote working directory.
+pub const DEFAULT_CWD: &str = "/home/user/workspace";
+
+/// Default sandbox lifetime.
+pub const DEFAULT_TIMEOUT_MS: u64 = 300_000;
+
 /// Why an E2B operation failed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum E2BError {
@@ -40,8 +57,20 @@ pub enum E2BError {
     MissingApiKey,
 
     /// Runtime is disposing or already disposed.
-    #[error("dsh-e2b: runtime is disposed")]
+    #[error("E2B sandbox service is disposing")]
     Disposed,
+
+    /// Configuration rejected before the sandbox is opened.
+    #[error("{0}")]
+    Config(String),
+
+    /// Remote path does not exist.
+    #[error("{0}")]
+    NotFound(String),
+
+    /// Remote permission error.
+    #[error("{0}")]
+    PermissionDenied(String),
 
     /// Control-plane or envd rejected the call.
     #[error("dsh-e2b: {0}")]
@@ -53,15 +82,15 @@ pub enum E2BError {
 }
 
 /// Configuration for the shared E2B sandbox owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// API key; when empty, [`Runtime::from_env`] reads `E2B_API_KEY`.
+    /// API key; when empty, [`Config::resolved_api_key`] reads `E2B_API_KEY`.
     pub api_key: Option<String>,
     /// Shared remote working directory created before adapters use the sandbox.
     pub cwd: String,
-    /// Sandbox lifetime; expiry deletes the sandbox.
-    pub timeout: Duration,
-    /// Control-plane base URL (default `https://api.{domain}`).
+    /// Sandbox lifetime in milliseconds; expiry deletes the sandbox.
+    pub timeout_ms: f64,
+    /// Control-plane base URL override (tests / `E2B_API_URL`).
     pub api_url: Option<String>,
     /// Traffic domain (default `e2b.app`, or `E2B_DOMAIN`).
     pub domain: Option<String>,
@@ -73,8 +102,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             api_key: None,
-            cwd: "/home/user".to_owned(),
-            timeout: Duration::from_millis(300_000),
+            cwd: DEFAULT_CWD.to_owned(),
+            timeout_ms: DEFAULT_TIMEOUT_MS as f64,
             api_url: None,
             domain: None,
             template_id: DEFAULT_TEMPLATE.to_owned(),
@@ -84,30 +113,34 @@ impl Default for Config {
 
 impl Config {
     /// Resolves the API key from config or the environment.
+    ///
+    /// Matches upstream `config.apiKey ?? process.env.E2B_API_KEY`: a configured blank key
+    /// does **not** fall through to the environment.
     #[must_use]
     pub fn resolved_api_key(&self) -> Option<String> {
-        self.api_key
-            .clone()
-            .filter(|key| !key.is_empty())
-            .or_else(|| {
-                std::env::var("E2B_API_KEY")
-                    .ok()
-                    .filter(|key| !key.is_empty())
-            })
+        match &self.api_key {
+            Some(key) => {
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => std::env::var("E2B_API_KEY")
+                .ok()
+                .map(|key| key.trim().to_owned())
+                .filter(|key| !key.is_empty()),
+        }
     }
 
-    /// Control-plane base URL.
+    /// Control-plane base URL using SDK precedence: `E2B_API_URL`, then `E2B_DEBUG`, then domain.
     #[must_use]
     pub fn resolved_api_url(&self) -> String {
         if let Some(url) = &self.api_url {
             return url.trim_end_matches('/').to_owned();
         }
-        if let Ok(url) = std::env::var("E2B_API_URL") {
-            if !url.is_empty() {
-                return url.trim_end_matches('/').to_owned();
-            }
-        }
-        format!("https://api.{}", self.resolved_domain())
+        e2b_api_url_from_env()
     }
 
     /// Sandbox traffic domain.
@@ -115,10 +148,97 @@ impl Config {
     pub fn resolved_domain(&self) -> String {
         self.domain
             .clone()
-            .filter(|d| !d.is_empty())
-            .or_else(|| std::env::var("E2B_DOMAIN").ok().filter(|d| !d.is_empty()))
+            .filter(|domain| !domain.is_empty())
+            .or_else(|| {
+                std::env::var("E2B_DOMAIN")
+                    .ok()
+                    .filter(|domain| !domain.is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_DOMAIN.to_owned())
     }
+
+    /// Timeout as a [`Duration`] after validation.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.max(0.0) as u64)
+    }
+}
+
+/// The control-plane URL the SDK will actually call.
+#[must_use]
+pub fn e2b_api_url_from_env() -> String {
+    e2b_api_url(|name| std::env::var(name).ok())
+}
+
+/// Derives the control-plane URL from an environment lookup.
+#[must_use]
+pub fn e2b_api_url(env: impl Fn(&str) -> Option<String>) -> String {
+    if let Some(explicit) = env("E2B_API_URL").filter(|url| !url.is_empty()) {
+        return explicit.trim_end_matches('/').to_owned();
+    }
+    if env("E2B_DEBUG")
+        .unwrap_or_else(|| "false".to_owned())
+        .eq_ignore_ascii_case("true")
+    {
+        return "http://localhost:3000".to_owned();
+    }
+    format!(
+        "https://api.{}",
+        env("E2B_DOMAIN")
+            .filter(|domain| !domain.is_empty())
+            .unwrap_or_else(|| DEFAULT_DOMAIN.to_owned())
+    )
+}
+
+/// Whether `url` is a loopback debug plane that must stay direct.
+#[must_use]
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
+}
+
+/// Proxy decision matching upstream `proxyRouteFor`: loopback stays direct; otherwise honor
+/// `HTTPS_PROXY` / `HTTP_PROXY` unless `NO_PROXY` names the host.
+#[must_use]
+pub fn proxy_route_for(api_url: &str) -> Option<String> {
+    if is_loopback_url(api_url) {
+        return None;
+    }
+    let parsed = url::Url::parse(api_url).ok()?;
+    let host = parsed.host_str()?.to_owned();
+    if no_proxy_matches(&host) {
+        return None;
+    }
+    let proxy = if parsed.scheme() == "https" {
+        env_first(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    } else {
+        env_first(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
+    }?;
+    if proxy.is_empty() { None } else { Some(proxy) }
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn no_proxy_matches(host: &str) -> bool {
+    let Some(list) = env_first(&["NO_PROXY", "no_proxy"]) else {
+        return false;
+    };
+    list.split(',').any(|entry| {
+        let entry = entry.trim();
+        entry == "*" || entry.eq_ignore_ascii_case(host) || host.ends_with(&format!(".{entry}"))
+    })
 }
 
 /// Live sandbox coordinates returned by the control plane.
@@ -144,38 +264,51 @@ pub struct SandboxInfo {
     pub domain: Option<String>,
 }
 
-/// Creates one lazily consumable E2B sandbox and deletes it on dispose.
+/// Creates one shared E2B sandbox and deletes it on dispose.
+#[derive(Debug)]
 pub struct Runtime {
     config: Config,
     api_key: String,
     http: reqwest::Client,
     state: Mutex<State>,
+    disposed: AtomicBool,
 }
 
+#[derive(Debug)]
 enum State {
     Idle,
+    Opening,
     Ready(Arc<SandboxInfo>),
+    Failed(String),
     Disposed,
 }
 
 impl Runtime {
-    /// Builds a runtime from config. Fails immediately when no API key is available.
+    /// Builds a runtime from config. Fails immediately when configuration is invalid.
     ///
     /// # Errors
     ///
-    /// [`E2BError::MissingApiKey`] when neither config nor `E2B_API_KEY` provides a key.
+    /// Missing key, relative cwd, or non-positive timeout.
     pub fn new(config: Config) -> Result<Self, E2BError> {
         let api_key = config.resolved_api_key().ok_or(E2BError::MissingApiKey)?;
-        if config.timeout.is_zero() {
-            return Err(E2BError::Protocol(
-                "timeoutMs must be a positive finite number".to_owned(),
+        if !config.cwd.starts_with('/') {
+            return Err(E2BError::Config(format!(
+                "dsh-e2b: cwd must be an absolute Linux path: {}",
+                config.cwd
+            )));
+        }
+        if !config.timeout_ms.is_finite() || config.timeout_ms <= 0.0 {
+            return Err(E2BError::Config(
+                "dsh-e2b: timeoutMs must be a positive finite number".to_owned(),
             ));
         }
+        let http = build_http_client(&config.resolved_api_url())?;
         Ok(Self {
             config,
             api_key,
-            http: reqwest::Client::new(),
+            http,
             state: Mutex::new(State::Idle),
+            disposed: AtomicBool::new(false),
         })
     }
 
@@ -198,36 +331,105 @@ impl Runtime {
 
     /// Returns the shared live sandbox, creating it on first use.
     pub async fn get_sandbox(&self) -> Result<Arc<SandboxInfo>, E2BError> {
-        let mut guard = self.state.lock().await;
-        match &*guard {
-            State::Ready(info) => return Ok(Arc::clone(info)),
-            State::Disposed => return Err(E2BError::Disposed),
-            State::Idle => {}
+        if self.disposed.load(Ordering::SeqCst) {
+            return Err(E2BError::Disposed);
         }
-        let info = self.create_sandbox().await?;
-        self.ensure_cwd(&info).await?;
-        let shared = Arc::new(info);
-        *guard = State::Ready(Arc::clone(&shared));
-        Ok(shared)
+        loop {
+            let mut guard = self.state.lock().await;
+            match &*guard {
+                State::Ready(info) => {
+                    let info = Arc::clone(info);
+                    drop(guard);
+                    if self.disposed.load(Ordering::SeqCst) {
+                        return Err(E2BError::Disposed);
+                    }
+                    return Ok(info);
+                }
+                State::Disposed => return Err(E2BError::Disposed),
+                State::Failed(message) => {
+                    return Err(E2BError::Protocol(message.clone()));
+                }
+                State::Opening => {
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if self.disposed.load(Ordering::SeqCst) {
+                        return Err(E2BError::Disposed);
+                    }
+                }
+                State::Idle => {
+                    *guard = State::Opening;
+                    drop(guard);
+                    match self.open().await {
+                        Ok(info) => {
+                            let shared = Arc::new(info);
+                            let mut guard = self.state.lock().await;
+                            if self.disposed.load(Ordering::SeqCst) {
+                                *guard = State::Disposed;
+                                drop(guard);
+                                let _ = self.delete_sandbox(&shared.sandbox_id).await;
+                                return Err(E2BError::Disposed);
+                            }
+                            *guard = State::Ready(Arc::clone(&shared));
+                            return Ok(shared);
+                        }
+                        Err(error) => {
+                            let mut guard = self.state.lock().await;
+                            *guard = State::Failed(error.to_string());
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    /// Deletes the sandbox when one was created.
+    /// Deletes the sandbox when one was created. A missing sandbox is quiescence.
+    ///
+    /// An in-flight open is awaited so a sandbox created by that open is still killed.
     pub async fn dispose(&self) -> Result<(), E2BError> {
-        let mut guard = self.state.lock().await;
-        let previous = std::mem::replace(&mut *guard, State::Disposed);
-        drop(guard);
-        if let State::Ready(info) = previous {
-            self.delete_sandbox(&info.sandbox_id).await?;
+        self.disposed.store(true, Ordering::SeqCst);
+        loop {
+            let mut guard = self.state.lock().await;
+            match &*guard {
+                State::Opening => {
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                State::Ready(_) => {
+                    let previous = std::mem::replace(&mut *guard, State::Disposed);
+                    drop(guard);
+                    if let State::Ready(info) = previous {
+                        return self.delete_sandbox(&info.sandbox_id).await;
+                    }
+                    return Ok(());
+                }
+                State::Idle | State::Failed(_) | State::Disposed => {
+                    *guard = State::Disposed;
+                    return Ok(());
+                }
+            }
         }
-        Ok(())
+    }
+
+    async fn open(&self) -> Result<SandboxInfo, E2BError> {
+        let info = self.create_sandbox().await?;
+        if let Err(error) = self.ensure_cwd(&info).await {
+            let _ = self.delete_sandbox(&info.sandbox_id).await;
+            return Err(error);
+        }
+        Ok(info)
     }
 
     async fn create_sandbox(&self) -> Result<SandboxInfo, E2BError> {
         let url = format!("{}/v2/sandboxes", self.config.resolved_api_url());
-        let timeout_secs = self.config.timeout.as_secs().max(1);
+        let timeout_secs = ((self.config.timeout_ms / 1000.0).ceil() as u64).max(1);
         let body = serde_json::json!({
             "templateID": self.config.template_id,
             "timeout": timeout_secs,
+            "timeoutMs": self.config.timeout_ms as u64,
+            "secure": true,
+            "autoPause": false,
+            "lifecycle": { "onTimeout": "kill" },
         });
         let response = self
             .http
@@ -272,6 +474,9 @@ impl Runtime {
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
+            if text.to_ascii_lowercase().contains("not found") {
+                return Ok(());
+            }
             return Err(E2BError::Protocol(format!(
                 "delete sandbox failed ({status}): {text}"
             )));
@@ -280,63 +485,23 @@ impl Runtime {
     }
 
     async fn ensure_cwd(&self, info: &SandboxInfo) -> Result<(), E2BError> {
-        // Called while `state` is locked — must not re-enter `get_sandbox`.
         let cwd = self.config.cwd.clone();
         let runtime_root = self.runtime_root();
-        self.make_dir_unlocked(info, &cwd).await;
-        self.make_dir_unlocked(info, &runtime_root).await;
-        // DSH refuses a non-directory / symlink runtime root; we chmod 700 either way and
-        // leave a protocol error for callers that later rely on a real directory.
-        let chmod = format!("chmod 700 -- {}", quote_e2b_shell_arg(&runtime_root));
-        let _ = self.run_unlocked(info, &chmod).await;
-        Ok(())
-    }
-
-    async fn make_dir_unlocked(&self, info: &SandboxInfo, path: &str) {
-        let base = Self::envd_base(info, &self.config.resolved_domain());
-        let url = format!("{base}/filesystem.Filesystem/MakeDir");
-        let body = serde_json::json!({ "path": path });
-        let request = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Connect-Protocol-Version", "1")
-            .json(&body);
-        let _ = self.envd_headers(request, info).send().await;
-    }
-
-    /// One-shot envd command while `state` is held (no `get_sandbox` re-entry).
-    async fn run_unlocked(&self, info: &SandboxInfo, command: &str) -> Result<(), E2BError> {
-        let envs = e2b_control_envs(&[]);
-        let env_map: serde_json::Map<String, serde_json::Value> = envs
-            .into_iter()
-            .map(|(k, v)| (k, serde_json::Value::String(v)))
-            .collect();
-        let body = serde_json::json!({
-            "process": {
-                "cmd": "/bin/bash",
-                "args": ["-l", "-c", command],
-                "envs": env_map,
-            }
-        });
-        let base = Self::envd_base(info, &self.config.resolved_domain());
-        let url = format!("{base}/process.Process/Start");
-        let request = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/connect+json")
-            .header("Connect-Protocol-Version", "1")
-            .body(crate::e2b::subprocess::encode_connect_unary_request(&body));
-        let response = self
-            .envd_headers(request, info)
-            .send()
-            .await
-            .map_err(|error| E2BError::Transport(error.to_string()))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+        envd::make_dir(self, info, &cwd).await?;
+        envd::make_dir(self, info, &runtime_root).await?;
+        let entry = envd::stat(self, info, &runtime_root).await?;
+        let is_dir = entry.file_type == "dir" || entry.file_type == "directory";
+        if !is_dir || entry.symlink_target.is_some() {
             return Err(E2BError::Protocol(format!(
-                "ensure_cwd command failed ({status}): {text}"
+                "dsh-e2b: runtime root must be a real directory: {runtime_root}"
+            )));
+        }
+        let chmod = format!("chmod 700 -- {}", quote_e2b_shell_arg(&runtime_root));
+        let result = envd::run_control(self, info, &chmod, &[]).await?;
+        if !result.is_success() {
+            return Err(E2BError::Protocol(format!(
+                "chmod runtime root failed: {}",
+                result.stderr
             )));
         }
         Ok(())
@@ -348,10 +513,18 @@ impl Runtime {
         &self.http
     }
 
-    /// Envd base URL for a sandbox (shared host + routing headers).
+    /// Envd base URL for a sandbox.
     #[must_use]
-    pub fn envd_base(info: &SandboxInfo, domain: &str) -> String {
-        let traffic = info.domain.as_deref().unwrap_or(domain);
+    pub fn envd_base(&self, info: &SandboxInfo) -> String {
+        let api = self.config.resolved_api_url();
+        if is_loopback_url(&api) || api.starts_with("http://") {
+            return api;
+        }
+        let traffic = info
+            .domain
+            .clone()
+            .filter(|domain| !domain.is_empty())
+            .unwrap_or_else(|| self.config.resolved_domain());
         format!("https://sandbox.{traffic}")
     }
 
@@ -377,33 +550,167 @@ impl Runtime {
     }
 }
 
+fn build_http_client(api_url: &str) -> Result<reqwest::Client, E2BError> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(proxy) = proxy_route_for(api_url) {
+        let proxy = reqwest::Proxy::all(&proxy)
+            .map_err(|error| E2BError::Transport(format!("proxy: {error}")))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|error| E2BError::Transport(error.to_string()))
+}
+
 /// Quote one opaque argument for `/bin/bash -l -c`.
+///
+/// Matches upstream `quoteE2BShellArg`: `'` is replaced with `'"'"'`.
 #[must_use]
 pub fn quote_e2b_shell_arg(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 /// Isolate E2B's hard-coded login shell behind a fresh randomized home path.
+///
+/// `HOME` cannot be overridden.
 #[must_use]
-pub fn e2b_control_envs(overrides: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+pub fn e2b_control_envs(
+    overrides: &[(String, String)],
+) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
+    for (key, value) in overrides {
+        if key != "HOME" {
+            map.insert(key.clone(), value.clone());
+        }
+    }
     map.insert(
         "HOME".to_owned(),
         format!("/.dsh-e2b-control-{}", uuid_slug()),
     );
-    for (key, value) in overrides {
-        map.insert((*key).to_owned(), (*value).to_owned());
-    }
     map
 }
+
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn uuid_slug() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!("{nanos:x}")
+    let n = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}{n:x}")
+}
+
+/// Strict base64 decode used by canonical-path and environment transports.
+#[must_use]
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let (b0, b1) = (value(chunk[0])?, value(chunk[1])?);
+        let b2 = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(value(chunk[2])?)
+        };
+        let b3 = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(value(chunk[3])?)
+        };
+        out.push((b0 << 2) | (b1 >> 4));
+        if let Some(b2) = b2 {
+            out.push((b1 << 4) | (b2 >> 2));
+            if let Some(b3) = b3 {
+                out.push((b2 << 6) | b3);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Standard base64 encode without wrapping.
+#[must_use]
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index < input.len() {
+        let b0 = input[index];
+        let b1 = input.get(index + 1).copied();
+        let b2 = input.get(index + 2).copied();
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1.unwrap_or(0) >> 4)) as usize] as char);
+        if b1.is_some() {
+            out.push(
+                TABLE[(((b1.unwrap_or(0) & 0x0f) << 2) | (b2.unwrap_or(0) >> 6)) as usize] as char,
+            );
+        } else {
+            out.push('=');
+        }
+        if b2.is_some() {
+            out.push(TABLE[(b2.unwrap_or(0) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        index += 3;
+    }
+    out
+}
+
+/// POSIX resolve of `path` against `cwd`.
+#[must_use]
+pub fn posix_resolve(cwd: &str, path: &str) -> String {
+    let joined = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("{}/{}", cwd.trim_end_matches('/'), path)
+    };
+    normalize_posix(&joined)
+}
+
+/// Collapse `.` / `..` on a POSIX path.
+#[must_use]
+pub fn normalize_posix(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        if joined.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{joined}")
+        }
+    } else if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        joined
+    }
 }
 
 #[cfg(test)]
@@ -411,40 +718,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_api_key_fails_closed() {
-        // Ensure we don't accidentally pick up a real key in CI for this assertion.
-        let config = Config {
-            api_key: Some(String::new()),
-            ..Config::default()
-        };
-        // If the process has E2B_API_KEY set, from_env-style resolution succeeds — pin empty env override.
-        let mut isolated = config.clone();
-        isolated.api_key = Some(String::new());
-        // Manual check of the error type when both are empty:
-        let empty = Config {
-            api_key: Some(String::new()),
-            ..Config::default()
-        };
-        // resolved_api_key still consults env; test the error message constant instead.
-        let err = E2BError::MissingApiKey;
+    fn missing_api_key_text() {
         assert_eq!(
-            err.to_string(),
+            E2BError::MissingApiKey.to_string(),
             "dsh-e2b: configure apiKey or set E2B_API_KEY"
         );
-        let _ = empty;
-        let _ = isolated;
     }
 
     #[test]
-    fn quote_preserves_opaque_arg() {
+    fn quote_matches_upstream() {
         assert_eq!(quote_e2b_shell_arg("a b"), "'a b'");
-        assert_eq!(quote_e2b_shell_arg("a'b"), "'a'\\''b'");
+        assert_eq!(quote_e2b_shell_arg("a'b $HOME"), "'a'\"'\"'b $HOME'");
+    }
+
+    #[test]
+    fn control_home_cannot_be_overridden() {
+        let first = e2b_control_envs(&[
+            ("HOME".to_owned(), "/hostile".to_owned()),
+            ("NPM_TOKEN".to_owned(), String::new()),
+        ]);
+        let second = e2b_control_envs(&[]);
+        assert!(first["HOME"].starts_with("/.dsh-e2b-control-"));
+        assert_eq!(first.get("NPM_TOKEN").map(String::as_str), Some(""));
+        assert_ne!(first["HOME"], second["HOME"]);
+        assert!(!first.contains_key("HOME") || first["HOME"] != "/hostile");
     }
 
     #[test]
     fn helper_config_defaults() {
         let config = Config::default();
         assert_eq!(config.template_id, DEFAULT_TEMPLATE);
-        assert_eq!(config.cwd, "/home/user");
+        assert_eq!(config.cwd, "/home/user/workspace");
+        assert_eq!(config.timeout_ms, 300_000.0);
+    }
+
+    #[test]
+    fn api_url_precedence() {
+        assert_eq!(e2b_api_url(|_| None), "https://api.e2b.app");
+        assert_eq!(
+            e2b_api_url(|name| (name == "E2B_DOMAIN").then(|| "e2b.dev".to_owned())),
+            "https://api.e2b.dev"
+        );
+        assert_eq!(
+            e2b_api_url(|name| (name == "E2B_DEBUG").then(|| "TRUE".to_owned())),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            e2b_api_url(|name| match name {
+                "E2B_API_URL" => Some("https://api.internal.example".to_owned()),
+                "E2B_DEBUG" => Some("true".to_owned()),
+                _ => None,
+            }),
+            "https://api.internal.example"
+        );
+    }
+
+    #[test]
+    fn relative_cwd_and_bad_timeout_fail() {
+        let relative = Config {
+            api_key: Some("k".to_owned()),
+            cwd: "relative".to_owned(),
+            ..Config::default()
+        };
+        assert!(matches!(
+            Runtime::new(relative),
+            Err(E2BError::Config(message)) if message.contains("absolute Linux path")
+        ));
+        let timeout = Config {
+            api_key: Some("k".to_owned()),
+            timeout_ms: 0.0,
+            ..Config::default()
+        };
+        assert_eq!(
+            Runtime::new(timeout).unwrap_err().to_string(),
+            "dsh-e2b: timeoutMs must be a positive finite number"
+        );
+    }
+
+    #[test]
+    fn disposing_text_matches_upstream() {
+        assert_eq!(
+            E2BError::Disposed.to_string(),
+            "E2B sandbox service is disposing"
+        );
     }
 }

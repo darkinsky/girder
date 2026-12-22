@@ -80,15 +80,35 @@ async fn run(args: &Value, ctx: &ToolRunContext, registry: &Registry) -> ToolRes
         return ToolResult::error("`character` is required and starts at 1");
     };
 
-    let root = ctx.workspace.clone();
-    let base = ctx.cwd.as_deref().or(root.as_deref());
-    let path = resolve(base, raw_path);
+    let root = ctx
+        .workspace
+        .clone()
+        .map(|path| crate::e2b::host::execution_cwd(&path));
+    let base = ctx
+        .cwd
+        .as_deref()
+        .map(|path| crate::e2b::host::execution_cwd(path))
+        .or_else(|| root.clone());
+    let path = resolve(base.as_deref(), raw_path);
 
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ToolResult::error(format!(
-            "cannot read `{}`, so the position cannot be validated",
-            path.display()
-        ));
+    let text = if crate::e2b::host::e2b_active() {
+        match crate::e2b::host::sandbox_read_to_string(&path.to_string_lossy()).await {
+            Ok(text) => text,
+            Err(_) => {
+                return ToolResult::error(format!(
+                    "cannot read `{}`, so the position cannot be validated",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return ToolResult::error(format!(
+                "cannot read `{}`, so the position cannot be validated",
+                path.display()
+            ));
+        };
+        text
     };
     let Some(source_line) = line_at(&text, line) else {
         let total = text.split('\n').count();
